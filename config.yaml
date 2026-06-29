@@ -1,0 +1,40 @@
+# config.yaml - 批量OCR处理系统配置
+# API Key 请设置环境变量，不要写在这里！
+
+ocr:
+  engines:
+    - name: "rapid"
+      enabled: true
+      confidence_threshold: 0.85
+
+  preprocess:
+    denoise: true
+    deskew: true
+    enhance_dpi: 300
+    auto_rotate: true
+
+# 批量处理配置
+batch:
+  output_path: "./output"
+  max_workers: 4
+  resume: true
+  skip_existing: true
+
+  file_filter:
+    extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif"]
+    min_size: 0
+    max_size: 1024000  # KB
+
+# 错误处理
+error_handling:
+  page_max_retries: 2
+  on_page_fail: "skip"
+  report_failed_pages: true
+
+# 日志
+log:
+  level: "INFO"
+  save_text: true
+  save_intermediate: false
+  generate_report: true
+  report_format: "html"

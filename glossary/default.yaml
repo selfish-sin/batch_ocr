@@ -1,0 +1,14 @@
+terms:
+  - en: OCR
+    zh: 光学字符识别
+    wrong_translations:
+      - O C R
+      - ocr
+  - en: PDF
+    zh: PDF
+    wrong_translations:
+      - P D F
+  - en: token
+    zh: token
+  - en: translation memory
+    zh: 翻译记忆

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 数据库
+*.db
+
+# 环境变量（含API Key，绝不能提交）
+.env
+
+# 输出/临时文件
+output/
+test_output/
+test_output2/
+*.log
+
+# 打包产物
+build/
+dist/
+*.spec
