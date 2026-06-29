@@ -33,6 +33,7 @@ class Database:
                 output_docx_path TEXT,
                 output_report_path TEXT,
                 error_msg TEXT,
+                stage_status TEXT DEFAULT '{}',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -88,6 +89,7 @@ class Database:
                 "output_pdf_path": "TEXT",
                 "output_docx_path": "TEXT",
                 "output_report_path": "TEXT",
+                "stage_status": "TEXT DEFAULT '{}'",
             },
             "pages": {
                 "ocr_words_json": "TEXT",
@@ -104,6 +106,58 @@ class Database:
             for column, col_type in columns.items():
                 if column not in existing:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+    # ===== 环节状态管理 =====
+
+    def mark_stage(self, file_id, stage, status="done"):
+        """
+        标记某个环节已完成/跳过/失败。
+        stage ∈ {recognize, translate, proofread, output}
+        status ∈ {done, skipped, error}
+        """
+        current = self.get_stage(file_id)
+        current[stage] = status
+        self.conn.execute(
+            "UPDATE files SET stage_status=?, updated_at=? WHERE id=?",
+            (json.dumps(current, ensure_ascii=False), datetime.now().isoformat(), file_id)
+        )
+        self.conn.commit()
+
+    def get_stage(self, file_id):
+        """获取文件所有环节状态，返回 dict"""
+        row = self.conn.execute(
+            "SELECT stage_status FROM files WHERE id=?", (file_id,)
+        ).fetchone()
+        if row and row[0]:
+            try:
+                return json.loads(row[0])
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return {}
+
+    def is_stage_done(self, file_id, stage):
+        """检查某个环节是否已完成"""
+        return self.get_stage(file_id).get(stage) == "done"
+
+    def get_files_for_stage(self, stage):
+        """
+        获取需要进行某个环节的文件。
+        条件：文件状态为 done（文本识别已完成），且 stage_status 中该环节未完成。
+        """
+        rows = self.conn.execute(
+            "SELECT * FROM files WHERE status='done' ORDER BY id"
+        ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            stages = {}
+            try:
+                stages = json.loads(d.get("stage_status") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                pass
+            if stages.get(stage) not in ("done", "skipped"):
+                result.append(d)
+        return result
 
     # ===== 文件操作 =====
 

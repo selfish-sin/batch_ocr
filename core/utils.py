@@ -20,8 +20,13 @@ def setup_logging(level="INFO", log_file=None):
         level=getattr(logging, level.upper(), logging.INFO),
         format=fmt,
         datefmt=datefmt,
-        handlers=handlers
+        handlers=handlers,
+        force=True  # 允许覆盖已有的日志配置（Python 3.8+）
     )
+
+    # 压制第三方库的日志噪音
+    for noisy in ["httpx", "httpcore", "openai", "urllib3"]:
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def format_time(seconds: float) -> str:

@@ -47,11 +47,8 @@ def scan_directory(input_path: str, extensions: set = None,
     # 递归扫描
     files = []
     for root, dirs, filenames in os.walk(input_path):
-        # 跳过输出和系统目录（防止重复扫描输出文件）
-        dirs[:] = [d for d in dirs if d not in (
-            "output", "logs", "texts", "pdfs", "reports",
-            "translations", ".git", "__pycache__", "node_modules"
-        ) and not d.startswith(".")]
+        # 跳过输出目录
+        dirs[:] = [d for d in dirs if d not in ("output", ".git", "__pycache__")]
 
         for filename in sorted(filenames):
             filepath = Path(root) / filename

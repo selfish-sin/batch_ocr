@@ -45,7 +45,7 @@ class DeepSeekProcessor:
             self.client = None
 
     def process_text(self, text: str, mode: str = "auto") -> dict:
-        """处理一段文本，mode=auto/proofread/translate"""
+        """处理一段文本，mode=auto/proofread/translate/proofread_final"""
         if mode == "auto":
             mode = detect_language_mode(text)
 
@@ -73,6 +73,8 @@ class DeepSeekProcessor:
                 result = self.translate(chunk)
             elif mode == "polish":
                 result = self.polish(chunk)
+            elif mode == "proofread_final":
+                result = self.proofread_final(chunk)
             else:
                 result = self.proofread(chunk)
 
@@ -117,8 +119,9 @@ class DeepSeekProcessor:
 2. 英文缩写被拆开：例如 O C R -> OCR，P D F -> PDF，A I -> AI，G L M -> GLM。
 3. 数字和单位之间的异常空格：例如 1 2 3 4 5 -> 12345，3 . 14 -> 3.14。
 4. 中文断行错误：同一句被硬换行切断时合并；自然段之间保留空行。
-5. 标点错误：中文内容使用中文标点，英文内容保留英文标点。
-6. 明显重复识别的文字可以删除一次。
+5. 跨页断句修复：遇到被页码或页脚隔断的句子/段落，按上下文逻辑连接在一起，不要让半截句留在中间。
+6. 标点错误：中文内容使用中文标点，英文内容保留英文标点。
+7. 明显重复识别的文字可以删除一次。
 
 禁止操作：
 1. 不要总结、不要解释、不要加入原文没有的信息。
@@ -130,9 +133,42 @@ class DeepSeekProcessor:
 {glossary_text}
 
 输出要求：
-只返回校对后的正文，不要加“以下是校对结果”等说明。
+只返回校对后的正文，不要加"以下是校对结果"等说明。
 
 需要校对的 OCR 文本：
+{text}"""
+        return self._call(prompt, temperature=0.05)
+
+    def proofread_final(self, text: str) -> str:
+        """二次校订：对翻译后的中文文本做格式/标点/段落优化，不改原文内容。"""
+        glossary_text = self.glossary.to_prompt_text() if self.glossary else "无"
+        prompt = f"""你是一名中文文本校对员。下面是一段翻译后的中文文本，请做最终的格式和标点优化。
+
+任务目标：
+优化格式和标点，让译文更符合中文阅读习惯，但必须忠实于原文内容，不得修改任何实质信息。
+
+可以做：
+1. 修正中文全角/半角标点混用问题（中文内容统一用全角标点）。
+2. 修正多余空格或缺失空格。
+3. 按语义适当调整段落划分，让阅读更流畅。
+4. 修正明显的打字错误或输入法造成的错字。
+5. 统一术语用词（参考术语表）。
+
+严格禁止：
+1. 不要改变翻译的意思，不要增删任何实质内容。
+2. 不要润色、不要重写、不要换一种说法。
+3. 不要把学术术语替换成通俗说法。
+4. 不要总结、不要解释、不要添加说明。
+5. 保留原文中的所有编号、列表、标题结构。
+6. 不确定的地方保留原样，不要猜测修改。
+
+术语表：
+{glossary_text}
+
+输出要求：
+只返回优化后的正文，不要加"以下是校对结果"等说明。
+
+需要优化的文本：
 {text}"""
         return self._call(prompt, temperature=0.05)
 
@@ -161,7 +197,7 @@ class DeepSeekProcessor:
 {glossary_text}
 
 输出要求：
-只返回中文译文，不要加“以下是翻译结果”等说明。
+只返回中文译文，不要加"以下是翻译结果"等说明。
 
 需要翻译的 OCR 文本：
 {text}"""

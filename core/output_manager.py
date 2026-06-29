@@ -121,6 +121,17 @@ code {{ background: #f1f3f5; padding: 2px 6px; border-radius: 4px; }}
 </div>
 
 <div class="card">
+  <h2>异常与兜底统计</h2>
+  <table>
+    <tr><th>项目</th><th>值</th></tr>
+    <tr><td>失败页</td><td>{html.escape(str(file_result.get('errors', [])))}</td></tr>
+    <tr><td>GLM失败转本地</td><td>{html.escape(str(file_result.get('fallback_pages', [])))}</td></tr>
+    <tr><td>敏感内容本地处理</td><td>{html.escape(str(file_result.get('sensitive_fallback_pages', [])))}</td></tr>
+    <tr><td>网络错误本地处理</td><td>{html.escape(str(file_result.get('network_fallback_pages', [])))}</td></tr>
+  </table>
+</div>
+
+<div class="card">
   <h2>AI质量评分</h2>
   <table>
     <tr><th>页码</th><th>模式</th><th>评分</th><th>问题</th></tr>

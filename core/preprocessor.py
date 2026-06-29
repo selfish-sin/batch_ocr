@@ -64,17 +64,22 @@ def _apply_clahe_pil(image: np.ndarray, clip_limit: float = 2.0, grid_size: int 
                 (tile - local_mean) * gain + local_mean, 0, 255
             )
 
-    # 如果原图是RGB，按亮度比例应用增强
-    if img.mode == 'RGB' or img.mode == 'RGBA':
+    # 如果原图是RGB/RGBA，按亮度比例应用增强（只增强RGB通道，Alpha不动）
+    if img.mode in ('RGB', 'RGBA'):
+        n_ch = len(img.mode)  # RGB=3, RGBA=4
         img_arr = np.array(img, dtype=np.float32)
         # 避免除零
         safe_gray = np.where(gray_arr < 1, 1, gray_arr)
         ratio = enhanced / safe_gray
 
-        # 只对RGB通道应用
+        # 只对前3个通道（RGB）应用增强
         result = img_arr.copy()
         for c in range(3):
             result[:, :, c] = np.clip(img_arr[:, :, c] * ratio, 0, 255)
+
+        # 丢弃Alpha通道，OCR只需要RGB
+        if n_ch == 4:
+            result = result[:, :, :3]
 
         return result.astype(np.uint8)
     else:

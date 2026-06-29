@@ -58,6 +58,51 @@ class GLMOCREngine:
             self._429_count = 0
             self._cooldown_until = 0.0
 
+    def _classify_error(self, status_code=None, body="", exception=None) -> dict:
+        """把GLM失败原因归类，方便日志/报告统计。"""
+        text = (body or "")
+        if exception is not None:
+            text = f"{type(exception).__name__}: {exception}"
+        low = text.lower()
+
+        if not self.api_key:
+            error_type = "missing_api_key"
+        elif status_code == 429 or "429" in low or "rate" in low or "限流" in text:
+            error_type = "rate_limited"
+        elif status_code in (401, 403) or "unauthorized" in low or "forbidden" in low or "鉴权" in text or "权限" in text:
+            error_type = "auth_error"
+        elif status_code == 404:
+            error_type = "endpoint_error"
+        elif status_code and status_code >= 500:
+            error_type = "server_error"
+        elif any(k in low for k in ["sensitive", "violation", "illegal", "risk", "policy"] ) or any(k in text for k in ["敏感", "内容安全", "安全审核", "违规", "风险"]):
+            error_type = "sensitive_content"
+        elif any(k in low for k in ["timeout", "connection", "connectionreset", "ssl", "proxy"]):
+            error_type = "network_error"
+        elif any(k in low for k in ["quota", "balance", "insufficient"] ) or any(k in text for k in ["余额", "额度", "欠费"]):
+            error_type = "quota_error"
+        elif status_code and 400 <= status_code < 500:
+            error_type = "bad_request"
+        else:
+            error_type = "unknown_glm_error"
+
+        return {
+            "error_type": error_type,
+            "error_code": f"glm_{error_type}",
+            "error": text[:200] if text else f"HTTP {status_code}" if status_code else error_type,
+        }
+
+    def _error_result(self, error_type, error_code, error):
+        return {
+            "text": "",
+            "confidence": 0,
+            "words": [],
+            "error": error,
+            "error_type": error_type,
+            "error_code": error_code,
+            "engine": "glm"
+        }
+
     def ocr_image(self, image) -> Dict:
         """
         GLM-OCR识别 (layout_parsing端点)。
@@ -67,19 +112,17 @@ class GLMOCREngine:
             失败: {"text": "", ..., "error": "..."}
         """
         if not self.api_key:
-            return {"text": "", "confidence": 0, "words": [],
-                    "error": "missing GLM_API_KEY", "engine": "glm"}
+            err = self._classify_error()
+            return self._error_result(err["error_type"], err["error_code"], "missing GLM_API_KEY")
 
         if time.time() < self._cooldown_until:
             remaining = int(self._cooldown_until - time.time())
-            return {"text": "", "confidence": 0, "words": [],
-                    "error": f"cooldown_{remaining}s", "engine": "glm"}
+            return self._error_result("cooldown", "glm_cooldown", f"cooldown_{remaining}s")
 
         try:
             import requests
         except ImportError:
-            return {"text": "", "confidence": 0, "words": [],
-                    "error": "requests not installed", "engine": "glm"}
+            return self._error_result("missing_dependency", "glm_missing_requests", "requests not installed")
 
         model = os.getenv("GLM_OCR_MODEL", "glm-ocr")
         image_b64 = self._image_to_base64(image)
@@ -107,8 +150,8 @@ class GLMOCREngine:
 
             if resp.status_code == 429:
                 self._record_429()
-                return {"text": "", "confidence": 0, "words": [],
-                        "error": "glm_429", "engine": "glm"}
+                err = self._classify_error(resp.status_code, resp.text)
+                return self._error_result(err["error_type"], err["error_code"], err["error"])
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -125,16 +168,16 @@ class GLMOCREngine:
 
             # 其他错误
             error_msg = resp.text[:200] if resp.text else f"HTTP {resp.status_code}"
-            logger.warning(f"GLM-OCR 调用失败: {error_msg}")
-            return {"text": "", "confidence": 0, "words": [],
-                    "error": error_msg, "engine": "glm"}
+            err = self._classify_error(resp.status_code, error_msg)
+            logger.warning(f"GLM-OCR 调用失败 [{err['error_type']}]: {err['error']}")
+            return self._error_result(err["error_type"], err["error_code"], err["error"])
 
         except Exception as e:
             if resp is not None and resp.status_code == 429:
                 self._record_429()
-            logger.warning(f"GLM-OCR 调用异常: {e}")
-            return {"text": "", "confidence": 0, "words": [],
-                    "error": str(e)[:100], "engine": "glm"}
+            err = self._classify_error(getattr(resp, "status_code", None), getattr(resp, "text", ""), e)
+            logger.warning(f"GLM-OCR 调用异常 [{err['error_type']}]: {err['error']}")
+            return self._error_result(err["error_type"], err["error_code"], err["error"])
         finally:
             self.limiter.release()
 

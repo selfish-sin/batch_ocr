@@ -23,9 +23,86 @@ def get_pdf_page_count(pdf_path: str) -> int:
         return doc.page_count
 
 
+def extract_pdf_text_pages(pdf_path: str, min_chars: int = 20) -> list:
+    """
+    逐页提取PDF自带文本层。
+
+    返回列表：
+    [
+        {"page_num": 1, "text": "...", "has_text": True},
+        ...
+    ]
+
+    类比：先看看PDF里有没有“可复制的文字”。如果有，就不用把页面当图片重新OCR。
+    """
+    import fitz
+
+    pages = []
+    with fitz.open(pdf_path) as doc:
+        for idx, page in enumerate(doc, 1):
+            try:
+                text = page.get_text("text") or ""
+                text = text.strip()
+                pages.append({
+                    "page_num": idx,
+                    "text": text,
+                    "has_text": len(text) >= min_chars
+                })
+            except Exception as e:
+                logger.warning(f"PDF文本层提取失败 [{pdf_path}] 第{idx}页: {e}")
+                pages.append({"page_num": idx, "text": "", "has_text": False})
+    return pages
+
+
+def analyze_pdf_text_layer(pdf_path: str, sample_pages: int = 10, min_chars: int = 20) -> dict:
+    """
+    判断PDF是否需要OCR。
+
+    规则：抽样前若干页，如果大部分页面已有足够文本，就认为不是扫描件。
+    返回：
+    {
+        "total_pages": 100,
+        "sampled_pages": 10,
+        "text_pages": 9,
+        "text_ratio": 0.9,
+        "needs_ocr": False,
+        "reason": "text_pdf"
+    }
+    """
+    import fitz
+
+    with fitz.open(pdf_path) as doc:
+        total = doc.page_count
+        if total == 0:
+            return {"total_pages": 0, "sampled_pages": 0, "text_pages": 0,
+                    "text_ratio": 0, "needs_ocr": True, "reason": "empty_pdf"}
+
+        sample_count = min(sample_pages, total)
+        text_pages = 0
+        for i in range(sample_count):
+            try:
+                text = (doc[i].get_text("text") or "").strip()
+                if len(text) >= min_chars:
+                    text_pages += 1
+            except Exception:
+                pass
+
+    ratio = text_pages / max(sample_count, 1)
+    needs_ocr = ratio < 0.6
+    return {
+        "total_pages": total,
+        "sampled_pages": sample_count,
+        "text_pages": text_pages,
+        "text_ratio": round(ratio, 3),
+        "needs_ocr": needs_ocr,
+        "reason": "scanned_or_image_pdf" if needs_ocr else "text_pdf"
+    }
+
+
 def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndarray], None, None]:
     """
     逐页将PDF转为图片（numpy数组）- 生成器模式，一次只在内存中保留一页。
+    单页渲染失败时会记录警告并跳过该页，不会导致整个PDF处理中断。
 
     Args:
         pdf_path: PDF文件路径
@@ -34,31 +111,46 @@ def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndar
     Yields:
         (page_num, image_array) - 页码从1开始，图片为RGB numpy数组
     """
+    import traceback
     import fitz  # PyMuPDF
+
+    skipped_pages = []
 
     with fitz.open(pdf_path) as doc:
         for page_idx in range(doc.page_count):
-            page = doc[page_idx]
+            try:
+                page = doc[page_idx]
 
-            # 计算缩放矩阵（72 DPI是PDF默认）
-            zoom = dpi / 72.0
-            matrix = fitz.Matrix(zoom, zoom)
+                # 计算缩放矩阵（72 DPI是PDF默认）
+                zoom = dpi / 72.0
+                matrix = fitz.Matrix(zoom, zoom)
 
-            # 渲染为像素图
-            pix = page.get_pixmap(matrix=matrix)
+                # 渲染为像素图
+                pix = page.get_pixmap(matrix=matrix)
 
-            # 转为numpy数组
-            img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-                pix.height, pix.width, pix.n
-            )
+                # 转为numpy数组
+                img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                    pix.height, pix.width, pix.n
+                )
 
-            # 如果是RGBA，转为RGB
-            if pix.n == 4:
-                img_array = img_array[:, :, :3].copy()
-            else:
-                img_array = img_array.copy()
+                # 如果是RGBA，转为RGB
+                if pix.n == 4:
+                    img_array = img_array[:, :, :3].copy()
+                else:
+                    img_array = img_array.copy()
 
-            yield (page_idx + 1, img_array)
+                yield (page_idx + 1, img_array)
+
+            except Exception as e:
+                skipped_pages.append(page_idx + 1)
+                logger.warning(f"PDF页面渲染失败 [{pdf_path}] 第{page_idx + 1}页: {e}")
+                continue
+
+    if skipped_pages:
+        logger.warning(
+            f"共跳过 {len(skipped_pages)} 个无法渲染的页面: {skipped_pages[:20]}"
+            + ("..." if len(skipped_pages) > 20 else "")
+        )
 
 
 def image_to_array(image_path: str) -> np.ndarray:
