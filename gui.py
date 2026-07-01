@@ -22,8 +22,9 @@ import os, sys, json, subprocess, threading, time, re
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+# tkinterdnd2: 可靠的 Tkinter 原生拖拽支持
 try:
-    import windnd
+    from tkinterdnd2 import DND_FILES, TkinterDnD
     HAS_DND = True
 except ImportError:
     HAS_DND = False
@@ -37,8 +38,8 @@ class BatchOCRGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("批量OCR处理系统 v4.1")
-        self.root.geometry("860x700")
-        self.root.minsize(720, 560)
+        self.root.geometry("900x700")
+        self.root.minsize(760, 560)
 
         # 变量
         self.input_var = tk.StringVar()
@@ -50,7 +51,7 @@ class BatchOCRGUI:
         self.output_var_stage = tk.BooleanVar(value=True)
         self.clean_pdf_var = tk.BooleanVar(value=False)
         self.force_var = tk.BooleanVar(value=False)
-        self.workers_var = tk.IntVar(value=1)
+        self.workers_var = tk.IntVar(value=2)
         self.out_txt_var = tk.BooleanVar(value=True)
         self.out_pdf_var = tk.BooleanVar(value=True)
         self.out_docx_var = tk.BooleanVar(value=False)
@@ -110,6 +111,7 @@ class BatchOCRGUI:
         tk.Label(r1, text="导入：", width=7, anchor="e").pack(side="left")
         tk.Entry(r1, textvariable=self.input_var, width=50).pack(side="left", padx=4)
         tk.Button(r1, text="选文件", command=self.choose_file, width=7).pack(side="left", padx=2)
+        tk.Button(r1, text="多选文件", command=self.choose_files, width=7).pack(side="left", padx=2)
         tk.Button(r1, text="选文件夹", command=self.choose_folder, width=7).pack(side="left", padx=2)
 
         r2 = tk.Frame(m); r2.pack(fill="x", pady=4)
@@ -117,6 +119,23 @@ class BatchOCRGUI:
         tk.Entry(r2, textvariable=self.output_var, width=50).pack(side="left", padx=4)
         tk.Button(r2, text="选择", command=self.choose_output, width=7).pack(side="left", padx=2)
         tk.Button(r2, text="打开", command=self.open_output, width=7).pack(side="left", padx=2)
+
+        # 拖拽区域（可视提示）
+        self.drop_zone = tk.LabelFrame(
+            m, text="   📂 拖拽文件到此处（支持 PDF / 图片）  ",
+            padx=10, pady=14, fg="#1677ff",
+            font=("Microsoft YaHei", 9)
+        )
+        self.drop_zone.pack(fill="x", pady=(6, 2))
+        self.drop_zone.configure(relief="groove", bd=2)
+
+        self.drop_hint = tk.Label(
+            self.drop_zone,
+            text="将 PDF 或图片文件/文件夹拖入此区域自动导入",
+            fg="#999", font=("Microsoft YaHei", 9),
+            cursor="hand2"
+        )
+        self.drop_hint.pack()
 
         # 标准流程说明（替代翻译开关）
         tf = tk.LabelFrame(m, text="处理流程", padx=10, pady=6)
@@ -178,10 +197,14 @@ class BatchOCRGUI:
         sr = tk.Frame(m); sr.pack(fill="x", pady=(2, 0))
         self.status_var = tk.StringVar(value="就绪")
         tk.Label(sr, textvariable=self.status_var, anchor="w", fg="#555").pack(side="left")
+        self.auto_scroll = tk.BooleanVar(value=True)
+        tk.Checkbutton(sr, text="自动滚动", variable=self.auto_scroll,
+                       font=("Microsoft YaHei", 8), fg="#888",
+                       selectcolor=sr.cget("bg") if hasattr(sr, "cget") else "#2d2d2d").pack(side="left", padx=8)
         self.time_label = tk.Label(sr, text="", anchor="e", fg="#888")
         self.time_label.pack(side="right")
 
-        self.log = scrolledtext.ScrolledText(m, width=100, height=10,
+        self.log = scrolledtext.ScrolledText(m, width=90, height=10,
                                              font=("Consolas", 9), wrap="word")
         self.log.pack(fill="both", expand=True, pady=(6, 0))
         self.log.tag_configure("error", foreground="#d32f2f")
@@ -197,7 +220,7 @@ class BatchOCRGUI:
             self.lbl_flow.config(
                 text="标准流程：识别 → AI自动判断语言\n"
                      "  · 中文文献：识别 → 文字校订 → 文档生成\n"
-                     "  · 外文文献：识别 → 初步校订 → 文献翻译 → 二次校订 → 文档生成")
+                     "  · 外文文献：识别 → 翻译(含清洗) → 文字校订 → 文档生成")
         else:
             self.custom_stage_frame.pack(fill="x", pady=(4, 0))
             self.cb_recognize.pack(side="left", padx=6)
@@ -211,18 +234,103 @@ class BatchOCRGUI:
     # ═══════════════════════════════════════════════════════
 
     def _setup_dnd(self):
-        if HAS_DND: windnd.hook_dropfiles(self.root, func=self._on_drop)
+        """拖拽支持：使用 tkinterdnd2"""
+        if not HAS_DND:
+            # 没安装tkinterdnd2，禁用拖拽提示
+            self.drop_hint.config(text="拖拽功能需要安装：pip install tkinterdnd2", fg="#999")
+            return
+
+        # 绑定拖拽事件到drop_zone和drop_hint
+        self.drop_zone.drop_target_register(DND_FILES)
+        self.drop_zone.dnd_bind('<<Drop>>', self._on_dnd_drop)
+
+        self.drop_hint.drop_target_register(DND_FILES)
+        self.drop_hint.dnd_bind('<<Drop>>', self._on_dnd_drop)
+
+        # 视觉反馈
+        def _on_enter(e):
+            self.drop_zone.configure(fg="#ff4d4f", relief="solid")
+            self.drop_hint.configure(fg="#ff4d4f", text="松开鼠标导入文件")
+        def _on_leave(e):
+            self.drop_zone.configure(fg="#1677ff", relief="groove")
+            self.drop_hint.configure(fg="#999", text="将 PDF 或图片文件/文件夹拖入此区域自动导入")
+
+        self.drop_zone.bind("<Enter>", _on_enter)
+        self.drop_zone.bind("<Leave>", _on_leave)
+        self.drop_hint.bind("<Enter>", _on_enter)
+        self.drop_hint.bind("<Leave>", _on_leave)
+        self.drop_zone.bind("<Button-1>", lambda e: self.choose_files())
+        self.drop_hint.bind("<Button-1>", lambda e: self.choose_files())
+
+    def _on_dnd_drop(self, event):
+        """（保留 tkinterdnd2 兼容路径）"""
+        import shlex
+        try:
+            raw_files = shlex.split(event.data)
+        except ValueError:
+            raw_files = event.data.split()
+        files = [f.strip().strip("{}") for f in raw_files if f.strip()]
+        if files:
+            self._on_drop(files)
 
     def _on_drop(self, files):
-        if files:
-            p = files[0].decode("gbk") if isinstance(files[0], bytes) else files[0]
-            self.input_var.set(p)
-            self._update_status(f"已拖入：{os.path.basename(p)}")
+        """处理拖入的文件：累加到已有列表，自动去重"""
+        if not files:
+            return
+        VALID_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
+
+        # 解析已有路径
+        existing = set()
+        current = self.input_var.get().strip()
+        if current:
+            for p in current.split(";"):
+                p = p.strip()
+                if p:
+                    existing.add(os.path.normpath(p))
+
+        added = []
+        skipped = 0
+        for f in files:
+            p = str(f).strip()
+            # 过滤：只接受支持的图片/PDF格式或文件夹
+            ext = os.path.splitext(p)[1].lower()
+            if ext not in VALID_EXT and not os.path.isdir(p):
+                skipped += 1
+                continue
+            # 去重
+            norm = os.path.normpath(p)
+            if norm in existing:
+                continue
+            existing.add(norm)
+            added.append(p)
+
+        if added:
+            # 合并已有 + 新增
+            all_paths = list(existing)
+            self.input_var.set(";".join(all_paths))
+            msg = f"已导入 {len(all_paths)} 个文件（新增 {len(added)}）"
+            if skipped:
+                msg += f"，跳过 {skipped} 个不支持类型"
+            self._update_status(msg)
+            # 更新拖拽区域提示
+            self.drop_hint.configure(
+                text=f"已导入 {len(all_paths)} 个文件 · 可继续拖入添加")
+        elif skipped:
+            self._update_status(f"跳过 {skipped} 个不支持的文件类型")
 
     def choose_file(self):
         p = filedialog.askopenfilename(
             filetypes=[("PDF/图片", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp")])
         if p: self.input_var.set(p)
+
+    def choose_files(self):
+        """多选文件"""
+        paths = filedialog.askopenfilenames(
+            title="选择多个文件",
+            filetypes=[("PDF/图片", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp")])
+        if paths:
+            self.input_var.set(";".join(paths))
+            self._update_status(f"已选 {len(paths)} 个文件")
 
     def choose_folder(self):
         p = filedialog.askdirectory()
@@ -323,12 +431,13 @@ class BatchOCRGUI:
                 text=True, encoding="utf-8", errors="replace", env=env)
             for line in self.process.stdout:
                 self._parse_status(line)
-                if "❌" in line or "ERROR" in line or "失败" in line:
+                # [STATUS] 行是 JSON 进度数据，不加颜色标记（不含错误语义）
+                if "[STATUS]" in line:
+                    self._append_log(line)
+                elif "失败:" in line or "失败。" in line or "❌" in line or "ERROR" in line or "FATAL" in line:
                     self._append_log(line, "error")
                 elif "✅" in line or "完成" in line:
                     self._append_log(line, "success")
-                elif "[STATUS]" in line:
-                    self._append_log(line, "dim")
                 else:
                     self._append_log(line)
 
@@ -361,11 +470,14 @@ class BatchOCRGUI:
                 self.stage_labels[k].set(f"◉ {p}" if p else "◉ 进行中"))
 
         pv = data.get("pages", "")
-        if "/" in str(pv):
-            try:
-                d, t = int(pv.split("/")[0]), int(pv.split("/")[1])
-                self.root.after(0, lambda: self._set_progress(d, t))
-            except ValueError: pass
+        if isinstance(pv, str) and "/" in pv:
+            m = re.match(r'^(\d+)/(\d+)$', pv)
+            if m:
+                try:
+                    d, t = int(m.group(1)), int(m.group(2))
+                    self.root.after(0, lambda: self._set_progress(d, t))
+                except ValueError:
+                    pass
 
     def _set_progress(self, done, total):
         if total > 0:
@@ -383,7 +495,8 @@ class BatchOCRGUI:
         def do():
             if tag: self.log.insert(tk.END, text, tag)
             else: self.log.insert(tk.END, text)
-            self.log.see(tk.END)
+            if self.auto_scroll.get():
+                self.log.see(tk.END)
         self.root.after(0, do)
 
     # ═══════════════════════════════════════════════════════
@@ -528,6 +641,10 @@ class BatchOCRGUI:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    # 使用TkinterDnD支持拖拽
+    if HAS_DND:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
     BatchOCRGUI(root)
     root.mainloop()
