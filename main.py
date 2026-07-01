@@ -79,100 +79,162 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False):
                             "is_foreign": is_foreign, "language": "foreign" if is_foreign else "chinese"}
 
     db.update_file_status(fid, "processing")
+    db.reset_processed(fid)
     db.add_log(fid, "INFO", f"文本识别: {filepath}")
 
     all_text, error_pages = [], []
     fb_pages, sfb_pages, nfb_pages, page_errs = [], [], [], []
     total_pages = 0; render_dpi = "N/A"; ocr_times = []; used_engine = "rapid"
 
-    if file_type == "pdf":
-        total_pages = get_pdf_page_count(filepath)
-        db.update_file_pages(fid, total_pages)
-        render_dpi = 150 if total_pages > 300 else (200 if total_pages > 100 else 300)
-        for pn in range(1, total_pages + 1): db.add_page(fid, pn)
+    try:
+        if file_type == "pdf":
+            total_pages = get_pdf_page_count(filepath)
+            db.update_file_pages(fid, total_pages)
 
-        tli = analyze_pdf_text_layer(filepath)
-        _status(file=filename, pages=f"0/{total_pages}", stage="预检",
-                scan=tli["reason"], text_ratio=tli["text_ratio"], dpi=render_dpi)
-        db.add_log(fid, "INFO", f"预检: {tli['reason']}, 文本比例={tli['text_ratio']}")
+            # 先分析PDF文本层
+            tli = analyze_pdf_text_layer(filepath)
 
-        if not tli["needs_ocr"] and not force:
-            for item in extract_pdf_text_pages(filepath):
-                pn, txt = item["page_num"], item.get("text", "")
-                db.update_page_ocr(fid, pn, "done", text=txt, confidence=1.0, engine="pdf_text", words=[])
-                all_text.append(f"--- 第{pn}页 ---\n{txt}")
-                db.increment_processed(fid)
-                _status(file=filename, pages=f"{pn}/{total_pages}", stage="文本识别",
-                        engine="pdf_text", conf="100%", dpi=render_dpi)
-            db.add_log(fid, "INFO", "文本层抽取完成，跳过OCR")
-            used_engine = "pdf_text"
-        else:
-            pnums = (set(range(1, total_pages + 1)) if force
-                     else {p["page_num"] for p in db.get_pending_pages(fid)})
-            for pn, img in pdf_to_images(filepath, dpi=render_dpi):
-                if pn not in pnums:
-                    pd = db.get_page(fid, pn)
-                    if pd and pd.get("ocr_text"):
-                        all_text.append(f"--- 第{pn}页 ---\n{pd['ocr_text']}")
-                    continue
+            # 调节DPI：富文本层PDF进一步提升速度
+            render_dpi = 150 if total_pages > 300 else (200 if total_pages > 100 else 300)
+            if tli["text_ratio"] > 0.3:
+                render_dpi = max(144, render_dpi - 56)
 
-                ok, ps = False, time.time()
-                res = {"confidence": 0, "text": ""}; le = None
-                for att in range(max_retries + 1):
-                    try:
-                        im = preprocess_image(img) if is_low_quality_image(img) else img
-                        res = ocr.ocr_image(im)
-                        eng = res.get("engine", "rapid")
-                        if res.get("text"):
-                            fb = _fb(fid, pn, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
-                            db.update_page_ocr(fid, pn, "done", text=res["text"],
-                                               confidence=res.get("confidence"), engine=eng,
-                                               words=res.get("words",[]), error_msg=fb)
-                            all_text.append(f"--- 第{pn}页 ---\n{res['text']}")
-                            db.increment_processed(fid)
-                            ok = True; used_engine = eng; break
-                        le = res.get("error") or "empty_ocr_text"
-                        if att < max_retries: db.increment_page_retry(fid, pn); time.sleep(0.5)
-                    except Exception as e:
-                        le = str(e)
-                        if att < max_retries: db.increment_page_retry(fid, pn); time.sleep(1)
+            for pn in range(1, total_pages + 1): db.add_page(fid, pn)
+            _status(file=filename, pages=f"0/{total_pages}", stage="预检",
+                    scan=tli["reason"], text_ratio=tli["text_ratio"], dpi=render_dpi)
+            db.add_log(fid, "INFO", f"预检: {tli['reason']}, 文本比例={tli['text_ratio']}")
 
-                if not ok:
-                    error_pages.append(pn)
-                    all_text.append(f"--- 第{pn}页 [识别失败] ---\n")
-                    db.update_page_ocr(fid, pn, "error", error_msg=le or "ocr_failed")
+            if not tli["needs_ocr"] and not force:
+                t0 = time.time(); pdf_times = []
+                for item in extract_pdf_text_pages(filepath):
+                    pn, txt = item["page_num"], item.get("text", "")
+                    db.update_page_ocr(fid, pn, "done", text=txt, confidence=1.0, engine="pdf_text", words=[])
+                    all_text.append(f"--- 第{pn}页 ---\n{txt}")
                     db.increment_processed(fid)
-                    page_errs.append({"page":pn,"type":"ocr_failed","reason":le or "","fallback":"none"})
+                    pe = time.time() - t0; pdf_times.append(pe)
+                    at = sum(pdf_times) / len(pdf_times) if pdf_times else 0
+                    rem = total_pages - pn
+                    et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
+                    _status(file=filename, pages=f"{pn}/{total_pages}", stage="文本识别",
+                            engine="pdf_text", conf="100%", avg=f"{at:.1f}s", eta=et, dpi=render_dpi)
+                db.add_log(fid, "INFO", "文本层抽取完成，跳过OCR")
+                used_engine = "pdf_text"
+            else:
+                pnums = (set(range(1, total_pages + 1)) if force
+                         else {p["page_num"] for p in db.get_pending_pages(fid)})
+                # 收集待处理页面（含图片）
+                ocr_tasks = []
+                for pn, img in pdf_to_images(filepath, dpi=render_dpi):
+                    if pn not in pnums:
+                        pd = db.get_page(fid, pn)
+                        if pd and pd.get("ocr_text"):
+                            all_text.append(f"--- 第{pn}页 ---\n{pd['ocr_text']}")
+                        continue
+                    ocr_tasks.append((pn, img))
 
-                pe = time.time() - ps; ocr_times.append(pe); at = sum(ocr_times)/len(ocr_times)
-                rem = total_pages - len(all_text)
-                et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
-                _status(file=filename, pages=f"{len(all_text)}/{total_pages}", stage="文本识别",
-                        engine=used_engine, avg=f"{at:.1f}s", eta=et, err=len(error_pages),
-                        conf=f"{res.get('confidence',0)*100:.0f}%", dpi=render_dpi)
+                ocr_lock = threading.Lock()
+                completed_ocr = 0
 
-    else:
-        total_pages = 1; db.update_file_pages(fid, 1); db.add_page(fid, 1)
-        im = image_to_array(filepath)
-        im = preprocess_image(im) if is_low_quality_image(im) else im
-        res = ocr.ocr_image(im); eng = res.get("engine", "rapid"); used_engine = eng
-        if res.get("text"):
-            fb = _fb(fid, 1, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
-            db.update_page_ocr(fid, 1, "done", text=res["text"],
-                               confidence=res.get("confidence"), engine=eng,
-                               words=res.get("words",[]), error_msg=fb)
-            all_text.append(res["text"])
+                def _ocr_worker(pn, img):
+                    im = preprocess_image(img) if is_low_quality_image(img) else img
+                    for att in range(max_retries + 1):
+                        try:
+                            res = ocr.ocr_image(im)
+                            if res.get("text"):
+                                eng = res.get("engine", "rapid")
+                                fb = _fb(fid, pn, res, eng, db,
+                                         fb_pages, sfb_pages, nfb_pages, page_errs)
+                                return {
+                                    "page_num": pn, "text": res["text"],
+                                    "confidence": res.get("confidence", 0),
+                                    "engine": eng, "error_msg": fb,
+                                    "ok": True
+                                }
+                            le = res.get("error") or "empty_ocr_text"
+                            if att < max_retries:
+                                with ocr_lock: db.increment_page_retry(fid, pn)
+                                time.sleep(0.5)
+                        except Exception as e:
+                            le = str(e)
+                            if att < max_retries:
+                                with ocr_lock: db.increment_page_retry(fid, pn)
+                                time.sleep(1)
+                    return {
+                        "page_num": pn, "ok": False,
+                        "error_msg": le or "ocr_failed"
+                    }
+
+                results_by_page = {}
+                ocr_workers = min(4, (os.cpu_count() or 4) // 2)
+                with ThreadPoolExecutor(max_workers=ocr_workers) as ocr_pool:
+                    futs = {ocr_pool.submit(_ocr_worker, pn, img): pn
+                            for pn, img in ocr_tasks}
+                    for fut in as_completed(futs):
+                        r = fut.result()
+                        with ocr_lock:
+                            completed_ocr += 1
+                            pn = r["page_num"]
+                            if r.get("ok"):
+                                db.update_page_ocr(fid, pn, "done",
+                                    text=r["text"], confidence=r.get("confidence"),
+                                    engine=r.get("engine"), words=[],
+                                    error_msg=r.get("error_msg"))
+                                results_by_page[pn] = r
+                                used_engine = r["engine"]
+                            else:
+                                error_pages.append(pn)
+                                db.update_page_ocr(fid, pn, "error",
+                                    error_msg=r.get("error_msg"))
+                                results_by_page[pn] = {"text": "", "ok": False,
+                                    "page_num": pn, "error_msg": r.get("error_msg")}
+                                page_errs.append({"page": pn, "type": "ocr_failed",
+                                    "reason": r.get("error_msg", ""), "fallback": "none"})
+                            db.increment_processed(fid)
+                            _status(file=filename,
+                                    pages=f"{completed_ocr}/{len(ocr_tasks)}",
+                                    stage="文本识别",
+                                    engine=used_engine,
+                                    err=len(error_pages),
+                                    dpi=render_dpi)
+
+                # 按页码排序写入 all_text
+                for pn in sorted(results_by_page.keys()):
+                    r = results_by_page[pn]
+                    if r.get("ok"):
+                        all_text.append(f"--- 第{pn}页 ---\n{r['text']}")
+                    else:
+                        all_text.append(f"--- 第{pn}页 [识别失败] ---\n")
+
         else:
-            err = res.get("error") or "empty_ocr_text"
-            error_pages.append(1)
-            page_errs.append({"page":1,"type":"ocr_failed","reason":err,"fallback":"none"})
-            db.update_page_ocr(fid, 1, "error", error_msg=err)
-        db.increment_processed(fid)
-        _status(file=filename, pages="1/1", stage="文本识别", engine=eng,
-                conf=f"{res.get('confidence',0)*100:.0f}%", dpi=render_dpi)
+            total_pages = 1; db.update_file_pages(fid, 1); db.add_page(fid, 1)
+            im = image_to_array(filepath)
+            im = preprocess_image(im) if is_low_quality_image(im) else im
+            res = ocr.ocr_image(im); eng = res.get("engine", "rapid"); used_engine = eng
+            if res.get("text"):
+                fb = _fb(fid, 1, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
+                db.update_page_ocr(fid, 1, "done", text=res["text"],
+                                   confidence=res.get("confidence"), engine=eng,
+                                   words=res.get("words",[]), error_msg=fb)
+                all_text.append(res["text"])
+            else:
+                err = res.get("error") or "empty_ocr_text"
+                error_pages.append(1)
+                page_errs.append({"page":1,"type":"ocr_failed","reason":err,"fallback":"none"})
+                db.update_page_ocr(fid, 1, "error", error_msg=err)
+            db.increment_processed(fid)
+            _status(file=filename, pages="1/1", stage="文本识别", engine=eng,
+                    conf=f"{res.get('confidence',0)*100:.0f}%", dpi=render_dpi)
 
-    db.update_file_status(fid, "done")
-    db.mark_stage(fid, "recognize", "done")
+        db.update_file_status(fid, "done")
+        db.mark_stage(fid, "recognize", "done")
+
+    except Exception as e:
+        logger.error(f"文本识别异常: {e}", exc_info=True)
+        db.update_file_status(fid, "error", error_msg=f"run_recognize: {e}")
+        db.add_log(fid, "ERROR", f"文本识别中断: {e}")
+        # 已处理的页面仍然返回（可恢复），但标记文件为错误
+        return fid, all_text, {"pages": total_pages, "errors": error_pages, "engine": used_engine,
+                                "is_foreign": False, "language": "chinese", "fatal_error": str(e)}
 
     # 检测语言：前500字的文本样本
     sample = "\n".join(all_text[:3])[:500] if all_text else ""
@@ -228,28 +290,135 @@ def _run_ai(db, ai_processor, ai_mode, filepath, output_dir, formats, force, lab
     db.add_log(fid, "INFO", f"{stage_label}: {filepath}")
     ensure_dir(os.path.join(output_dir, "translations"))
     dps = db.get_done_pages(fid)
-    ai_ps, total = [], len(dps)
+    ai_times = []
 
-    for idx, pd in enumerate(dps):
-        # 二次校订：用翻译后的中文文本；其他模式：用OCR原文
+    # 过滤出有文本的页面
+    tasks = []
+    for pd in dps:
         if ai_mode == "proofread_final":
             pt = pd.get("translated_text") or pd.get("ocr_text") or ""
         else:
             pt = pd.get("ocr_text") or ""
-        if not pt.strip(): continue
-        _status(file=filename, pages=f"{idx+1}/{total}", stage=stage_label, engine="deepseek")
-        try:
-            ar = ai_processor.process_text(pt, mode=ai_mode)
-            ai_ps.append({"page_num": pd["page_num"], "mode": ar.get("mode"),
-                          "text": ar.get("text", ""), "quality": ar.get("quality", {})})
-            if ar.get("mode") == "translate":
-                db.update_page_ai(fid, pd["page_num"], translated_text=ar.get("text",""),
-                                  quality_score=ar.get("quality",{}).get("score"))
-            else:
-                db.update_page_ai(fid, pd["page_num"], proofread_text=ar.get("text",""),
-                                  quality_score=ar.get("quality",{}).get("score"))
-        except Exception as e:
-            db.add_log(fid, "WARNING", f"第{pd['page_num']}页{stage_label}失败: {e}")
+        if not pt.strip():
+            continue
+        tasks.append((pd, pt))
+
+    task_count = len(tasks)
+    ai_ps = []
+    completed = 0
+    lock = threading.Lock()
+
+    # 校对模式：批量10页/次（利用V4 Flash 1M上下文）
+    batch_size = 10 if ai_mode in ("proofread", "proofread_final") else 1
+
+    if batch_size > 1:
+        # 批量处理
+        batches = [tasks[i:i+batch_size] for i in range(0, task_count, batch_size)]
+
+        def _batch_worker(batch):
+            t0 = time.time()
+            bpages = [{"num": pd["page_num"], "text": text} for pd, text in batch]
+            try:
+                raw = ai_processor.proofread_batch(bpages)
+                elapsed = time.time() - t0
+                # 解析响应，按 ===PAGE_N=== 分隔（容忍标记前后的空白/换行变化）
+                import re
+                results = {}
+                # 用更宽容的 pattern：允许标记前后有空白或额外字符
+                pattern = r'===?\s*PAGE[_\s]*(\d+)\s*===?\s*([\s\S]*?)(?=\s*===?\s*PAGE[_\s]*\d+\s*===?|\Z)'
+                for m in re.finditer(pattern, raw):
+                    pnum = int(m.group(1))
+                    results[pnum] = m.group(2).strip()
+                # 如果 regex 没匹配到任何页面（AI 没按要求返回标记），整个 batch 用原文兜底
+                if not results:
+                    logger.warning(f"批量校对 regex 未匹配到 PAGE 标记，使用原文兜底。raw 前200字: {raw[:200]}")
+                    for pd, text in batch:
+                        results[pd["page_num"]] = text
+                # 补上没有返回的页面（用原文本兜底）
+                for pd, text in batch:
+                    if pd["page_num"] not in results:
+                        results[pd["page_num"]] = text
+                return {"batch": batch, "results": results, "elapsed": elapsed, "ok": True}
+            except Exception as e:
+                return {"batch": batch, "elapsed": time.time() - t0, "error": str(e), "ok": False}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(_batch_worker, b) for b in batches]
+            for fut in as_completed(futs):
+                result = fut.result()
+                with lock:
+                    for pd, text in result["batch"]:
+                        completed += 1
+                        pn = pd["page_num"]
+                        if result.get("ok"):
+                            proofed = result["results"].get(pn, text)
+                            pitem = {"page_num": pn, "text": proofed, "mode": ai_mode,
+                                     "quality": {}, "elapsed": result["elapsed"] / len(result["batch"])}
+                            ai_ps.append(pitem)
+                            if ai_mode == "translate":
+                                db.update_page_ai(fid, pn, translated_text=proofed)
+                            else:
+                                db.update_page_ai(fid, pn, proofread_text=proofed)
+                        else:
+                            logger.warning(f"  批量校对 第{pn}页附近 失败: {result['error']}")
+                            db.add_log(fid, "WARNING", f"批量校对失败: {result['error']}")
+
+                        ai_times.append(result["elapsed"] / max(len(result["batch"]), 1))
+                        at = sum(ai_times) / len(ai_times) if ai_times else 0
+                        rem = task_count - completed
+                        et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 and at > 0 else "计算中"
+                        _status(file=filename, pages=f"{completed}/{task_count}", stage=stage_label,
+                                engine="deepseek", avg=f"{at:.1f}s", eta=et, batch=f"x{batch_size}")
+
+    else:
+        # 逐页处理（翻译等不能批量的模式）
+        def _worker(pd, text):
+            t0 = time.time()
+            try:
+                ar = ai_processor.process_text(text, mode=ai_mode)
+                elapsed = time.time() - t0
+                return {
+                    "page_num": pd["page_num"], "mode": ar.get("mode"),
+                    "text": ar.get("text", ""), "quality": ar.get("quality", {}),
+                    "elapsed": elapsed, "ok": True
+                }
+            except Exception as e:
+                return {
+                    "page_num": pd["page_num"], "elapsed": time.time() - t0,
+                    "error": str(e), "ok": False
+                }
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {pool.submit(_worker, pd, text): pd for pd, text in tasks}
+            for fut in as_completed(futures):
+                result = fut.result()
+                with lock:
+                    completed += 1
+                    if result.get("ok"):
+                        ai_ps.append(result)
+                        ai_times.append(result["elapsed"])
+                        if ai_mode == "translate":
+                            db.update_page_ai(fid, result["page_num"],
+                                              translated_text=result["text"],
+                                              quality_score=result["quality"].get("score"))
+                        else:
+                            db.update_page_ai(fid, result["page_num"],
+                                              proofread_text=result["text"],
+                                              quality_score=result["quality"].get("score"))
+                        if result["elapsed"] > 5:
+                            logger.info(f"  第{result['page_num']}页 {stage_label}完成 ({result['elapsed']:.1f}s)")
+                    else:
+                        logger.warning(f"  第{result['page_num']}页 {stage_label}失败 ({result['elapsed']:.1f}s): {result['error']}")
+                        db.add_log(fid, "WARNING", f"第{result['page_num']}页{stage_label}失败: {result['error']}")
+
+                    at = sum(ai_times) / len(ai_times) if ai_times else 0
+                    rem = task_count - completed
+                    et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 and at > 0 else "计算中"
+                    _status(file=filename, pages=f"{completed}/{task_count}", stage=stage_label,
+                            engine="deepseek", avg=f"{at:.1f}s", eta=et)
+
+    # 按页码排序（并发可能导致乱序）
+    ai_ps.sort(key=lambda x: x["page_num"])
 
     md = dc = None
     if ai_ps:
@@ -259,7 +428,7 @@ def _run_ai(db, ai_processor, ai_mode, filepath, output_dir, formats, force, lab
             db.update_file_outputs(fid, docx_path=dc or None)
 
     db.mark_stage(fid, ai_mode, "done" if ai_ps else "skipped")
-    db.add_log(fid, "INFO", f"{stage_label}完成: {len(ai_ps)}页")
+    db.add_log(fid, "INFO", f"{stage_label}完成: {len(ai_ps)}/{task_count}页 (并发x3)")
     return fid, {"pages": len(ai_ps), "markdown": md, "docx": dc}
 
 
@@ -331,7 +500,7 @@ def run_output(db, filepath, output_dir, formats=None, clean_pdf=False, force=Fa
 #  批量工作流
 # ═══════════════════════════════════════════════════════════
 def run_workflow(db, ocr, files, output_dir, stages=None, ai_processor=None,
-                 clean_pdf=False, formats=None, force=False, workers=1):
+                 translate_processor=None, clean_pdf=False, formats=None, force=False, workers=1):
     """批量执行环节 — 每个文件依次经过指定 stages"""
     stages = stages or ["recognize", "proofread", "output"]
     formats = formats or {"txt", "pdf", "report"}
@@ -351,23 +520,18 @@ def run_workflow(db, ocr, files, output_dir, stages=None, ai_processor=None,
             if st == "recognize":
                 fid, _, stats = run_recognize(db, ocr, fp, output_dir, force=force)
                 fr["recognize"] = stats
-                # 智能语言检测：外文→初步校订→翻译→二次校订，中文→校订
+                # 智能语言检测：外文→翻译(含OCR清洗)→校订，中文→校订
                 if stats.get("is_foreign") and "translate" not in stages and ai_processor:
-                    print(f"  [*] 外文文献，自动：初步校订→翻译→二次校订  {Path(fp).name}", flush=True)
-                    _status(file=Path(fp).name, stage="初步校订", engine="deepseek")
-                    run_pre_proofread(db, ai_processor, fp, output_dir, formats, force)
-                    _status(file=Path(fp).name, stage="文献翻译", engine="deepseek")
-                    run_translate(db, ai_processor, fp, output_dir, formats, force)
-                    _status(file=Path(fp).name, stage="二次校订", engine="deepseek")
-                    run_final_proofread(db, ai_processor, fp, output_dir, formats, force)
-                    db.mark_stage(fid, "proofread", "done")
+                    print(f"  [*] 外文文献，自动：翻译(含清洗)→校订  {Path(fp).name}", flush=True)
+                    eng = "qwen-mt" if translate_processor and translate_processor is not ai_processor else "deepseek"
+                    _status(file=Path(fp).name, stage="文献翻译", engine=eng)
+                    run_translate(db, translate_processor or ai_processor, fp, output_dir, formats, force)
                     fr["translate"] = "auto"
-                    fr["proofread"] = "auto"
                 elif not stats.get("is_foreign"):
                     print(f"  [*] 中文文献，跳过翻译  {Path(fp).name}", flush=True)
             elif st == "translate":
-                if ai_processor:
-                    _, res = run_translate(db, ai_processor, fp, output_dir, formats, force)
+                if translate_processor or ai_processor:
+                    _, res = run_translate(db, translate_processor or ai_processor, fp, output_dir, formats, force)
                     fr["translate"] = res
             elif st == "proofread":
                 if ai_processor:
@@ -442,10 +606,25 @@ def main():
     # AI
     need_ai = "translate" in stages or "proofread" in stages
     ai_processor = None
+    translate_processor = None
     if need_ai:
         gp = os.path.join(os.path.dirname(__file__), "glossary", "default.yaml")
-        ai_processor = DeepSeekProcessor(glossary=GlossaryManager(gp), db=db)
-        print(f"   DeepSeek: {'就绪' if ai_processor.available else '未配置APIKey'}")
+        ds_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        ai_processor = DeepSeekProcessor(
+            model=ds_model, glossary=GlossaryManager(gp), db=db)
+        print(f"   DeepSeek ({ds_model}): {'就绪' if ai_processor.available else '未配置APIKey'}")
+
+        # Qwen-MT 翻译引擎（如果配置了）
+        qwen_key = os.getenv("QWEN_MT_API_KEY")
+        if qwen_key:
+            qwen_model = os.getenv("QWEN_MT_MODEL", "qwen-mt-plus")
+            qwen_url = os.getenv("QWEN_MT_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+            translate_processor = DeepSeekProcessor(
+                api_key=qwen_key, base_url=qwen_url,
+                model=qwen_model, glossary=GlossaryManager(gp), db=db)
+            print(f"   Qwen-MT ({qwen_model}): {'就绪' if translate_processor.available else '未配置APIKey'}")
+        else:
+            translate_processor = ai_processor  # 回退到 DeepSeek
 
     # 智能判断：文本识别后自动检测语言，外文自动翻译，中文跳过翻译
     if not args.translate and "recognize" in stages:
@@ -468,7 +647,8 @@ def main():
 
     tm = Timer().start()
     results = run_workflow(db, ocr, files, args.output, stages=stages,
-                           ai_processor=ai_processor, clean_pdf=args.clean_pdf,
+                           ai_processor=ai_processor, translate_processor=translate_processor,
+                           clean_pdf=args.clean_pdf,
                            formats=formats, force=args.force, workers=args.workers)
     elapsed = tm.elapsed_str()
     st = db.get_stats()
