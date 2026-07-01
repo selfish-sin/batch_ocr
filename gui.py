@@ -263,13 +263,23 @@ class BatchOCRGUI:
         self.drop_hint.bind("<Button-1>", lambda e: self.choose_files())
 
     def _on_dnd_drop(self, event):
-        """（保留 tkinterdnd2 兼容路径）"""
+        """tkinterdnd2 拖拽事件处理"""
         import shlex
         try:
+            # Windows下event.data格式: "{C:/path/file.pdf}" 或 "{C:/1.pdf} {C:/2.pdf}"
             raw_files = shlex.split(event.data)
         except ValueError:
             raw_files = event.data.split()
-        files = [f.strip().strip("{}") for f in raw_files if f.strip()]
+
+        # 清理路径：去除花括号，转为绝对路径
+        files = []
+        for f in raw_files:
+            f = f.strip().strip("{}")
+            if f:
+                # 转为绝对路径并规范化
+                abs_path = os.path.abspath(f)
+                files.append(abs_path)
+
         if files:
             self._on_drop(files)
 
