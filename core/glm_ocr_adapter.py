@@ -20,18 +20,48 @@ logger = logging.getLogger(__name__)
 
 
 class GLMOCREngine:
-    """GLM-OCR API封装 - 主力OCR引擎 (2亿token额度, 并发2)"""
+    """GLM-OCR API封装 - 主力OCR引擎 (2亿token额度, 并发2)
 
-    def __init__(self, api_key=None, base_url=None, qpm=60, max_concurrent=2):
+    v4.2.2 资源记账：self._usage_log 是线程安全列表，
+    每次 ocr_image 调用后 push 一条 {engine, model, stage, elapsed_sec,
+    prompt_tokens, completion_tokens, total_tokens, status, error_type, extra}。
+    GLM layout_parsing 端点不返 token 字段，三列 token 永远 None，extra 标 no_token_info=true。
+    """
+
+    def __init__(self, api_key=None, base_url=None, qpm=60, max_concurrent=2, model=None):
         self.api_key = api_key or os.getenv("GLM_API_KEY")
-        self.base_url = base_url or os.getenv(
-            "GLM_OCR_URL",
-            "https://open.bigmodel.cn/api/paas/v4/layout_parsing"
-        )
+        # GLM-OCR 卡片 base_url 现在约定写到 SDK 根（如 https://open.bigmodel.cn/api/paas/v4），
+        # adapter 自动补 /layout_parsing。也兼容旧写法（直接写完整 layout_parsing URL）。
+        raw = base_url or os.getenv("GLM_OCR_URL", "")
+        if raw:
+            self.base_url = raw if raw.endswith("/layout_parsing") else raw.rstrip("/") + "/layout_parsing"
+            # 暴露给"获取模型列表"用：去掉 /layout_parsing 后缀
+            self.sdk_base_url = raw.rstrip("/")
+            if self.sdk_base_url.endswith("/layout_parsing"):
+                self.sdk_base_url = self.sdk_base_url[: -len("/layout_parsing")]
+        else:
+            self.base_url = "https://open.bigmodel.cn/api/paas/v4/layout_parsing"
+            self.sdk_base_url = "https://open.bigmodel.cn/api/paas/v4"
+        # model_id 由卡片传入或环境变量；默认 glm-ocr
+        self.model = (model or os.getenv("GLM_OCR_MODEL") or "glm-ocr")
         self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
         self._429_count = 0
         self._429_lock = threading.Lock()
         self._cooldown_until = 0.0
+        # 资源记账
+        self._usage_log = []
+        self._usage_lock = threading.Lock()
+
+    def take_usage(self):
+        """取出并清空 usage_log（调用方持锁调用）。"""
+        with self._usage_lock:
+            items = self._usage_log
+            self._usage_log = []
+            return items
+
+    def _push_usage(self, meta):
+        with self._usage_lock:
+            self._usage_log.append(meta)
 
     @property
     def available(self) -> bool:
@@ -110,21 +140,45 @@ class GLMOCREngine:
         Returns:
             成功: {"text": "...", "confidence": 0.95, "words": [...], "engine": "glm"}
             失败: {"text": "", ..., "error": "..."}
+
+        v4.2.2: 成功/失败都往 self._usage_log push 一条记账记录。
+        GLM layout_parsing 端点不返 token 字段，token 三列 None，extra.no_token_info=true。
         """
         if not self.api_key:
             err = self._classify_error()
+            self._push_usage({
+                "engine": "glm", "model": self.model, "stage": "recognize",
+                "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "status": "error", "error_type": err["error_type"],
+                "extra": {"no_token_info": True, "reason": "missing_api_key"},
+            })
             return self._error_result(err["error_type"], err["error_code"], "missing GLM_API_KEY")
 
         if time.time() < self._cooldown_until:
             remaining = int(self._cooldown_until - time.time())
+            self._push_usage({
+                "engine": "glm", "model": self.model, "stage": "recognize",
+                "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "status": "error", "error_type": "cooldown",
+                "extra": {"no_token_info": True, "cooldown_remaining": remaining},
+            })
             return self._error_result("cooldown", "glm_cooldown", f"cooldown_{remaining}s")
 
         try:
             import requests
         except ImportError:
+            self._push_usage({
+                "engine": "glm", "model": self.model, "stage": "recognize",
+                "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "status": "error", "error_type": "missing_dependency",
+                "extra": {"no_token_info": True, "reason": "requests not installed"},
+            })
             return self._error_result("missing_dependency", "glm_missing_requests", "requests not installed")
 
-        model = os.getenv("GLM_OCR_MODEL", "glm-ocr")
+        model = self.model
         image_b64 = self._image_to_base64(image)
 
         # 判断格式（JPEG小图更快，PNG保真）
@@ -144,39 +198,91 @@ class GLMOCREngine:
 
         self.limiter.acquire()
         resp = None
+        t_start = time.time()
         try:
             resp = requests.post(self.base_url, json=payload,
-                                 headers=headers, timeout=60)
+                                 headers=headers, timeout=60,
+                                 proxies={"http": None, "https": None})
+
+            elapsed = time.time() - t_start
 
             if resp.status_code == 429:
                 self._record_429()
                 err = self._classify_error(resp.status_code, resp.text)
+                self._push_usage({
+                    "engine": "glm", "model": self.model, "stage": "recognize",
+                    "elapsed_sec": elapsed,
+                    "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                    "status": "error", "error_type": err["error_type"],
+                    "extra": {"no_token_info": True, "http_status": 429},
+                })
                 return self._error_result(err["error_type"], err["error_code"], err["error"])
 
             if resp.status_code == 200:
                 data = resp.json()
                 text = data.get("md_results", "") or ""
-                # 解析 layout_details 提取坐标 (兼容PDF嵌入)
+                if not text.strip():
+                    err = self._classify_error(resp.status_code, resp.text)
+                    logger.warning(
+                        f"GLM-OCR 返回200但内容为空 [{err['error_type']}]: "
+                        f"原始响应keys={list(data.keys()) if isinstance(data, dict) else 'non-dict'}"
+                    )
+                    self._push_usage({
+                        "engine": "glm", "model": self.model, "stage": "recognize",
+                        "elapsed_sec": elapsed,
+                        "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                        "status": "error",
+                        "error_type": err["error_type"] if err["error_type"] != "unknown_glm_error" else "empty_response",
+                        "extra": {"no_token_info": True, "empty_response": True},
+                    })
+                    return self._error_result(
+                        err["error_type"] if err["error_type"] != "unknown_glm_error" else "empty_response",
+                        err["error_code"],
+                        "GLM returned 200 but md_results is empty"
+                    )
                 words = self._extract_words(data)
+                md_raw = text.strip()  # GLM 的 md_results 本身就是 Markdown
                 self._record_success()
+                self._push_usage({
+                    "engine": "glm", "model": self.model, "stage": "recognize",
+                    "elapsed_sec": elapsed,
+                    "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                    "status": "ok", "error_type": None,
+                    "extra": {"no_token_info": True, "chars": len(md_raw)},
+                })
                 return {
-                    "text": text.strip(),
+                    "text": md_raw,  # 保留 Markdown 格式（标题/列表/表格等）
+                    "md_raw": md_raw,  # 原始 MD 文本，供 MD 输出格式使用
                     "confidence": 0.95,
                     "words": words,
                     "engine": "glm"
                 }
 
-            # 其他错误
             error_msg = resp.text[:200] if resp.text else f"HTTP {resp.status_code}"
             err = self._classify_error(resp.status_code, error_msg)
             logger.warning(f"GLM-OCR 调用失败 [{err['error_type']}]: {err['error']}")
+            self._push_usage({
+                "engine": "glm", "model": self.model, "stage": "recognize",
+                "elapsed_sec": elapsed,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "status": "error", "error_type": err["error_type"],
+                "extra": {"no_token_info": True, "http_status": resp.status_code},
+            })
             return self._error_result(err["error_type"], err["error_code"], err["error"])
 
         except Exception as e:
+            elapsed = time.time() - t_start
             if resp is not None and resp.status_code == 429:
                 self._record_429()
             err = self._classify_error(getattr(resp, "status_code", None), getattr(resp, "text", ""), e)
             logger.warning(f"GLM-OCR 调用异常 [{err['error_type']}]: {err['error']}")
+            self._push_usage({
+                "engine": "glm", "model": self.model, "stage": "recognize",
+                "elapsed_sec": elapsed,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "status": "error", "error_type": err["error_type"],
+                "extra": {"no_token_info": True, "exception": type(e).__name__},
+            })
             return self._error_result(err["error_type"], err["error_code"], err["error"])
         finally:
             self.limiter.release()

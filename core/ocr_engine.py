@@ -4,6 +4,7 @@ OCR引擎模块 - RapidOCR封装
 """
 
 import logging
+import time
 from typing import Dict, Optional
 
 from core.text_utils import fix_ocr_spacing, fix_ocr_punctuation
@@ -20,8 +21,16 @@ class RapidOCREngine:
     避免共享同一个引擎导致竞争条件。
     """
 
-    def __init__(self):
+    def __init__(self, confidence_threshold: float = 0.0):
+        """
+        Args:
+            confidence_threshold: 单词置信度门槛，低于此值的词丢弃。
+                                  0 表示全部保留（向后兼容）。
+        """
         self.engine = None
+        self.available = False  # 初始化成功后才置 True
+        self.init_error = None   # (error_type, message) 初始化失败原因
+        self.confidence_threshold = float(confidence_threshold or 0.0)
         self._init_engine()
 
     @classmethod
@@ -33,18 +42,33 @@ class RapidOCREngine:
         return cls()
 
     def _init_engine(self):
-        """初始化RapidOCR"""
+        """初始化RapidOCR。
+
+        关键改动：初始化失败不再向上抛异常。RapidOCR 只是本地兜底引擎，
+        GLM 才是主力。任何导入/初始化错误（依赖缺失、版本不兼容、模型
+        缓存损坏等）都只记录并标记为不可用，由路由器降级处理，避免整个
+        OCR 管线崩溃（此前会因未捕获异常导致拖拽/批量任务直接失败）。
+        """
         try:
             from rapidocr_onnxruntime import RapidOCR
+        except ImportError:
+            self.available = False
+            self.init_error = (
+                "missing_dependency",
+                "RapidOCR 未安装（依赖缺失）：请运行 pip install rapidocr-onnxruntime",
+            )
+            logger.error(self.init_error[1])
+            return
+
+        try:
             # v1.2.3 用默认参数即可，不需要传参（不兼容旧参数名）
             self.engine = RapidOCR()
+            self.available = True
             logger.info("RapidOCR引擎初始化成功")
-        except ImportError:
-            logger.error("RapidOCR未安装，请运行: pip install rapidocr-onnxruntime")
-            raise
         except Exception as e:
-            logger.error(f"RapidOCR初始化失败: {e}")
-            raise
+            self.available = False
+            self.init_error = ("init_failed", f"RapidOCR 初始化失败：{e}")
+            logger.error(self.init_error[1])
 
     def ocr_image(self, image) -> Dict:
         """
@@ -60,12 +84,18 @@ class RapidOCREngine:
                 "words": [  # 每个文字块的详细信息
                     {"text": "...", "bbox": [x1,y1,x2,y2], "confidence": 0.98},
                     ...
-                ]
+                ],
+                "elapsed_sec": 1.23  # v4.2.2 资源记账用
             }
         """
         if self.engine is None:
-            return {"text": "", "confidence": 0, "words": []}
+            etype, emsg = (self.init_error
+                           if self.init_error else
+                           ("uninitialized", "RapidOCR 引擎未初始化"))
+            return {"text": "", "confidence": 0, "words": [],
+                    "elapsed_sec": 0.0, "error": emsg, "error_type": etype}
 
+        t_start = time.time()
         try:
             # RapidOCR返回 (results_list, elapsed_times)
             raw_result = self.engine(image)
@@ -77,7 +107,7 @@ class RapidOCREngine:
                 result = raw_result
 
             if result is None or len(result) == 0:
-                return {"text": "", "confidence": 0, "words": []}
+                return {"text": "", "confidence": 0, "words": [], "elapsed_sec": time.time() - t_start}
 
             # 解析结果
             words = []
@@ -88,6 +118,10 @@ class RapidOCREngine:
                 bbox = item[0]       # [[x1,y1],[x2,y2],[x3,y3],[x4,y4]]
                 text = item[1]       # 识别文字
                 conf = float(item[2])  # 置信度（可能是字符串）
+
+                # 置信度门槛过滤（config.yaml ocr.engines.rapid.confidence_threshold）
+                if self.confidence_threshold > 0 and conf < self.confidence_threshold:
+                    continue
 
                 # 转成 [x_min, y_min, x_max, y_max] 格式
                 xs = [p[0] for p in bbox]
@@ -106,9 +140,11 @@ class RapidOCREngine:
             return {
                 "text": fix_ocr_punctuation(fix_ocr_spacing("\n".join(all_text))),
                 "confidence": round(avg_confidence, 4),
-                "words": words
+                "words": words,
+                "elapsed_sec": time.time() - t_start
             }
 
         except Exception as e:
             logger.error(f"OCR识别失败: {e}")
-            return {"text": "", "confidence": 0, "words": [], "error": str(e)}
+            return {"text": "", "confidence": 0, "words": [], "error": str(e),
+                    "elapsed_sec": time.time() - t_start}

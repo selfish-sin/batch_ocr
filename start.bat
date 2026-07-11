@@ -23,20 +23,26 @@ if "%choice%"=="0" goto end
 echo.
 set /p input="输入文件/文件夹路径: "
 if "%input%"=="" set input=./input
-set /p ai_mode="AI处理模式 [none/auto/proofread/translate] (默认none): "
-if "%ai_mode%"=="" set ai_mode=none
 echo.
-python main.py --input "%input%" --ai %ai_mode%
+echo   AI模式: [1] 自动(推荐) [2] 强制翻译 [3] 仅校订 [4] 无AI
+set /p ai_choice="请选择 [1-4] (默认1): "
+if "%ai_choice%"=="" set ai_choice=1
+if "%ai_choice%"=="1" set ai_args=
+if "%ai_choice%"=="2" set ai_args=--translate
+if "%ai_choice%"=="3" set ai_args=
+if "%ai_choice%"=="4" set ai_args=--noclean
+echo.
+venv\Scripts\python main.py --input "%input%" %ai_args%
 pause
 goto end
 
 :gui
-python gui.py
+venv\Scripts\python gui.py
 goto end
 
 :install
 echo 正在安装依赖...
-pip install -r requirements.txt
+venv\Scripts\pip install -r requirements.txt
 echo 完成!
 pause
 goto end

@@ -1,40 +1,36 @@
 # config.yaml - 批量OCR处理系统配置
-# API Key 请设置环境变量，不要写在这里！
+# API Key 请设置环境变量 / 在 GUI 模型配置页填写，不要写在这里！
+#
+# v4.2 起：以下所有项都会被代码真正读取（main.py _load_config）。
+# 之前版本里那些"假开关"（deskew/auto_rotate/enhance_dpi/output_path/
+# resume/skip_existing/on_page_fail/log.save_*/report_format 等）已删除。
 
 ocr:
   engines:
-    - name: "rapid"
-      enabled: true
-      confidence_threshold: 0.85
+    rapid:
+      enabled: true                  # false → 禁用 RapidOCR 本地兜底
+      confidence_threshold: 0.0      # 单词置信度门槛，0 = 全保留
+    glm:
+      enabled: true                  # false → 禁用 GLM 云端 OCR
 
   preprocess:
-    denoise: true
-    deskew: true
-    enhance_dpi: 300
-    auto_rotate: true
+    denoise: true                    # 是否做中值滤波去噪（仅低质量图触发）
+    # 注：deskew / auto_rotate / enhance_dpi 这些项以前列在这里但未实现，
+    # 已删除以免误导。DPI 由引擎类型自动决定（GLM=100, Rapid=150-300）。
 
 # 批量处理配置
 batch:
-  output_path: "./output"
-  max_workers: 4
-  resume: true
-  skip_existing: true
-
+  max_workers: 1                     # 默认并发文件数（CLI --workers 未指定时用这里）
   file_filter:
-    extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif"]
-    min_size: 0
-    max_size: 1024000  # KB
+    extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"]
+    min_size: 0                      # KB
+    max_size: 1024000                # KB（约 1GB）
 
 # 错误处理
 error_handling:
-  page_max_retries: 2
-  on_page_fail: "skip"
-  report_failed_pages: true
+  page_max_retries: 2                # 单页 OCR 失败重试次数
+  report_failed_pages: true          # 是否把失败页/兜底页写入 HTML 报告
 
 # 日志
 log:
-  level: "INFO"
-  save_text: true
-  save_intermediate: false
-  generate_report: true
-  report_format: "html"
+  level: "INFO"                      # DEBUG / INFO / WARNING / ERROR

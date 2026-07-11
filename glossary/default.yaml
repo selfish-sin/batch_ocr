@@ -1,14 +1,5993 @@
 terms:
-  - en: OCR
-    zh: 光学字符识别
-    wrong_translations:
-      - O C R
-      - ocr
-  - en: PDF
-    zh: PDF
-    wrong_translations:
-      - P D F
-  - en: token
-    zh: token
-  - en: translation memory
-    zh: 翻译记忆
+- en: OCR
+  zh: 光学字符识别
+- en: PDF
+  zh: PDF
+- en: token
+  zh: token
+- en: translation memory
+  zh: 翻译记忆
+- en: a priori
+  zh: 先天
+- en: Abfolge
+  zh: 先后次序
+- en: absolutgesetzt
+  zh: 绝对化
+- en: ableiten
+  zh: 派生
+- en: Abstraktion、abstrahieren
+  zh: 抽象
+- en: Achtung
+  zh: 敬重
+- en: Adiaphoria
+  zh: 道德上中性的东西
+- en: Affektion、affizieren
+  zh: 刺激
+- en: Affinität
+  zh: 亲和性
+- en: Aggregat
+  zh: 堆砌
+- en: Ahnung
+  zh: 预感
+- en: Äther
+  zh: 以太
+- en: Akosmismus
+  zh: 无世界论
+- en: akroamatisch
+  zh: 讨论的
+- en: Akzidenz
+  zh: 偶性
+- en: Allgemeingültig
+  zh: 普适性
+- en: Allheit
+  zh: 全体性
+- en: All-Einheit
+  zh: 大全一体
+- en: Als-Ob
+  zh: 仿佛
+- en: Amphibolie
+  zh: 歧义
+- en: Analog
+  zh: 类比物
+- en: Analogie
+  zh: 类比
+- en: Analysis
+  zh: 分析
+- en: Anamnesislehre
+  zh: 回忆说
+- en: Anamnesis
+  zh: 回忆
+- en: Andersheit
+  zh: 他异性
+- en: Andersseyn、Anderssein
+  zh: 他者存在
+- en: Anerkennung
+  zh: 承认
+- en: Anfang
+  zh: 开端
+- en: Angenehmen
+  zh: 快适
+- en: Anlage
+  zh: 素质
+- en: an sich
+  zh: 自在的
+- en: Anschauen
+  zh: 直观活动
+- en: anschaulich
+  zh: 直观的
+- en: Anschauung
+  zh: 直观
+- en: Ansich
+  zh: 自在体
+- en: Anstoss、Anstoß
+  zh: 阻碍
+- en: antecedens
+  zh: 前件
+- en: Anthropomorphismus
+  zh: 拟人论
+- en: Antinomie
+  zh: 二律背反
+- en: Antithesis
+  zh: 反题
+- en: Antithese
+  zh: 反题
+- en: Antithetik
+  zh: 背反论
+- en: Antizipation
+  zh: 预测
+- en: Antrieb
+  zh: 冲动
+- en: Anzahl
+  zh: 数目
+- en: apagogisch
+  zh: 反证法
+- en: apodiktisch
+  zh: 无可置疑的
+- en: a posteriori
+  zh: 后天的
+- en: Apprehension
+  zh: 领会
+- en: Apperzeption
+  zh: 统觉
+- en: Apriori
+  zh: 先天
+- en: apriorisch
+  zh: 先天
+- en: Apriorismus
+  zh: 先天主义
+- en: Architektonik
+  zh: 建筑术
+- en: aufheben、Aufhebung
+  zh: 扬弃
+- en: auflösen、Auflösung
+  zh: 瓦解
+- en: Ausdehnung
+  zh: 广延
+- en: Auslegung
+  zh: 展示
+- en: Aussage
+  zh: 命题
+- en: Autonomie
+  zh: 自律
+- en: Axion
+  zh: 公理
+- en: Begehren
+  zh: 欲求
+- en: Begierde
+  zh: 欲望
+- en: begreifen
+  zh: 把握
+- en: Begriff
+  zh: 概念
+- en: Begriffsbestimmtheit
+  zh: 概念规定性
+- en: Begriffslehre
+  zh: 概念学说
+- en: Begründung
+  zh: 理据
+- en: beharrlich
+  zh: 持存的
+- en: Behaupten
+  zh: 断言
+- en: Beisich
+  zh: 自持
+- en: Beschaffenheit
+  zh: 性状
+- en: Besinnung
+  zh: 回想
+- en: Bestehen
+  zh: 持存
+- en: bestehend
+  zh: 持存的
+- en: bestimmen
+  zh: 规定（绝对不能翻译为“确定”）
+- en: bestimmt
+  zh: 规定
+- en: Bestimmung
+  zh: 规定
+- en: Bestimmungsgrund
+  zh: 规定根据
+- en: Bestimmtheit
+  zh: 规定性
+- en: Beurteilung
+  zh: 评判
+- en: Beweis
+  zh: 证明
+- en: Bildung
+  zh: 教化
+- en: Bürger
+  zh: 公民
+- en: Böhme
+  zh: 波墨
+- en: Cassirer
+  zh: 卡西尔
+- en: common sense
+  zh: 常识
+- en: common-sense
+  zh: 常识
+- en: common-sense-Philosophie
+  zh: 常识哲学
+- en: consequens
+  zh: 后件
+- en: darstellen
+  zh: 呈现
+- en: Darstellung
+  zh: 呈现（经常会和其他词语连在一起比Darstellungsform，这种情况下你要翻译成“呈现形式”，以此类推）
+- en: das Absolute/dem Absolute/des Absolute
+  zh: 绝对者
+- en: das absolute Wissen
+  zh: 绝对知识
+- en: das Allgemeine
+  zh: 普遍者
+- en: das Andere
+  zh: 他者
+- en: das apodiktische Urteil
+  zh: 必然判断
+- en: das assertorische Urteil
+  zh: 实然判断
+- en: das Böse
+  zh: 恶
+- en: das Denken
+  zh: 思维活动
+- en: das disjunktive Urteil
+  zh: 选言判断
+- en: das Gute
+  zh: 善
+- en: das hypothetische Urteil
+  zh: 假言判断
+- en: das Ideal
+  zh: 理想
+- en: das Innere
+  zh: 内核
+- en: das kategorische Urteil
+  zh: 直言判断
+- en: das partikuläre Urteil
+  zh: 特称判断
+- en: das problematische Urteil
+  zh: 或然判断
+- en: das singuläre Urteil
+  zh: 单称判断
+- en: das Sollen
+  zh: 应当
+- en: das universelle Urteil
+  zh: 全称判断
+- en: das unvordenkliches Sein
+  zh: 不可预思的存在
+- en: das unvordenkliches Seyn
+  zh: 不可预思的存在
+- en: das Wahre
+  zh: 真相
+- en: der gemeine Menschenverstand
+  zh: 庸常知性
+- en: der gesunde Menschenverstand
+  zh: 常人知性
+- en: der junge Hegel
+  zh: 青年黑格尔
+- en: der sich vollbringende Skeptizismus
+  zh: 自身完成和自身实现的怀疑论
+- en: der vollbrachte Skeptizismus
+  zh: 完成了的和实现了的怀疑论
+- en: die bestimmte Negation
+  zh: 特定的否定
+- en: die offenbare/geoffenbarte Religion
+  zh: 启示宗教
+- en: die positive Religion
+  zh: 实定宗教
+- en: die Sitte、Sitten
+  zh: 伦常
+- en: Dasein、Daseyn
+  zh: 定在
+- en: Deduktion
+  zh: 演绎
+- en: Demonstration
+  zh: 演证
+- en: Denken
+  zh: 思维活动
+- en: Denkungsart
+  zh: 思维方式
+- en: Denkbestimmung
+  zh: 思维规定
+- en: Differenzschrift
+  zh: 《差异论文》
+- en: Diktion
+  zh: 措辞
+- en: Ding an sich或Dinge an sich
+  zh: 自在之物
+- en: disjunktiv
+  zh: 选言的
+- en: diskursiv
+  zh: 推论的
+- en: Disziplin
+  zh: 学科训练
+- en: Dogma
+  zh: 教条
+- en: dogmatisch
+  zh: 独断的
+- en: Dogmatismus
+  zh: 独断论
+- en: Dreieinigkeit
+  zh: 三位一体
+- en: durchgängig
+  zh: 通盘的
+- en: Düsing
+  zh: 杜辛
+- en: Egoismus
+  zh: 自我主义
+- en: Eigenschaft
+  zh: 属性
+- en: Eindruck
+  zh: 印象
+- en: Eingreifen
+  zh: 介入
+- en: Einheit
+  zh: 统一
+- en: Einzelheit
+  zh: 个别性
+- en: einzeln
+  zh: 个别的
+- en: Element
+  zh: 要素
+- en: elementar
+  zh: 基础的
+- en: Empfindung
+  zh: 感受
+- en: Empirismus
+  zh: 经验论
+- en: endlich
+  zh: 有限
+- en: Endlichkeit
+  zh: 有限性
+- en: Endzweck
+  zh: 终极目的
+- en: Entfremdung
+  zh: 异化
+- en: entsprechen
+  zh: 契合
+- en: Entzweiung
+  zh: 分裂
+- en: Enzyklopädie
+  zh: 全面教学纲要
+- en: Enzyklopädie der philosophischen Wissenschaften
+  zh: 哲学科学全面教学
+- en: Enzyklopädie der philosophischen Wissenschaften im Grundriss
+  zh: 哲学科学全面教学纲要
+- en: enzyklopädisch
+  zh: 全面教学式
+- en: Erde
+  zh: 地界
+- en: Erfahrung
+  zh: 经验
+- en: Erinnerung
+  zh: 回忆
+- en: Erkennen
+  zh: 认识活动
+- en: Erkenntnis
+  zh: 认识
+- en: Erlebnis
+  zh: 体验
+- en: erscheinen
+  zh: 显现
+- en: erscheinend
+  zh: 显现的
+- en: Erscheinung
+  zh: 显象
+- en: Ethik
+  zh: 伦理学
+- en: Eudämonismus
+  zh: 幸福论
+- en: Evidenz
+  zh: 自明性
+- en: exponieren
+  zh: 展示
+- en: Exposition
+  zh: 展示
+- en: Extrem
+  zh: 端项
+- en: Fatalismus
+  zh: 宿命论
+- en: Figur
+  zh: 形象
+- en: Folge
+  zh: 次序
+- en: Fragment
+  zh: 残篇
+- en: Fulda
+  zh: 富尔达
+- en: Fundierung
+  zh: 奠基
+- en: Fundierungsfunktion
+  zh: 奠基功能
+- en: Fürsich
+  zh: 自为体
+- en: für sich
+  zh: 自为的
+- en: Fürsichsein
+  zh: 自为存在
+- en: Fürwahrhalten
+  zh: 据信为真
+- en: fromm
+  zh: 虔诚的
+- en: Frömmigkeit
+  zh: 虔诚/虔敬
+- en: Ganzheit
+  zh: 整体性
+- en: Gebot
+  zh: 命令
+- en: Gedankenbestimmung
+  zh: 思想规定
+- en: Gedächtnis
+  zh: 记忆
+- en: Gediegenheit
+  zh: 坚实性
+- en: Gefühl
+  zh: 感觉
+- en: Gegensatz
+  zh: 对立
+- en: Gegenstand
+  zh: 对象
+- en: Gehalt
+  zh: 意蕴
+- en: Geist
+  zh: 精神
+- en: geistig
+  zh: 精神的
+- en: geistlich
+  zh: 属灵的
+- en: Geistphilosophie
+  zh: 精神哲学
+- en: Geisteswissenschaft
+  zh: 精神科学
+- en: Gemeinschaft
+  zh: 共同体
+- en: Gemeinsinn
+  zh: 常理
+- en: Gemüt
+  zh: 内心
+- en: Genese
+  zh: 起源
+- en: Genesis
+  zh: 起源
+- en: genetisch
+  zh: 发生论的
+- en: Gesetz
+  zh: 法则、规律
+- en: Gesetze
+  zh: 法则、规律
+- en: Gesetzgeben
+  zh: 立法
+- en: Gesetztsein
+  zh: 被设定状态
+- en: Gesetzmäßigkeit
+  zh: 合法则性
+- en: Gesinnung
+  zh: 情意
+- en: Gestalt
+  zh: 形态
+- en: gemeiner Menschenverstand
+  zh: 庸常知性
+- en: gesunder Menschenverstand
+  zh: 常人知性
+- en: Gewissen
+  zh: 良知
+- en: Gewissheit
+  zh: 确知（绝对不可以翻译成“确定性”！）
+- en: Gewißheit
+  zh: 确知（绝对不可以翻译成“确定性”！）
+- en: Glaube
+  zh: 信仰
+- en: gleichgültig
+  zh: 漠不相关
+- en: Gleichgültigkeit
+  zh: 漠不相关
+- en: Gleichheit
+  zh: 一致
+- en: Gnosis
+  zh: 灵知
+- en: Grenze
+  zh: 界限
+- en: Größe
+  zh: 大小
+- en: Grund
+  zh: 根据
+- en: Grundlage
+  zh: 基础
+- en: Grundriß、Grundriss
+  zh: 纲要
+- en: GW
+  zh: 黑格尔历史考订版全集
+- en: Habilitation
+  zh: 大学授课资格考核
+- en: Habilitationsthese
+  zh: 大学授课资格考核论纲
+- en: Hang
+  zh: 偏好
+- en: Henologie
+  zh: 太一学
+- en: Herz
+  zh: 心
+- en: Hen Kai Pan
+  zh: 大全一体
+- en: Himmel
+  zh: 天界
+- en: Hingabe
+  zh: 献身
+- en: hypostasieren
+  zh: 实体化
+- en: hypothetisch
+  zh: 假言的
+- en: ideal
+  zh: 理想的
+- en: Idee
+  zh: 理念
+- en: ideell
+  zh: 观念的
+- en: Idealismus
+  zh: 观念论
+- en: Idealist
+  zh: 观念论的
+- en: Idealität
+  zh: 观念性
+- en: idealistisch
+  zh: 观念论的
+- en: Identität
+  zh: 同一性
+- en: Identitätsphilosophie
+  zh: 同一性哲学
+- en: Immaterialität
+  zh: 非物质性
+- en: Immortalität
+  zh: 不死性
+- en: Imperativ
+  zh: 命令
+- en: Inbegriff
+  zh: 总括
+- en: Indifferenz
+  zh: 无差别
+- en: Individualität
+  zh: 个体性
+- en: Induktion
+  zh: 归纳
+- en: Inhalt
+  zh: 内容
+- en: intellektuell
+  zh: 理智的
+- en: Intelligenz
+  zh: 理智
+- en: Intelligibel
+  zh: 理知的
+- en: Ironie
+  zh: 反讽
+- en: Isosthenia、Isosthenie
+  zh: 均势
+- en: Jäsche Logik
+  zh: 耶舍《逻辑学》
+- en: Jaeschke
+  zh: 耶什克
+- en: Jenseits
+  zh: 彼岸
+- en: Kampf
+  zh: 斗争
+- en: Kanon
+  zh: 法规
+- en: Kategorie
+  zh: 范畴
+- en: Kategorisch
+  zh: 定言的
+- en: Kausalität
+  zh: 原因性
+- en: Klugheit
+  zh: 明智
+- en: Knecht
+  zh: 奴隶
+- en: Kopula
+  zh: 系词
+- en: Körper
+  zh: 身体、形体
+- en: Koyré
+  zh: 柯瓦雷
+- en: Korrespondenztheorie
+  zh: 符合论
+- en: Kreis
+  zh: 圆圈
+- en: Kritizismus
+  zh: 批判主义
+- en: Kultus
+  zh: 崇拜活动
+- en: lebendig
+  zh: 生动的
+- en: Lebendigkeit
+  zh: 生动性
+- en: Leer
+  zh: 空洞的
+- en: Lehre
+  zh: 学说
+- en: Leib
+  zh: 活的身体（Leib不同于Körper）
+- en: leidend
+  zh: 受动
+- en: List
+  zh: 狡计
+- en: List der Vernunft
+  zh: 理性的狡计
+- en: Macht
+  zh: 权能、力量
+- en: Manifestation
+  zh: 显示
+- en: Mannigfaltigkeit
+  zh: 杂多
+- en: Maßstab
+  zh: 尺度
+- en: Materialismus
+  zh: 唯物论
+- en: Materie
+  zh: 质料
+- en: Maxime
+  zh: 准则
+- en: Meinung
+  zh: 意见
+- en: Merkmal
+  zh: 特征
+- en: Methode
+  zh: 方法
+- en: metaphysica specialis
+  zh: 特殊形而上学
+- en: metaphysica generalis
+  zh: 一般形而上学
+- en: metaphysische Anfangsgründe der Rechtslehre
+  zh: 《权利学说的形而上学初始根据》
+- en: Mitte
+  zh: 中项
+- en: Mittel
+  zh: 中介
+- en: Modalität
+  zh: 模态
+- en: Modus
+  zh: 模式
+- en: Modi
+  zh: 模式
+- en: Moment
+  zh: 环节
+- en: monistisch
+  zh: 一元论
+- en: Monstration
+  zh: 展现
+- en: Mysterien
+  zh: 秘仪
+- en: Mysterium
+  zh: 奥秘
+- en: Mythologie
+  zh: 神话学
+- en: Nation
+  zh: 族群
+- en: Naturrechtsaufsatz
+  zh: 《自然法》论文
+- en: negative
+  zh: 否定的
+- en: negatives Erkennen
+  zh: 否定认识活动
+- en: negative Philosophie
+  zh: 否定哲学
+- en: Nichtiges、das Nichtige
+  zh: 虚无缥缈之物
+- en: Niethammer
+  zh: 尼特哈默
+- en: Noologie
+  zh: 精神学（Noologie）
+- en: Normativität
+  zh: 规范性
+- en: Noumenon
+  zh: 本体
+- en: Objekt
+  zh: 客体
+- en: Objektivation
+  zh: 客观化
+- en: objektivieren
+  zh: 客观化
+- en: Objektivierung
+  zh: 客观化
+- en: Offenbaren
+  zh: 启示
+- en: Offenbarung
+  zh: 启示
+- en: Ontologie
+  zh: 本体论
+- en: Ontotheologie
+  zh: 本体论神学
+- en: Opfer
+  zh: 献祭
+- en: Opus Postumum
+  zh: 《遗著》
+- en: Organisation
+  zh: 组织
+- en: Organismus
+  zh: 有机体
+- en: Organon
+  zh: 工具论
+- en: Öffentliches Recht
+  zh: 公法
+- en: Pantheismus
+  zh: 泛神论
+- en: Paralogismus
+  zh: 谬误推理
+- en: pathologisch
+  zh: 病理学的
+- en: Pathos
+  zh: 情致
+- en: Peripatos
+  zh: 逍遥学派
+- en: Persönlichkeit
+  zh: 人格性
+- en: Pflicht
+  zh: 义务
+- en: Phänomenologie des Geistes
+  zh: 《精神现象学》
+- en: Philologie
+  zh: 语文学
+- en: philosophieren
+  zh: 哲思
+- en: Physiognomie
+  zh: 面相学
+- en: Physikotheologie
+  zh: 自然神学
+- en: poetische
+  zh: 诗性
+- en: positiv
+  zh: 实定的
+- en: Positivität
+  zh: 实定性
+- en: positive Philosophie
+  zh: 肯定哲学
+- en: Postulat
+  zh: 公设
+- en: Potenz
+  zh: 潜能阶次
+- en: Pöbel
+  zh: 贱民
+- en: Pöggeler
+  zh: 珀格勒
+- en: pragmatisch
+  zh: 实用的
+- en: Prädikat
+  zh: 谓词
+- en: Prämisse
+  zh: 前提
+- en: Prinzip
+  zh: 原则
+- en: privativ
+  zh: 缺乏性的
+- en: Privatrecht
+  zh: 私法
+- en: problematisch
+  zh: 或然的
+- en: Prolegomena
+  zh: 《未来形而上学导论》
+- en: Propädeutik
+  zh: 预备训练
+- en: propädeutisch
+  zh: 预备的
+- en: Qualifikation
+  zh: 资质
+- en: Quantum
+  zh: 定量
+- en: Quantität
+  zh: （纯）量
+- en: Quine
+  zh: 蒯因
+- en: Räsonnement
+  zh: 知性推理
+- en: Realismus
+  zh: 实在论
+- en: Realität
+  zh: 实在性（切勿翻译为“现实性”）
+- en: Realphilosophie
+  zh: 实在哲学
+- en: Recht
+  zh: 法权
+- en: Rechte（复数名词）
+  zh: 权利
+- en: Reflexion
+  zh: 反思、反映
+- en: Reflexionsbestimmung
+  zh: 反映规定
+- en: reflektieren
+  zh: 反映
+- en: reflektiertseyn in sich selbst
+  zh: 折返回自身
+- en: reflektirtseyn in sich
+  zh: 折返回自身
+- en: reformatorisch
+  zh: 宗教改革的
+- en: Regulativ
+  zh: 范导性
+- en: Relatum/Relata
+  zh: 关联项
+- en: Repulsion
+  zh: 排斥
+- en: Rezeptivität
+  zh: 接受性
+- en: Sache
+  zh: 事情
+- en: Sache selbst
+  zh: 事情本身
+- en: Schädellehre
+  zh: 颅相学
+- en: Schein
+  zh: 映象
+- en: scheinen
+  zh: 映现
+- en: Schema
+  zh: 图型
+- en: Schematismus
+  zh: 图型法
+- en: Schicksal
+  zh: 命运
+- en: Schlüsse、Schlüße
+  zh: 推论
+- en: Scholastik
+  zh: 经院哲学
+- en: Schrank
+  zh: 限制
+- en: Schulmetaphysik
+  zh: 学院形而上学
+- en: Schulphilosophie
+  zh: 学院哲学
+- en: Seele
+  zh: 灵魂
+- en: Sehnsucht
+  zh: 渴慕
+- en: Seligkeit
+  zh: 永福
+- en: Selbstanschauung
+  zh: 自身直观
+- en: Selbständigkeit
+  zh: 独立性
+- en: Selbstbestimmung
+  zh: 自身规定
+- en: Selbstbewusstsein
+  zh: 自我意识
+- en: Selbstbezüglichkeit
+  zh: 自我关联性
+- en: Selbstgefühl
+  zh: 自身感觉
+- en: Selbstsein
+  zh: 自我存在
+- en: Setzen、Setzung
+  zh: 设定
+- en: Sextus Empiricus
+  zh: 塞克斯都·恩披里柯
+- en: Sichselbstgleichheit
+  zh: 自身一致性
+- en: sinnlich
+  zh: 感性的
+- en: Sinnlichkeit
+  zh: 感性
+- en: Sittengesetz
+  zh: 伦理法则
+- en: sittlich
+  zh: 伦理的
+- en: Sittlichkeit
+  zh: 伦理（不可以翻译成“伦理性”）
+- en: Skeptizismus
+  zh: 怀疑论
+- en: sollen
+  zh: 应当
+- en: Sophist
+  zh: 智术师
+- en: Sophistik
+  zh: 诡辩术
+- en: Spätidealismus
+  zh: 晚期观念论
+- en: Spiritualismus
+  zh: 唯灵论
+- en: Spontaneität
+  zh: 自发性
+- en: spekulativ
+  zh: 思辨的
+- en: spekulativer Idealismus
+  zh: 思辨观念论
+- en: Spekulation
+  zh: 思辨
+- en: spezifisch
+  zh: 特定的
+- en: Stand
+  zh: 阶层
+- en: Station
+  zh: 站点
+- en: Status
+  zh: 状态
+- en: Strafe
+  zh: 惩罚
+- en: Streben
+  zh: 努力
+- en: Streit der Fakultäten或Streit der Facultäten
+  zh: 《系科之争》
+- en: Stufe
+  zh: 阶段
+- en: Subjektivität
+  zh: 主观性
+- en: Subsumtion、Subsumieren
+  zh: 归摄
+- en: subsumieren
+  zh: 归摄
+- en: Substanz
+  zh: 实体
+- en: Substantialität
+  zh: 实体性
+- en: substantiell
+  zh: 实体性
+- en: Substrat
+  zh: 基体
+- en: Summe
+  zh: 总和
+- en: Symbol
+  zh: 象征
+- en: symbolisch
+  zh: 象征的
+- en: System、Systems
+  zh: 体系
+- en: Systematik
+  zh: 体系构想
+- en: Systementwurf
+  zh: 体系草稿
+- en: Systemfragment
+  zh: 体系残篇
+- en: Systemprogramm
+  zh: 体系纲领
+- en: systematisch
+  zh: 体系性
+- en: Synthesis
+  zh: 综合
+- en: Szientismus
+  zh: 科学至上主义
+- en: szientifisch
+  zh: 科学至上主义的
+- en: tätig
+  zh: 能动的
+- en: Tätige、Tätiger
+  zh: 活动者
+- en: Tätigkeit
+  zh: 活动性
+- en: Topik
+  zh: 正位论
+- en: Totalität
+  zh: 整体性
+- en: thätig
+  zh: 能动的
+- en: These
+  zh: 论点
+- en: tilgen
+  zh: 消灭
+- en: Tilgung
+  zh: 消灭
+- en: transzendent
+  zh: 超验的
+- en: transzendental
+  zh: 先验、先验的
+- en: transzendentale Anschauung
+  zh: 先验直观
+- en: transzendentale Analytik
+  zh: 先验分析论
+- en: transzendentale Ästhetik
+  zh: 先验感性论
+- en: transzendentale Dialektik
+  zh: 先验辩证论
+- en: Trieb
+  zh: 冲动
+- en: Triebfeder
+  zh: 动机
+- en: Tropen
+  zh: 论式
+- en: Tugend
+  zh: 德行
+- en: Tugendlehre
+  zh: 德行论
+- en: Tun oder Lassen
+  zh: 所为所不为
+- en: TWA
+  zh: 黑格尔理论著作集
+- en: TW
+  zh: 黑格尔理论著作集
+- en: unaufhebbar
+  zh: 不可扬弃
+- en: unendlich
+  zh: 无限
+- en: Unendlichkeit
+  zh: 无限性
+- en: unendlicher Progreß
+  zh: 无限进展
+- en: Ungleichheit
+  zh: 不一致
+- en: Unmittelbares、das Unmittelbare
+  zh: 直接的东西
+- en: Unmittelbarkeit
+  zh: 直接性
+- en: Unorganisches、das Unorganische
+  zh: 无机物
+- en: Unphilosophie
+  zh: 假哲学
+- en: unphilosophische
+  zh: 假哲学的
+- en: Unterwelt
+  zh: 地下世界
+- en: Unverständlichkeit
+  zh: 不可理解性
+- en: Unwissen
+  zh: 无知
+- en: Urbild
+  zh: 原型
+- en: Urteilskraft
+  zh: 判断力
+- en: Ursachverhalt
+  zh: 原初事态
+- en: Übereinstimmung
+  zh: 和谐一致
+- en: Übergang
+  zh: 过渡
+- en: Übergehen
+  zh: 过渡
+- en: übersinnlich
+  zh: 超感性的
+- en: Verbindung
+  zh: 结合
+- en: vereinigen
+  zh: 联结
+- en: Vereinigung
+  zh: 联结
+- en: Verein von Freunden des Verewigten
+  zh: 往生者之友协会
+- en: Verfahren
+  zh: 操作流程
+- en: vermeintlich
+  zh: 假定的
+- en: vermitteln
+  zh: 某物被中介）
+- en: Vermittlung
+  zh: 中介
+- en: Verneinung
+  zh: 否认
+- en: vernichten
+  zh: 消灭
+- en: Vernünftigkeit
+  zh: 合理性
+- en: versöhnen
+  zh: 令……和解
+- en: Versöhnung
+  zh: 和解
+- en: Verstand
+  zh: 知性
+- en: verständig
+  zh: 知性的
+- en: verschieden
+  zh: 有差别的
+- en: Verzweiflung
+  zh: 彻底怀疑
+- en: Volk
+  zh: 民族
+- en: Volksgeist
+  zh: 民族精神
+- en: Volksreligion
+  zh: 人民宗教
+- en: vollendet
+  zh: 完满的
+- en: Voraussetzung
+  zh: 前提预设
+- en: Vorbegriff
+  zh: 先行概念
+- en: Vorlesung
+  zh: 讲授课
+- en: Vormärz
+  zh: “三月革命前”时期
+- en: Vorstellung、Vorstellungen
+  zh: 表象
+- en: Wahrheit
+  zh: 真理
+- en: Wahrnehmung
+  zh: 知觉
+- en: Wechsel
+  zh: 更替
+- en: Weise
+  zh: 方式
+- en: Weltanschauung
+  zh: 世界观
+- en: Weltbild
+  zh: 世界观
+- en: Weltlauf
+  zh: 世界进程
+- en: Weltseele
+  zh: 世界灵魂
+- en: Weltweisheit
+  zh: 世俗智慧（哲学）
+- en: Werden（作为单数名词）
+  zh: 转变
+- en: Wesen
+  zh: 本质
+- en: Widerspruch
+  zh: 矛盾
+- en: Wille
+  zh: 意志
+- en: Willkür
+  zh: 任意
+- en: willkürlich
+  zh: 任意的
+- en: Wirklichkeit
+  zh: 现实性
+- en: Wissen
+  zh: 知识
+- en: Wissenschaftslehre
+  zh: 知识学
+- en: Wissenschaft der Logik
+  zh: 《逻辑科学》
+- en: Zahl
+  zh: 数
+- en: Zauberei
+  zh: 巫术
+- en: Zeichen
+  zh: 符号
+- en: Zeitgeist
+  zh: 时代精神
+- en: Zucht
+  zh: 管教
+- en: Zugrundliegendes
+  zh: 载体
+- en: zweckmäßig
+  zh: 合目的的
+- en: Zweifel
+  zh: 怀疑
+- en: Zwist、Zwiste
+  zh: 纷争
+- en: achieved status
+  zh: 自致地位
+- en: affirmative action
+  zh: 平权行动
+- en: ageism
+  zh: 年龄歧视
+- en: agency
+  zh: 能动性
+- en: alienation
+  zh: 异化
+- en: anomie
+  zh: 失范
+- en: ascribed status
+  zh: 先赋地位
+- en: assimilation
+  zh: 同化
+- en: authority
+  zh: 权威
+- en: bourgeoisie
+  zh: 资产阶级
+- en: bureaucracy
+  zh: 官僚制
+- en: capital (social/cultural/economic)
+  zh: 资本（社会/文化/经济）
+- en: caste
+  zh: 种姓
+- en: civil society
+  zh: 公民社会
+- en: class consciousness
+  zh: 阶级意识
+- en: collective action
+  zh: 集体行动
+- en: collective behavior
+  zh: 集合行为
+- en: commodity fetishism
+  zh: 商品拜物教
+- en: conflict theory
+  zh: 冲突理论
+- en: conspicuous consumption
+  zh: 炫耀性消费
+- en: conversation analysis
+  zh: 会话分析
+- en: counterculture
+  zh: 反文化
+- en: credentialism
+  zh: 文凭主义
+- en: cultural capital
+  zh: 文化资本
+- en: cultural relativism
+  zh: 文化相对主义
+- en: cultural reproduction
+  zh: 文化再生产
+- en: culture industry
+  zh: 文化工业
+- en: deference
+  zh: 顺从
+- en: deindustrialization
+  zh: 去工业化
+- en: deviance
+  zh: 越轨
+- en: dialectical materialism
+  zh: 辩证唯物主义
+- en: discourse
+  zh: 话语
+- en: discrimination
+  zh: 歧视
+- en: division of labor
+  zh: 劳动分工
+- en: dramaturgy
+  zh: 拟剧论
+- en: dysfunction
+  zh: 功能失调
+- en: elite
+  zh: 精英
+- en: empirical
+  zh: 经验的
+- en: ethnicity
+  zh: 族群性
+- en: ethnocentrism
+  zh: 种族中心主义
+- en: ethnography
+  zh: 民族志
+- en: ethnomethodology
+  zh: 常人方法学
+- en: false consciousness
+  zh: 虚假意识
+- en: feminism
+  zh: 女性主义
+- en: field
+  zh: 场域
+- en: folkways
+  zh: 民风
+- en: Fordism
+  zh: 福特制
+- en: formal organization
+  zh: 正式组织
+- en: functionalism
+  zh: 功能主义
+- en: gender
+  zh: 社会性别
+- en: generalized other
+  zh: 概化他人
+- en: gentrification
+  zh: 绅士化
+- en: Gesellschaft
+  zh: 社会
+- en: glass ceiling
+  zh: 玻璃天花板
+- en: global city
+  zh: 全球城市
+- en: globalization
+  zh: 全球化
+- en: Goffman, Erving
+  zh: 欧文·戈夫曼
+- en: grounded theory
+  zh: 扎根理论
+- en: groupthink
+  zh: 群体思维
+- en: habitus
+  zh: 惯习
+- en: Hawthorne effect
+  zh: 霍桑效应
+- en: hegemony
+  zh: 霸权
+- en: hidden curriculum
+  zh: 隐性课程
+- en: homogamy
+  zh: 同类婚
+- en: ideal type
+  zh: 理想类型
+- en: ideology
+  zh: 意识形态
+- en: impression management
+  zh: 印象管理
+- en: inequality
+  zh: 不平等
+- en: informal economy
+  zh: 非正式经济
+- en: institutionalization
+  zh: 制度化
+- en: institution
+  zh: 制度
+- en: intersectionality
+  zh: 交叉性
+- en: labeling theory
+  zh: 标签理论
+- en: late capitalism
+  zh: 晚期资本主义
+- en: latent function
+  zh: 潜功能
+- en: legitimation
+  zh: 合法化
+- en: life chances
+  zh: 生活机会
+- en: looking-glass self
+  zh: 镜中我
+- en: lumpenproletariat
+  zh: 流氓无产阶级
+- en: macrosociology
+  zh: 宏观社会学
+- en: manifest function
+  zh: 显功能
+- en: Marx, Karl
+  zh: 卡尔·马克思
+- en: mass media
+  zh: 大众传媒
+- en: master status
+  zh: 主要地位
+- en: material culture
+  zh: 物质文化
+- en: McDonaldization
+  zh: 麦当劳化
+- en: means of production
+  zh: 生产资料
+- en: meritocracy
+  zh: 贤能政治
+- en: methodology
+  zh: 方法论
+- en: microsociology
+  zh: 微观社会学
+- en: middle range theory
+  zh: 中层理论
+- en: migration
+  zh: 迁移
+- en: mobility (social)
+  zh: 社会流动
+- en: modernity
+  zh: 现代性
+- en: modernization
+  zh: 现代化
+- en: mores
+  zh: 民德
+- en: multiculturalism
+  zh: 多元文化主义
+- en: nation-state
+  zh: 民族国家
+- en: negotiated order
+  zh: 协商秩序
+- en: neoliberalism
+  zh: 新自由主义
+- en: network analysis
+  zh: 网络分析
+- en: non-material culture
+  zh: 非物质文化
+- en: norm
+  zh: 规范
+- en: nuclear family
+  zh: 核心家庭
+- en: objectivity
+  zh: 客观性
+- en: occupational prestige
+  zh: 职业声望
+- en: oligarchy
+  zh: 寡头制
+- en: organic solidarity
+  zh: 有机团结
+- en: organization
+  zh: 组织
+- en: other (the)
+  zh: 他者
+- en: panopticon
+  zh: 全景监狱
+- en: paradigm
+  zh: 范式
+- en: participant observation
+  zh: 参与观察
+- en: patriarchy
+  zh: 父权制
+- en: peer group
+  zh: 同辈群体
+- en: phenomenology
+  zh: 现象学
+- en: pluralism
+  zh: 多元主义
+- en: positivism
+  zh: 实证主义
+- en: post-industrial society
+  zh: 后工业社会
+- en: postmodernism
+  zh: 后现代主义
+- en: poverty
+  zh: 贫困
+- en: power
+  zh: 权力
+- en: prejudice
+  zh: 偏见
+- en: presentation of self
+  zh: 自我呈现
+- en: primary group
+  zh: 初级群体
+- en: profane
+  zh: 世俗的
+- en: proletariat
+  zh: 无产阶级
+- en: Protestant work ethic
+  zh: 新教工作伦理
+- en: qualitative research
+  zh: 质性研究
+- en: quantitative research
+  zh: 定量研究
+- en: race
+  zh: 种族
+- en: rational choice theory
+  zh: 理性选择理论
+- en: rationalization
+  zh: 理性化
+- en: reference group
+  zh: 参照群体
+- en: reflexivity
+  zh: 反身性
+- en: relative deprivation
+  zh: 相对剥夺
+- en: reliability
+  zh: 信度
+- en: religion
+  zh: 宗教
+- en: replication
+  zh: 可重复性
+- en: representation
+  zh: 表征
+- en: reproduction (social)
+  zh: 社会再生产
+- en: research ethics
+  zh: 研究伦理
+- en: resocialization
+  zh: 再社会化
+- en: resource mobilization
+  zh: 资源动员
+- en: revolution
+  zh: 革命
+- en: risk society
+  zh: 风险社会
+- en: rites of passage
+  zh: 通过仪式
+- en: role
+  zh: 角色
+- en: role conflict
+  zh: 角色冲突
+- en: role set
+  zh: 角色丛
+- en: role strain
+  zh: 角色紧张
+- en: sacred
+  zh: 神圣的
+- en: sampling
+  zh: 抽样
+- en: sanction
+  zh: 制裁
+- en: saturated self
+  zh: 饱和的自我
+- en: scapegoating
+  zh: 替罪羊
+- en: secondary group
+  zh: 次级群体
+- en: secularization
+  zh: 世俗化
+- en: self-fulfilling prophecy
+  zh: 自我实现的预言
+- en: semiotics
+  zh: 符号学
+- en: sex
+  zh: 生理性别
+- en: sexuality
+  zh: 性存在
+- en: sick role
+  zh: 病人角色
+- en: significant other
+  zh: 重要他人
+- en: Simmel, Georg
+  zh: 格奥尔格·齐美尔
+- en: social action
+  zh: 社会行动
+- en: social capital
+  zh: 社会资本
+- en: social change
+  zh: 社会变迁
+- en: social class
+  zh: 社会阶级
+- en: social construction
+  zh: 社会建构
+- en: social control
+  zh: 社会控制
+- en: social Darwinism
+  zh: 社会达尔文主义
+- en: social disorganization
+  zh: 社会解组
+- en: social distance
+  zh: 社会距离
+- en: social drama
+  zh: 社会戏剧
+- en: social exclusion
+  zh: 社会排斥
+- en: social facts
+  zh: 社会事实
+- en: social identity
+  zh: 社会认同
+- en: social integration
+  zh: 社会整合
+- en: social interaction
+  zh: 社会互动
+- en: social mobility
+  zh: 社会流动
+- en: social movement
+  zh: 社会运动
+- en: social network
+  zh: 社会网络
+- en: social norm
+  zh: 社会规范
+- en: social order
+  zh: 社会秩序
+- en: social problem
+  zh: 社会问题
+- en: social relation
+  zh: 社会关系
+- en: social role
+  zh: 社会角色
+- en: social solidarity
+  zh: 社会团结
+- en: social status
+  zh: 社会地位
+- en: social stratification
+  zh: 社会分层
+- en: social structure
+  zh: 社会结构
+- en: socialization
+  zh: 社会化
+- en: sociobiology
+  zh: 社会生物学
+- en: sociolinguistics
+  zh: 社会语言学
+- en: sociology of knowledge
+  zh: 知识社会学
+- en: solidarity
+  zh: 团结
+- en: status attainment
+  zh: 地位获得
+- en: status inconsistency
+  zh: 地位不一致
+- en: stereotype
+  zh: 刻板印象
+- en: stigma
+  zh: 污名
+- en: structural functionalism
+  zh: 结构功能主义
+- en: structuration
+  zh: 结构化
+- en: structure and agency
+  zh: 结构与能动
+- en: subculture
+  zh: 亚文化
+- en: surplus value
+  zh: 剩余价值
+- en: survey research
+  zh: 调查研究
+- en: symbolic interactionism
+  zh: 符号互动论
+- en: taboo
+  zh: 禁忌
+- en: theory
+  zh: 理论
+- en: thick description
+  zh: 深描
+- en: total institution
+  zh: 全控机构
+- en: totemism
+  zh: 图腾崇拜
+- en: underclass
+  zh: 底层阶级
+- en: urban ecology
+  zh: 城市生态学
+- en: urbanism
+  zh: 城市性
+- en: urbanization
+  zh: 城市化
+- en: validity
+  zh: 效度
+- en: value consensus
+  zh: 价值共识
+- en: value neutrality
+  zh: 价值中立
+- en: values
+  zh: 价值观
+- en: verstehen
+  zh: 理解
+- en: Weber, Max
+  zh: 马克斯·韦伯
+- en: welfare state
+  zh: 福利国家
+- en: white-collar crime
+  zh: 白领犯罪
+- en: absolutism
+  zh: 专制主义
+- en: accountability
+  zh: 问责制
+- en: administration
+  zh: 行政
+- en: anarchism
+  zh: 无政府主义
+- en: apartheid
+  zh: 种族隔离
+- en: authoritarianism
+  zh: 威权主义
+- en: autocracy
+  zh: 独裁
+- en: balance of power
+  zh: 均势
+- en: bicameralism
+  zh: 两院制
+- en: big government
+  zh: 大政府
+- en: bill of rights
+  zh: 权利法案
+- en: bipolarity
+  zh: 两极格局
+- en: cabinet government
+  zh: 内阁制
+- en: checks and balances
+  zh: 制衡
+- en: citizenship
+  zh: 公民身份
+- en: civil disobedience
+  zh: 公民不服从
+- en: civil liberties
+  zh: 公民自由
+- en: civil rights
+  zh: 公民权利
+- en: civil service
+  zh: 公务员制度
+- en: class struggle
+  zh: 阶级斗争
+- en: cleavage
+  zh: 社会裂痕
+- en: coalition government
+  zh: 联合政府
+- en: coercion
+  zh: 强制
+- en: collective security
+  zh: 集体安全
+- en: colonialism
+  zh: 殖民主义
+- en: communism
+  zh: 共产主义
+- en: communicarianism
+  zh: 社群主义
+- en: comparative politics
+  zh: 比较政治学
+- en: confederation
+  zh: 邦联
+- en: conflict resolution
+  zh: 冲突解决
+- en: consensus
+  zh: 共识
+- en: consent
+  zh: 同意
+- en: conservatism
+  zh: 保守主义
+- en: consociationalism
+  zh: 协和式民主
+- en: constitution
+  zh: 宪法
+- en: constitutionalism
+  zh: 宪政主义
+- en: constructivism
+  zh: 建构主义
+- en: cosmopolitanism
+  zh: 世界主义
+- en: coup d'état
+  zh: 政变
+- en: critical theory
+  zh: 批判理论
+- en: decolonization
+  zh: 去殖民化
+- en: delegation
+  zh: 授权
+- en: deliberative democracy
+  zh: 协商民主
+- en: democracy
+  zh: 民主
+- en: democratic peace theory
+  zh: 民主和平论
+- en: democratic socialism
+  zh: 民主社会主义
+- en: democratization
+  zh: 民主化
+- en: deterrence
+  zh: 威慑
+- en: development
+  zh: 发展
+- en: devolution
+  zh: 权力下放
+- en: dictatorship
+  zh: 独裁
+- en: diplomacy
+  zh: 外交
+- en: direct democracy
+  zh: 直接民主
+- en: distributive justice
+  zh: 分配正义
+- en: due process
+  zh: 正当程序
+- en: egalitarianism
+  zh: 平等主义
+- en: election
+  zh: 选举
+- en: electoral system
+  zh: 选举制度
+- en: elite theory
+  zh: 精英理论
+- en: empire
+  zh: 帝国
+- en: enfranchisement
+  zh: 赋予选举权
+- en: equality
+  zh: 平等
+- en: ethnic cleansing
+  zh: 种族清洗
+- en: ethnic conflict
+  zh: 族群冲突
+- en: executive
+  zh: 行政机关
+- en: fascism
+  zh: 法西斯主义
+- en: federalism
+  zh: 联邦制
+- en: foreign policy
+  zh: 外交政策
+- en: free rider problem
+  zh: 搭便车问题
+- en: freedom
+  zh: 自由
+- en: geopolitics
+  zh: 地缘政治
+- en: global governance
+  zh: 全球治理
+- en: governance
+  zh: 治理
+- en: government
+  zh: 政府
+- en: grassroots
+  zh: 草根
+- en: great power
+  zh: 大国
+- en: green politics
+  zh: 绿色政治
+- en: hard power
+  zh: 硬实力
+- en: human rights
+  zh: 人权
+- en: humanitarian intervention
+  zh: 人道主义干预
+- en: idealism
+  zh: 理想主义
+- en: identity politics
+  zh: 身份政治
+- en: imperialism
+  zh: 帝国主义
+- en: individualism
+  zh: 个人主义
+- en: interest group
+  zh: 利益集团
+- en: international law
+  zh: 国际法
+- en: international organization
+  zh: 国际组织
+- en: international political economy
+  zh: 国际政治经济学
+- en: international relations
+  zh: 国际关系
+- en: international system
+  zh: 国际体系
+- en: intervention
+  zh: 干预
+- en: iron law of oligarchy
+  zh: 寡头铁律
+- en: isolationism
+  zh: 孤立主义
+- en: judicial review
+  zh: 司法审查
+- en: judiciary
+  zh: 司法机关
+- en: justice
+  zh: 正义
+- en: just war theory
+  zh: 正义战争理论
+- en: laissez-faire
+  zh: 自由放任
+- en: left/right
+  zh: 左/右
+- en: legislature
+  zh: 立法机关
+- en: legitimacy
+  zh: 合法性
+- en: liberal democracy
+  zh: 自由民主制
+- en: liberalism
+  zh: 自由主义
+- en: libertarianism
+  zh: 自由意志主义
+- en: lobbying
+  zh: 游说
+- en: majoritarianism
+  zh: 多数主义
+- en: Marxism
+  zh: 马克思主义
+- en: militarism
+  zh: 军国主义
+- en: minority rights
+  zh: 少数群体权利
+- en: mixed constitution
+  zh: 混合政体
+- en: mobilization
+  zh: 动员
+- en: monarchy
+  zh: 君主制
+- en: multilateralism
+  zh: 多边主义
+- en: multipolarity
+  zh: 多极化
+- en: national interest
+  zh: 国家利益
+- en: national security
+  zh: 国家安全
+- en: nationalism
+  zh: 民族主义
+- en: nation-building
+  zh: 民族建构
+- en: neutrality
+  zh: 中立
+- en: new institutionalism
+  zh: 新制度主义
+- en: non-governmental organization (NGO)
+  zh: 非政府组织
+- en: normative theory
+  zh: 规范理论
+- en: obligation
+  zh: 义务
+- en: opposition
+  zh: 反对派
+- en: parliamentary system
+  zh: 议会制
+- en: participatory democracy
+  zh: 参与式民主
+- en: party system
+  zh: 政党制度
+- en: patriotism
+  zh: 爱国主义
+- en: peacekeeping
+  zh: 维和
+- en: peasant movement
+  zh: 农民运动
+- en: police state
+  zh: 警察国家
+- en: policy
+  zh: 政策
+- en: political behavior
+  zh: 政治行为
+- en: political communication
+  zh: 政治传播
+- en: political culture
+  zh: 政治文化
+- en: political development
+  zh: 政治发展
+- en: political economy
+  zh: 政治经济学
+- en: political participation
+  zh: 政治参与
+- en: political party
+  zh: 政党
+- en: political philosophy
+  zh: 政治哲学
+- en: political psychology
+  zh: 政治心理学
+- en: political science
+  zh: 政治学
+- en: political socialization
+  zh: 政治社会化
+- en: political system
+  zh: 政治体系
+- en: political theory
+  zh: 政治理论
+- en: polyarchy
+  zh: 多头政体
+- en: populism
+  zh: 民粹主义
+- en: postcolonialism
+  zh: 后殖民主义
+- en: presidential system
+  zh: 总统制
+- en: pressure group
+  zh: 压力集团
+- en: proportional representation
+  zh: 比例代表制
+- en: protectionism
+  zh: 保护主义
+- en: protest movement
+  zh: 抗议运动
+- en: public administration
+  zh: 公共行政
+- en: public opinion
+  zh: 舆论
+- en: public policy
+  zh: 公共政策
+- en: public sphere
+  zh: 公共领域
+- en: racism
+  zh: 种族主义
+- en: radicalism
+  zh: 激进主义
+- en: realism
+  zh: 现实主义
+- en: referendum
+  zh: 全民公投
+- en: regime
+  zh: 政体
+- en: regime change
+  zh: 政权更迭
+- en: regulation
+  zh: 监管
+- en: rent-seeking
+  zh: 寻租
+- en: representative democracy
+  zh: 代议制民主
+- en: republicanism
+  zh: 共和主义
+- en: responsibility to protect
+  zh: 保护的责任
+- en: rights
+  zh: 权利
+- en: rule of law
+  zh: 法治
+- en: secession
+  zh: 脱离
+- en: secularism
+  zh: 世俗主义
+- en: security dilemma
+  zh: 安全困境
+- en: self-determination
+  zh: 自决
+- en: separation of powers
+  zh: 权力分立
+- en: social contract
+  zh: 社会契约
+- en: social democracy
+  zh: 社会民主主义
+- en: soft power
+  zh: 软实力
+- en: sovereignty
+  zh: 主权
+- en: state
+  zh: 国家
+- en: state of nature
+  zh: 自然状态
+- en: structural violence
+  zh: 结构性暴力
+- en: supranationalism
+  zh: 超国家主义
+- en: sustainable development
+  zh: 可持续发展
+- en: terrorism
+  zh: 恐怖主义
+- en: theocracy
+  zh: 神权政治
+- en: Third Way
+  zh: 第三条道路
+- en: totalitarianism
+  zh: 极权主义
+- en: transnationalism
+  zh: 跨国主义
+- en: transparency
+  zh: 透明度
+- en: treaty
+  zh: 条约
+- en: tyranny
+  zh: 暴政
+- en: unilateralism
+  zh: 单边主义
+- en: United Nations
+  zh: 联合国
+- en: utilitarianism
+  zh: 功利主义
+- en: utopia
+  zh: 乌托邦
+- en: voting behavior
+  zh: 投票行为
+- en: war
+  zh: 战争
+- en: absolute advantage
+  zh: 绝对优势
+- en: adverse selection
+  zh: 逆向选择
+- en: aggregate demand
+  zh: 总需求
+- en: aggregate supply
+  zh: 总供给
+- en: allocation
+  zh: 配置
+- en: behavioral economics
+  zh: 行为经济学
+- en: business cycle
+  zh: 经济周期
+- en: capital
+  zh: 资本
+- en: capitalism
+  zh: 资本主义
+- en: central bank
+  zh: 中央银行
+- en: ceteris paribus
+  zh: 其他条件不变
+- en: comparative advantage
+  zh: 比较优势
+- en: competition
+  zh: 竞争
+- en: complement
+  zh: 互补品
+- en: consumer surplus
+  zh: 消费者剩余
+- en: consumption
+  zh: 消费
+- en: cost-benefit analysis
+  zh: 成本收益分析
+- en: creative destruction
+  zh: 创造性破坏
+- en: deadweight loss
+  zh: 无谓损失
+- en: deficit
+  zh: 赤字
+- en: deflation
+  zh: 通货紧缩
+- en: demand
+  zh: 需求
+- en: depreciation
+  zh: 折旧
+- en: depression
+  zh: 萧条
+- en: development economics
+  zh: 发展经济学
+- en: diminishing returns
+  zh: 边际收益递减
+- en: diseconomies of scale
+  zh: 规模不经济
+- en: economic growth
+  zh: 经济增长
+- en: economic rent
+  zh: 经济租金
+- en: economies of scale
+  zh: 规模经济
+- en: elasticity
+  zh: 弹性
+- en: entrepreneurship
+  zh: 企业家精神
+- en: equilibrium
+  zh: 均衡
+- en: equity
+  zh: 公平
+- en: exchange rate
+  zh: 汇率
+- en: externality
+  zh: 外部性
+- en: factors of production
+  zh: 生产要素
+- en: fiscal policy
+  zh: 财政政策
+- en: free market
+  zh: 自由市场
+- en: free rider
+  zh: 搭便车者
+- en: game theory
+  zh: 博弈论
+- en: GDP (Gross Domestic Product)
+  zh: 国内生产总值
+- en: general equilibrium
+  zh: 一般均衡
+- en: Gini coefficient
+  zh: 基尼系数
+- en: human capital
+  zh: 人力资本
+- en: hyperinflation
+  zh: 恶性通货膨胀
+- en: imperfect competition
+  zh: 不完全竞争
+- en: incentive
+  zh: 激励
+- en: income
+  zh: 收入
+- en: income effect
+  zh: 收入效应
+- en: increasing returns
+  zh: 规模收益递增
+- en: industrial organization
+  zh: 产业组织
+- en: inflation
+  zh: 通货膨胀
+- en: information asymmetry
+  zh: 信息不对称
+- en: infrastructure
+  zh: 基础设施
+- en: innovation
+  zh: 创新
+- en: input
+  zh: 投入
+- en: interest rate
+  zh: 利率
+- en: investment
+  zh: 投资
+- en: invisible hand
+  zh: 看不见的手
+- en: Keynesian economics
+  zh: 凯恩斯主义经济学
+- en: labor
+  zh: 劳动
+- en: labor market
+  zh: 劳动力市场
+- en: law of demand
+  zh: 需求定律
+- en: law of supply
+  zh: 供给定律
+- en: liberalization
+  zh: 自由化
+- en: liquidity
+  zh: 流动性
+- en: macroeconomics
+  zh: 宏观经济学
+- en: marginal cost
+  zh: 边际成本
+- en: marginal product
+  zh: 边际产品
+- en: marginal revenue
+  zh: 边际收益
+- en: marginal utility
+  zh: 边际效用
+- en: market
+  zh: 市场
+- en: market failure
+  zh: 市场失灵
+- en: market power
+  zh: 市场势力
+- en: mercantilism
+  zh: 重商主义
+- en: microeconomics
+  zh: 微观经济学
+- en: mixed economy
+  zh: 混合经济
+- en: monetarism
+  zh: 货币主义
+- en: monetary policy
+  zh: 货币政策
+- en: money supply
+  zh: 货币供给
+- en: monopoly
+  zh: 垄断
+- en: monopsony
+  zh: 买方垄断
+- en: moral hazard
+  zh: 道德风险
+- en: multiplier effect
+  zh: 乘数效应
+- en: national income
+  zh: 国民收入
+- en: natural monopoly
+  zh: 自然垄断
+- en: net exports
+  zh: 净出口
+- en: normal good
+  zh: 正常品
+- en: oligopoly
+  zh: 寡头垄断
+- en: opportunity cost
+  zh: 机会成本
+- en: output
+  zh: 产出
+- en: Pareto efficiency
+  zh: 帕累托效率
+- en: perfect competition
+  zh: 完全竞争
+- en: Phillips curve
+  zh: 菲利普斯曲线
+- en: poverty trap
+  zh: 贫困陷阱
+- en: price ceiling
+  zh: 价格上限
+- en: price discrimination
+  zh: 价格歧视
+- en: price elasticity
+  zh: 价格弹性
+- en: price floor
+  zh: 价格下限
+- en: privatization
+  zh: 私有化
+- en: producer surplus
+  zh: 生产者剩余
+- en: productivity
+  zh: 生产率
+- en: profit
+  zh: 利润
+- en: property rights
+  zh: 产权
+- en: public goods
+  zh: 公共物品
+- en: purchasing power
+  zh: 购买力
+- en: rational expectations
+  zh: 理性预期
+- en: recession
+  zh: 衰退
+- en: resource allocation
+  zh: 资源配置
+- en: returns to scale
+  zh: 规模报酬
+- en: saving
+  zh: 储蓄
+- en: scarcity
+  zh: 稀缺性
+- en: stagflation
+  zh: 滞胀
+- en: structural adjustment
+  zh: 结构调整
+- en: subsidy
+  zh: 补贴
+- en: substitute
+  zh: 替代品
+- en: supply
+  zh: 供给
+- en: tariff
+  zh: 关税
+- en: tax
+  zh: 税收
+- en: terms of trade
+  zh: 贸易条件
+- en: trade
+  zh: 贸易
+- en: trade deficit
+  zh: 贸易逆差
+- en: trade surplus
+  zh: 贸易顺差
+- en: transaction cost
+  zh: 交易成本
+- en: unemployment
+  zh: 失业
+- en: utility
+  zh: 效用
+- en: value
+  zh: 价值
+- en: wage
+  zh: 工资
+- en: wealth
+  zh: 财富
+- en: welfare
+  zh: 福利
+- en: abnormal psychology
+  zh: 变态心理学
+- en: accommodation
+  zh: 顺应
+- en: achievement motivation
+  zh: 成就动机
+- en: acquisition
+  zh: 习得
+- en: aggression
+  zh: 攻击
+- en: altruism
+  zh: 利他主义
+- en: amnesia
+  zh: 遗忘症
+- en: anxiety
+  zh: 焦虑
+- en: archetype
+  zh: 原型
+- en: attachment
+  zh: 依恋
+- en: attitude
+  zh: 态度
+- en: attribution
+  zh: 归因
+- en: aversion therapy
+  zh: 厌恶疗法
+- en: behavior modification
+  zh: 行为矫正
+- en: behaviorism
+  zh: 行为主义
+- en: big five personality traits
+  zh: 大五人格特质
+- en: catharsis
+  zh: 宣泄
+- en: classical conditioning
+  zh: 经典条件反射
+- en: cognition
+  zh: 认知
+- en: cognitive development
+  zh: 认知发展
+- en: cognitive dissonance
+  zh: 认知失调
+- en: cognitive psychology
+  zh: 认知心理学
+- en: collective unconscious
+  zh: 集体无意识
+- en: compliance
+  zh: 顺从
+- en: conditioned response
+  zh: 条件反应
+- en: conditioned stimulus
+  zh: 条件刺激
+- en: confirmation bias
+  zh: 确认偏误
+- en: consciousness
+  zh: 意识
+- en: conservation
+  zh: 守恒
+- en: construct
+  zh: 构念
+- en: coping
+  zh: 应对
+- en: correlation
+  zh: 相关
+- en: defense mechanism
+  zh: 防御机制
+- en: delusion
+  zh: 妄想
+- en: dependent variable
+  zh: 因变量
+- en: developmental psychology
+  zh: 发展心理学
+- en: displacement
+  zh: 转移
+- en: dopamine
+  zh: 多巴胺
+- en: dual process theory
+  zh: 双加工理论
+- en: ego
+  zh: 自我
+- en: emotion
+  zh: 情绪
+- en: emotional intelligence
+  zh: 情商
+- en: empathy
+  zh: 共情
+- en: encoding
+  zh: 编码
+- en: episodic memory
+  zh: 情景记忆
+- en: extinction
+  zh: 消退
+- en: extraversion
+  zh: 外向性
+- en: flow
+  zh: 心流
+- en: functional fixedness
+  zh: 功能固着
+- en: generalization
+  zh: 泛化
+- en: gestalt psychology
+  zh: 格式塔心理学
+- en: group dynamics
+  zh: 群体动力学
+- en: habituation
+  zh: 习惯化
+- en: hallucination
+  zh: 幻觉
+- en: heuristic
+  zh: 启发式
+- en: humanistic psychology
+  zh: 人本主义心理学
+- en: id
+  zh: 本我
+- en: independent variable
+  zh: 自变量
+- en: individual differences
+  zh: 个体差异
+- en: insight
+  zh: 顿悟
+- en: intelligence
+  zh: 智力
+- en: intelligence quotient (IQ)
+  zh: 智商
+- en: intrinsic motivation
+  zh: 内在动机
+- en: introversion
+  zh: 内向性
+- en: learned helplessness
+  zh: 习得性无助
+- en: learning
+  zh: 学习
+- en: long-term memory
+  zh: 长时记忆
+- en: maslow's hierarchy of needs
+  zh: 马斯洛需求层次
+- en: memory
+  zh: 记忆
+- en: mental health
+  zh: 心理健康
+- en: mental representation
+  zh: 心理表征
+- en: metacognition
+  zh: 元认知
+- en: mindfulness
+  zh: 正念
+- en: motivation
+  zh: 动机
+- en: nature vs nurture
+  zh: 先天与后天
+- en: negative reinforcement
+  zh: 负强化
+- en: neuroplasticity
+  zh: 神经可塑性
+- en: neurotransmitter
+  zh: 神经递质
+- en: object permanence
+  zh: 客体永久性
+- en: obedience
+  zh: 服从
+- en: observational learning
+  zh: 观察学习
+- en: obsessive-compulsive disorder
+  zh: 强迫症
+- en: operant conditioning
+  zh: 操作条件反射
+- en: perception
+  zh: 知觉
+- en: personality
+  zh: 人格
+- en: phobia
+  zh: 恐惧症
+- en: positive psychology
+  zh: 积极心理学
+- en: positive reinforcement
+  zh: 正强化
+- en: preconscious
+  zh: 前意识
+- en: primary reinforcer
+  zh: 初级强化物
+- en: priming
+  zh: 启动
+- en: projection
+  zh: 投射
+- en: psychoanalysis
+  zh: 精神分析
+- en: psychodynamic
+  zh: 心理动力学
+- en: psychometrics
+  zh: 心理测量学
+- en: psychopathology
+  zh: 精神病理学
+- en: psychosis
+  zh: 精神病
+- en: psychotherapy
+  zh: 心理治疗
+- en: PTSD (post-traumatic stress disorder)
+  zh: 创伤后应激障碍
+- en: reaction formation
+  zh: 反向形成
+- en: reasoning
+  zh: 推理
+- en: regression
+  zh: 退行
+- en: reinforcement
+  zh: 强化
+- en: REM sleep
+  zh: 快速眼动睡眠
+- en: repression
+  zh: 压抑
+- en: resilience
+  zh: 心理韧性
+- en: response
+  zh: 反应
+- en: retrieval
+  zh: 提取
+- en: schizophrenia
+  zh: 精神分裂症
+- en: self-actualization
+  zh: 自我实现
+- en: self-concept
+  zh: 自我概念
+- en: self-efficacy
+  zh: 自我效能感
+- en: self-esteem
+  zh: 自尊
+- en: sensation
+  zh: 感觉
+- en: sensory memory
+  zh: 感觉记忆
+- en: short-term memory
+  zh: 短时记忆
+- en: social cognition
+  zh: 社会认知
+- en: social psychology
+  zh: 社会心理学
+- en: somatization
+  zh: 躯体化
+- en: state anxiety
+  zh: 状态焦虑
+- en: stimulus
+  zh: 刺激
+- en: stress
+  zh: 应激
+- en: sublimation
+  zh: 升华
+- en: superego
+  zh: 超我
+- en: synapse
+  zh: 突触
+- en: temperament
+  zh: 气质
+- en: trait anxiety
+  zh: 特质焦虑
+- en: unconditioned response
+  zh: 无条件反应
+- en: unconditioned stimulus
+  zh: 无条件刺激
+- en: unconscious
+  zh: 无意识
+- en: variable
+  zh: 变量
+- en: working memory
+  zh: 工作记忆
+- en: zone of proximal development
+  zh: 最近发展区
+- en: acculturation
+  zh: 涵化
+- en: adaptation
+  zh: 适应
+- en: affinal kin
+  zh: 姻亲
+- en: animism
+  zh: 泛灵论
+- en: anthropology
+  zh: 人类学
+- en: band
+  zh: 游群
+- en: bilateral descent
+  zh: 双系继嗣
+- en: bridewealth
+  zh: 聘礼
+- en: chiefdom
+  zh: 酋邦
+- en: circumcision
+  zh: 割礼
+- en: clan
+  zh: 氏族
+- en: cognitive anthropology
+  zh: 认知人类学
+- en: comparative method
+  zh: 比较法
+- en: consanguineal kin
+  zh: 血亲
+- en: cosmology
+  zh: 宇宙观
+- en: cross-cousin marriage
+  zh: 交表婚
+- en: cultural determinism
+  zh: 文化决定论
+- en: cultural ecology
+  zh: 文化生态学
+- en: cultural evolution
+  zh: 文化进化
+- en: cultural materialism
+  zh: 文化唯物主义
+- en: culture area
+  zh: 文化区
+- en: descent
+  zh: 继嗣
+- en: diffusionism
+  zh: 传播论
+- en: dowry
+  zh: 嫁妆
+- en: emic/etic
+  zh: 主位/客位
+- en: enculturation
+  zh: 濡化
+- en: endogamy
+  zh: 内婚制
+- en: ethnic group
+  zh: 族群
+- en: ethnobotany
+  zh: 民族植物学
+- en: ethnogenesis
+  zh: 族群生成
+- en: ethnohistory
+  zh: 民族史
+- en: ethnology
+  zh: 民族学
+- en: evolutionism (unilineal)
+  zh: 单线进化论
+- en: exogamy
+  zh: 外婚制
+- en: extended family
+  zh: 扩大家庭
+- en: fieldwork
+  zh: 田野调查
+- en: filiation
+  zh: 亲子关系
+- en: gender roles
+  zh: 性别角色
+- en: genealogy
+  zh: 谱系
+- en: ghost marriage
+  zh: 幽灵婚
+- en: gift exchange
+  zh: 礼物交换
+- en: holism
+  zh: 整体论
+- en: hunting and gathering
+  zh: 狩猎采集
+- en: incest taboo
+  zh: 乱伦禁忌
+- en: indigenous peoples
+  zh: 原住民
+- en: informant
+  zh: 报道人
+- en: kula ring
+  zh: 库拉圈
+- en: levirate
+  zh: 叔娶嫂制
+- en: liminality
+  zh: 阈限
+- en: lineage
+  zh: 世系
+- en: linguistic anthropology
+  zh: 语言人类学
+- en: magic
+  zh: 巫术
+- en: mana
+  zh: 玛那
+- en: matriarchy
+  zh: 母系制
+- en: matrilineal descent
+  zh: 母系继嗣
+- en: medical anthropology
+  zh: 医学人类学
+- en: mitochondrial Eve
+  zh: 线粒体夏娃
+- en: moiety
+  zh: 半族
+- en: monogamy
+  zh: 一夫一妻制
+- en: myth
+  zh: 神话
+- en: neoevolutionism
+  zh: 新进化论
+- en: pastoralism
+  zh: 游牧
+- en: patrilineal descent
+  zh: 父系继嗣
+- en: peasant society
+  zh: 农民社会
+- en: physical anthropology
+  zh: 体质人类学
+- en: political anthropology
+  zh: 政治人类学
+- en: polyandry
+  zh: 一妻多夫制
+- en: polygamy
+  zh: 多偶制
+- en: polygyny
+  zh: 一夫多妻制
+- en: potlatch
+  zh: 夸富宴
+- en: primitive communism
+  zh: 原始共产主义
+- en: reciprocity
+  zh: 互惠
+- en: redistribution
+  zh: 再分配
+- en: residence rules
+  zh: 婚后居制
+- en: revitalization movement
+  zh: 复兴运动
+- en: rite of passage
+  zh: 通过仪式
+- en: ritual
+  zh: 仪式
+- en: sapir-whorf hypothesis
+  zh: 萨丕尔–沃尔夫假说
+- en: segmentary lineage
+  zh: 分支世系
+- en: shaman
+  zh: 萨满
+- en: sorcery
+  zh: 巫术
+- en: structuralism
+  zh: 结构主义
+- en: subsistence
+  zh: 生计
+- en: syncretism
+  zh: 融合
+- en: tribe
+  zh: 部落
+- en: unilineal descent
+  zh: 单系继嗣
+- en: visual anthropology
+  zh: 视觉人类学
+- en: witchcraft
+  zh: 巫术
+- en: abrogate
+  zh: 废止
+- en: accessory
+  zh: 从犯
+- en: acquittal
+  zh: 无罪释放
+- en: actus reus
+  zh: 犯罪行为
+- en: adjudication
+  zh: 裁决
+- en: admissible evidence
+  zh: 可采信证据
+- en: adversarial system
+  zh: 对抗制
+- en: affidavit
+  zh: 宣誓书
+- en: alibi
+  zh: 不在场证明
+- en: amicus curiae
+  zh: 法庭之友
+- en: appeal
+  zh: 上诉
+- en: appellant
+  zh: 上诉人
+- en: appellee
+  zh: 被上诉人
+- en: arbitration
+  zh: 仲裁
+- en: arrest
+  zh: 逮捕
+- en: bail
+  zh: 保释
+- en: beyond reasonable doubt
+  zh: 排除合理怀疑
+- en: bill of attainder
+  zh: 褫夺公权法案
+- en: breach of contract
+  zh: 违约
+- en: burden of proof
+  zh: 举证责任
+- en: case law
+  zh: 判例法
+- en: causation
+  zh: 因果关系
+- en: civil law
+  zh: 大陆法系；民法
+- en: class action
+  zh: 集体诉讼
+- en: codification
+  zh: 法典编纂
+- en: common law
+  zh: 普通法
+- en: compensatory damages
+  zh: 补偿性损害赔偿
+- en: conflict of laws
+  zh: 法律冲突
+- en: consideration
+  zh: 对价
+- en: conspiracy
+  zh: 共谋
+- en: contempt of court
+  zh: 藐视法庭
+- en: contract
+  zh: 合同
+- en: contributory negligence
+  zh: 混合过失
+- en: copyright
+  zh: 著作权
+- en: corpus delicti
+  zh: 犯罪事实
+- en: counterclaim
+  zh: 反诉
+- en: crime
+  zh: 犯罪
+- en: cross-examination
+  zh: 交叉询问
+- en: culpability
+  zh: 有责性
+- en: damages
+  zh: 损害赔偿金
+- en: decree
+  zh: 判令
+- en: defamation
+  zh: 诽谤
+- en: defendant
+  zh: 被告
+- en: delegated legislation
+  zh: 授权立法
+- en: deposition
+  zh: 庭外证词
+- en: detention
+  zh: 拘留
+- en: directive
+  zh: 指令
+- en: discovery
+  zh: 证据开示
+- en: dissenting opinion
+  zh: 异议意见
+- en: domicile
+  zh: 住所
+- en: duress
+  zh: 胁迫
+- en: easement
+  zh: 地役权
+- en: eminent domain
+  zh: 征收权
+- en: estoppel
+  zh: 禁止反言
+- en: evidence
+  zh: 证据
+- en: ex parte
+  zh: 单方面的
+- en: ex post facto law
+  zh: 溯及既往的法律
+- en: exclusionary rule
+  zh: 排除规则
+- en: executive order
+  zh: 行政命令
+- en: expert witness
+  zh: 专家证人
+- en: extradition
+  zh: 引渡
+- en: fair use
+  zh: 合理使用
+- en: felony
+  zh: 重罪
+- en: fiduciary duty
+  zh: 信义义务
+- en: force majeure
+  zh: 不可抗力
+- en: fraud
+  zh: 欺诈
+- en: good faith
+  zh: 善意
+- en: grand jury
+  zh: 大陪审团
+- en: guardian
+  zh: 监护人
+- en: habeas corpus
+  zh: 人身保护令
+- en: hearsay
+  zh: 传闻证据
+- en: holding
+  zh: 判决要点
+- en: homicide
+  zh: 杀人
+- en: immunity
+  zh: 豁免
+- en: impeachment
+  zh: 弹劾
+- en: in camera
+  zh: 非公开审理
+- en: indictment
+  zh: 起诉书
+- en: injunction
+  zh: 禁制令
+- en: inquisitorial system
+  zh: 纠问制
+- en: intellectual property
+  zh: 知识产权
+- en: intent
+  zh: 故意
+- en: interlocutory
+  zh: 中间裁决
+- en: judgment
+  zh: 判决
+- en: judicial activism
+  zh: 司法能动主义
+- en: judicial restraint
+  zh: 司法克制
+- en: jurisdiction
+  zh: 管辖权
+- en: jurisprudence
+  zh: 法理学
+- en: jury
+  zh: 陪审团
+- en: jus cogens
+  zh: 强行法
+- en: justiciable
+  zh: 可审判的
+- en: laches
+  zh: 迟误
+- en: legal positivism
+  zh: 法律实证主义
+- en: legal realism
+  zh: 法律现实主义
+- en: legislation
+  zh: 立法
+- en: liability
+  zh: 责任
+- en: libel
+  zh: 书面诽谤
+- en: lien
+  zh: 留置权
+- en: limitation of actions
+  zh: 诉讼时效
+- en: liquidated damages
+  zh: 约定违约金
+- en: litigation
+  zh: 诉讼
+- en: majority opinion
+  zh: 多数意见
+- en: malice
+  zh: 恶意
+- en: mandamus
+  zh: 执行令
+- en: mediation
+  zh: 调解
+- en: mens rea
+  zh: 犯罪意图
+- en: minority
+  zh: 未成年人
+- en: misdemeanor
+  zh: 轻罪
+- en: mistrial
+  zh: 无效审判
+- en: mitigation
+  zh: 减轻
+- en: mootness
+  zh: 诉由消失
+- en: murder
+  zh: 谋杀
+- en: natural law
+  zh: 自然法
+- en: negligence
+  zh: 过失
+- en: negotiable instrument
+  zh: 流通票据
+- en: nolo contendere
+  zh: 不认罪也不辩护
+- en: notary
+  zh: 公证人
+- en: novation
+  zh: 债的更新
+- en: nuisance
+  zh: 妨害
+- en: obiter dictum
+  zh: 附带意见
+- en: opinion
+  zh: 判决意见书
+- en: ordinance
+  zh: 条例
+- en: pardon
+  zh: 赦免
+- en: parole
+  zh: 假释
+- en: per curiam
+  zh: 法庭一致意见
+- en: perjury
+  zh: 伪证
+- en: personal property
+  zh: 动产
+- en: petit jury
+  zh: 小陪审团
+- en: plaintiff
+  zh: 原告
+- en: plea bargaining
+  zh: 辩诉交易
+- en: power of attorney
+  zh: 授权委托书
+- en: precedent
+  zh: 先例
+- en: preemption
+  zh: 优先适用
+- en: prima facie
+  zh: 初步证据
+- en: probable cause
+  zh: 合理根据
+- en: probate
+  zh: 遗嘱认证
+- en: probation
+  zh: 缓刑
+- en: procedural law
+  zh: 程序法
+- en: promissory estoppel
+  zh: 允诺禁反言
+- en: property
+  zh: 财产
+- en: prosecution
+  zh: 公诉
+- en: proximate cause
+  zh: 近因
+- en: punitive damages
+  zh: 惩罚性损害赔偿
+- en: quasi-contract
+  zh: 准合同
+- en: ratification
+  zh: 追认
+- en: real property
+  zh: 不动产
+- en: reasonable person
+  zh: 理性人标准
+- en: recidivism
+  zh: 累犯
+- en: recusal
+  zh: 回避
+- en: remand
+  zh: 发回重审
+- en: remedy
+  zh: 救济
+- en: rescission
+  zh: 解除
+- en: res ipsa loquitur
+  zh: 事实自证
+- en: res judicata
+  zh: 既判力
+- en: respondent
+  zh: 被上诉人
+- en: restitution
+  zh: 恢复原状
+- en: restraint of trade
+  zh: 贸易限制
+- en: retroactive
+  zh: 溯及既往的
+- en: ripeness
+  zh: 成熟性
+- en: search warrant
+  zh: 搜查令
+- en: slander
+  zh: 口头诽谤
+- en: sovereign immunity
+  zh: 主权豁免
+- en: specific performance
+  zh: 实际履行
+- en: standing
+  zh: 诉讼资格
+- en: stare decisis
+  zh: 遵循先例
+- en: statute of frauds
+  zh: 防止欺诈法
+- en: statute of limitations
+  zh: 诉讼时效法
+- en: statute
+  zh: 成文法
+- en: strict liability
+  zh: 严格责任
+- en: subpoena
+  zh: 传票
+- en: substantive law
+  zh: 实体法
+- en: sua sponte
+  zh: 法院自行
+- en: summary judgment
+  zh: 简易判决
+- en: tort
+  zh: 侵权
+- en: trademark
+  zh: 商标
+- en: trespass
+  zh: 侵入
+- en: trust
+  zh: 信托
+- en: ultra vires
+  zh: 越权
+- en: unconscionability
+  zh: 显失公平
+- en: venue
+  zh: 审判地
+- en: verdict
+  zh: 裁决
+- en: void
+  zh: 无效
+- en: voidable
+  zh: 可撤销
+- en: waiver
+  zh: 弃权
+- en: warranty
+  zh: 保证
+- en: will
+  zh: 遗嘱
+- en: without prejudice
+  zh: 不损害权利
+- en: witness
+  zh: 证人
+- en: writ
+  zh: 令状
+- en: zoning
+  zh: 分区管制
+- en: Melancholy and Resentment
+  note: CCT·中华思想文化术语
+  zh: 悲慨
+- en: Ben and Mo
+  note: CCT·中华思想文化术语
+  zh: 本末
+- en: Buddhist Wisdom
+  note: CCT·中华思想文化术语
+  zh: 般若
+- en: You Won't Be Able to Talk Properly with Others Without Studying
+  note: CCT·中华思想文化术语
+  zh: 不学《诗》，无以言
+- en: Sincerity
+  note: CCT·中华思想文化术语
+  zh: 诚
+- en: Universal Harmony
+  note: CCT·中华思想文化术语
+  zh: 大同
+- en: Dao (Way)
+  note: CCT·中华思想文化术语
+  zh: 道
+- en: De
+  note: CCT·中华思想文化术语
+  zh: 德
+- en: Indignation Spurs One to Write Great Works.
+  note: CCT·中华思想文化术语
+  zh: 发愤著书
+- en: Rule by Law
+  note: CCT·中华思想文化术语
+  zh: 法治
+- en: Ballad, Court Hymn, and Eulogy
+  note: CCT·中华思想文化术语
+  zh: 风雅颂
+- en: Feudal System
+  note: CCT·中华思想文化术语
+  zh: 封建
+- en: Subtle Admonition
+  note: CCT·中华思想文化术语
+  zh: 讽谕
+- en: Narrative, Analogy, and Association
+  note: CCT·中华思想文化术语
+  zh: 赋比兴
+- en: Form and Melody
+  note: CCT·中华思想文化术语
+  zh: 格调
+- en: Huaxia
+  note: CCT·中华思想文化术语
+  zh: 华夏
+- en: Embrace Distant States by Means of Virtue
+  note: CCT·中华思想文化术语
+  zh: 怀远以德
+- en: Reasoning and Structure
+  note: CCT·中华思想文化术语
+  zh: 肌理
+- en: Rivers and Mountains / Country or State Power
+  note: CCT·中华思想文化术语
+  zh: 江山
+- en: Shaping the Mind Through Education
+  note: CCT·中华思想文化术语
+  zh: 教化
+- en: Nine
+  note: CCT·中华思想文化术语
+  zh: 九州
+- en: The Imperial Civil Examination System
+  note: CCT·中华思想文化术语
+  zh: 科举
+- en: A Scabby Person and the Beautiful Lady Xishi Are the Same in the Eyes of Dao.
+  note: CCT·中华思想文化术语
+  zh: 厉与西施，道通为一
+- en: Express Enjoyment Without Indulgence and Express Grief Without Excessive Distress
+  note: CCT·中华思想文化术语
+  zh: 乐而不淫，哀而不伤
+- en: Li
+  note: CCT·中华思想文化术语
+  zh: 理
+- en: Make Full Use of Resources to Enrich the People
+  note: CCT·中华思想文化术语
+  zh: 利用厚生
+- en: Trustworthy Historian / Factual History
+  note: CCT·中华思想文化术语
+  zh: 良史
+- en: Liangzhi
+  note: CCT·中华思想文化术语
+  zh: 良知
+- en: The Six Confucian Classics Are All About History.
+  note: CCT·中华思想文化术语
+  zh: 六经皆史
+- en: The Six Basic Elements
+  note: CCT·中华思想文化术语
+  zh: 六义
+- en: Extolment and Satirical Criticism
+  note: CCT·中华思想文化术语
+  zh: 美刺
+- en: People Being the Foundation of the State
+  note: CCT·中华思想文化术语
+  zh: 民惟邦本
+- en: Qi
+  note: CCT·中华思想文化术语
+  zh: 气
+- en: Qing
+  note: CCT·中华思想文化术语
+  zh: 情
+- en: Sentiment and Scenery
+  note: CCT·中华思想文化术语
+  zh: 情景
+- en: Qu
+  note: CCT·中华思想文化术语
+  zh: 趣
+- en: Ren Wen Hua Cheng
+  note: CCT·中华思想文化术语
+  zh: 人文化成
+- en: Rule by Man
+  note: CCT·中华思想文化术语
+  zh: 人治
+- en: Ren
+  note: CCT·中华思想文化术语
+  zh: 仁
+- en: Constant Renewal
+  note: CCT·中华思想文化术语
+  zh: 日新
+- en: Refining and Deleting
+  note: CCT·中华思想文化术语
+  zh: 镕裁
+- en: Sheji
+  note: CCT·中华思想文化术语
+  zh: 社稷
+- en: Shen
+  note: CCT·中华思想文化术语
+  zh: 神
+- en: Imaginative Contemplation
+  note: CCT·中华思想文化术语
+  zh: 神思
+- en: A Single Note Does Not Compose a Melodious Tune, Nor Does a Single Color Make
+    a Beautiful Pattern.
+  note: CCT·中华思想文化术语
+  zh: 声一无听，物一无文
+- en: Sage / Sageness
+  note: CCT·中华思想文化术语
+  zh: 圣
+- en: Poetry Expresses Aspirations.
+  note: CCT·中华思想文化术语
+  zh: 诗言志
+- en: Poetry Springs from Emotions.
+  note: CCT·中华思想文化术语
+  zh: 诗缘情
+- en: Three Strengths of a Good Historian
+  note: CCT·中华思想文化术语
+  zh: 史才三长
+- en: Classical Academy
+  note: CCT·中华思想文化术语
+  zh: 书院
+- en: Follow the Mandate of Heaven and Comply with the Wishes of the People
+  note: CCT·中华思想文化术语
+  zh: 顺天应人
+- en: Taiji
+  note: CCT·中华思想文化术语
+  zh: 太极
+- en: Imperial Academy
+  note: CCT·中华思想文化术语
+  zh: 太学
+- en: Style and Temperament
+  note: CCT·中华思想文化术语
+  zh: 体性
+- en: Ti
+  note: CCT·中华思想文化术语
+  zh: 体用
+- en: Tian
+  note: CCT·中华思想文化术语
+  zh: 天
+- en: Tianxia
+  note: CCT·中华思想文化术语
+  zh: 天下
+- en: King
+  note: CCT·中华思想文化术语
+  zh: 王
+- en: Kingly Way (Benevolent Governance)
+  note: CCT·中华思想文化术语
+  zh: 王道
+- en: Governance Based on Virtue
+  note: CCT·中华思想文化术语
+  zh: 为政以德
+- en: Wenming
+  note: CCT·中华思想文化术语
+  zh: 文明
+- en: Wenqi
+  note: CCT·中华思想文化术语
+  zh: 文气
+- en: Literature Is the Vehicle of Ideas.
+  note: CCT·中华思想文化术语
+  zh: 文以载道
+- en: Non-action
+  note: CCT·中华思想文化术语
+  zh: 无为
+- en: Wuxing
+  note: CCT·中华思想文化术语
+  zh: 五行
+- en: Wu
+  note: CCT·中华思想文化术语
+  zh: 物
+- en: The Image Beyond an Image, the Scene Beyond a Scene
+  note: CCT·中华思想文化术语
+  zh: 象外之象，景外之景
+- en: Coexistence of All in Harmony
+  note: CCT·中华思想文化术语
+  zh: 协和万邦
+- en: Heart / Mind
+  note: CCT·中华思想文化术语
+  zh: 心
+- en: Trustworthy Words May Not Be Fine-sounding; Fine-sounding Words May Not Be Trustworthy.
+  note: CCT·中华思想文化术语
+  zh: 信言不美，美言不信
+- en: Stimulation, Contemplation, Communication, and Criticism
+  note: CCT·中华思想文化术语
+  zh: 兴观群怨
+- en: Xingxiang
+  note: CCT·中华思想文化术语
+  zh: 兴象
+- en: Xing
+  note: CCT·中华思想文化术语
+  zh: 性
+- en: Xingling
+  note: CCT·中华思想文化术语
+  zh: 性灵
+- en: Self-Cultivation, Family Regulation, State Governance, Bringing Peace to All
+    under Heaven
+  note: CCT·中华思想文化术语
+  zh: 修齐治平
+- en: Xu
+  note: CCT·中华思想文化术语
+  zh: 虚
+- en: Void and Peace
+  note: CCT·中华思想文化术语
+  zh: 虚静
+- en: Xuanlan
+  note: CCT·中华思想文化术语
+  zh: 玄览
+- en: Select and Recommend
+  note: CCT·中华思想文化术语
+  zh: 选举
+- en: Highbrow and Lowbrow
+  note: CCT·中华思想文化术语
+  zh: 雅俗
+- en: Cultivating
+  note: CCT·中华思想文化术语
+  zh: 养气
+- en: The One
+  note: CCT·中华思想文化术语
+  zh: 一
+- en: Righteousness
+  note: CCT·中华思想文化术语
+  zh: 义
+- en: Yixiang
+  note: CCT·中华思想文化术语
+  zh: 意象
+- en: Yin and Yang
+  note: CCT·中华思想文化术语
+  zh: 阴阳
+- en: Latent Sentiment and Evident Beauty
+  note: CCT·中华思想文化术语
+  zh: 隐秀
+- en: Virtuous People Are Sure to Produce Fine Writing.
+  note: CCT·中华思想文化术语
+  zh: 有德者必有言
+- en: Education for All Without Discrimination
+  note: CCT·中华思想文化术语
+  zh: 有教无类
+- en: You
+  note: CCT·中华思想文化术语
+  zh: 有无
+- en: Dependent Origination
+  note: CCT·中华思想文化术语
+  zh: 缘起
+- en: Resonance and Empathy
+  note: CCT·中华思想文化术语
+  zh: 知音
+- en: Direct Quest
+  note: CCT·中华思想文化术语
+  zh: 直寻
+- en: Zhongguo (China)
+  note: CCT·中华思想文化术语
+  zh: 中国
+- en: Zhonghua
+  note: CCT·中华思想文化术语
+  zh: 中华
+- en: Zhongyong
+  note: CCT·中华思想文化术语
+  zh: 中庸
+- en: Nuanced Flavor
+  note: CCT·中华思想文化术语
+  zh: 滋味
+- en: Purple Prevailing over Red
+  note: CCT·中华思想文化术语
+  zh: 紫之夺朱
+- en: Naturalness
+  note: CCT·中华思想文化术语
+  zh: 自然
+- en: Charm of Spontaneity
+  note: CCT·中华思想文化术语
+  zh: 自然英旨
+- en: Feudal Clan System
+  note: CCT·中华思想文化术语
+  zh: 宗法
+- en: Attached to the Land and Unwilling to Move
+  note: CCT·中华思想文化术语
+  zh: 安土重迁
+- en: Eight Trigrams
+  note: CCT·中华思想文化术语
+  zh: 八卦
+- en: Virtue Comparison
+  note: CCT·哲学
+  zh: 比德
+- en: Style Differentiation
+  note: CCT·哲学
+  zh: 辨体
+- en: Distinct Subject and Artistic Taste
+  note: CCT·中华思想文化术语
+  zh: 别材别趣
+- en: Individual Collection
+  note: CCT·中华思想文化术语
+  zh: 别集
+- en: Fortress / City
+  note: CCT·中华思想文化术语
+  zh: 城
+- en: Once the Lips Are Gone, the Teeth Will Feel Cold.
+  note: CCT·中华思想文化术语
+  zh: 唇亡齿寒
+- en: Expressiveness
+  note: CCT·中华思想文化术语
+  zh: 辞达
+- en: Dao Operates Naturally.
+  note: CCT·哲学
+  zh: 道法自然
+- en: Metropolis
+  note: CCT·中华思想文化术语
+  zh: 都
+- en: Self-driven Development
+  note: CCT·中华思想文化术语
+  zh: 独化
+- en: The Law Does Not Favor the Rich and Powerful.
+  note: CCT·文艺
+  zh: 法不阿贵
+- en: Denouncing Unjust Wars
+  note: CCT·中华思想文化术语
+  zh: 非攻
+- en: Shield and Fortress / Dukes and Princes
+  note: CCT·中华思想文化术语
+  zh: 干城
+- en: Changing the Mandate / Revolution
+  note: CCT·哲学
+  zh: 革命
+- en: Study Things to Acquire Knowledge
+  note: CCT·文艺
+  zh: 格物致知
+- en: Trigrams and Component Lines
+  note: CCT·中华思想文化术语
+  zh: 卦爻
+- en: Family-state / Country
+  note: CCT·政治
+  zh: 国家
+- en: Going Too Far Is as Bad as Falling Short.
+  note: CCT·中华思想文化术语
+  zh: 过犹不及
+- en: Within the Four Seas
+  note: CCT·中华思想文化术语
+  zh: 海内
+- en: Outside the Four Seas / Overseas
+  note: CCT·中华思想文化术语
+  zh: 海外
+- en: Harmony But Not Uniformity
+  note: CCT·中华思想文化术语
+  zh: 和而不同
+- en: Have Ample Virtue and Carry All Things
+  note: CCT·哲学
+  zh: 厚德载物
+- en: Beat Swords into Plowshares / Turn War into Peace
+  note: CCT·中华思想文化术语
+  zh: 化干戈为玉帛
+- en: Magically Natural, Overly Crafted
+  note: CCT·文艺
+  zh: 化工、画工
+- en: Dao of Painting
+  note: CCT·哲学
+  zh: 画道
+- en: Adding Pupils to the Eyes of a Painted Dragon / Rendering the Final Touch
+  note: CCT·文艺
+  zh: 画龙点睛
+- en: Heart-to-heart Communication
+  note: CCT·哲学
+  zh: 会心
+- en: Chaos
+  note: CCT·中华思想文化术语
+  zh: 浑沌
+- en: Literary Flexibility
+  note: CCT·文艺
+  zh: 活法
+- en: Universal Love
+  note: CCT·中华思想文化术语
+  zh: 兼爱
+- en: Sitting with Clothes Unbuttoned and Legs Stretching Out
+  note: CCT·中华思想文化术语
+  zh: 解衣盘礴
+- en: Capital of a Country
+  note: CCT·中华思想文化术语
+  zh: 京（京师）
+- en: To Govern and Help the People
+  note: CCT·中华思想文化术语
+  zh: 经济
+- en: Study of Ancient Classics Should Meet Present Needs.
+  note: CCT·哲学
+  zh: 经世致用
+- en: Aesthetic Conception Transcends Concrete Objects Described.
+  note: CCT·文艺
+  zh: 境生象外
+- en: Be on Alert Against Potential Danger When Living in Peace
+  note: CCT·中华思想文化术语
+  zh: 居安思危
+- en: Lord / Nobility / Monarch
+  note: CCT·政治
+  zh: 君
+- en: Understand Things and Succeed in One's Endeavors
+  note: CCT·中华思想文化术语
+  zh: 开物成务
+- en: Subtle Insight
+  note: CCT·中华思想文化术语
+  zh: 妙悟
+- en: All People Are My Brothers and Sisters, and All Things Are My Companions.
+  note: CCT·政治
+  zh: 民胞物与
+- en: Name and Substance
+  note: CCT·中华思想文化术语
+  zh: 名实
+- en: Mandate / Destiny
+  note: CCT·哲学
+  zh: 命
+- en: Prevailing Features
+  note: CCT·哲学
+  zh: 气象
+- en: Way of Man
+  note: CCT·哲学
+  zh: 人道
+- en: Three Metaphysical Classics
+  note: CCT·中华思想文化术语
+  zh: 三玄
+- en: Supreme Ruler / Ruler of Heaven
+  note: CCT·中华思想文化术语
+  zh: 上帝
+- en: Great Virtue Is Like Water.
+  note: CCT·中华思想文化术语
+  zh: shànɡshànruòshuǐ上善若水
+- en: Interaction Between the Mind and the Subject Matter
+  note: CCT·哲学
+  zh: 神与物游
+- en: Elegant Subtlety
+  note: CCT·哲学
+  zh: 神韵
+- en: Fighting a War with a Moral Justification
+  note: CCT·中华思想文化术语
+  zh: 师出有名
+- en: Historical Poetry
+  note: CCT·文艺
+  zh: 诗史
+- en: Painting in Poetry, Poetry in Painting
+  note: CCT·文艺
+  zh: 诗中有画，画中有诗
+- en: Seek Truth from Facts
+  note: CCT·中华思想文化术语
+  zh: 实事求是
+- en: Reflecting / Thinking
+  note: CCT·中华思想文化术语
+  zh: 思
+- en: Be Cultured and Refined
+  note: CCT·文艺
+  zh: 斯文
+- en: Four Initiators
+  note: CCT·中华思想文化术语
+  zh: 四端
+- en: Four Seas
+  note: CCT·中华思想文化术语
+  zh: 四海
+- en: Four Books
+  note: CCT·文艺
+  zh: 四书
+- en: Heaven and Man Are United as One.
+  note: CCT·哲学
+  zh: 天人合一
+- en: Distinction Between Man and Heaven
+  note: CCT·哲学
+  zh: 天人之分
+- en: Son of Heaven
+  note: CCT·哲学
+  zh: 天子
+- en: Mild, Gentle, Sincere, and Broadminded
+  note: CCT·中华思想文化术语
+  zh: 温柔敦厚
+- en: Writing and Writing Technique
+  note: CCT·文艺
+  zh: 文笔
+- en: Literature
+  note: CCT·文艺
+  zh: 文学
+- en: Literary Writing
+  note: CCT·文艺
+  zh: 文章
+- en: People of Wu and Yue Are in the Same Boat.
+  note: CCT·中华思想文化术语
+  zh: 吴越同舟
+- en: Five Classics
+  note: CCT·中华思想文化术语
+  zh: 五经
+- en: Carefree
+  note: CCT·中华思想文化术语
+  zh: 逍遥
+- en: Petty Man
+  note: CCT·中华思想文化术语
+  zh: 小人
+- en: What Is Above Form / The Metaphysical
+  note: CCT·中华思想文化术语
+  zh: 形而上
+- en: What Is Under Form / The Physical
+  note: CCT·中华思想文化术语
+  zh: 形而下
+- en: Open-mindedness, Concentration, and Tranquility
+  note: CCT·中华思想文化术语
+  zh: 虚壹而静
+- en: Learn
+  note: CCT·中华思想文化术语
+  zh: 学
+- en: Nurturing the People
+  note: CCT·政治
+  zh: 养民
+- en: Art
+  note: CCT·中华思想文化术语
+  zh: 艺术
+- en: Aesthetic Conception
+  note: CCT·文艺
+  zh: 意境
+- en: Inspirational Appreciation
+  note: CCT·中华思想文化术语
+  zh: 意兴
+- en: Universe / Cosmos
+  note: CCT·中华思想文化术语
+  zh: 宇宙
+- en: Decree and Governance / Politics
+  note: CCT·政治
+  zh: 政治
+- en: Knowledge and Application
+  note: CCT·中华思想文化术语
+  zh: 知行
+- en: Stopping War Is a True Craft of War.
+  note: CCT·中华思想文化术语
+  zh: 止戈为武
+- en: Striving Continuously to Strengthen Oneself
+  note: CCT·中华思想文化术语
+  zh: 自强不息
+- en: General Collection / Anthology
+  note: CCT·中华思想文化术语
+  zh: 总集
+- en: XXX
+  note: 拉康·精神分析
+  zh: 拉康精神分析介绍性辞典
+- en: Plain Line Drawing
+  note: CCT·中华思想文化
+  zh: 白描
+- en: Change
+  note: CCT·中华思想文化
+  zh: 变化
+- en: Melancholy
+  note: CCT·中华思想文化
+  zh: 沉郁
+- en: Be Sincere in Thought
+  note: CCT·伦理哲学
+  zh: 诚意
+- en: Gilded and Colored, Elegant and Refined
+  note: CCT·中华思想文化
+  zh: 错彩镂金
+- en: Great Truth in Simple Words
+  note: CCT·伦理哲学
+  zh: 大道至简
+- en: Exquisite Skill Looks Simple and Clumsy.
+  note: CCT·中华思想文化
+  zh: 大巧若拙
+- en: The Major Organ and the Minor Organs
+  note: CCT·中华思想文化
+  zh: 大体、小体
+- en: Maximal Functioning
+  note: CCT·中华思想文化
+  zh: 大用
+- en: Painting in Colors
+  note: CCT·中华思想文化
+  zh: 丹青
+- en: Quiet Living with No Worldly Desire
+  note: CCT·中华思想文化
+  zh: 淡泊
+- en: Indifference to Fame and Fortune Characterizes a High Aim in Life, and Leading
+    a Quiet Life Helps One Accomplish Something Lasting.
+  note: CCT·中华思想文化
+  zh: 淡泊明志，宁静致远
+- en: Professionalism
+  note: CCT·中华思想文化
+  zh: 当行
+- en: Support All People by Upholding Truth and Justice
+  note: CCT·伦理哲学
+  zh: 道济天下
+- en: A Just Cause Enjoys Abundant Support While an Unjust Cause Finds Little Support.
+  note: CCT·伦理哲学
+  zh: 得道多助，失道寡助
+- en: Knowledge from One's Moral Nature
+  note: CCT·中华思想文化
+  zh: 德性之知
+- en: Classical Elegance
+  note: CCT·中华思想文化
+  zh: 典雅
+- en: Movement and Stillness
+  note: CCT·中华思想文化
+  zh: 动静
+- en: He Who Repeatedly Commits Wrongdoing Will Come to No Good End.
+  note: CCT·伦理哲学
+  zh: 多行不义必自毙
+- en: Overly Elaborative
+  note: CCT·中华思想文化
+  zh: 繁缛
+- en: Moral Cultivation
+  note: CCT·中华思想文化
+  zh: 风教
+- en: Lotus Rising Out of Water
+  note: CCT·中华思想文化
+  zh: 芙蓉出水
+- en: Combine Toughness with Softness
+  note: CCT·中华思想文化
+  zh: 刚柔相济
+- en: Song
+  note: CCT·中华思想文化
+  zh: 歌
+- en: Do Away with the Old and Set Up the New
+  note: CCT·中华思想文化
+  zh: 革故鼎新
+- en: Fairness Fosters Discernment and Integrity Creates Authority.
+  note: CCT·伦理哲学
+  zh: 公生明，廉生威
+- en: Noble Spirit
+  note: CCT·中华思想文化
+  zh: 浩然之气
+- en: Entrusting
+  note: CCT·中华思想文化
+  zh: 寄托
+- en: Think of Righteousness in the Face of Gain
+  note: CCT·伦理哲学
+  zh: 见利思义
+- en: Knowledge from One's Senses
+  note: CCT·中华思想文化
+  zh: 见闻之知
+- en: When Seeing a Person of High Caliber, Strive to Be His Equal.
+  note: CCT·中华思想文化
+  zh: 见贤思齐
+- en: Review the Past to Understand the Present
+  note: CCT·中华思想文化
+  zh: 鉴古知今
+- en: Exert One's Heart / Mind to the Utmost
+  note: CCT·中华思想文化
+  zh: 尽心
+- en: Ethereal Effect
+  note: CCT·中华思想文化
+  zh: 空灵
+- en: Broad-mindedness / Unconstrained Style
+  note: CCT·中华思想文化
+  zh: 旷达
+- en: Reciprocity as a Social Norm
+  note: CCT·伦理哲学
+  zh: 礼尚往来
+- en: Inner Beauty
+  note: CCT·中华思想文化
+  zh: 内美
+- en: When Worse Comes to the Worst, Things Will Turn for the Better.
+  note: CCT·中华思想文化
+  zh: 否极泰来
+- en: Natural Grace
+  note: CCT·中华思想文化
+  zh: 飘逸
+- en: Seeing Things as Equal
+  note: CCT·中华思想文化
+  zh: 齐物
+- en: Past Experience, If Not Forgotten, Is a Guide for the Future.
+  note: CCT·中华思想文化
+  zh: 前事不忘，后事之师
+- en: Search for the Lost Heart
+  note: CCT·中华思想文化
+  zh: 求放心
+- en: The Benevolent Person Loves Others.
+  note: CCT·伦理哲学
+  zh: 仁者爱人
+- en: Three Standards
+  note: CCT·中华思想文化
+  zh: 三表
+- en: The Three Elements
+  note: CCT·中华思想文化
+  zh: 三才
+- en: Think Thrice Before Acting
+  note: CCT·中华思想文化
+  zh: 三思而行
+- en: Careful Reflection and Clear Discrimination
+  note: CCT·中华思想文化
+  zh: 慎思明辨
+- en: Troops Will Be Powerful When Fighting a Just Cause.
+  note: CCT·中华思想文化
+  zh: 师直为壮
+- en: Teaching How to Fish
+  note: CCT·中华思想文化
+  zh: 授人以渔
+- en: Being Considerate / Forgiveness
+  note: CCT·伦理哲学
+  zh: 恕
+- en: All the People Within the Four Seas Are Brothers.
+  note: CCT·自然哲学
+  zh: 四海之内皆兄弟
+- en: Way of Heaven
+  note: CCT·伦理哲学
+  zh: 天道
+- en: Natural Law
+  note: CCT·自然哲学
+  zh: 天理
+- en: Mandate of Heaven
+  note: CCT·自然哲学
+  zh: 天命
+- en: Character Endowed by Heaven
+  note: CCT·自然哲学
+  zh: 天命之性
+- en: The Rise and Fall of All Under Heaven Is the Responsibility of Every Individual.
+  note: CCT·自然哲学
+  zh: 天下兴亡，匹夫有责
+- en: Arrive at the Same Destination via Different Routes / Rely on a Common Ontological
+    Entity
+  note: CCT·中华思想文化
+  zh: 同归殊途
+- en: Review the Old and Learn the New
+  note: CCT·中华思想文化
+  zh: 温故知新
+- en: People with No Covetous Desires Stand Upright.
+  note: CCT·中华思想文化
+  zh: 无欲则刚
+- en: Being both Opposite and Complementary
+  note: CCT·中华思想文化
+  zh: 相反相成
+- en: Fiction
+  note: CCT·中华思想文化
+  zh: 小说
+- en: Freehand Brushwork
+  note: CCT·中华思想文化
+  zh: 写意
+- en: Mind Cognition
+  note: CCT·中华思想文化
+  zh: 心知
+- en: First Action, Then Knowledge
+  note: CCT·中华思想文化
+  zh: 行先知后
+- en: Vitality / Vital Force
+  note: CCT·中华思想文化
+  zh: 血气
+- en: Hold Actualities According to Its Name
+  note: CCT·中华思想文化
+  zh: 循名责实
+- en: Fine Music
+  note: CCT·文学艺术
+  zh: 雅乐
+- en: Words Cannot Fully Express Thought.
+  note: CCT·中华思想文化
+  zh: 言不尽意
+- en: Words Can Fully Express Thought.
+  note: CCT·中华思想文化
+  zh: 言尽意
+- en: The Fiery Emperor and the Yellow Emperor / Emperor Yan and Emperor Huang
+  note: CCT·中华思想文化
+  zh: 炎黄
+- en: One Thing in Two Fundamental States
+  note: CCT·中华思想文化
+  zh: 一物两体
+- en: Repaying a Grudge with Rectitude
+  note: CCT·中华思想文化
+  zh: 以直报怨
+- en: A Broad Mind Achieves Greatness.
+  note: CCT·中华思想文化
+  zh: 有容乃大
+- en: Make a Fresh Start with the People
+  note: CCT·政治法律
+  zh: 与民更始
+- en: Carry or Overturn the Boat / Make or Break
+  note: CCT·中华思想文化
+  zh: 载舟覆舟
+- en: Rectification of Names
+  note: CCT·中华思想文化
+  zh: 正名
+- en: Rectify One's Heart / Mind
+  note: CCT·中华思想文化
+  zh: 正心
+- en: Governance Means Rectitude.
+  note: CCT·政治法律
+  zh: 政者正也
+- en: Having a Feeling of Shame Gives Rise to Courage.
+  note: CCT·伦理哲学
+  zh: 知耻而后勇
+- en: Unity of Knowledge and Action
+  note: CCT·中华思想文化
+  zh: 知行合一
+- en: First Knowledge, Then Action
+  note: CCT·中华思想文化
+  zh: 知先行后
+- en: Rectitude
+  note: CCT·中华思想文化
+  zh: 直
+- en: Governing a Big Country Is Like Cooking Small Fish.
+  note: CCT·政治法律
+  zh: 治大国若烹小鲜
+- en: Loyalty
+  note: CCT·伦理哲学
+  zh: 忠
+- en: Love the People
+  note: CCT·政治法律
+  zh: 爱民
+- en: Love the People in Accordance with Rules of Moral Conduct
+  note: CCT·中华思想文化
+  zh: 爱人以德
+- en: Live in Peace and Work in Contentment
+  note: CCT·文学艺术
+  zh: 安居乐业
+- en: Frontier Poetry
+  note: CCT·文学艺术
+  zh: 边塞诗
+- en: Distinctiveness and Spontaneity
+  note: CCT·中华思想文化
+  zh: 标举兴会
+- en: Extensive Love to Benefit All
+  note: CCT·中华思想文化
+  zh: 博爱
+- en: Win Without Resorting to War
+  note: CCT·中华思想文化
+  zh: 不战而胜
+- en: It Is Entirely One's Own Decision Not to Fight.
+  note: CCT·中华思想文化
+  zh: 不战在我
+- en: Cross-checking and Verification
+  note: CCT·中华思想文化
+  zh: 参验
+- en: When the Granaries Are Full, the People Follow Appropriate Rules of Conduct.
+  note: CCT·伦理哲学
+  zh: 仓廪实而知礼节
+- en: The Great Wall
+  note: CCT·中华思想文化
+  zh: 长城
+- en: Free Flow of One's Mind
+  note: CCT·中华思想文化
+  zh: 畅神
+- en: Complete Man
+  note: CCT·中华思想文化
+  zh: 成人
+- en: Revere the Fundamental and Keep the Specific Unchanged
+  note: CCT·中华思想文化
+  zh: 崇本举末
+- en: Revere the Fundamental and Dismiss the Specific
+  note: CCT·中华思想文化
+  zh: 崇本息末
+- en: Great Man
+  note: CCT·中华思想文化
+  zh: 大丈夫
+- en: When Facing an Opportunity to Exercise Benevolence, Do Not Yield.
+  note: CCT·伦理哲学
+  zh: 当仁不让
+- en: He Who Obtains the Support of the People Will Rise; He Who Loses the Support
+    of the People Will Come to Ruin.
+  note: CCT·中华思想文化
+  zh: 得人者兴，失人者崩
+- en: Golden Touch
+  note: CCT·中华思想文化
+  zh: 点铁成金
+- en: Law
+  note: CCT·文学艺术
+  zh: 法
+- en: The Only Motion Is Returning.
+  note: CCT·伦理哲学
+  zh: 反者道之动
+- en: Broad Love Extending to All
+  note: CCT·中华思想文化
+  zh: 泛爱
+- en: Rejection of Fatalism
+  note: CCT·中华思想文化
+  zh: 非命
+- en: Examine / Study
+  note: CCT·文学艺术
+  zh: 格
+- en: Fair / Just
+  note: CCT·中华思想文化
+  zh: 公正
+- en: Classical Prose Movement
+  note: CCT·文学艺术
+  zh: 古文运动
+- en: Subtle Suggestion
+  note: CCT·中华思想文化
+  zh: 含蓄
+- en: Be Totally Absorbed (in Reading and Learning)
+  note: CCT·中华思想文化
+  zh: 涵泳
+- en: Those Who Like to Go to War Will Perish; Those Who Forget War Will Be in Danger.
+  note: CCT·中华思想文化
+  zh: 好战必亡，忘战必危
+- en: Harmony Is Most Precious.
+  note: CCT·中华思想文化
+  zh: 和为贵
+- en: Grim and Desolate
+  note: CCT·中华思想文化
+  zh: 荒寒
+- en: The Yellow River
+  note: CCT·自然哲学
+  zh: 黄河
+- en: Benefit the People
+  note: CCT·政治法律
+  zh: 惠民
+- en: Do Not Do to Others What You Do Not Want Others to Do to You.
+  note: CCT·中华思想文化
+  zh: 己所不欲，勿施于人
+- en: The Jian'an Literary Style
+  note: CCT·中华思想文化
+  zh: 建安风骨
+- en: Clear the Mind of Enigmas
+  note: CCT·中华思想文化
+  zh: 解蔽
+- en: Vital Energy
+  note: CCT·中华思想文化
+  zh: 精气
+- en: Restrain Yourself and Follow Social Norms
+  note: CCT·伦理哲学
+  zh: 克己复礼
+- en: Dry Plainness
+  note: CCT·中华思想文化
+  zh: 枯淡
+- en: Proactive Versus Prudent
+  note: CCT·中华思想文化
+  zh: 狂狷
+- en: Substance Through Artistic Appeal
+  note: CCT·中华思想文化
+  zh: 理趣
+- en: Two Modes
+  note: CCT·中华思想文化
+  zh: 两仪
+- en: Dragon
+  note: CCT·中华思想文化
+  zh: 龙
+- en: Music of an Age of Disorder
+  note: CCT·中华思想文化
+  zh: 乱世之音
+- en: Will of the People
+  note: CCT·政治法律
+  zh: 民心
+- en: The People's Will Is the Foundation of the State.
+  note: CCT·政治法律
+  zh: 民心惟本
+- en: Food Is of Primary Importance to the People.
+  note: CCT·政治法律
+  zh: 民以食为天
+- en: Lord of the People / Democracy
+  note: CCT·政治法律
+  zh: 民主
+- en: Refreshing Words and Exquisite Expressions
+  note: CCT·文学艺术
+  zh: 清词丽句
+- en: Have Love for the People, and Cherish All Things
+  note: CCT·伦理哲学
+  zh: 仁民爱物
+- en: Set Moral Examples, Perform Great Deeds, and Spread Noble Ideas
+  note: CCT·中华思想文化
+  zh: 三不朽
+- en: Landscape Poetry
+  note: CCT·文学艺术
+  zh: 山水诗
+- en: Conform Upwardly
+  note: CCT·中华思想文化
+  zh: 尚同
+- en: Exalt the Worthy
+  note: CCT·中华思想文化
+  zh: 尚贤
+- en: Perpetual Growth and Change
+  note: CCT·中华思想文化
+  zh: 生生
+- en: Poetry of the Prime Tang Dynasty
+  note: CCT·中华思想文化
+  zh: 盛唐之音
+- en: Those Who Rely on Virtue Will Thrive; Those Who Rely on Force Will Perish.
+  note: CCT·中华思想文化
+  zh: 恃德者昌，恃力者亡
+- en: Four Images
+  note: CCT·文学艺术
+  zh: 四象
+- en: The Taikang Literary Style
+  note: CCT·中华思想文化
+  zh: 太康体
+- en: Fraternal Duty
+  note: CCT·伦理哲学
+  zh: 悌
+- en: Natural Rules and Orderliness
+  note: CCT·伦理哲学
+  zh: 天经地义
+- en: Opportune Time, Geographic Advantage, and Unity of the People
+  note: CCT·自然哲学
+  zh: 天时地利人和
+- en: The World Belongs to All.
+  note: CCT·自然哲学
+  zh: 天下为公
+- en: Idyllic Poetry
+  note: CCT·文学艺术
+  zh: 田园诗
+- en: Music of a Failing State
+  note: CCT·政治法律
+  zh: 亡国之音
+- en: Rule Through Non-action
+  note: CCT·政治法律
+  zh: 无为而治
+- en: Transformation of Things
+  note: CCT·中华思想文化
+  zh: 物化
+- en: The Xikun Poetic Style
+  note: CCT·中华思想文化
+  zh: 西昆体
+- en: Hypocrite
+  note: CCT·中华思想文化
+  zh: 乡愿
+- en: Filial Piety
+  note: CCT·伦理哲学
+  zh: 孝
+- en: Pure State of the Mind
+  note: CCT·中华思想文化
+  zh: 心斋
+- en: Conduct Oneself with a Sense of Shame
+  note: CCT·伦理哲学
+  zh: 行己有耻
+- en: Human Nature Is Evil.
+  note: CCT·中华思想文化
+  zh: 性恶
+- en: Human Nature Is Good.
+  note: CCT·中华思想文化
+  zh: 性善
+- en: Metaphysical Poetry
+  note: CCT·文学艺术
+  zh: 玄言诗
+- en: Change Social Practices and Customs
+  note: CCT·中华思想文化
+  zh: 移风易俗
+- en: Use War to Stop War
+  note: CCT·中华思想文化
+  zh: 以战止战
+- en: Recluse Poetry
+  note: CCT·文学艺术
+  zh: 隐逸诗
+- en: The Yongming Poetic Style
+  note: CCT·中华思想文化
+  zh: 永明体
+- en: Poetry on History
+  note: CCT·文学艺术
+  zh: 咏史诗
+- en: Resentment and Sting
+  note: CCT·中华思想文化
+  zh: 怨刺
+- en: Established Through Popular Usage / Accepted Through Common Practice
+  note: CCT·中华思想文化
+  zh: 约定俗成
+- en: Stability Is the Key to Governance.
+  note: CCT·政治法律
+  zh: 政贵有恒
+- en: The Zhengshi Literary Style
+  note: CCT·中华思想文化
+  zh: 正始体
+- en: Handling Internal Affairs Takes Precedence over External Affairs.
+  note: CCT·政治法律
+  zh: 治内裁外
+- en: Music of an Age of Good Order
+  note: CCT·政治法律
+  zh: 治世之音
+- en: Balanced Harmony
+  note: CCT·中华思想文化
+  zh: 中和
+- en: Spontaneous Generation
+  note: CCT·中华思想文化
+  zh: 自生
+- en: Acting Freely / Freedom
+  note: CCT·中华思想文化
+  zh: 自由
+- en: Forget the Difference and Opposition Between Self and the Universe
+  note: CCT·中华思想文化
+  zh: 坐忘
+- en: Caring for Others Is the Top Priority.
+  note: CCT·中华思想文化
+  zh: 爱人为大
+- en: Be Content with a Simple but Virtuous Life
+  note: CCT·伦理哲学
+  zh: 安贫乐道
+- en: Harmonious Combination of Eight Sounds
+  note: CCT·中华思想文化
+  zh: 八音克谐
+- en: Northern Opera
+  note: CCT·文学艺术
+  zh: 北曲
+- en: Relying on Force and Flaunting One's Superiority Leads to Destruction.
+  note: CCT·中华思想文化
+  zh: 兵强则灭
+- en: Deliver Extensive Benefits to the People and Relieve the Suffering of the Poor
+  note: CCT·中华思想文化
+  zh: 博施济众
+- en: Influence Others Without Preaching
+  note: CCT·中华思想文化
+  zh: 不言之教
+- en: Keep Wealth with the People
+  note: CCT·政治法律
+  zh: 藏富于民
+- en: Have a Complete Image of the Bamboo Before Drawing It / Have a Fully Formed
+    Picture in the Mind's Eye
+  note: CCT·中华思想文化
+  zh: 成竹于胸
+- en: Convey the Spirit and Capture the Person
+  note: CCT·中华思想文化
+  zh: 传神写照
+- en: Spring Festival
+  note: CCT·中华思想文化
+  zh: 春节
+- en: Replace the Flesh and Bones of a Human Being with Those of an Immortal / Express
+    the Ideas in Earlier Literary Works in a New Way
+  note: CCT·中华思想文化
+  zh: 夺胎换骨
+- en: Laws Change Along with Evolving Times; Rites Shift Along with Changing Customs.
+  note: CCT·伦理哲学
+  zh: 法与时变，礼与俗化
+- en: Introspection
+  note: CCT·中华思想文化
+  zh: 反求诸己
+- en: Fleshy Body and Soft Bone Structure
+  note: CCT·中华思想文化
+  zh: 丰肉微骨
+- en: Sensed Externalities
+  note: CCT·中华思想文化
+  zh: 感物
+- en: Bright but Not Dazzling
+  note: CCT·中华思想文化
+  zh: 光而不耀
+- en: Unify Similarity and Difference
+  note: CCT·中华思想文化
+  zh: 合同异
+- en: Harmony Comes from Appropriateness.
+  note: CCT·中华思想文化
+  zh: 和出于适
+- en: Build Up Fully and Release Sparingly
+  note: CCT·中华思想文化
+  zh: 厚积薄发
+- en: Transform Intrinsic Evil Nature to Develop Acquired Nature of Goodness
+  note: CCT·中华思想文化
+  zh: 化性起伪
+- en: Truth in Imagination
+  note: CCT·中华思想文化
+  zh: 幻中有真
+- en: Six Rules of Painting
+  note: CCT·文学艺术
+  zh: 绘画六法
+- en: The White Silk First, the Painting Afterwards
+  note: CCT·中华思想文化
+  zh: 绘事后素
+- en: Moral Character Can Be Built by Accumulating Goodness.
+  note: CCT·中华思想文化
+  zh: 积善成德
+- en: Pool Wisdom of the People
+  note: CCT·中华思想文化
+  zh: 集思广益
+- en: Keep Good Faith and Pursue Harmony
+  note: CCT·伦理哲学
+  zh: 讲信修睦
+- en: The Twenty-four Solar Terms
+  note: CCT·中华思想文化
+  zh: 节气
+- en: Be as Loyal as One Can Be and Serve One's Own Country
+  note: CCT·伦理哲学
+  zh: 尽忠报国
+- en: Constant and Temporary
+  note: CCT·政治法律
+  zh: 经、权
+- en: A Man of Virtue Maintains His Ideals Even in Frustrations.
+  note: CCT·政治法律
+  zh: 君子固穷
+- en: Tyranny Is Fiercer Than a Tiger.
+  note: CCT·政治法律
+  zh: 苛政猛于虎
+- en: Painstaking Versification
+  note: CCT·中华思想文化
+  zh: 苦吟
+- en: Exaggeration and Embellishment
+  note: CCT·中华思想文化
+  zh: 夸饰
+- en: Rejoice in Complying with Heaven and Know Its Mandate
+  note: CCT·文学艺术
+  zh: 乐天知命
+- en: Separate Hardness from Whiteness
+  note: CCT·中华思想文化
+  zh: 离坚白
+- en: Transcend the Outer Form to Capture the Essence
+  note: CCT·中华思想文化
+  zh: 离形得似
+- en: Ornate Parallel Style
+  note: CCT·中华思想文化
+  zh: 丽辞
+- en: Be Discreet as if Standing on Cliff Edge or Treading on Thin Ice
+  note: CCT·中华思想文化
+  zh: 临渊履薄
+- en: Six Criteria
+  note: CCT·中华思想文化
+  zh: 六观
+- en: The Six Arts
+  note: CCT·中华思想文化
+  zh: 六艺
+- en: Paradox of the Spear and the Shield / Contradiction
+  note: CCT·中华思想文化
+  zh: 矛盾
+- en: All Things Have a Beginning, but Few Can Reach the End.
+  note: CCT·中华思想文化
+  zh: 靡不有初，鲜克有终
+- en: Court Calculation
+  note: CCT·中华思想文化
+  zh: 庙算
+- en: Illustrious Virtue
+  note: CCT·中华思想文化
+  zh: 明德
+- en: Proper Ranking Leads to Collaboration.
+  note: CCT·中华思想文化
+  zh: 明分使群
+- en: See the Way with One's Own Eyes
+  note: CCT·伦理哲学
+  zh: 目击道存
+- en: Southern Opera
+  note: CCT·中华思想文化
+  zh: 南戏
+- en: Compare Appearances to Grasp the Essence
+  note: CCT·中华思想文化
+  zh: 拟容取心
+- en: Make Appraisals
+  note: CCT·中华思想文化
+  zh: 品题
+- en: Artistic Appeal
+  note: CCT·文学艺术
+  zh: 气韵
+- en: Inspirational Creation Based on Association in Thinking
+  note: CCT·中华思想文化
+  zh: 迁想妙得
+- en: Affection for One's Kin
+  note: CCT·中华思想文化
+  zh: 亲亲
+- en: The Qingming Festival
+  note: CCT·中华思想文化
+  zh: 清明
+- en: Extreme – Change – Continuity
+  note: CCT·中华思想文化
+  zh: 穷则变，变则通，通则久
+- en: Seek Common Ground While Setting Aside Differences
+  note: CCT·中华思想文化
+  zh: 求同存异
+- en: Reflect on Oneself Several Times a Day
+  note: CCT·中华思想文化
+  zh: 三省吾身
+- en: The Best Strategy in Warfare is to Foil the Enemy's Strategy.
+  note: CCT·中华思想文化
+  zh: 上兵伐谋
+- en: Give One's Life to Uphold Righteousness
+  note: CCT·伦理哲学
+  zh: 舍生取义
+- en: Assess Governance by Listening to Music
+  note: CCT·政治法律
+  zh: 审音知政
+- en: The Chinese Zodiac / Animal of the Year
+  note: CCT·中华思想文化
+  zh: 生肖
+- en: It Takes Ten Years to Grow Trees and a Hundred Years to Nurture Talents.
+  note: CCT·中华思想文化
+  zh: 十年树木，百年树人
+- en: Time / Timing
+  note: CCT·中华思想文化
+  zh: 时
+- en: Change Along with Times
+  note: CCT·中华思想文化
+  zh: 时序
+- en: History
+  note: CCT·中华思想文化
+  zh: 史
+- en: Land of Peach Blossoms / Land of Idyllic Beauty
+  note: CCT·中华思想文化
+  zh: 世外桃源
+- en: Three Friends of Winter / Steadfast, Loyal Friends
+  note: CCT·中华思想文化
+  zh: 岁寒三友
+- en: Use Stones from Another Mountain to Polish One's Jade
+  note: CCT·自然哲学
+  zh: 他山之石，可以攻玉
+- en: Sounds of Nature
+  note: CCT·自然哲学
+  zh: 天籁
+- en: Extend Benevolence and Love
+  note: CCT·中华思想文化
+  zh: 推恩
+- en: Put Oneself in Another's Place
+  note: CCT·中华思想文化
+  zh: 推己及人
+- en: Establish One's Credibility by Rewarding People for Moving a Log
+  note: CCT·伦理哲学
+  zh: 徙木立信
+- en: Maintain Originality and Embrace Simplicity
+  note: CCT·中华思想文化
+  zh: 见素抱朴
+- en: Natural, Leisurely, Simple yet Profound
+  note: CCT·中华思想文化
+  zh: 萧散简远
+- en: People of Similar Natures and Emotions Will Have Similar Understanding.
+  note: CCT·中华思想文化
+  zh: 心同理同
+- en: Be Completely Convinced and Follow Willingly
+  note: CCT·伦理哲学
+  zh: 心悦诚服
+- en: Good Faith
+  note: CCT·伦理哲学
+  zh: 信
+- en: Physical Form Gives Birth to Spirit.
+  note: CCT·中华思想文化
+  zh: 形具神生
+- en: Natural Attributes
+  note: CCT·中华思想文化
+  zh: 性分
+- en: Recover from a Social Upheaval and Restore Production / Develop Economy and
+    Increase Population
+  note: CCT·中华思想文化
+  zh: 休养生息
+- en: Establish Credibility Through Careful Choice of Words
+  note: CCT·伦理哲学
+  zh: 修辞立诚
+- en: Cultivate Virtue and Strengthen the Army
+  note: CCT·中华思想文化
+  zh: 修德振兵
+- en: Inconspicuous Virtue
+  note: CCT·中华思想文化
+  zh: 玄德
+- en: Tie One's Hair on the House Beam and Jab One's Side with an Awl to Keep Oneself
+    from Falling Asleep while Studying
+  note: CCT·中华思想文化
+  zh: 悬梁刺股
+- en: Promises Must Be Kept; Actions Must Be Resolute.
+  note: CCT·伦理哲学
+  zh: 言必信，行必果
+- en: A Single Remark Makes a Country Prosper.
+  note: CCT·中华思想文化
+  zh: 一言兴邦
+- en: Observe a Fundamental Principle Throughout One's Pursuit
+  note: CCT·中华思想文化
+  zh: 一以贯之
+- en: When Drinking Water, One Must Not Forget Its Source.
+  note: CCT·中华思想文化
+  zh: 饮水思源
+- en: Courage
+  note: CCT·伦理哲学
+  zh: 勇
+- en: The Foolish Old Man Who Moved the Mountains
+  note: CCT·自然哲学
+  zh: 愚公移山
+- en: Go with the Times
+  note: CCT·中华思想文化
+  zh: 与时偕行
+- en: Music Education
+  note: CCT·文学艺术
+  zh: 乐教
+- en: Borrow Light from a Next Door Neighbor
+  note: CCT·中华思想文化
+  zh: 凿壁借光
+- en: The Music of the State of Zheng
+  note: CCT·中华思想文化
+  zh: 郑声
+- en: Master Both Permanence and Change
+  note: CCT·中华思想文化
+  zh: 知常达变
+- en: Intelligence
+  note: CCT·伦理哲学
+  zh: 智
+- en: Power Comes from Caring for the People.
+  note: CCT·政治法律
+  zh: 爱民者强
+- en: A White Horse Is Not A Horse.
+  note: CCT·中华思想文化
+  zh: 白马非马
+- en: Protect the People and then Rule as a King
+  note: CCT·政治法律
+  zh: 保民而王
+- en: Protecting the People
+  note: CCT·政治法律
+  zh: 保民
+- en: Distinct Name
+  note: CCT·中华思想文化
+  zh: 别名
+- en: A Strong Army Without Righteousness Is Destructive.
+  note: CCT·伦理哲学
+  zh: 兵强而无义者残
+- en: Never Forget the Suffering of the People
+  note: CCT·中华思想文化
+  zh: 不忘百姓之病
+- en: Talent / Capability / Attribute
+  note: CCT·中华思想文化
+  zh: 才
+- en: Legendary Story
+  note: CCT·中华思想文化
+  zh: 传奇
+- en: Major Principles
+  note: CCT·中华思想文化
+  zh: 大节
+- en: The Grand Finale
+  note: CCT·中华思想文化
+  zh: 大收煞
+- en: The Greatest Trust Is Not Found in Pledges.
+  note: CCT·伦理哲学
+  zh: 大信不约
+- en: Great Unity
+  note: CCT·中华思想文化
+  zh: 大一统
+- en: The Laws Determining the Physical Features of the Land / Geography
+  note: CCT·自然哲学
+  zh: 地理
+- en: Law Is a Means of Loving the People.
+  note: CCT·文学艺术
+  zh: 法者所以爱民也
+- en: The Law Must Be Respected Equally by the Son of Heaven and All the People.
+  note: CCT·文学艺术
+  zh: 法者天子所与天下公共也
+- en: The Influence of Moral Cultivation
+  note: CCT·中华思想文化
+  zh: 风化
+- en: You Can Change a Town, But You Cannot Change the Wells.
+  note: CCT·中华思想文化
+  zh: 改邑不改井
+- en: Firm and Resolute
+  note: CCT·中华思想文化
+  zh: 刚毅
+- en: Poetic Song
+  note: CCT·中华思想文化
+  zh: 歌行体
+- en: The Gong'an School of Literary Writing
+  note: CCT·中华思想文化
+  zh: 公安派
+- en: Public Property Belonging to the Public, Private Property to Individuals
+  note: CCT·中华思想文化
+  zh: 公公私私
+- en: General Name
+  note: CCT·中华思想文化
+  zh: 共名
+- en: Seek to Benefit the Country Rather than Personal Wealth and Position
+  note: CCT·政治法律
+  zh: 苟利国家，不求富贵
+- en: Bones and Flesh; Literary Framework and Nuanced Expressions
+  note: CCT·中华思想文化
+  zh: 骨、肉
+- en: Restraining Desires
+  note: CCT·中华思想文化
+  zh: 寡欲
+- en: Stable Country and Peaceful People
+  note: CCT·政治法律
+  zh: 国泰民安
+- en: A Country with No Resentful People Is Called a Strong Country.
+  note: CCT·政治法律
+  zh: 国无怨民曰强国
+- en: A State Should Regard Righteousness as a Benefit.
+  note: CCT·伦理哲学
+  zh: 国以义为利
+- en: The Grand Rules
+  note: CCT·中华思想文化
+  zh: 洪范
+- en: Calamity Is Collapse Like a Landslide, Not a Few Roof-tiles Coming Loose.
+  note: CCT·中华思想文化
+  zh: 患在土崩，不在瓦解
+- en: Teaching and Learning Promote Each Other.
+  note: CCT·中华思想文化
+  zh: 教学相长
+- en: Recommend People of Virtue and Be Magnanimous Toward the Masses
+  note: CCT·中华思想文化
+  zh: 举贤容众
+- en: Righteousness Is Essential for a Person of Virtue.
+  note: CCT·伦理哲学
+  zh: 君子义以为质
+- en: Relations between Men of Virtue
+  note: CCT·政治法律
+  zh: 君子之交
+- en: The Happiness of Confucius and Yanhui
+  note: CCT·文学艺术
+  zh: 孔颜之乐
+- en: Strength; Capability
+  note: CCT·中华思想文化
+  zh: 力
+- en: Enthralling Charm
+  note: CCT·中华思想文化
+  zh: 丽
+- en: Without People's Trust the State Will Not Survive.
+  note: CCT·伦理哲学
+  zh: 民无信不立
+- en: Simple and Sparing of Words
+  note: CCT·中华思想文化
+  zh: 木讷
+- en: The Qu-Song Duo
+  note: CCT·中华思想文化
+  zh: 屈宋
+- en: Human Being; Humanity
+  note: CCT·中华思想文化
+  zh: 人
+- en: Humanity Should Be Aligned with Nature.
+  note: CCT·自然哲学
+  zh: 人副天数
+- en: The Benevolent Person Is Invincible.
+  note: CCT·伦理哲学
+  zh: 仁者无敌
+- en: Triumph Comes When Leaders and Followers Share the Same Goal.
+  note: CCT·中华思想文化
+  zh: 上下同欲者胜
+- en: The Way to Recognize Good Calligraphy
+  note: CCT·伦理哲学
+  zh: 识书之道
+- en: When Times Change, So Do Social Conditions.
+  note: CCT·中华思想文化
+  zh: 世异事异
+- en: Calligraphy Expresses Inner Conditions.
+  note: CCT·文学艺术
+  zh: 书者，散也
+- en: Ink Wash Painting
+  note: CCT·文学艺术
+  zh: 水墨画
+- en: When What You Say Is Justified, There Is Nothing You Cannot Accomplish. When
+    You Act Decisively, You Will Succeed.
+  note: CCT·中华思想文化
+  zh: 顺无不行，果无不彻
+- en: Do What Is Proper for Your Situation
+  note: CCT·中华思想文化
+  zh: 素位而行
+- en: Heaven-bestowed Supreme Power Is Not Eternal.
+  note: CCT·自然哲学
+  zh: 天命靡常
+- en: Nature and Humans Respond to Each Other.
+  note: CCT·自然哲学
+  zh: 天人感应
+- en: The Laws of Constellations and Seasons / Astronomy
+  note: CCT·文学艺术
+  zh: 天文
+- en: All Under Heaven Belongs to the People.
+  note: CCT·自然哲学
+  zh: 天下乃天下之天下
+- en: Leather Thongs Binding Wooden Strips Breaking Three Times
+  note: CCT·中华思想文化
+  zh: 韦编三绝
+- en: Learning for Self-improvement
+  note: CCT·中华思想文化
+  zh: 为己之学
+- en: Literati Painting
+  note: CCT·文学艺术
+  zh: 文人画
+- en: Form and Content
+  note: CCT·文学艺术
+  zh: 文质
+- en: Enjoying Sceneries without Physically Travelling
+  note: CCT·中华思想文化
+  zh: 卧游
+- en: The Advantage of Appearing Useless
+  note: CCT·中华思想文化
+  zh: 无用之用
+- en: The Sashes in Wu's Painting Flutter as if in the Wind.
+  note: CCT·中华思想文化
+  zh: 吴带当风
+- en: The Five Elements, Each in Turn Producing the Next
+  note: CCT·中华思想文化
+  zh: 五行相生
+- en: The Five Elements Triumph Over Each Other.
+  note: CCT·中华思想文化
+  zh: 五行相胜
+- en: The Five Notes
+  note: CCT·中华思想文化
+  zh: 五音
+- en: Practice
+  note: CCT·中华思想文化
+  zh: 习
+- en: Operatic Script / Southern Opera
+  note: CCT·文学艺术
+  zh: 戏文
+- en: Emblems and Numbers
+  note: CCT·文学艺术
+  zh: 象数
+- en: Minor Principles
+  note: CCT·中华思想文化
+  zh: 小节
+- en: Midpoint Conclusion
+  note: CCT·中华思想文化
+  zh: 小收煞
+- en: Small-seal Script
+  note: CCT·中华思想文化
+  zh: 小篆
+- en: Depict Outward Features to Convey an Innate Liveliness
+  note: CCT·中华思想文化
+  zh: 写气图貌
+- en: The Purpose of Punishment Is to Eliminate Punishment.
+  note: CCT·政治法律
+  zh: 刑期于无刑
+- en: Running Script
+  note: CCT·文学艺术
+  zh: 行书
+- en: Human Nature Has Three Levels.
+  note: CCT·中华思想文化
+  zh: 性三品
+- en: Human Nature Is A Mixture of Good and Evil.
+  note: CCT·中华思想文化
+  zh: 性善恶混
+- en: Human Nature Is Neither Good nor Evil.
+  note: CCT·中华思想文化
+  zh: 性无善无恶
+- en: Brothers Quarrel within the Walls of the Home; Outside They Resist Bullying
+    by Others.
+  note: CCT·中华思想文化
+  zh: 兄弟阋于墙，外御其侮
+- en: Cultivate Oneself to Benefit Others
+  note: CCT·中华思想文化
+  zh: 修己安人
+- en: The Magical Eight Painters of Yangzhou
+  note: CCT·中华思想文化
+  zh: 扬州八怪
+- en: No Sagacious Person Ignored
+  note: CCT·中华思想文化
+  zh: 野无遗贤
+- en: Leaves Fall Returning to the Roots.
+  note: CCT·中华思想文化
+  zh: 叶落归根
+- en: All Forms of Painting as Multiplied from a Single Stroke / Oneness in Painting
+  note: CCT·文学艺术
+  zh: 一画
+- en: Rule a State or a Country with Different Methods
+  note: CCT·政治法律
+  zh: 以国为国，以天下为天下
+- en: Abolishing Punishment with Punishment
+  note: CCT·政治法律
+  zh: 以刑去刑
+- en: Natural Shapes Adapting to Dao
+  note: CCT·伦理哲学
+  zh: 以形媚道
+- en: Capture the Spirit Beyond Form
+  note: CCT·中华思想文化
+  zh: 以形写神
+- en: Yi Fa / Guidelines for Writing Good Prose
+  note: CCT·伦理哲学
+  zh: 义法
+- en: Musical Sounds
+  note: CCT·中华思想文化
+  zh: 音
+- en: Entertainers
+  note: CCT·中华思想文化
+  zh: 优人
+- en: Desire
+  note: CCT·中华思想文化
+  zh: 欲
+- en: Jin Opera / Scripts Used by Courtesans
+  note: CCT·中华思想文化
+  zh: 院本
+- en: Methods of Warfare Must Be Based on the Success of Politics.
+  note: CCT·文学艺术
+  zh: 战法必本于政胜
+- en: Proper Music / Finest Poetry
+  note: CCT·中华思想文化
+  zh: 正声
+- en: Good Governance and Harmonious People
+  note: CCT·政治法律
+  zh: 政通人和
+- en: Song-speech Drama
+  note: CCT·中华思想文化
+  zh: 诸宫调
+- en: Learn from Many Masters, Form Your Own Style
+  note: CCT·中华思想文化
+  zh: 转益多师
+- en: Praising Stone Inscriptions while Belittling Copying from Stone Rubbings
+  note: CCT·中华思想文化
+  zh: 尊碑贬帖
+- en: Face Reality Calmly
+  note: CCT·中华思想文化
+  zh: 安时处顺
+- en: Upholding Law by Means of Power
+  note: CCT·文学艺术
+  zh: 抱法处势
+- en: Be Close but Not Cliquish
+  note: CCT·中华思想文化
+  zh: 比而不党
+- en: Fighting for a Righteous Cause
+  note: CCT·伦理哲学
+  zh: 兵以义动
+- en: Weapons Kill; War Is Immoral.
+  note: CCT·中华思想文化
+  zh: 兵者凶器，争者逆德
+- en: Instruct Only Who Is Anxious to Learn; Teach Only Who Wants to Express Himself
+    but Does Not Know How.
+  note: CCT·中华思想文化
+  zh: 不愤不启，不悱不发
+- en: Cry Out Against Injustice
+  note: CCT·中华思想文化
+  zh: 不平则鸣
+- en: Cursive Script
+  note: CCT·文学艺术
+  zh: 草书
+- en: Insect Script
+  note: CCT·文学艺术
+  zh: 虫书
+- en: Succinctness Is Valued in Writing.
+  note: CCT·中华思想文化
+  zh: 辞尚体要
+- en: Unrestricted Name
+  note: CCT·中华思想文化
+  zh: 达名
+- en: Greater Seal Script
+  note: CCT·中华思想文化
+  zh: 大篆
+- en: Quest for Knowledge
+  note: CCT·伦理哲学
+  zh: 道问学
+- en: Two Handles
+  note: CCT·中华思想文化
+  zh: 二柄
+- en: If Two People Are of the Same Mind, Their Combined Strength Can Break Metal.
+  note: CCT·中华思想文化
+  zh: 二人同心，其利断金
+- en: Upāya / Expediency
+  note: CCT·中华思想文化
+  zh: 方便
+- en: To Silence the People Is More Harmful than Blocking a River.
+  note: CCT·政治法律
+  zh: 防民之口，甚于防川
+- en: Vim and Vigor
+  note: CCT·中华思想文化
+  zh: 风神
+- en: Matching Meanings
+  note: CCT·伦理哲学
+  zh: 格义
+- en: Cap Wearing Ceremony
+  note: CCT·伦理哲学
+  zh: 冠礼
+- en: Sublimity in Art
+  note: CCT·文学艺术
+  zh: 化境
+- en: Wedding Ceremony
+  note: CCT·伦理哲学
+  zh: 婚礼
+- en: Structure
+  note: CCT·中华思想文化
+  zh: 结构
+- en: Work Diligently and Keep Good Company with Others
+  note: CCT·伦理哲学
+  zh: 敬业乐群
+- en: Governance by Being Aloof
+  note: CCT·伦理哲学
+  zh: 静因之道
+- en: A Ruler Should Keep People Together.
+  note: CCT·政治法律
+  zh: 君者善群
+- en: Regular Script
+  note: CCT·文学艺术
+  zh: 楷书
+- en: Śūnyatā / Emptiness
+  note: CCT·中华思想文化
+  zh: 空
+- en: Duhkha / Suffering
+  note: CCT·中华思想文化
+  zh: 苦
+- en: Classified Name
+  note: CCT·中华思想文化
+  zh: 类名
+- en: Manage Wealth Properly and Speak Correctly
+  note: CCT·中华思想文化
+  zh: 理财正辞
+- en: Focus on What Is Central to a Drama
+  note: CCT·中华思想文化
+  zh: 立主脑
+- en: Interests / Gain
+  note: CCT·中华思想文化
+  zh: 利
+- en: Clerical Script
+  note: CCT·文学艺术
+  zh: 隶书
+- en: Spend-and-Tax / Expenditure Should Be Carefully Calculated Before Making a Plan
+    to Gather Revenue.
+  note: CCT·中华思想文化
+  zh: 量出制入
+- en: Saṃsāra / Rebirth / Reincarnation
+  note: CCT·中华思想文化
+  zh: 轮回
+- en: Complacency Leads to Failure; Modesty to Success.
+  note: CCT·中华思想文化
+  zh: 满招损，谦受益
+- en: Enlighten the Ignorant and Make Them Follow the Right Path
+  note: CCT·中华思想文化
+  zh: 蒙以养正
+- en: Unity Within and Expansion Without
+  note: CCT·中华思想文化
+  zh: 睦内图外
+- en: The Northern and Southern Schools of Calligraphy
+  note: CCT·文学艺术
+  zh: 南北书派
+- en: Eagerness to Learn Enables One to Excel Oneself.
+  note: CCT·中华思想文化
+  zh: 能自得师者王
+- en: Image Creation Through Object Imitation
+  note: CCT·文学艺术
+  zh: 拟物立象
+- en: Maintain Prices at an Appropriate Level
+  note: CCT·中华思想文化
+  zh: 平准
+- en: Foreknowledge / Prophecy
+  note: CCT·中华思想文化
+  zh: 前识
+- en: Knowledge from Personal Experience
+  note: CCT·中华思想文化
+  zh: 亲知
+- en: Exploring the Nature of All Things
+  note: CCT·中华思想文化
+  zh: 穷理尽性
+- en: Benevolent Governance
+  note: CCT·伦理哲学
+  zh: 仁政
+- en: Confer Honors and Mete Out Punishment to Those Who Deserve Them
+  note: CCT·伦理哲学
+  zh: 赏信罚必
+- en: Balance Fiction and Reality
+  note: CCT·中华思想文化
+  zh: 审虚实
+- en: Enlightenment Through Education
+  note: CCT·文学艺术
+  zh: 师法之化
+- en: The Revolution in the Circle of Poets
+  note: CCT·文学艺术
+  zh: 诗界革命
+- en: Difficult Situations Drive Writers to Produce Quality Poems.
+  note: CCT·文学艺术
+  zh: 诗穷而后工
+- en: Poetry Defies Fixed Interpretation.
+  note: CCT·文学艺术
+  zh: 诗无达诂
+- en: Situation / Trend
+  note: CCT·中华思想文化
+  zh: 势
+- en: The Flow of Events Is Caused by Interactions.
+  note: CCT·中华思想文化
+  zh: 事势之流，相激使然
+- en: The Way of Calligraphy
+  note: CCT·伦理哲学
+  zh: 书道
+- en: Documents on Bamboo or Wooden Slips
+  note: CCT·文学艺术
+  zh: 书契
+- en: The Sage of Calligraphy
+  note: CCT·文学艺术
+  zh: 书圣
+- en: Acting in Accordance with Human Nature
+  note: CCT·中华思想文化
+  zh: 率性
+- en: No Fish Survive If Water Is Too Clear.
+  note: CCT·中华思想文化
+  zh: 水至清则无鱼
+- en: Tale Telling
+  note: CCT·中华思想文化
+  zh: 说话
+- en: Knowledge from Explanation
+  note: CCT·中华思想文化
+  zh: 说知
+- en: Private Name
+  note: CCT·中华思想文化
+  zh: 私名
+- en: No Depraved Thoughts
+  note: CCT·中华思想文化
+  zh: 思无邪
+- en: Blend Sentiment with Scenery
+  note: CCT·文学艺术
+  zh: 思与境偕
+- en: Poetic Drama of the Song Dynasty
+  note: CCT·中华思想文化
+  zh: 宋杂剧
+- en: Writing That Flows like Water
+  note: CCT·文学艺术
+  zh: 随物赋形
+- en: The Tong-Guang School of Poetry
+  note: CCT·中华思想文化
+  zh: 同光体
+- en: The Tongcheng School of Writing
+  note: CCT·中华思想文化
+  zh: 桐城派
+- en: Avoid Stereotypes
+  note: CCT·中华思想文化
+  zh: 脱窠臼
+- en: Draw Artistic Inspiration from Both Within and Without
+  note: CCT·中华思想文化
+  zh: 外师造化，中得心源
+- en: A Ruler Should Enrich People.
+  note: CCT·政治法律
+  zh: 王者富民
+- en: The Revolution in the Literati Circle
+  note: CCT·文学艺术
+  zh: 文界革命
+- en: Knowledge from Hearsay
+  note: CCT·中华思想文化
+  zh: 闻知
+- en: Anātman / Egolessness
+  note: CCT·中华思想文化
+  zh: 无我
+- en: The Cycle of Five Elements
+  note: CCT·中华思想文化
+  zh: 五德终始
+- en: Wax and Wane
+  note: CCT·中华思想文化
+  zh: 消息
+- en: Evocation
+  note: CCT·中华思想文化
+  zh: 兴
+- en: Promote the Beneficial; Eliminate the Harmful
+  note: CCT·中华思想文化
+  zh: 兴利除害
+- en: Powerfulness
+  note: CCT·中华思想文化
+  zh: 雄浑
+- en: Talk Substance; Act with Perseverance
+  note: CCT·中华思想文化
+  zh: 言有物，行有恒
+- en: Karma
+  note: CCT·中华思想文化
+  zh: 业
+- en: Military Action Is like Planting; Good Rule Is like the Seed.
+  note: CCT·文学艺术
+  zh: 以武为植，以文为种
+- en: Handle Matters According to Morality and Justice
+  note: CCT·伦理哲学
+  zh: 以义制事
+- en: Interpreting a Writing from One's Own Perspective
+  note: CCT·中华思想文化
+  zh: 以意逆志
+- en: Justice Brings Wealth, and Wealth Enriches People.
+  note: CCT·伦理哲学
+  zh: 义以生利，利以丰民
+- en: Things Grow or Wither with Time.
+  note: CCT·中华思想文化
+  zh: 与时消息
+- en: A Strong Army Depends on a Prosperous Populace.
+  note: CCT·政治法律
+  zh: 欲强兵者，务富其民
+- en: Rhyme / Charm
+  note: CCT·文学艺术
+  zh: 韵
+- en: Governance Should Deliver Benefits to the People.
+  note: CCT·政治法律
+  zh: 制国有常，利民为本
+- en: Sustaining the People's Livelihood
+  note: CCT·政治法律
+  zh: 制民之产
+- en: Be Wise in Thinking and Act Properly
+  note: CCT·伦理哲学
+  zh: 智圆行方
+- en: The Middle Way
+  note: CCT·伦理哲学
+  zh: 中道
+- en: Unity Is Strength.
+  note: CCT·中华思想文化
+  zh: 众志成城
+- en: Zhuangzi Dreaming of Becoming a Butterfly
+  note: CCT·中华思想文化
+  zh: 庄周梦蝶
+- en: Revere One's Virtuous Nature
+  note: CCT·中华思想文化
+  zh: 尊德性
+- en: Depict Sorrowful Scenery to Express Happiness
+  note: CCT·文学艺术
+  zh: 哀景写乐
+- en: Love the Country as One Loves One's Family
+  note: CCT·政治法律
+  zh: 爱国如家
+- en: Despotic Governance
+  note: CCT·伦理哲学
+  zh: 霸道
+- en: Troops Should Charge Forward like the Flow of Water.
+  note: CCT·文学艺术
+  zh: 兵形象水
+- en: War Is Fought to Stop Violence and Eliminate Evil.
+  note: CCT·中华思想文化
+  zh: 兵者，所以禁暴除害也
+- en: Neither Obsessed with nor Detached from the Objects Depicted
+  note: CCT·中华思想文化
+  zh: 不黏不脱，不即不离
+- en: Dispense with Theory and Logic; Take Care Not to Fall into Traps of Language
+  note: CCT·中华思想文化
+  zh: 不涉理路，不落言筌
+- en: Dissimilar in Form but Similar in Spirit
+  note: CCT·中华思想文化
+  zh: 不似之似
+- en: Emptiness as Non-substantiality
+  note: CCT·中华思想文化
+  zh: 不真空
+- en: Constant Laws of Nature
+  note: CCT·中华思想文化
+  zh: 常
+- en: Write Poetry to Express Feeling and Aspiration
+  note: CCT·伦理哲学
+  zh: 陈诗展义
+- en: The Necessity of Eliminating Banal Expression
+  note: CCT·中华思想文化
+  zh: 陈言务去
+- en: Standing in Snow at the Gate of the Cheng Home
+  note: CCT·中华思想文化
+  zh: 程门立雪
+- en: Assessment of One's Overall Qualities
+  note: CCT·中华思想文化
+  zh: 程器
+- en: Clear the Mind to Savor the Image
+  note: CCT·文学艺术
+  zh: 澄怀味像
+- en: Obsessiveness / Ignorance / Perplexity
+  note: CCT·中华思想文化
+  zh: 痴
+- en: Pure and Unadorned
+  note: CCT·中华思想文化
+  zh: 纯素
+- en: Kindness
+  note: CCT·中华思想文化
+  zh: 慈
+- en: A Great State Should Assume a Low Posture.
+  note: CCT·政治法律
+  zh: 大国者下流
+- en: A Master Physician Must Have Superb Skill and Sincerity.
+  note: CCT·伦理哲学
+  zh: 大医精诚
+- en: Start with Feelings and Control with Propriety
+  note: CCT·伦理哲学
+  zh: 发乎情，止乎礼义
+- en: Intricacy Within Plainness, and Intensity Beneath Quietude
+  note: CCT·文学艺术
+  zh: 发纤秾于简古，寄至味于淡泊
+- en: Law Is for Stopping Violence and Encouraging Good Behavior.
+  note: CCT·文学艺术
+  zh: 法者，所以禁暴而率善人也
+- en: Plump Beauty
+  note: CCT·中华思想文化
+  zh: 丰腴
+- en: Sacrificial Ceremony / An Ode to Sacrificial Ceremony
+  note: CCT·中华思想文化
+  zh: 封禅
+- en: Chanting with Feeling
+  note: CCT·中华思想文化
+  zh: 讽咏
+- en: Fortune and Misfortune Are Intertwined.
+  note: CCT·中华思想文化
+  zh: 福祸相倚
+- en: A Craftsman Must Sharpen His Tools to Do His Job.
+  note: CCT·中华思想文化
+  zh: 工欲善其事，必先利其器
+- en: Hexagram Texts
+  note: CCT·中华思想文化
+  zh: 卦爻辞
+- en: Observing Images
+  note: CCT·文学艺术
+  zh: 观象
+- en: Harmony
+  note: CCT·中华思想文化
+  zh: 和谐
+- en: Emperor
+  note: CCT·中华思想文化
+  zh: 皇帝
+- en: Intangible Existence
+  note: CCT·中华思想文化
+  zh: 恍惚
+- en: Sacrificial Ceremony
+  note: CCT·伦理哲学
+  zh: 祭礼
+- en: Thriftiness
+  note: CCT·中华思想文化
+  zh: 俭
+- en: Act Bravely for a Just Cause
+  note: CCT·伦理哲学
+  zh: 见义勇为
+- en: Classics Scholarship
+  note: CCT·中华思想文化
+  zh: 经学
+- en: A Gentleman Is Not an Implement.
+  note: CCT·政治法律
+  zh: 君子不器
+- en: Prefectures and Counties
+  note: CCT·中华思想文化
+  zh: 郡县
+- en: Ethics
+  note: CCT·中华思想文化
+  zh: 伦理
+- en: Writings of Argument and Persuasion
+  note: CCT·中华思想文化
+  zh: 论说
+- en: Temple Titles of Emperors
+  note: CCT·中华思想文化
+  zh: 庙号
+- en: Reign Title
+  note: CCT·中华思想文化
+  zh: 年号
+- en: Nirvana
+  note: CCT·中华思想文化
+  zh: 涅槃
+- en: Classification of Teachings
+  note: CCT·中华思想文化
+  zh: 判教
+- en: Bodhi
+  note: CCT·中华思想文化
+  zh: 菩提
+- en: Feelings Find Expression in Musical Poetry.
+  note: CCT·中华思想文化
+  zh: 情发于声
+- en: A Mixed Quality of Grace and Sorrow
+  note: CCT·中华思想文化
+  zh: 情兼雅怨
+- en: Moral Instruction Carried Out with Emotion
+  note: CCT·中华思想文化
+  zh: 情教
+- en: A Man of Benevolence Cherishes Himself.
+  note: CCT·伦理哲学
+  zh: 仁者自爱
+- en: Mourning Rites
+  note: CCT·伦理哲学
+  zh: 丧礼
+- en: Reward Good and Punish Evil
+  note: CCT·中华思想文化
+  zh: 赏善罚恶
+- en: Mourn the Deceased and Memorialize Those Long Gone
+  note: CCT·中华思想文化
+  zh: 慎终追远
+- en: Tonal and Rhythmical Patterns
+  note: CCT·中华思想文化
+  zh: shēnglü声律
+- en: Sage
+  note: CCT·中华思想文化
+  zh: 圣人
+- en: Follow the Golden Mean
+  note: CCT·中华思想文化
+  zh: 时中
+- en: Treat Others the Way You Treat Yourself
+  note: CCT·中华思想文化
+  zh: 视人如己
+- en: Posthumous Title
+  note: CCT·中华思想文化
+  zh: 谥号
+- en: Extolment and Commendation
+  note: CCT·中华思想文化
+  zh: 颂赞
+- en: Readily Practice Benevolence and Virtue
+  note: CCT·伦理哲学
+  zh: 为仁由己
+- en: Pursue Knowledge by Adding; Pursue Dao by Subtracting
+  note: CCT·伦理哲学
+  zh: 为学日益，为道日损
+- en: The Message Matters More than the Rhetoric.
+  note: CCT·文学艺术
+  zh: 文以意为主
+- en: The Five Bonds
+  note: CCT·中华思想文化
+  zh: 五伦
+- en: Physical Features
+  note: CCT·中华思想文化
+  zh: 物色
+- en: Condemnation and Admonition
+  note: CCT·中华思想文化
+  zh: 檄移
+- en: Person of Integrity
+  note: CCT·中华思想文化
+  zh: 贤人
+- en: Modest Prosperity
+  note: CCT·中华思想文化
+  zh: 小康
+- en: Pass Down both What Is Credible and What Is Unverifiable
+  note: CCT·伦理哲学
+  zh: 信以传信，疑以传疑
+- en: Free One's Mind to Enjoy the World
+  note: CCT·中华思想文化
+  zh: 虚己以游世
+- en: Commentary and Proposal
+  note: CCT·中华思想文化
+  zh: 议对
+- en: Ease and Simplicity
+  note: CCT·中华思想文化
+  zh: 易简
+- en: Courage Lies in Not Venturing into Action.
+  note: CCT·伦理哲学
+  zh: 勇于不敢
+- en: Unattached
+  note: CCT·中华思想文化
+  zh: 游
+- en: Scene Involving the Self; Scene Not Involving the Self
+  note: CCT·文学艺术
+  zh: 有我之境，无我之境
+- en: Hold Fast the Golden Mean
+  note: CCT·中华思想文化
+  zh: 允执厥中
+- en: Rules
+  note: CCT·中华思想文化
+  zh: 则
+- en: Memorial of Gratitude or Petition
+  note: CCT·中华思想文化
+  zh: 章表
+- en: Imperial Edicts
+  note: CCT·中华思想文化
+  zh: 诏策
+- en: Power of Landscape Within Inches
+  note: CCT·中华思想文化
+  zh: 咫尺有万里之势
+- en: A Hundred Schools of Thought
+  note: CCT·中华思想文化
+  zh: 诸子百家
+- en: Study of A Hundred Schools of Thought
+  note: CCT·中华思想文化
+  zh: 诸子学
+- en: Benediction and Vow of Allegiance
+  note: CCT·中华思想文化
+  zh: 祝盟
+- en: Holistic Teachings
+  note: CCT·中华思想文化
+  zh: 宗教
+- en: Ancestral Temple
+  note: CCT·中华思想文化
+  zh: 宗庙
+- en: Memorial or Statement to Present One's View to the Emperor
+  note: CCT·中华思想文化
+  zh: 奏启
+- en: Honor Teachers and Respect Rules
+  note: CCT·伦理哲学
+  zh: 尊师重道
+- en: Essay of Mourning and Essay of Memory
+  note: CCT·中华思想文化
+  zh: 哀吊
+- en: Loving One's Own Kind
+  note: CCT·中华思想文化
+  zh: 爱类
+- en: Those Who Most Love the People Will Eagerly Seek Talent.
+  note: CCT·中华思想文化
+  zh: 爱人深者求贤急
+- en: In War, Seek Quick Victory, Not Prolongation.
+  note: CCT·中华思想文化
+  zh: 兵贵胜，不贵久
+- en: A Master Physician to All the People
+  note: CCT·中华思想文化
+  zh: 苍生大医
+- en: Establish Moral Standards in Keeping with Human Feelings
+  note: CCT·文学艺术
+  zh: 称情立文
+- en: Shame
+  note: CCT·伦理哲学
+  zh: 耻
+- en: Utter Innocence
+  note: CCT·中华思想文化
+  zh: 赤子之心
+- en: Quiet Elegance
+  note: CCT·中华思想文化
+  zh: 冲淡
+- en: To Impress Readers with True Feelings Oblivious of Its Wording
+  note: CCT·文学艺术
+  zh: 但见性情，不睹文字
+- en: Part Ways and Part Company
+  note: CCT·伦理哲学
+  zh: 道不同，不相为谋
+- en: Moral Mind / Moral Consciousness
+  note: CCT·伦理哲学
+  zh: 道心
+- en: Virtuous Nature / Morals as Human Nature
+  note: CCT·中华思想文化
+  zh: 德性
+- en: Bold Expression of One's True Self
+  note: CCT·文学艺术
+  zh: 独抒性灵，不拘格套
+- en: Reversal to the Opposite
+  note: CCT·中华思想文化
+  zh: 反
+- en: Squareness and Roundness
+  note: CCT·中华思想文化
+  zh: 方圆
+- en: Take Precautions Early
+  note: CCT·中华思想文化
+  zh: 防微杜渐
+- en: Natural Attribute
+  note: CCT·中华思想文化
+  zh: 分
+- en: Fighting Takes Courage.
+  note: CCT·伦理哲学
+  zh: 夫战，勇气也
+- en: Unadorned Antiquity
+  note: CCT·中华思想文化
+  zh: 高古
+- en: Disharmony / Harmony
+  note: CCT·中华思想文化
+  zh: 隔／不隔
+- en: Public and Private
+  note: CCT·中华思想文化
+  zh: 公私
+- en: Cherish Life
+  note: CCT·中华思想文化
+  zh: 好生
+- en: Harmony
+  note: CCT·中华思想文化
+  zh: 和
+- en: Harmony Begets New Things.
+  note: CCT·中华思想文化
+  zh: 和实生物
+- en: Inscriptions on Bones or Tortoise Shells
+  note: CCT·文学艺术
+  zh: 甲骨文
+- en: Listen to Both Sides
+  note: CCT·中华思想文化
+  zh: 兼听
+- en: Learn About What Is Forthcoming by Observing Tiny Clues
+  note: CCT·中华思想文化
+  zh: 见微知著
+- en: The Jiangxi School of Poetry
+  note: CCT·文学艺术
+  zh: 江西诗派
+- en: Bronze Script
+  note: CCT·文学艺术
+  zh: 金文
+- en: Strength and Vigor
+  note: CCT·中华思想文化
+  zh: 劲健
+- en: The Jingling School of Literary Writing
+  note: CCT·中华思想文化
+  zh: 竟陵派
+- en: Keep Earthly and Heavenly Affairs Separate
+  note: CCT·自然哲学
+  zh: 绝地天通
+- en: A Man of Virtue Seeks Dao, Not Livelihood.
+  note: CCT·伦理哲学
+  zh: 君子谋道不谋食
+- en: To Delight in Life
+  note: CCT·文学艺术
+  zh: 乐生
+- en: Eulogy or Inscription Carved on a Stela
+  note: CCT·中华思想文化
+  zh: 诔碑
+- en: Determine the Proper Way for Expressing Human Feelings
+  note: CCT·中华思想文化
+  zh: 立中制节
+- en: Even a Good Doctor Cannot Save a Doomed Patient.
+  note: CCT·中华思想文化
+  zh: 良医不能救无命
+- en: A Country with Brave People Can Win the Victory.
+  note: CCT·伦理哲学
+  zh: 民勇者战胜
+- en: Epigraph and Maxim
+  note: CCT·中华思想文化
+  zh: 铭箴
+- en: When the Birds Are Gone, the Bow Is Stored.
+  note: CCT·中华思想文化
+  zh: 鸟尽弓藏
+- en: Denseness and Lightness
+  note: CCT·中华思想文化
+  zh: 浓淡
+- en: A Dam of a Thousand Miles Can Collapse Due to an Ant Hole.
+  note: CCT·中华思想文化
+  zh: 千里之堤，溃于蚁穴
+- en: Cleverness and Clumsiness
+  note: CCT·中华思想文化
+  zh: 巧拙
+- en: Feeling Varies with Scenery and Verbal Expression Arises from Feeling.
+  note: CCT·中华思想文化
+  zh: 情以物迁，辞以情发
+- en: Much Blandishment and Little Criticism
+  note: CCT·中华思想文化
+  zh: 劝百风一
+- en: Human Relations
+  note: CCT·中华思想文化
+  zh: 人伦
+- en: Life Is as Important as Heaven.
+  note: CCT·自然哲学
+  zh: 人命关天
+- en: Human Heart / Human Desires
+  note: CCT·中华思想文化
+  zh: 人心
+- en: People's Grievances Harm the Country.
+  note: CCT·政治法律
+  zh: 人怨伤国
+- en: The Virtuous Love Mountains and the Wise Love Water.
+  note: CCT·伦理哲学
+  zh: 仁者乐山，智者乐水
+- en: Those Adept at Coping with Defeat Cannot Be Destroyed.
+  note: CCT·中华思想文化
+  zh: 善败者不亡
+- en: A Good Ruler Does Not Cheat the People.
+  note: CCT·政治法律
+  zh: 善为国者不欺其民
+- en: Great Physicians Treat Before the Outbreak of an Illness.
+  note: CCT·政治法律
+  zh: 上工治未病
+- en: Great Healers Heal the Country.
+  note: CCT·政治法律
+  zh: 上医医国
+- en: Rites of Archery
+  note: CCT·伦理哲学
+  zh: 射礼
+- en: Teach by Example
+  note: CCT·中华思想文化
+  zh: 身教
+- en: Be as Discreet at the End as at the Beginning; Remain Discreet Throughout the
+    Whole Process
+  note: CCT·中华思想文化
+  zh: 慎终如始
+- en: There Is No Such Thing as Joyful or Sad Music.
+  note: CCT·文学艺术
+  zh: 声无哀乐
+- en: The Key to Poetic Creation
+  note: CCT·文学艺术
+  zh: 诗家三昧
+- en: Thin and Strong
+  note: CCT·中华思想文化
+  zh: 瘦硬
+- en: Sparsity and Density
+  note: CCT·中华思想文化
+  zh: 疏密
+- en: Keep a Low Profile
+  note: CCT·中华思想文化
+  zh: 韬光养晦
+- en: Brothers and Sisters of the Same Parents; Compatriots
+  note: CCT·中华思想文化
+  zh: 同胞
+- en: Return Kindness with Kindness / Return Goodwill in Kind
+  note: CCT·中华思想文化
+  zh: 投桃报李
+- en: When Reaching an Extreme, Things Are Bound to Revert to Their Opposites.
+  note: CCT·中华思想文化
+  zh: 物极必反
+- en: Make Writing Succinct
+  note: CCT·中华思想文化
+  zh: 洗炼
+- en: Banquet for Community Leaders and Rural Elders
+  note: CCT·伦理哲学
+  zh: 乡饮酒礼
+- en: Principle for the Application of Rules and Norms
+  note: CCT·伦理哲学
+  zh: 絜矩之道
+- en: The Art of the Mind
+  note: CCT·中华思想文化
+  zh: 心术
+- en: Form and Name
+  note: CCT·中华思想文化
+  zh: 形名
+- en: Apricot Trees / Venerable Doctors with Good Skills
+  note: CCT·中华思想文化
+  zh: 杏林
+- en: Hang a Gourd (Practice Medicine) to Help the World
+  note: CCT·中华思想文化
+  zh: 悬壶济世
+- en: Those Who Speak Shouldn't Be Punished While Those Who Listen Should Take Warning.
+  note: CCT·中华思想文化
+  zh: 言者无罪，闻者足戒
+- en: Lackluster Wording Never Travels Far.
+  note: CCT·文学艺术
+  zh: 言之无文，行而不远
+- en: The Caring Heart of a Physician
+  note: CCT·伦理哲学
+  zh: 医者仁心
+- en: Ideas Cannot Match Actual Things and Words Cannot Fully Express Ideas.
+  note: CCT·文学艺术
+  zh: 意不称物，文不逮意
+- en: Audience-based Education
+  note: CCT·中华思想文化
+  zh: 因材施教
+- en: Inheritance and Innovation
+  note: CCT·中华思想文化
+  zh: 因革
+- en: Hermit / Recluse
+  note: CCT·中华思想文化
+  zh: 隐士
+- en: Concealment and Revelation
+  note: CCT·中华思想文化
+  zh: 隐显
+- en: Self-treating an Illness Can Usually Get a Good Result.
+  note: CCT·政治法律
+  zh: 有病不治，常得中医
+- en: The Yuanhe Style of Poetry
+  note: CCT·中华思想文化
+  zh: 元和体
+- en: Consummate Interfusion
+  note: CCT·中华思想文化
+  zh: 圆融
+- en: Utmost Happiness Lies in Not Aware of the Happiness.
+  note: CCT·文学艺术
+  zh: 至乐无乐
+- en: Admonition Through Tactful Wording
+  note: CCT·文学艺术
+  zh: 主文而谲谏
+- en: Respect Life
+  note: CCT·中华思想文化
+  zh: 尊生
+- en: absence
+  note: 拉康·精神分析
+  zh: 缺位
+- en: bar
+  note: 拉康·精神分析
+  zh: 杠
+- en: act
+  note: 拉康·精神分析
+  zh: 行动
+- en: beautiful soul (belle âme)
+  note: 拉康·精神分析
+  zh: 美的灵魂
+- en: acting out
+  note: 拉康·精神分析
+  zh: 行动搬演
+- en: being
+  note: 拉康·精神分析
+  zh: 存在
+- en: affirmation (Bejahung)
+  note: 拉康·精神分析
+  zh: 肯定
+- en: biology
+  note: 拉康·精神分析
+  zh: 生物学
+- en: aggressivity
+  note: 拉康·精神分析
+  zh: 侵凌性
+- en: Borromean knot
+  note: 拉康·精神分析
+  zh: 博洛米结
+- en: algebra
+  note: 拉康·精神分析
+  zh: 代数学
+- en: analysand
+  note: 拉康·精神分析
+  zh: 分析者/精神分析者
+- en: captation
+  note: 拉康·精神分析
+  zh: 捕获
+- en: cartel
+  note: 拉康·精神分析
+  zh: 卡特尔
+- en: aphanisis (fading)
+  note: 拉康·精神分析
+  zh: 消失
+- en: castration complex
+  note: 拉康·精神分析
+  zh: 阉割情结
+- en: cause
+  note: 拉康·精神分析
+  zh: 原因/事业
+- en: autonomous ego
+  note: 拉康·精神分析
+  zh: 自主的自我
+- en: chance (tychē)
+  note: 拉康·精神分析
+  zh: 偶然
+- en: code
+  note: 拉康·精神分析
+  zh: 编码
+- en: cogito
+  note: 拉康·精神分析
+  zh: 我思
+- en: enunciation
+  note: 拉康·精神分析
+  zh: 能述
+- en: complex
+  note: 拉康·精神分析
+  zh: 情结
+- en: ethics
+  note: 拉康·精神分析
+  zh: 伦理学
+- en: existence (ex-sistence)
+  note: 拉康·精神分析
+  zh: 存在/实存
+- en: counterpart (semblable)
+  note: 拉康·精神分析
+  zh: 相似者
+- en: extimacy (extimité)
+  note: 拉康·精神分析
+  zh: 外心性/外密性
+- en: countertransference
+  note: 拉康·精神分析
+  zh: 反转移
+- en: factor c
+  note: 拉康·精神分析
+  zh: c 因素
+- en: death
+  note: 拉康·精神分析
+  zh: 死亡
+- en: death drive
+  note: 拉康·精神分析
+  zh: 死亡冲动
+- en: defence
+  note: 拉康·精神分析
+  zh: 防御
+- en: demand
+  note: 拉康·精神分析
+  zh: 要求/请求
+- en: formation
+  note: 拉康·精神分析
+  zh: 构形/培养
+- en: desire
+  note: 拉康·精神分析
+  zh: 欲望
+- en: full speech (parole pleine)
+  note: 拉康·精神分析
+  zh: 基底言语
+- en: desire of the analyst
+  note: 拉康·精神分析
+  zh: 分析家的欲望
+- en: fragmented body (corps morcelé)
+  note: 拉康·精神分析
+  zh: 碎裂的身体
+- en: return to Freud
+  note: 拉康·精神分析
+  zh: 回到弗洛伊德
+- en: dialectics
+  note: 拉康·精神分析
+  zh: 辩证法
+- en: frustration (Versagung)
+  note: 拉康·精神分析
+  zh: 挫折
+- en: drive (Trieb)
+  note: 拉康·精神分析
+  zh: 冲动
+- en: gap (béance)
+  note: 拉康·精神分析
+  zh: 缺口
+- en: dual relationship
+  note: 拉康·精神分析
+  zh: 二元关系
+- en: gaze (regard)
+  note: 拉康·精神分析
+  zh: 目光
+- en: generation
+  note: 拉康·精神分析
+  zh: 生殖
+- en: Gestalt
+  note: 拉康·精神分析
+  zh: 格式塔
+- en: graph of desire
+  note: 拉康·精神分析
+  zh: 欲望图解
+- en: ego-ideal
+  note: 拉康·精神分析
+  zh: 自我理想
+- en: ego-psychology
+  note: 拉康·精神分析
+  zh: 自我心理学
+- en: end of analysis
+  note: 拉康·精神分析
+  zh: 分析的结束
+- en: helplessness (Hilflosigkeit)
+  note: 拉康·精神分析
+  zh: 无助
+- en: law
+  note: 拉康·精神分析
+  zh: 法则
+- en: hysteria
+  note: 拉康·精神分析
+  zh: 瘠症
+- en: letter
+  note: 拉康·精神分析
+  zh: 字符
+- en: libido
+  note: 拉康·精神分析
+  zh: 力比多
+- en: linguistics
+  note: 拉康·精神分析
+  zh: 语言学
+- en: id (ça)
+  note: 拉康·精神分析
+  zh: 它/它我
+- en: love
+  note: 拉康·精神分析
+  zh: 爱
+- en: seduction
+  note: 拉康·精神分析
+  zh: 引诱
+- en: imaginary (imaginaire)
+  note: 拉康·精神分析
+  zh: 想象界
+- en: imago
+  note: 拉康·精神分析
+  zh: 意象
+- en: index
+  note: 拉康·精神分析
+  zh: 指示符
+- en: madness
+  note: 拉康·精神分析
+  zh: 疯癫
+- en: instinct
+  note: 拉康·精神分析
+  zh: 本能
+- en: master
+  note: 拉康·精神分析
+  zh: 主人
+- en: International Psychoanalytical Association (IPA)
+  note: 拉康·精神分析
+  zh: 国际精神分析协会
+- en: materialism
+  note: 拉康·精神分析
+  zh: 唯物主义
+- en: interpretation
+  note: 拉康·精神分析
+  zh: 解释
+- en: mathematics
+  note: 拉康·精神分析
+  zh: 数学
+- en: intersubjectivity
+  note: 拉康·精神分析
+  zh: 主体间性
+- en: introjection
+  note: 拉康·精神分析
+  zh: 内摄
+- en: misrecognition (méconnaissance)
+  note: 拉康·精神分析
+  zh: 误认
+- en: inversion
+  note: 拉康·精神分析
+  zh: 颠倒
+- en: metalanguage
+  note: 拉康·精神分析
+  zh: 元语言
+- en: metaphor
+  note: 拉康·精神分析
+  zh: 隐喻
+- en: metonymy
+  note: 拉康·精神分析
+  zh: 换喻
+- en: mirror stage
+  note: 拉康·精神分析
+  zh: 镜子阶段
+- en: Moebius strip
+  note: 拉康·精神分析
+  zh: 莫比乌斯带
+- en: Kleinian psychoanalysis
+  note: 拉康·精神分析
+  zh: 克莱因派精神分析
+- en: mother
+  note: 拉康·精神分析
+  zh: 母亲
+- en: knowledge (savoir)
+  note: 拉康·精神分析
+  zh: 认识/知识
+- en: Name-of-the-Father (Nom-du-Père)
+  note: 拉康·精神分析
+  zh: 父亲的名义
+- en: lack (manque)
+  note: 拉康·精神分析
+  zh: 缺失
+- en: narcissism
+  note: 拉康·精神分析
+  zh: 自恋
+- en: language
+  note: 拉康·精神分析
+  zh: 语言
+- en: nature
+  note: 拉康·精神分析
+  zh: 自然
+- en: need (besoin)
+  note: 拉康·精神分析
+  zh: 需要
+- en: privation
+  note: 拉康·精神分析
+  zh: 剥夺
+- en: negation (dénégation)
+  note: 拉康·精神分析
+  zh: 否定
+- en: progress
+  note: 拉康·精神分析
+  zh: 进展
+- en: neurosis
+  note: 拉康·精神分析
+  zh: 神经症
+- en: psychology
+  note: 拉康·精神分析
+  zh: 心理学
+- en: object-relations theory
+  note: 拉康·精神分析
+  zh: 对象关系理论
+- en: objet petit a
+  note: 拉康·精神分析
+  zh: 对象小a
+- en: punctuation
+  note: 拉康·精神分析
+  zh: 标点
+- en: obsessional neurosis
+  note: 拉康·精神分析
+  zh: 强迫型神经症
+- en: Oedipus complex
+  note: 拉康·精神分析
+  zh: 俄狄浦斯情结
+- en: optical model
+  note: 拉康·精神分析
+  zh: 光学模型
+- en: quadripartite (quadripode)
+  note: 拉康·精神分析
+  zh: 四元组
+- en: order
+  note: 拉康·精神分析
+  zh: 秩序
+- en: Other (Autre)
+  note: 拉康·精神分析
+  zh: 小他者/大他者
+- en: real (réel)
+  note: 拉康·精神分析
+  zh: 实在界
+- en: reality principle
+  note: 拉康·精神分析
+  zh: 现实原则
+- en: paranoia
+  note: 拉康·精神分析
+  zh: 偏执狂
+- en: recollection (remémoration)
+  note: 拉康·精神分析
+  zh: 回忆
+- en: partial object
+  note: 拉康·精神分析
+  zh: 部分对象
+- en: pass (passe)
+  note: 拉康·精神分析
+  zh: 通过
+- en: passage à l'acte
+  note: 拉康·精神分析
+  zh: 行动宣泄
+- en: repetition
+  note: 拉康·精神分析
+  zh: 重复
+- en: paternal metaphor
+  note: 拉康·精神分析
+  zh: 父性隐喻
+- en: repression (Verdrängung)
+  note: 拉康·精神分析
+  zh: 压抑
+- en: perversion
+  note: 拉康·精神分析
+  zh: 性倒错
+- en: resistance
+  note: 拉康·精神分析
+  zh: 阻抗
+- en: phallus
+  note: 拉康·精神分析
+  zh: 阳具
+- en: philosophy
+  note: 拉康·精神分析
+  zh: 哲学
+- en: phobia
+  note: 拉康·精神分析
+  zh: 恐怖症
+- en: sadism/masochism
+  note: 拉康·精神分析
+  zh: 施虐狂/受虐狂
+- en: pleasure principle
+  note: 拉康·精神分析
+  zh: 快乐原则
+- en: scene
+  note: 拉康·精神分析
+  zh: 场景
+- en: quilting point (point de capiton)
+  note: 拉康·精神分析
+  zh: 结扣点
+- en: schema L
+  note: 拉康·精神分析
+  zh: L 图式
+- en: pre-oedipal phase
+  note: 拉康·精神分析
+  zh: 前俄狄浦斯期
+- en: school
+  note: 拉康·精神分析
+  zh: 学派
+- en: science
+  note: 拉康·精神分析
+  zh: 科学
+- en: semblance (semblant)
+  note: 拉康·精神分析
+  zh: 假相
+- en: symbolic (symbolique)
+  note: 拉康·精神分析
+  zh: 象征界
+- en: seminar
+  note: 拉康·精神分析
+  zh: 研讨班
+- en: symptom
+  note: 拉康·精神分析
+  zh: 症状
+- en: sexual difference
+  note: 拉康·精神分析
+  zh: 性别差异
+- en: sexual relationship (rapport sexuel)
+  note: 拉康·精神分析
+  zh: 性别关系
+- en: shifter
+  note: 拉康·精神分析
+  zh: 转换词
+- en: Thing (das Ding)
+  note: 拉康·精神分析
+  zh: 原物/大写之物
+- en: sign
+  note: 拉康·精神分析
+  zh: 符号
+- en: time
+  note: 拉康·精神分析
+  zh: 时间
+- en: signification
+  note: 拉康·精神分析
+  zh: 意指
+- en: topology
+  note: 拉康·精神分析
+  zh: 拓扑学
+- en: signified
+  note: 拉康·精神分析
+  zh: 所指
+- en: torus
+  note: 拉康·精神分析
+  zh: 圆环面
+- en: signifier
+  note: 拉康·精神分析
+  zh: 能指
+- en: training
+  note: 拉康·精神分析
+  zh: 训练
+- en: signifying chain
+  note: 拉康·精神分析
+  zh: 能指链条
+- en: transference
+  note: 拉康·精神分析
+  zh: 转移
+- en: sinthome
+  note: 拉康·精神分析
+  zh: 圣状
+- en: slippage (glissement)
+  note: 拉康·精神分析
+  zh: 滑动
+- en: treatment
+  note: 拉康·精神分析
+  zh: 治疗
+- en: specular image
+  note: 拉康·精神分析
+  zh: 镜像
+- en: truth
+  note: 拉康·精神分析
+  zh: 真理
+- en: speech (parole)
+  note: 拉康·精神分析
+  zh: 言语
+- en: splitting (Spaltung/refente)
+  note: 拉康·精神分析
+  zh: 分裂
+- en: unconscious (inconscient)
+  note: 拉康·精神分析
+  zh: 无意识
+- en: subject
+  note: 拉康·精神分析
+  zh: 主体
+- en: subject supposed to know (sujet supposé savoir)
+  note: 拉康·精神分析
+  zh: 假设知道的主体
+- en: woman
+  note: 拉康·精神分析
+  zh: 女人
+- en: suggestion
+  note: 拉康·精神分析
+  zh: 暗示

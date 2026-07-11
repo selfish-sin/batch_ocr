@@ -1,8 +1,11 @@
 # 批量OCR处理系统 - 依赖列表
 # Phase 1: MVP
 
-# OCR引擎
-rapidocr-onnxruntime>=1.3.0
+# OCR引擎（本地兜底引擎，缺失会导致拖拽/批量任务在无GLM Key时崩溃）
+# 注意：rapidocr-onnxruntime 对 Python 版本敏感——1.3.0+ 要求 <3.12，1.3.18+ 要求 <3.13。
+# 在 Python 3.13 上唯一可装版本为 1.2.3（代码已按 v1.2.3 默认参数适配）。
+# 故用下限 >=1.2.3，由 pip 在当前 Python 下自动选兼容版本，避免固定版本导致装失败。
+rapidocr-onnxruntime>=1.2.3
 
 # PDF处理
 PyMuPDF>=1.23.0
@@ -27,5 +30,5 @@ requests>=2.31.0
 # 文档输出
 python-docx>=1.1.0
 
-# Windows拖拽支持（可选，没有也能正常使用）
-windnd>=1.0.0
+# Windows拖拽支持
+tkinterdnd2>=0.4.0

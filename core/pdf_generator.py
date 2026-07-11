@@ -1,15 +1,36 @@
 """
 新PDF生成模块
-负责：根据OCR/AI文本重新排版生成干净PDF。
+负责：根据OCR/AI文本重新排版生成干净PDF（出版级）。
+支持：中文字体（宋体）、页眉页脚、书签。
 """
 
 from pathlib import Path
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def _find_chinese_font(candidates=None):
+    """查找可用的中文字体文件，返回 (path, fontname)"""
+    if candidates is None:
+        candidates = [
+            (r"C:\Windows\Fonts\simsun.ttc", "宋体"),
+            (r"C:\Windows\Fonts\msyh.ttc", "微软雅黑"),
+            (r"C:\Windows\Fonts\simhei.ttf", "黑体"),
+            (r"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", "Noto"),
+            (r"/System/Library/Fonts/PingFang.ttc", "苹方"),
+        ]
+    for path, name in candidates:
+        if os.path.exists(path):
+            return path, name
+    return None, None
 
 
 def generate_text_pdf(output_dir: str, filename: str, pages: list,
                       use_ai_text: bool = True) -> str:
     """
-    生成重新排版的PDF。
+    生成重新排版的PDF（出版级，A4、宋体14pt、首行缩进、标准页边距）。
 
     Args:
         output_dir: 输出目录
@@ -23,38 +44,132 @@ def generate_text_pdf(output_dir: str, filename: str, pages: list,
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}_clean.pdf"
 
-    doc = fitz.open()
+    # 查找中文字体
+    font_path, font_name = _find_chinese_font()
 
-    for page_data in pages:
+    # ─── 出版级排版参数 ───
+    A4_W, A4_H = 595.28, 841.89  # A4 点数
+    MARGIN_T = 60    # 上边距 ~21mm → 页眉在 40pt 处
+    MARGIN_B = 65    # 下边距 ~23mm → 页脚在 810pt 处
+    MARGIN_L = 72    # 左边距 ~25mm
+    MARGIN_R = 62    # 右边距 ~22mm
+    BODY_SIZE = 14   # 正文四号
+    LINE_HEIGHT = 1.3  # 略松一点适配中文
+    BODY_W = A4_W - MARGIN_L - MARGIN_R  # 正文宽度
+    INDENT = BODY_SIZE * 2  # 首行缩进 2em = 28pt
+
+    doc = fitz.open()
+    total_pages = len(pages)
+    toc_entries = []
+
+    for idx, page_data in enumerate(pages):
         text = ""
         if use_ai_text:
             text = page_data.get("translated_text") or page_data.get("proofread_text") or ""
         if not text:
             text = page_data.get("ocr_text") or ""
 
-        page = doc.new_page(width=595, height=842)  # A4
-        title = f"第 {page_data.get('page_num')} 页"
-        page.insert_text((50, 50), title, fontsize=16, fontname="china-s")
+        page_num = page_data.get("page_num", idx + 1)
+        page = doc.new_page(width=A4_W, height=A4_H)
+        toc_entries.append([1, f"第 {page_num} 页", idx + 1])
 
-        rect = fitz.Rect(50, 85, 545, 800)
-        page.insert_textbox(
-            rect,
-            text,
-            fontsize=11,
-            fontname="china-s",
-            lineheight=1.4,
-            color=(0, 0, 0),
-        )
+        # ─── 页眉 ───
+        header = f"{filename}  ·  第 {page_num} 页 / 共 {total_pages} 页"
+        try:
+            if font_path:
+                page.insert_text(
+                    (MARGIN_L, 38), header,
+                    fontname="F0", fontfile=font_path,
+                    fontsize=8, color=(0.45, 0.45, 0.45)
+                )
+            else:
+                page.insert_text(
+                    (MARGIN_L, 38), header,
+                    fontname="china-s", fontsize=8, color=(0.45, 0.45, 0.45)
+                )
+        except Exception:
+            pass
+        page.draw_line(fitz.Point(MARGIN_L, 46), fitz.Point(A4_W - MARGIN_R, 46),
+                       color=(0.75, 0.75, 0.75), width=0.5)
 
-        # 页码
-        page.insert_text(
-            (280, 820),
-            str(page_data.get("page_num")),
-            fontsize=9,
-            fontname="helv",
-            color=(0.4, 0.4, 0.4)
-        )
+        # ─── 正文 ───
+        # 对中文段落做首行缩进处理：每条独立段落前加两个全角空格
+        paragraphs = text.split('\n')
+        indented_lines = []
+        for para in paragraphs:
+            para = para.strip()
+            if not para:
+                indented_lines.append('')
+            elif para.startswith('　　') or para.startswith('  '):
+                indented_lines.append(para)
+            else:
+                indented_lines.append('　　' + para)  # 两个全角空格 ≈ 2em
+        body_text = '\n'.join(indented_lines)
+
+        rect = fitz.Rect(MARGIN_L, 58, A4_W - MARGIN_R, A4_H - MARGIN_B + 14)
+        try:
+            if font_path:
+                page.insert_textbox(
+                    rect, body_text,
+                    fontsize=BODY_SIZE,
+                    fontname="F0", fontfile=font_path,
+                    lineheight=LINE_HEIGHT,
+                    color=(0.05, 0.05, 0.05),
+                )
+            else:
+                page.insert_textbox(
+                    rect, body_text,
+                    fontsize=BODY_SIZE,
+                    fontname="china-s",
+                    lineheight=LINE_HEIGHT,
+                    color=(0.05, 0.05, 0.05),
+                )
+        except Exception as e:
+            logger.warning(f"第{page_num}页文本插入失败: {e}")
+            # 兜底：逐行插入
+            y = 58
+            for line in body_text.split('\n'):
+                if y > A4_H - MARGIN_B:
+                    break
+                try:
+                    if font_path:
+                        page.insert_text((MARGIN_L, y), line, fontsize=BODY_SIZE,
+                                         fontname="F0", fontfile=font_path)
+                    else:
+                        page.insert_text((MARGIN_L, y), line, fontsize=BODY_SIZE,
+                                         fontname="china-s")
+                except Exception:
+                    pass
+                y += BODY_SIZE * LINE_HEIGHT + 2
+
+        # ─── 页脚 ───
+        page.draw_line(fitz.Point(MARGIN_L, A4_H - MARGIN_B + 10),
+                       fitz.Point(A4_W - MARGIN_R, A4_H - MARGIN_B + 10),
+                       color=(0.75, 0.75, 0.75), width=0.5)
+        footer = f"— {page_num} —"
+        try:
+            if font_path:
+                page.insert_text(
+                    ((A4_W - 40) / 2, A4_H - 22), footer,
+                    fontname="F0", fontfile=font_path,
+                    fontsize=9, color=(0.35, 0.35, 0.35)
+                )
+            else:
+                page.insert_text(
+                    ((A4_W - 40) / 2, A4_H - 22), footer,
+                    fontname="helv", fontsize=9, color=(0.35, 0.35, 0.35)
+                )
+        except Exception:
+            page.insert_text(((A4_W - 40) / 2, A4_H - 22), footer,
+                             fontsize=9, color=(0.35, 0.35, 0.35))
+
+    if toc_entries:
+        try:
+            doc.set_toc(toc_entries)
+        except Exception as e:
+            logger.warning(f"书签设置失败: {e}")
 
     doc.save(out_path, garbage=4, deflate=True)
     doc.close()
+    logger.info(f"生成排版PDF: {out_path} ({total_pages}页, 字体={font_name or 'china-s'} 字号={BODY_SIZE}pt)")
     return str(out_path)

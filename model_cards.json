@@ -1,0 +1,94 @@
+{
+  "slots": {
+    "ocr": "glm-ocr",
+    "proofread": "custom_1783279996",
+    "translate": "qwen-mt"
+  },
+  "visual_cards": [
+    {
+      "id": "glm-ocr",
+      "name": "GLM-OCR",
+      "provider": "智谱AI",
+      "type": "visual",
+      "model_id": "glm-ocr",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "14b8d788f8854e3e88f242b67b52c511.8YcU9wlMSwLR8k7v",
+      "builtin": true,
+      "extra": {
+        "qpm": 60,
+        "max_concurrent": 2
+      }
+    },
+    {
+      "id": "rapid-ocr",
+      "name": "RapidOCR",
+      "provider": "本地引擎",
+      "type": "visual",
+      "is_local": true,
+      "builtin": true,
+      "extra": {}
+    }
+  ],
+  "text_cards": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "provider": "DeepSeek",
+      "type": "text",
+      "model_id": "deepseek-chat",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "sk-fdf34ffe775a411299b81fc30496f879",
+      "builtin": true,
+      "extra": {
+        "qpm": 60,
+        "temperature": 0.3,
+        "max_concurrent": 3
+      }
+    },
+    {
+      "id": "qwen-mt",
+      "name": "Qwen-MT",
+      "provider": "阿里云百炼",
+      "type": "text",
+      "model_id": "deepseek-chat",
+      "base_url": "https://api.deepseek.com",
+      "api_key": "sk-b66aaf397f7d4016b5e7c3171254dbb5",
+      "builtin": true,
+      "extra": {
+        "qpm": 60,
+        "temperature": 0.3,
+        "max_concurrent": 3
+      }
+    },
+    {
+      "id": "custom_1783279010",
+      "name": "新模型",
+      "provider": "",
+      "type": "text",
+      "model_id": "qwen3.5:4b",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key": "1",
+      "builtin": false,
+      "extra": {
+        "qpm": 60,
+        "temperature": 0.1,
+        "max_concurrent": 3
+      }
+    },
+    {
+      "id": "custom_1783279996",
+      "name": "glm 4.5air",
+      "provider": "",
+      "type": "text",
+      "model_id": "glm-4.5-air",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4/",
+      "api_key": "87f24c7053c341ffab7348563e9a47c7.AMouZvSwKtO4tBlw",
+      "builtin": false,
+      "extra": {
+        "qpm": 150,
+        "temperature": 0.3,
+        "max_concurrent": 3
+      }
+    }
+  ]
+}

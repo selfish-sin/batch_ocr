@@ -92,8 +92,8 @@ def estimate_tokens(text: str) -> int:
     return int(chinese_chars * 1.5 + other_chars * 0.4)
 
 
-def smart_segment(text: str, max_tokens: int = 1500) -> list:
-    """按段落和句子智能分段"""
+def smart_segment(text: str, max_tokens: int = 4000) -> list:
+    """按段落和句子智能分段（DeepSeek大上下文，单段4000 token无压力，减少分段数=减少API调用+提高缓存稳定性）"""
     if estimate_tokens(text) <= max_tokens:
         return [text]
 

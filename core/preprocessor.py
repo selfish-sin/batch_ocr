@@ -186,6 +186,6 @@ def is_low_quality_image(image: np.ndarray) -> bool:
     # 对比度：标准差越低越灰
     contrast = gray.std()
 
-    # 更严格：只有锐度极低且对比度很低才预处理
-    # 之前阈值是 sharpness<80 or contrast<35，太高了导致好图也被处理
-    return sharpness < 30 and contrast < 20
+    # 更宽松：只要锐度不够或对比度低就处理
+    # 原因：模糊但对比度尚可的扫描件也需要增强
+    return sharpness < 80 or contrast < 35

@@ -125,6 +125,38 @@ def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndar
                 zoom = dpi / 72.0
                 matrix = fitz.Matrix(zoom, zoom)
 
+                # 超大页面自动降DPI，防止malloc失败/电脑卡死
+                rect = page.rect
+                mega = (rect.width * zoom) * (rect.height * zoom) / 1_000_000
+                if mega > 50:  # 超过50兆像素自动降质
+                    adj = (50 / mega) ** 0.5
+                    safe_zoom = zoom * adj
+                    logger.info(f"大页面({mega:.0f}MP)→降DPI={int(dpi*adj)} [{pdf_path}] 第{page_idx+1}页")
+                    matrix = fitz.Matrix(safe_zoom, safe_zoom)
+
+                # 极端大页面(降DPI后仍>50MP)：分4块渲染拼接，避免单次malloc爆炸
+                mega_final = (rect.width * matrix[0]) * (rect.height * matrix[3]) / 1_000_000
+                if mega_final > 50:
+                    logger.info(f"超大页面({mega_final:.0f}MP)→分块渲染 [{pdf_path}] 第{page_idx+1}页")
+                    strips = []
+                    h = rect.height
+                    for i in range(4):
+                        y0 = h * i / 4
+                        y1 = h * (i + 1) / 4
+                        clip = fitz.Rect(rect.x0, y0, rect.x1, y1)
+                        pix = page.get_pixmap(matrix=matrix, clip=clip)
+                        strip = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                            pix.height, pix.width, pix.n
+                        )
+                        strips.append(strip)
+                    img_array = np.vstack(strips)
+                    if img_array.shape[2] == 4:
+                        img_array = img_array[:, :, :3].copy()
+                    else:
+                        img_array = img_array.copy()
+                    yield (page_idx + 1, img_array)
+                    continue
+
                 # 渲染为像素图
                 pix = page.get_pixmap(matrix=matrix)
 
