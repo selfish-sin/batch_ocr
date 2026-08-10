@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Dict, Optional
 
-from core.text_utils import fix_ocr_spacing, fix_ocr_punctuation
+from core.text_utils import fix_ocr_spacing, fix_ocr_punctuation, words_to_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +34,12 @@ class RapidOCREngine:
         self._init_engine()
 
     @classmethod
-    def create_engine(cls) -> "RapidOCREngine":
+    def create_engine(cls, confidence_threshold: float = 0.0) -> "RapidOCREngine":
         """
         工厂方法：创建一个新的独立RapidOCREngine实例。
         多线程/多worker场景下，每个worker应调用此方法获取独立引擎。
         """
-        return cls()
+        return cls(confidence_threshold=confidence_threshold)
 
     def _init_engine(self):
         """初始化RapidOCR。
@@ -92,8 +92,9 @@ class RapidOCREngine:
             etype, emsg = (self.init_error
                            if self.init_error else
                            ("uninitialized", "RapidOCR 引擎未初始化"))
-            return {"text": "", "confidence": 0, "words": [],
-                    "elapsed_sec": 0.0, "error": emsg, "error_type": etype}
+            return {"text": "", "md_raw": "", "confidence": 0, "words": [],
+                    "elapsed_sec": 0.0, "error": emsg, "error_type": etype,
+                    "engine": "rapid"}
 
         t_start = time.time()
         try:
@@ -107,7 +108,8 @@ class RapidOCREngine:
                 result = raw_result
 
             if result is None or len(result) == 0:
-                return {"text": "", "confidence": 0, "words": [], "elapsed_sec": time.time() - t_start}
+                return {"text": "", "md_raw": "", "confidence": 0, "words": [],
+                        "elapsed_sec": time.time() - t_start, "engine": "rapid"}
 
             # 解析结果
             words = []
@@ -136,15 +138,25 @@ class RapidOCREngine:
                 total_conf += conf
 
             avg_confidence = total_conf / len(words) if words else 0
+            plain = fix_ocr_punctuation(fix_ocr_spacing("\n".join(all_text)))
+            # 版面还原 Markdown：供 output 阶段直接写 .md
+            md_raw = words_to_markdown(words)
+            if md_raw:
+                md_raw = fix_ocr_punctuation(fix_ocr_spacing(md_raw))
+            else:
+                md_raw = plain
 
             return {
-                "text": fix_ocr_punctuation(fix_ocr_spacing("\n".join(all_text))),
+                "text": plain,
+                "md_raw": md_raw,
                 "confidence": round(avg_confidence, 4),
                 "words": words,
-                "elapsed_sec": time.time() - t_start
+                "elapsed_sec": time.time() - t_start,
+                "engine": "rapid",
             }
 
         except Exception as e:
             logger.error(f"OCR识别失败: {e}")
-            return {"text": "", "confidence": 0, "words": [], "error": str(e),
-                    "elapsed_sec": time.time() - t_start}
+            return {"text": "", "md_raw": "", "confidence": 0, "words": [],
+                    "error": str(e), "elapsed_sec": time.time() - t_start,
+                    "engine": "rapid"}

@@ -26,7 +26,7 @@ class Database:
         self._exec("PRAGMA journal_mode=WAL")
         self._exec("PRAGMA busy_timeout=5000")
         self._create_tables()
-        self._migrate_tables()
+        # 迁移只在 __init__ 跑一次（_create_tables 内不再重复调用）
 
     def _exec(self, sql, params=None):
         """线程安全的写操作（Lock + execute，autocommit 自动提交）"""
@@ -38,7 +38,9 @@ class Database:
 
     def _create_tables(self):
         """建表（如果不存在）"""
-        self.conn.executescript("""
+        # executescript 需在锁内，避免与其它写并发
+        with self._lock:
+            self.conn.executescript("""
             CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT UNIQUE NOT NULL,
@@ -46,10 +48,6 @@ class Database:
                 status TEXT DEFAULT 'pending',
                 total_pages INTEGER DEFAULT 0,
                 processed_pages INTEGER DEFAULT 0,
-                output_text_path TEXT,
-                output_pdf_path TEXT,
-                output_docx_path TEXT,
-                output_report_path TEXT,
                 error_msg TEXT,
                 stage_status TEXT DEFAULT '{}',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -74,16 +72,6 @@ class Database:
                 UNIQUE(file_id, page_num)
             );
 
-            CREATE TABLE IF NOT EXISTS translation_memory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_text TEXT NOT NULL,
-                target_text TEXT NOT NULL,
-                source_hash TEXT UNIQUE,
-                quality_score REAL,
-                domain TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-
             CREATE TABLE IF NOT EXISTS glm_usage (
                 date TEXT PRIMARY KEY,
                 count INTEGER DEFAULT 0
@@ -103,15 +91,15 @@ class Database:
                 status TEXT                     -- ok / partial / error
             );
 
-            -- 每次 API 调用一行（GLM-OCR / DeepSeek / Qwen-MT / RapidOCR 各一行）
+            -- 每次 API 调用一行（GLM-OCR / RapidOCR 各一行）
             CREATE TABLE IF NOT EXISTS usage_calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT NOT NULL,
                 file_id INTEGER,
                 page_num INTEGER,               -- 单页调用填页号；批量调用填 NULL，看 extra.batch_pages
-                engine TEXT NOT NULL,           -- glm / deepseek / qwen-mt / rapid
+                engine TEXT NOT NULL,           -- glm / rapid
                 model TEXT,
-                stage TEXT,                     -- recognize / translate / proofread / proofread_final
+                stage TEXT,                     -- recognize
                 prompt_tokens INTEGER,          -- GLM-OCR / RapidOCR 不返 token，填 NULL
                 completion_tokens INTEGER,
                 total_tokens INTEGER,
@@ -132,18 +120,13 @@ class Database:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        # 必须在锁外跑迁移：_migrate_tables 内部走 _exec 会再取同一把锁
         self._migrate_tables()
-        if hasattr(self.conn, 'commit'):
-            self.conn.commit()
 
     def _migrate_tables(self):
         """给旧数据库补新增字段"""
         migrations = {
             "files": {
-                "output_text_path": "TEXT",
-                "output_pdf_path": "TEXT",
-                "output_docx_path": "TEXT",
-                "output_report_path": "TEXT",
                 "stage_status": "TEXT DEFAULT '{}'",
             },
             "pages": {
@@ -168,7 +151,7 @@ class Database:
     def mark_stage(self, file_id, stage, status="done"):
         """
         标记某个环节已完成/跳过/失败。
-        stage ∈ {recognize, translate, proofread, output}
+        stage ∈ {recognize, output}
         status ∈ {done, skipped, error}
         """
         current = self.get_stage(file_id)
@@ -177,7 +160,6 @@ class Database:
             "UPDATE files SET stage_status=?, updated_at=? WHERE id=?",
             (json.dumps(current, ensure_ascii=False), datetime.now().isoformat(), file_id)
         )
-        self.conn.commit()
 
     def get_stage(self, file_id):
         """获取文件所有环节状态，返回 dict"""
@@ -247,7 +229,7 @@ class Database:
         """列出所有已完成的文件（用于"从缓存重输出"功能）。
 
         返回字段：id / path / filename / total_pages / processed_pages /
-                  output_*_path / updated_at / stage_status
+                  updated_at / stage_status
         按 updated_at 倒序，最近处理的在前。
         """
         rows = self._exec(
@@ -267,7 +249,6 @@ class Database:
             "UPDATE files SET status=?, error_msg=?, updated_at=? WHERE id=?",
             (status, error_msg, datetime.now().isoformat(), file_id)
         )
-        self.conn.commit()
 
     def update_file_pages(self, file_id, total_pages):
         """更新文件总页数"""
@@ -275,22 +256,6 @@ class Database:
             "UPDATE files SET total_pages=? WHERE id=?",
             (total_pages, file_id)
         )
-        self.conn.commit()
-
-    def update_file_outputs(self, file_id, text_path=None, pdf_path=None,
-                            docx_path=None, report_path=None):
-        """更新文件输出路径"""
-        self._exec("""
-            UPDATE files
-            SET output_text_path=COALESCE(?, output_text_path),
-                output_pdf_path=COALESCE(?, output_pdf_path),
-                output_docx_path=COALESCE(?, output_docx_path),
-                output_report_path=COALESCE(?, output_report_path),
-                updated_at=?
-            WHERE id=?
-        """, (text_path, pdf_path, docx_path, report_path,
-              datetime.now().isoformat(), file_id))
-        self.conn.commit()
 
     def increment_processed(self, file_id):
         """处理页数+1"""
@@ -298,13 +263,19 @@ class Database:
             "UPDATE files SET processed_pages = processed_pages + 1, updated_at=? WHERE id=?",
             (datetime.now().isoformat(), file_id)
         )
-        self.conn.commit()
 
     def reset_processed(self, file_id):
         """重置已处理页数（新流程开始前归零）"""
         self._exec(
             "UPDATE files SET processed_pages = 0, updated_at=? WHERE id=?",
             (datetime.now().isoformat(), file_id)
+        )
+
+    def set_processed_pages(self, file_id, count):
+        """断点续跑时把已处理页数设为已完成页数，避免进度被清零。"""
+        self._exec(
+            "UPDATE files SET processed_pages=?, updated_at=? WHERE id=?",
+            (int(count or 0), datetime.now().isoformat(), file_id)
         )
 
     # ===== 页面操作 =====
@@ -322,22 +293,56 @@ class Database:
     def get_pending_pages(self, file_id):
         """获取某文件的待处理页面"""
         rows = self._exec(
-            "SELECT * FROM pages WHERE file_id=? AND ocr_status='pending' ORDER BY page_num",
+            "SELECT * FROM pages WHERE file_id=? AND ocr_status IN ('pending', 'error') ORDER BY page_num",
             (file_id,)
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def update_page_ocr(self, file_id, page_num, status, text=None, md_text=None,
-                        confidence=None, engine=None, error_msg=None, words=None):
-        """更新页面OCR结果"""
-        words_json = json.dumps(words, ensure_ascii=False) if words is not None else None
-        self._exec("""
-            UPDATE pages SET ocr_status=?, ocr_text=?, ocr_md_text=COALESCE(?, ocr_md_text),
-                            ocr_words_json=?, confidence=?,
-                            ocr_engine=?, error_msg=?
-            WHERE file_id=? AND page_num=?
-        """, (status, text, md_text, words_json, confidence, engine, error_msg, file_id, page_num))
-        self.conn.commit()
+    # 字段未传入时保留旧值，避免多路写入互相抹掉（竞态/脏链）
+    _UNSET = object()
+
+    def update_page_ocr(self, file_id, page_num, status,
+                        text=_UNSET, md_text=_UNSET, confidence=_UNSET,
+                        engine=_UNSET, error_msg=_UNSET, words=_UNSET):
+        """更新页面OCR结果（字段级更新，未传字段不碰）。
+
+        规则：
+        - 只写调用方显式传入的字段，error 不会清空已有 text/md
+        - 若写了 text 却没写 md_text：同步清空 md，防止旧 Markdown 压过新正文
+        - words=[] 会写成空列表 JSON，而不是保留旧坐标
+        """
+        unset = self._UNSET
+        sets = ["ocr_status=?"]
+        params = [status]
+
+        # 正文与 md 必须同次一致，避免 output 优先读到陈旧 ocr_md_text
+        if text is not unset:
+            sets.append("ocr_text=?")
+            params.append(text)
+            if md_text is unset:
+                # 新 text 到来但未带 md → 清掉旧 md，杜绝「旧标题方案」抵抗新结果
+                sets.append("ocr_md_text=?")
+                params.append(None)
+        if md_text is not unset:
+            sets.append("ocr_md_text=?")
+            params.append(md_text)
+        if words is not unset:
+            words_json = json.dumps(words, ensure_ascii=False) if words is not None else None
+            sets.append("ocr_words_json=?")
+            params.append(words_json)
+        if confidence is not unset:
+            sets.append("confidence=?")
+            params.append(confidence)
+        if engine is not unset:
+            sets.append("ocr_engine=?")
+            params.append(engine)
+        if error_msg is not unset:
+            sets.append("error_msg=?")
+            params.append(error_msg)
+
+        params.extend([file_id, page_num])
+        sql = f"UPDATE pages SET {', '.join(sets)} WHERE file_id=? AND page_num=?"
+        self._exec(sql, tuple(params))
 
     def increment_page_retry(self, file_id, page_num):
         """页面重试次数+1"""
@@ -345,7 +350,6 @@ class Database:
             "UPDATE pages SET retry_count = retry_count + 1 WHERE file_id=? AND page_num=?",
             (file_id, page_num)
         )
-        self.conn.commit()
 
     def get_page(self, file_id, page_num):
         """获取单页信息"""
@@ -357,15 +361,8 @@ class Database:
 
     def update_page_ai(self, file_id, page_num, proofread_text=None,
                        translated_text=None, quality_score=None):
-        """更新页面AI校对/翻译结果"""
-        self._exec("""
-            UPDATE pages
-            SET proofread_text=COALESCE(?, proofread_text),
-                translated_text=COALESCE(?, translated_text),
-                quality_score=COALESCE(?, quality_score)
-            WHERE file_id=? AND page_num=?
-        """, (proofread_text, translated_text, quality_score, file_id, page_num))
-        self.conn.commit()
+        """更新页面AI校对/翻译结果（保留以兼容旧数据，不再写入）"""
+        pass
 
     def get_done_pages(self, file_id):
         """获取某文件所有已完成OCR的页面"""
@@ -375,25 +372,15 @@ class Database:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def add_translation_memory(self, source_text, target_text, source_hash,
-                               quality_score=None, domain=None):
-        """添加翻译记忆"""
-        self._exec("""
-            INSERT OR REPLACE INTO translation_memory
-            (source_text, target_text, source_hash, quality_score, domain)
-            VALUES (?, ?, ?, ?, ?)
-        """, (source_text, target_text, source_hash, quality_score, domain))
-        self.conn.commit()
-
-    def get_translation_memory(self, source_hash):
-        """按hash读取翻译记忆"""
-        row = self._exec(
-            "SELECT * FROM translation_memory WHERE source_hash=?",
-            (source_hash,)
-        ).fetchone()
-        return dict(row) if row else None
-
     # ===== v4.2.2 资源记账 =====
+
+    def get_all_pages(self, file_id):
+        """Return all pages, including failed pages, in page order."""
+        rows = self._exec(
+            "SELECT * FROM pages WHERE file_id=? ORDER BY page_num",
+            (file_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def start_run(self, run_id, cli_args=None, stages=None, file_count=0):
         """记录一次运行开始。cli_args / stages 接 list/dict/str，内部转 JSON。"""
@@ -532,7 +519,6 @@ class Database:
             "INSERT INTO logs (file_id, level, message) VALUES (?, ?, ?)",
             (file_id, level, message)
         )
-        self.conn.commit()
 
     # ===== 统计 =====
 

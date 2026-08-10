@@ -15,8 +15,36 @@ from typing import Dict
 from PIL import Image
 
 from core.rate_limiter import RateLimiter
+from core.text_utils import clean_publish_markdown as _clean_ocr_markdown
 
 logger = logging.getLogger(__name__)
+
+
+def _build_retry_session() -> "requests.Session":
+    """构建带自动重试的 requests Session（应对间歇性网络抖动）。"""
+    import requests
+    from requests.adapters import HTTPAdapter
+    try:
+        from urllib3.util.retry import Retry
+    except ImportError:
+        from requests.packages.urllib3.util.retry import Retry
+
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=3,
+        backoff_factor=2,           # 1s → 2s → 4s
+        status_forcelist=[502, 503, 504],
+        allowed_methods=["POST"],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(
+        max_retries=retry_strategy,
+        pool_connections=1,
+        pool_maxsize=2,
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 class GLMOCREngine:
@@ -48,6 +76,8 @@ class GLMOCREngine:
         self._429_count = 0
         self._429_lock = threading.Lock()
         self._cooldown_until = 0.0
+        # 带自动重试的 Session（应对间歇性代理/网络抖动）
+        self._session = _build_retry_session()
         # 资源记账
         self._usage_log = []
         self._usage_lock = threading.Lock()
@@ -61,7 +91,9 @@ class GLMOCREngine:
 
     def _push_usage(self, meta):
         with self._usage_lock:
-            self._usage_log.append(meta)
+            item = dict(meta)
+            item.setdefault("_thread_id", threading.get_ident())
+            self._usage_log.append(item)
 
     @property
     def available(self) -> bool:
@@ -108,6 +140,7 @@ class GLMOCREngine:
         elif any(k in low for k in ["sensitive", "violation", "illegal", "risk", "policy"] ) or any(k in text for k in ["敏感", "内容安全", "安全审核", "违规", "风险"]):
             error_type = "sensitive_content"
         elif any(k in low for k in ["timeout", "connection", "connectionreset", "ssl", "proxy"]):
+            # SSL/代理/超时/连接重置都是网络层问题，不是敏感内容
             error_type = "network_error"
         elif any(k in low for k in ["quota", "balance", "insufficient"] ) or any(k in text for k in ["余额", "额度", "欠费"]):
             error_type = "quota_error"
@@ -200,8 +233,8 @@ class GLMOCREngine:
         resp = None
         t_start = time.time()
         try:
-            resp = requests.post(self.base_url, json=payload,
-                                 headers=headers, timeout=60,
+            resp = self._session.post(self.base_url, json=payload,
+                                 headers=headers, timeout=(10, 60),
                                  proxies={"http": None, "https": None})
 
             elapsed = time.time() - t_start
@@ -222,6 +255,33 @@ class GLMOCREngine:
                 data = resp.json()
                 text = data.get("md_results", "") or ""
                 if not text.strip():
+                    # md_results 为空时，尝试从 layout_details 提取文本兜底
+                    layout_text = self._extract_layout_text(data)
+                    if layout_text.strip():
+                        logger.warning(
+                            f"GLM-OCR md_results 为空，从 layout_details 提取了 "
+                            f"{len(layout_text)} 字符作为兜底"
+                        )
+                        text = layout_text
+                        md_raw = _clean_ocr_markdown(layout_text)  # 入库前清洗
+                        words = self._extract_words_from_layout(data)
+                        self._record_success()
+                        self._push_usage({
+                            "engine": "glm", "model": self.model, "stage": "recognize",
+                            "elapsed_sec": elapsed,
+                            "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                            "status": "ok", "error_type": None,
+                            "extra": {"no_token_info": True, "chars": len(md_raw),
+                                      "layout_fallback": True},
+                        })
+                        return {
+                            "text": md_raw,
+                            "md_raw": md_raw,
+                            "confidence": 0.90,
+                            "words": words,
+                            "engine": "glm"
+                        }
+
                     err = self._classify_error(resp.status_code, resp.text)
                     logger.warning(
                         f"GLM-OCR 返回200但内容为空 [{err['error_type']}]: "
@@ -238,10 +298,11 @@ class GLMOCREngine:
                     return self._error_result(
                         err["error_type"] if err["error_type"] != "unknown_glm_error" else "empty_response",
                         err["error_code"],
-                        "GLM returned 200 but md_results is empty"
+                        "GLM returned 200 but both md_results and layout_details are empty"
                     )
                 words = self._extract_words(data)
                 md_raw = text.strip()  # GLM 的 md_results 本身就是 Markdown
+                md_raw = _clean_ocr_markdown(md_raw)  # 入库前清洗：去元数据/死链/点引线/圈号转脚注
                 self._record_success()
                 self._push_usage({
                     "engine": "glm", "model": self.model, "stage": "recognize",
@@ -287,11 +348,75 @@ class GLMOCREngine:
         finally:
             self.limiter.release()
 
-    def _extract_words(self, data: dict) -> list:
-        """从 layout_details 提取坐标信息"""
+    def _extract_layout_text(self, data: dict) -> str:
+        """从 layout_details 提取纯文本（md_results 为空时的兜底方案）。
+
+        layout_details 结构：[{item: {content, bbox_2d, label}, ...}, ...]
+        按 label 类型适当分隔：标题换行、正文连排。
+
+        header/footer label（印刷页眉页脚：书名/章节名/页码）是重复噪声，
+        直接跳过不进 parts——真书正文不含这些。
+        """
+        parts = []
+        for page_items in data.get("layout_details", []):
+            if not isinstance(page_items, list):
+                continue
+            for item in page_items:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content", "")
+                if not content or not isinstance(content, str) or not content.strip():
+                    continue
+                label = str(item.get("label", "")).lower()
+                content_s = content.strip()
+                # 页眉页脚：印刷噪声，直接丢
+                if "header" in label or "footer" in label or "page_num" in label:
+                    continue
+                # 布局 label 只提示，最终是否标题交给 text_utils 结构规则（避免乱标）
+                if any(tag in label for tag in ("title", "section", "heading")):
+                    try:
+                        from core.text_utils import classify_heading
+                        is_h, level = classify_heading(content_s)
+                    except Exception:
+                        is_h, level = False, 0
+                    if is_h:
+                        parts.append(f"\n{'#' * level} {content_s}\n")
+                    else:
+                        # 不像结构标题：当普通段落，留给文档级大纲再提升
+                        parts.append(content_s)
+                elif "table" in label:
+                    parts.append("\n" + content_s + "\n")
+                else:
+                    parts.append(content_s)
+        return "\n\n".join(parts)
+
+    def _extract_words_from_layout(self, data: dict) -> list:
+        """从 layout_details 提取坐标信息（不含 bbox 时仍可用）。"""
         words = []
         for page_items in data.get("layout_details", []):
+            if not isinstance(page_items, list):
+                continue
             for item in page_items:
+                if not isinstance(item, dict):
+                    continue
+                bbox = item.get("bbox_2d", [])
+                words.append({
+                    "text": item.get("content", ""),
+                    "bbox": bbox if len(bbox) == 4 else [0, 0, 0, 0],
+                    "confidence": 0.90,
+                    "label": item.get("label", "")
+                })
+        return words
+
+    def _extract_words(self, data: dict) -> list:
+        """从 layout_details 提取坐标信息（仅保留有 bbox 的元素）。"""
+        words = []
+        for page_items in data.get("layout_details", []):
+            if not isinstance(page_items, list):
+                continue
+            for item in page_items:
+                if not isinstance(item, dict):
+                    continue
                 bbox = item.get("bbox_2d", [])
                 if len(bbox) == 4:
                     words.append({

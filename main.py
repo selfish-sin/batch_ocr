@@ -4,6 +4,7 @@ import hashlib
 import os, sys, time, logging, argparse, json as _json, threading, uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from typing import Any
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -36,12 +37,13 @@ from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
 from core.glm_ocr_adapter import GLMOCREngine
 from core.mineru_ocr_adapter import MinerUOCREngine
-from core.paddleocr_vl_adapter import PaddleOCRVLEngine
+from core.paddleocr_adapter import PaddleOCREngine
 from core.ocr_router import OCREngineRouter
 from core.pdf_utils import (get_pdf_page_count, pdf_to_images, image_to_array,
-                             analyze_pdf_text_layer, extract_pdf_text_pages)
+                             extract_pdf_text_pages)
 from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
+from core.epub_generator import save_epub_output
 from core.utils import setup_logging, ensure_dir, Timer
 
 logger = logging.getLogger(__name__)
@@ -91,7 +93,7 @@ def _thread_local_ocr_router(base):
 
     RapidOCR 不保证线程安全（见 core/ocr_engine.py 类注释：多 worker 应各自
     create_engine()），因此把主 router 中的 RapidOCR 替换为本线程独立创建的
-    实例；GLM/MinerU/PaddleOCR-VL 为网络/服务端引擎，继续与主 router 共享
+    实例；GLM/MinerU 为网络/服务端引擎，继续与主 router 共享
     （共享同一限流器才能保持 QPM/并发限制有效）。
     用量记账列表与主 router 共享同一 list/lock，_flush_ocr_usage() 经主
     router 的 take_usage() 仍能收集到本线程记录的 RapidOCR 明细。
@@ -99,8 +101,8 @@ def _thread_local_ocr_router(base):
     base_rapid = getattr(base, "rapid", None)
     if base_rapid is None or not isinstance(base, OCREngineRouter):
         return base
-    local_rapid = RapidOCREngine.create_engine()
-    local_rapid.confidence_threshold = getattr(base_rapid, "confidence_threshold", 0.0)
+    thr = float(getattr(base_rapid, "confidence_threshold", 0.0) or 0.0)
+    local_rapid = RapidOCREngine(confidence_threshold=thr)
     primary = local_rapid if base.primary is base_rapid else base.primary
     fallbacks = [(eid, local_rapid if eng is base_rapid else eng)
                  for eid, eng in base._fallbacks]
@@ -120,30 +122,83 @@ def _thread_local_ocr_router(base):
 #  环节一：文本识别
 # ═══════════════════════════════════════════════════════════
 def _is_blank_page(img, threshold=0.995) -> bool:
-    """检测图片是否为空白页（白色像素占比超过 threshold）。
-    
-    避免对空白页走完整 fallback 链浪费时间。
-    用 200x200 缩略图采样，threshold 0.995 确保只有几乎全白的页才被跳过。
+    """检测图片是否为空白页（近全白）。
+
+    缩略到 200x200 用 numpy 统计；threshold=0.995 表示约 99.5% 像素接近白色才跳过。
+    检测失败时返回 False，不拦截后续 OCR。
     """
     try:
+        import numpy as np
         from PIL import Image as _PILImage
         if isinstance(img, _PILImage.Image):
-            pil_img = img
+            arr = np.asarray(img.convert("L").resize((200, 200)), dtype=np.uint8)
         else:
-            import numpy as np
-            pil_img = _PILImage.fromarray(img)
-        
-        # 缩小到 200x200 快速检测
-        small = pil_img.convert('L').resize((200, 200))
-        pixels = list(small.getdata())
-        white_count = sum(1 for p in pixels if p > 240)
-        white_ratio = white_count / len(pixels)
+            arr = np.asarray(img)
+            if arr.ndim == 3:
+                # 简易灰度
+                arr = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).astype(np.uint8)
+            if arr.shape[0] > 200 or arr.shape[1] > 200:
+                pil = _PILImage.fromarray(arr).resize((200, 200))
+                arr = np.asarray(pil, dtype=np.uint8)
+        if arr.size == 0:
+            return False
+        white_ratio = float(np.count_nonzero(arr > 240)) / float(arr.size)
         return white_ratio >= threshold
     except Exception:
-        return False  # 检测失败不拦截
+        return False
 
 
-def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, force_ocr=False, ocr_workers=1):
+def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
+    """把 PDF 每一页分成「可抽文本」与「需要 OCR」。
+
+    非 force_ocr 时始终全量扫文本层（成本远低于渲染 OCR），从而正确处理混合 PDF：
+    有字的页走 pdf_text，无字的页再 OCR。
+
+    force_ocr 时仍然提取文本层作为兜底（text_fallback），OCR 优先但失败时回退文本层，
+    避免混合 PDF 中某类页面整页失败。
+
+    返回: (text_by_page: dict[int,str], ocr_pages: set[int], reason: str, text_ratio: float,
+           text_fallback: dict[int,str])
+    """
+    items = extract_pdf_text_pages(filepath)
+    # 构建文本层兜底表（所有有文本的页都记录）
+    text_fallback = {}
+    for item in items:
+        pn = int(item["page_num"])
+        if item.get("has_text") and (item.get("text") or "").strip():
+            text_fallback[pn] = item["text"]
+
+    if force_ocr:
+        # 全部走 OCR，但保留文本层兜底
+        return {}, set(range(1, total_pages + 1)), "force_ocr", 0.0, text_fallback
+
+    text_by_page = {}
+    ocr_pages = set()
+    for item in items:
+        pn = int(item["page_num"])
+        if item.get("has_text"):
+            text_by_page[pn] = item.get("text") or ""
+        else:
+            ocr_pages.add(pn)
+    # 文本层可能漏页号（异常时），补进 OCR
+    seen = set(text_by_page) | ocr_pages
+    for pn in range(1, total_pages + 1):
+        if pn not in seen:
+            ocr_pages.add(pn)
+
+    n = max(total_pages, 1)
+    text_ratio = round(len(text_by_page) / n, 3)
+    if not ocr_pages:
+        reason = "text_pdf"
+    elif not text_by_page:
+        reason = "scanned_or_image_pdf"
+    else:
+        reason = "mixed_text_image_pdf"
+    return text_by_page, ocr_pages, reason, text_ratio, text_fallback
+
+
+def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, force_ocr=False,
+                  ocr_workers=1, denoise=True, max_inflight=0):
     """文本识别 — 扫描件走OCR，可复制件直接抽取文本层；force_ocr=True 时强制走硬识别。返回 (file_id, pages_text, stats_dict)"""
     file_type = get_file_type(filepath)
     filename = Path(filepath).stem
@@ -157,14 +212,23 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
         except Exception:
             expected_pages = 0
 
-    if db.is_stage_done(fid, "recognize") and not force:
+    # force / force_ocr 任一为真都绕过「整文件已完成」缓存
+    if db.is_stage_done(fid, "recognize") and not force and not force_ocr:
         dps = db.get_done_pages(fid)
         if not expected_pages or len(dps) >= expected_pages:
             pages = [f"--- 第{p['page_num']}页 ---\n{(p.get('ocr_text') or '')}" for p in dps]
             return fid, pages, {"pages": len(dps), "engine": dps[0].get("ocr_engine","") if dps else "cached", "time": "0s"}
 
     db.update_file_status(fid, "processing")
-    db.reset_processed(fid)
+    # 重跑归零；断点续跑保留已完成页数，避免进度条/统计被清掉
+    if force or force_ocr:
+        db.reset_processed(fid)
+    else:
+        done_n = len(db.get_done_pages(fid))
+        if hasattr(db, "set_processed_pages"):
+            db.set_processed_pages(fid, done_n)
+        else:
+            db.reset_processed(fid)
     db.add_log(fid, "INFO", f"文本识别: {filepath}")
     if hasattr(ocr, "set_usage_context"):
         ocr.set_usage_context(fid)
@@ -173,80 +237,116 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     fb_pages, sfb_pages, nfb_pages, page_errs = [], [], [], []
     tli = None; total_pages = 0; render_dpi = "N/A"; ocr_times = []
     used_engine = getattr(ocr, "primary_engine_id", "rapid")
+    # 统一按页收集，最后再按页序拼 all_text（避免缓存页/OCR页顺序错乱）
+    results_by_page = {}
+    skip_flag = {"skip": False}
 
     try:
         if file_type == "pdf":
             total_pages = get_pdf_page_count(filepath)
             db.update_file_pages(fid, total_pages)
+            for pn in range(1, total_pages + 1):
+                db.add_page(fid, pn)
 
-            try: tli = analyze_pdf_text_layer(filepath)
-            except Exception as e:
-                logger.warning(f"PDF文本层预检失败，默认走OCR: {e}")
-                tli = {"total_pages": total_pages, "sampled_pages": 0, "text_pages": 0,
-                       "text_ratio": 0, "needs_ocr": True, "reason": "preflight_failed"}
-
-            if force_ocr:
-                tli["needs_ocr"] = True
-                tli["reason"] = "force_ocr"
+            text_by_page, ocr_needed, class_reason, class_ratio, text_fallback = _classify_pdf_pages(
+                filepath, total_pages, force_ocr=force_ocr
+            )
 
             if ocr and hasattr(ocr, "get_recommended_dpi"):
                 render_dpi = ocr.get_recommended_dpi(total_pages)
             else:
                 render_dpi = 150 if total_pages > 300 else (200 if total_pages > 100 else 300)
-            if tli and tli.get("text_ratio", 0) > 0.3:
-                render_dpi = max(144, render_dpi - 56)
+            if class_ratio > 0.3 and not force_ocr:
+                render_dpi = max(144, int(render_dpi) - 56 if isinstance(render_dpi, (int, float)) else 144)
 
-            for pn in range(1, total_pages + 1): db.add_page(fid, pn)
             _status(file=filename, pages=f"0/{total_pages}", stage="预检",
-                    scan=tli.get("reason", "unknown"), text_ratio=tli.get("text_ratio", 0), dpi=render_dpi)
-            db.add_log(fid, "INFO", f"预检: {tli.get('reason', 'unknown')}, 文本比例={tli.get('text_ratio', 0)}")
+                    scan=class_reason, text_ratio=class_ratio, dpi=render_dpi)
+            db.add_log(
+                fid, "INFO",
+                f"预检: {class_reason}, 文本页={len(text_by_page)}, OCR页={len(ocr_needed)}, "
+                f"文本比例={class_ratio}",
+            )
 
-            text_layer_pages = None
-            if tli and not tli.get("needs_ocr", True) and not force:
-                text_layer_pages = extract_pdf_text_pages(filepath)
-                if any(not item.get("has_text") for item in text_layer_pages):
-                    tli["needs_ocr"] = True
-                    tli["reason"] = "mixed_text_image_pdf"
+            reprocess = force or force_ocr
+            pending_nums = {p["page_num"] for p in db.get_pending_pages(fid)}
 
-            if tli and not tli.get("needs_ocr", True) and not force:
-                t0 = time.time(); pdf_times = []
-                for item in text_layer_pages or []:
-                    if _skip_requested():
-                        _clear_skip_signal()  # 消费信号：本次只跳过当前这一个文件
-                        db.update_file_status(fid, "skipped")
-                        db.add_log(fid, "WARNING", "用户请求跳过此文件（文字抽取阶段）")
-                        return fid, all_text, {"pages": total_pages, "errors": error_pages,
-                                                "engine": "pdf_text", "skipped": True}
-                    pn, txt = item["page_num"], item.get("text", "")
-                    db.update_page_ocr(fid, pn, "done", text=txt, confidence=1.0, engine="pdf_text", words=[])
-                    all_text.append(f"--- 第{pn}页 ---\n{txt}")
-                    db.increment_processed(fid)
-                    pe = time.time() - t0; pdf_times.append(pe)
-                    at = sum(pdf_times) / len(pdf_times) if pdf_times else 0
-                    rem = total_pages - pn
-                    et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
-                    _status(file=filename, pages=f"{pn}/{total_pages}", stage="文本识别",
-                            engine="pdf_text", conf="100%", avg=f"{at:.1f}s", eta=et, dpi=render_dpi)
-                db.add_log(fid, "INFO", "文本层抽取完成，跳过OCR")
+            # ── 1) 有文本层的页：直接写入（或断点续跑时复用缓存）──
+            t0 = time.time()
+            text_done = 0
+            for pn in sorted(text_by_page.keys()):
+                if _skip_requested():
+                    _clear_skip_signal()
+                    db.update_file_status(fid, "skipped")
+                    db.add_log(fid, "WARNING", "用户请求跳过此文件（文字抽取阶段）")
+                    return fid, all_text, {"pages": total_pages, "errors": error_pages,
+                                            "engine": "pdf_text", "skipped": True}
+                txt = text_by_page[pn]
+                if not reprocess:
+                    pd = db.get_page(fid, pn)
+                    if pd and pd.get("ocr_status") == "done" and (pd.get("ocr_text") or ""):
+                        results_by_page[pn] = {
+                            "page_num": pn, "text": pd.get("ocr_text") or "",
+                            "ok": True, "engine": pd.get("ocr_engine") or "pdf_text",
+                        }
+                        text_done += 1
+                        continue
+                # 文本层无结构化 md：显式 md_text=""，避免旧 ocr_md_text 残留压过新正文
+                db.update_page_ocr(
+                    fid, pn, "done", text=txt, md_text="", confidence=1.0,
+                    engine="pdf_text", words=[],
+                )
+                results_by_page[pn] = {
+                    "page_num": pn, "text": txt, "ok": True, "engine": "pdf_text",
+                }
+                db.increment_processed(fid)
+                text_done += 1
+                at = (time.time() - t0) / max(text_done, 1)
+                rem = len(text_by_page) - text_done
+                et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
+                _status(file=filename, pages=f"{text_done}/{total_pages}", stage="文本识别",
+                        engine="pdf_text", conf="100%", avg=f"{at:.1f}s", eta=et, dpi=render_dpi)
+
+            if text_by_page and not ocr_needed:
                 used_engine = "pdf_text"
-            else:
-                pnums = (set(range(1, total_pages + 1)) if force
-                         else {p["page_num"] for p in db.get_pending_pages(fid)})
-                rendered_pages = set()
+                db.add_log(fid, "INFO", "文本层抽取完成，全部页面跳过OCR")
+            elif text_by_page and ocr_needed:
+                used_engine = "mixed"
+                db.add_log(
+                    fid, "INFO",
+                    f"混合PDF: {len(text_by_page)} 页文本层 + {len(ocr_needed)} 页OCR",
+                )
 
+            # ── 2) 需要 OCR 的页 ──
+            if ocr_needed:
+                if reprocess:
+                    pnums = set(ocr_needed)
+                else:
+                    pnums = set(ocr_needed) & pending_nums
+                    # 已完成的 OCR 页直接装入 results
+                    for pn in ocr_needed - pnums:
+                        pd = db.get_page(fid, pn)
+                        if pd and pd.get("ocr_status") == "done":
+                            results_by_page[pn] = {
+                                "page_num": pn,
+                                "text": pd.get("ocr_text") or "",
+                                "ok": True,
+                                "engine": pd.get("ocr_engine") or "cached",
+                            }
+                        elif pd and pd.get("ocr_status") == "error":
+                            # 不在 pending 却是 error 的极端情况，仍加入重试
+                            pnums.add(pn)
+
+                rendered_pages = set()
                 ocr_lock = threading.Lock()
                 completed_ocr = 0
                 ocr_workers = (
                     1
                     if getattr(ocr, "requires_single_worker", False)
-                    else ocr_workers
+                    else max(1, int(ocr_workers or 1))
                 )
                 _tls_ocr = threading.local()
 
                 def _thread_ocr():
-                    """多 worker 并发时每个 worker 线程用独立 router 实例（内含独立
-                    RapidOCR，见 core/ocr_engine.py 线程安全约束）；单 worker 时
-                    直接返回共享 router，行为不变。"""
                     if ocr_workers <= 1:
                         return ocr
                     inst = getattr(_tls_ocr, "router", None)
@@ -256,25 +356,22 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     return inst
 
                 def _ocr_worker(pn, img):
-                    # 空白页检测：白色像素占比 >98% 直接跳过，不走 OCR
                     if _is_blank_page(img):
-                        with ocr_lock:
-                            db.update_page(fid, pn, ocr_status='done',
-                                          ocr_engine='blank_skip',
-                                          ocr_text='', ocr_md_text='')
-                            completed_ocr += 1
                         logger.info("空白页跳过: page=%d", pn)
-                        return {"page_num": pn, "text": "",
-                                "md_raw": "", "confidence": 1.0,
-                                "words": [], "engine": "blank_skip",
-                                "error_msg": None, "ok": True}
-                    
-                    im = preprocess_image(img) if is_low_quality_image(img) else img
-                    # usage 上下文记在主 router 上（take_usage 按线程 id 映射 file_id）；
-                    # 识别调用走本线程独立实例，避免 RapidOCR 跨线程共享
+                        return {
+                            "page_num": pn, "text": "", "md_raw": "",
+                            "confidence": 1.0, "words": [], "engine": "blank_skip",
+                            "error_msg": None, "ok": True,
+                        }
+                    im = (
+                        preprocess_image(img, denoise=denoise)
+                        if is_low_quality_image(img)
+                        else img
+                    )
                     if hasattr(ocr, "set_usage_context"):
                         ocr.set_usage_context(fid)
                     worker_ocr = _thread_ocr()
+                    le = "ocr_failed"
                     for att in range(max_retries + 1):
                         try:
                             res = worker_ocr.ocr_image(im)
@@ -287,35 +384,29 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     "md_raw": res.get("md_raw", ""),
                                     "confidence": res.get("confidence", 0),
                                     "words": res.get("words", []),
-                                    "engine": eng, "error_msg": fb,
-                                    "ok": True
+                                    "engine": eng, "error_msg": fb, "ok": True,
                                 }
                             le = res.get("error") or "empty_ocr_text"
                             if att < max_retries:
-                                with ocr_lock: db.increment_page_retry(fid, pn)
+                                with ocr_lock:
+                                    db.increment_page_retry(fid, pn)
                                 time.sleep(0.5)
                         except Exception as e:
                             le = str(e)
                             if att < max_retries:
-                                with ocr_lock: db.increment_page_retry(fid, pn)
+                                with ocr_lock:
+                                    db.increment_page_retry(fid, pn)
                                 time.sleep(1)
-                    return {
-                        "page_num": pn, "ok": False,
-                        "error_msg": le or "ocr_failed"
-                    }
+                    return {"page_num": pn, "ok": False, "error_msg": le or "ocr_failed"}
 
-                results_by_page = {}
-                skip_flag = {"skip": False}
-                # 流式取页 + 有界窗口提交：在途页图像最多 max_inflight 张，
-                # 避免旧实现把整本 PDF 攒进 ocr_tasks 导致大 PDF 内存暴涨
-                max_inflight = max(1, ocr_workers * 2)
-                ocr_planned = len(pnums)   # 进度分母：计划 OCR 的页数
+                max_inflight = max(1, max_inflight) if max_inflight > 0 else max(1, ocr_workers * 2)
+                ocr_planned = max(1, len(pnums))
+                page_t0 = {}  # future -> 提交时间
                 with ThreadPoolExecutor(max_workers=ocr_workers) as ocr_pool:
                     futs = {}
                     page_iter = pdf_to_images(filepath, dpi=render_dpi)
                     exhausted = False
                     while True:
-                        # 窗口有空位且页未取尽：从生成器取一页立即提交
                         if not exhausted and len(futs) < max_inflight:
                             try:
                                 pn, img = next(page_iter)
@@ -324,20 +415,20 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 continue
                             rendered_pages.add(pn)
                             if pn not in pnums:
-                                pd = db.get_page(fid, pn)
-                                if pd and pd.get("ocr_text"):
-                                    all_text.append(f"--- 第{pn}页 ---\n{pd['ocr_text']}")
+                                # 不渲染 OCR 的页（文本层页或已缓存）——释放图像，不提交
                                 continue
-                            futs[ocr_pool.submit(_ocr_worker, pn, img)] = pn
+                            fut = ocr_pool.submit(_ocr_worker, pn, img)
+                            futs[fut] = pn
+                            page_t0[fut] = time.time()
                             continue
-                        # 窗口满或页已取尽：先消费已完成结果，腾出窗口再继续取页
                         if not futs:
                             break
                         done, _ = wait(list(futs.keys()), return_when=FIRST_COMPLETED)
                         for fut in done:
                             futs.pop(fut, None)
+                            p_elapsed = time.time() - page_t0.pop(fut, time.time())
                             if _skip_requested():
-                                _clear_skip_signal()  # 消费信号：本次只跳过当前这一个文件
+                                _clear_skip_signal()
                                 skip_flag["skip"] = True
                                 for f in futs:
                                     f.cancel()
@@ -347,81 +438,139 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 completed_ocr += 1
                                 pn = r["page_num"]
                                 if r.get("ok"):
-                                    db.update_page_ocr(fid, pn, "done",
-                                        text=r["text"], md_text=r.get("md_raw", ""),
+                                    db.update_page_ocr(
+                                        fid, pn, "done",
+                                        text=r.get("text") or "",
+                                        md_text=r.get("md_raw", ""),
                                         confidence=r.get("confidence"),
-                                        engine=r.get("engine"), words=r.get("words", []),
-                                        error_msg=r.get("error_msg"))
+                                        engine=r.get("engine"),
+                                        words=r.get("words", []),
+                                        error_msg=r.get("error_msg"),
+                                    )
                                     results_by_page[pn] = r
-                                    used_engine = r["engine"]
+                                    used_engine = r.get("engine") or used_engine
                                 else:
-                                    error_pages.append(pn)
-                                    db.update_page_ocr(fid, pn, "error",
-                                        error_msg=r.get("error_msg"))
-                                    results_by_page[pn] = {"text": "", "ok": False,
-                                        "page_num": pn, "error_msg": r.get("error_msg")}
-                                    page_errs.append({"page": pn, "type": "ocr_failed",
-                                        "reason": r.get("error_msg", ""), "fallback": "none"})
+                                    # OCR 失败 → 尝试文本层兜底
+                                    fb_text = text_fallback.get(pn, "")
+                                    if fb_text.strip():
+                                        db.update_page_ocr(
+                                            fid, pn, "done",
+                                            text=fb_text, md_text="",
+                                            confidence=0.5,
+                                            engine="pdf_text_fallback",
+                                            words=[],
+                                            error_msg=f"ocr_failed({r.get('error_msg','')}), fallback=pdf_text",
+                                        )
+                                        results_by_page[pn] = {
+                                            "page_num": pn, "text": fb_text, "ok": True,
+                                            "engine": "pdf_text_fallback",
+                                        }
+                                        page_errs.append({
+                                            "page": pn, "type": "ocr_failed",
+                                            "reason": r.get("error_msg", ""),
+                                            "fallback": "pdf_text",
+                                        })
+                                        logger.info(
+                                            "页%d OCR失败，回退文本层兜底 (%d字符)",
+                                            pn, len(fb_text),
+                                        )
+                                    else:
+                                        error_pages.append(pn)
+                                        db.update_page_ocr(
+                                            fid, pn, "error", error_msg=r.get("error_msg"),
+                                        )
+                                        results_by_page[pn] = {
+                                            "text": "", "ok": False, "page_num": pn,
+                                            "error_msg": r.get("error_msg"),
+                                        }
+                                        page_errs.append({
+                                            "page": pn, "type": "ocr_failed",
+                                            "reason": r.get("error_msg", ""), "fallback": "none",
+                                        })
                                 db.increment_processed(fid)
-                                _status(file=filename,
-                                        pages=f"{completed_ocr}/{ocr_planned}",
-                                        stage="文本识别",
-                                        engine=used_engine,
-                                        err=len(error_pages),
-                                        dpi=render_dpi)
+                                _status(
+                                    file=filename,
+                                    pages=f"{len(results_by_page)}/{total_pages}",
+                                    stage="文本识别",
+                                    engine=used_engine,
+                                    err=len(error_pages),
+                                    dpi=render_dpi,
+                                    page_sec=round(p_elapsed, 1),
+                                )
                         if skip_flag["skip"]:
                             break
 
                     if skip_flag["skip"]:
-                        # 提前结束：显式关闭生成器，释放未渲染页与 PDF 句柄
                         try:
                             page_iter.close()
                         except Exception:
                             pass
                     else:
-                        # 生成器耗尽后才能确定哪些页渲染失败（与原有逻辑一致）
-                        missing_pages = set(range(1, total_pages + 1)) - rendered_pages
+                        # 仅统计「计划 OCR 却未渲染」的页
+                        missing_pages = pnums - rendered_pages
                         for pn in sorted(missing_pages):
                             error_pages.append(pn)
                             db.update_page_ocr(fid, pn, "error", error_msg="pdf_render_failed")
                             results_by_page[pn] = {
                                 "text": "", "ok": False, "page_num": pn,
-                                "error_msg": "pdf_render_failed"
+                                "error_msg": "pdf_render_failed",
                             }
-                            page_errs.append({"page": pn, "type": "pdf_render_failed",
-                                              "reason": "PDF页面无法渲染", "fallback": "none"})
+                            page_errs.append({
+                                "page": pn, "type": "pdf_render_failed",
+                                "reason": "PDF页面无法渲染", "fallback": "none",
+                            })
                             db.increment_processed(fid)
 
-                for pn in sorted(results_by_page.keys()):
-                    r = results_by_page[pn]
-                    if r.get("ok"):
-                        all_text.append(f"--- 第{pn}页 ---\n{r['text']}")
-                    else:
-                        all_text.append(f"--- 第{pn}页 [识别失败] ---\n")
+            # 按页序拼装 all_text
+            for pn in range(1, total_pages + 1):
+                r = results_by_page.get(pn)
+                if r is None:
+                    all_text.append(f"--- 第{pn}页 [未处理] ---\n")
+                elif r.get("ok"):
+                    all_text.append(f"--- 第{pn}页 ---\n{r.get('text') or ''}")
+                else:
+                    all_text.append(f"--- 第{pn}页 [识别失败] ---\n")
 
-                if skip_flag["skip"]:
-                    db.update_file_status(fid, "skipped")
-                    db.add_log(fid, "WARNING", "用户请求跳过此文件")
-                    return fid, all_text, {"pages": total_pages, "errors": error_pages,
-                                            "engine": used_engine, "skipped": True}
+            if skip_flag["skip"]:
+                db.update_file_status(fid, "skipped")
+                db.add_log(fid, "WARNING", "用户请求跳过此文件")
+                _flush_ocr_usage(db, ocr, fid=fid)
+                if _CURRENT_RUN_ID and total_pages:
+                    try:
+                        db.update_run_pages(_CURRENT_RUN_ID, total_pages)
+                    except Exception:
+                        pass
+                return fid, all_text, {"pages": total_pages, "errors": error_pages,
+                                        "engine": used_engine, "skipped": True}
 
         else:
             total_pages = 1; db.update_file_pages(fid, 1); db.add_page(fid, 1)
             im = image_to_array(filepath)
-            im = preprocess_image(im) if is_low_quality_image(im) else im
-            res = ocr.ocr_image(im); eng = res.get("engine", "rapid"); used_engine = eng
-            if res.get("text"):
-                fb = _fb(fid, 1, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
-                db.update_page_ocr(fid, 1, "done", text=res["text"],
-                                   md_text=res.get("md_raw", ""),
-                                   confidence=res.get("confidence"), engine=eng,
-                                   words=res.get("words",[]), error_msg=fb)
-                all_text.append(res["text"])
+            if _is_blank_page(im):
+                eng = "blank_skip"; used_engine = eng
+                db.update_page_ocr(fid, 1, "done", text="", md_text="",
+                                   confidence=1.0, engine=eng, words=[])
+                all_text.append("")
+                res = {"confidence": 1.0}
             else:
-                err = res.get("error") or "empty_ocr_text"
-                error_pages.append(1)
-                page_errs.append({"page":1,"type":"ocr_failed","reason":err,"fallback":"none"})
-                db.update_page_ocr(fid, 1, "error", error_msg=err)
+                im = (
+                    preprocess_image(im, denoise=denoise)
+                    if is_low_quality_image(im)
+                    else im
+                )
+                res = ocr.ocr_image(im); eng = res.get("engine", "rapid"); used_engine = eng
+                if res.get("text"):
+                    fb = _fb(fid, 1, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
+                    db.update_page_ocr(fid, 1, "done", text=res["text"],
+                                       md_text=res.get("md_raw", ""),
+                                       confidence=res.get("confidence"), engine=eng,
+                                       words=res.get("words",[]), error_msg=fb)
+                    all_text.append(res["text"])
+                else:
+                    err = res.get("error") or "empty_ocr_text"
+                    error_pages.append(1)
+                    page_errs.append({"page":1,"type":"ocr_failed","reason":err,"fallback":"none"})
+                    db.update_page_ocr(fid, 1, "error", error_msg=err)
             db.increment_processed(fid)
             _status(file=filename, pages="1/1", stage="文本识别", engine=eng,
                     conf=f"{res.get('confidence',0)*100:.0f}%", dpi=render_dpi)
@@ -439,10 +588,20 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
         db.mark_stage(fid, "recognize", "error")
         db.add_log(fid, "ERROR", f"文本识别中断: {e}")
         _flush_ocr_usage(db, ocr, fid=fid)
+        if _CURRENT_RUN_ID and total_pages:
+            try:
+                db.update_run_pages(_CURRENT_RUN_ID, total_pages)
+            except Exception:
+                pass
         return fid, all_text, {"pages": total_pages, "errors": error_pages, "engine": used_engine,
                                 "fatal_error": str(e)}
 
     _flush_ocr_usage(db, ocr, fid=fid)
+    if _CURRENT_RUN_ID and total_pages:
+        try:
+            db.update_run_pages(_CURRENT_RUN_ID, total_pages)
+        except Exception:
+            pass
 
     return fid, all_text, {"pages": total_pages, "errors": error_pages, "engine": used_engine}
 
@@ -465,28 +624,73 @@ def _fb(fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe):
 # ═══════════════════════════════════════════════════════════
 #  环节二：文档生成
 # ═══════════════════════════════════════════════════════════
-def run_output(db, filepath, output_dir, force=False, output_name=None):
-    """只生成 Markdown 输出。"""
+def run_output(db, filepath, output_dir, force=False, output_name=None,
+               formats=None):
+    """按 formats 生成输出（md / epub）。force=False 且环节已完成时复用已有文件。
+
+    formats: None 或 list，默认 ["md"]。可用值 "md" / "epub"。
+    """
+    formats = list(formats) if formats else ["md"]
     filename = Path(filepath).stem
+    out_stem = output_name or filename
     fr = db.add_file(filepath)
     fid = fr["id"]
 
-    db.add_log(fid, "INFO", f"文档生成: {filepath}")
+    md_path = Path(output_dir) / "markdown" / f"{out_stem}.md"
+    epub_path = Path(output_dir) / "epub" / f"{out_stem}.epub"
+
+    # 缓存命中：所有已选格式文件都在才算跳过
+    want_md = "md" in formats
+    want_epub = "epub" in formats
+    all_cached = (
+        db.is_stage_done(fid, "output") and not force
+        and (not want_md or md_path.is_file())
+        and (not want_epub or epub_path.is_file())
+    )
+    if all_cached:
+        db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(formats)}")
+        _status(file=filename, stage="文档生成", step="缓存", conf="100%")
+        return fid, {"md": str(md_path) if want_md else None,
+                     "epub": str(epub_path) if want_epub else None,
+                     "generated": [], "status": "skipped"}
+
+    db.add_log(fid, "INFO", f"文档生成: {filepath} (formats={','.join(formats)})")
     _status(file=filename, stage="文档生成", step="开始")
 
     dps = db.get_all_pages(fid) if hasattr(db, "get_all_pages") else db.get_done_pages(fid)
-    try:
-        md = save_markdown_output(output_dir, output_name or filename, dps)
-        _status(file=filename, stage="文档生成", step="Markdown", conf="100%")
-    except Exception as e:
+
+    generated = []
+    md_result = None
+    epub_result = None
+    failed = []
+
+    if want_md:
+        try:
+            md_result = save_markdown_output(output_dir, out_stem, dps)
+            generated.append(md_result)
+            _status(file=filename, stage="文档生成", step="Markdown", conf="60%")
+        except Exception as e:
+            db.add_log(fid, "ERROR", f"Markdown输出失败: {e}")
+            failed.append(f"md: {e}")
+
+    if want_epub:
+        try:
+            epub_result = save_epub_output(output_dir, out_stem, dps)
+            generated.append(epub_result)
+            _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
+        except Exception as e:
+            db.add_log(fid, "ERROR", f"EPUB输出失败: {e}")
+            failed.append(f"epub: {e}")
+
+    if not generated:
         db.mark_stage(fid, "output", "error")
-        db.add_log(fid, "ERROR", f"Markdown输出失败: {e}")
-        db.update_file_status(fid, "error", error_msg=f"run_output: {e}")
-        return fid, {"md": None, "generated": [], "error": str(e)}
+        db.update_file_status(fid, "error", error_msg=f"run_output: {'; '.join(failed) or '无输出'}")
+        return fid, {"md": None, "epub": None, "generated": [],
+                     "error": "; ".join(failed) or "无输出"}
 
     db.mark_stage(fid, "output", "done")
-    db.add_log(fid, "INFO", f"文档生成完成: {Path(md).name}")
-    return fid, {"md": md, "generated": [md]}
+    db.add_log(fid, "INFO", f"文档生成完成: {', '.join(Path(g).name for g in generated)}")
+    return fid, {"md": md_result, "epub": epub_result, "generated": generated}
 
 
 # ═══════════════════════════════════════════════════════════
@@ -494,9 +698,14 @@ def run_output(db, filepath, output_dir, force=False, output_name=None):
 # ═══════════════════════════════════════════════════════════
 def run_workflow(db, ocr, files, output_dir, stages=None,
                  force=False, workers=1,
-                 max_retries=2, report_failed_pages=True, force_ocr=False, ocr_workers=1):
-    """批量执行环节 — 每个文件依次经过指定 stages"""
+                 max_retries=2, report_failed_pages=True, force_ocr=False, ocr_workers=1,
+                 denoise=True, max_inflight=0, formats=None):
+    """批量执行环节 — 每个文件依次经过指定 stages
+
+    formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "epub"。
+    """
     stages = stages or ["recognize", "output"]
+    formats = list(formats) if formats else ["md"]
     results = []
     stem_counts = {}
     for path in files:
@@ -521,6 +730,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         total_pages += file_page_counts[f]
 
     def do(fp):
+        # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
+        worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
         if _skip_requested():
             _clear_skip_signal()
             print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
@@ -536,9 +747,12 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                 fr[st] = "skipped_by_user"
                 break
             if st == "recognize":
-                fid, _, stats = run_recognize(db, ocr, fp, output_dir,
-                                               max_retries=max_retries, force=force,
-                                               force_ocr=force_ocr, ocr_workers=ocr_workers)
+                fid, _, stats = run_recognize(
+                    db, worker_ocr, fp, output_dir,
+                    max_retries=max_retries, force=force,
+                    force_ocr=force_ocr, ocr_workers=ocr_workers,
+                    denoise=denoise, max_inflight=max_inflight,
+                )
                 fr["recognize"] = stats
                 if stats.get("skipped"):
                     print(f"  [SKIP] 文件已被跳过，跳过后续环节: {Path(fp).name}", flush=True)
@@ -550,10 +764,15 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     fr["partial"] = True
             elif st == "output":
                 _, res = run_output(db, fp, output_dir, force=force,
-                                    output_name=output_name(fp))
+                                    output_name=output_name(fp), formats=formats)
                 fr["output"] = res
                 if res.get("error"):
                     fr["error"] = res["error"]
+        batch_idx = f"{files.index(fp)+1}/{len(files)}"
+        if fr.get("error"):
+            _status(file=Path(fp).name, stage="失败", batch=batch_idx)
+        elif not fr.get("skipped"):
+            _status(file=Path(fp).name, stage="完成", batch=batch_idx)
         return {"file": fp, **fr}
 
     if workers <= 1:
@@ -598,7 +817,8 @@ def _load_config():
             "engines": {
                 "rapid": {"enabled": True, "confidence_threshold": 0.0},
                 "glm":   {"enabled": True},
-                "paddleocr_vl": {"enabled": True},
+                "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
+                "mineru": {"enabled": False},    # 可选；默认关闭（常不稳定）
             },
             "preprocess": {"denoise": True},
         },
@@ -659,10 +879,57 @@ def _resolve_ocr_card(cards, requested_card_id=None):
     if not card_id:
         raise ValueError(f"{source} 未指定 OCR 模型卡")
 
+    # 旧 VL / 空槽位 → 经典 PaddleOCR 中层
+    if card_id in {"paddleocr-vl", "paddleocr-vl-1.5", "mineru", "mineru-pipeline"}:
+        # mineru 仍可选：仅当卡片池里真有 mineru 卡时保留；否则迁到 paddleocr
+        if card_id.startswith("mineru"):
+            has_mineru = any(
+                c.get("id") in ("mineru", "mineru-pipeline")
+                for c in (cards or {}).get("visual_cards", [])
+            )
+            if not has_mineru:
+                logger.warning("OCR 卡片 %s 不可用，解析为 paddleocr（中层）", card_id)
+                card_id = "paddleocr"
+                source = f"{source}→paddleocr(migrated)"
+        else:
+            logger.warning("OCR 卡片 %s（VL）已退役，解析为 paddleocr（经典中层）", card_id)
+            card_id = "paddleocr"
+            if requested_card_id is not None:
+                source = "--ocr-card→paddleocr(migrated)"
+            else:
+                source = "model_cards.json:slots.ocr→paddleocr(migrated)"
+
     card = next(
         (item for item in (cards or {}).get("visual_cards", []) if item.get("id") == card_id),
         None,
     )
+    if card is None and card_id == "paddleocr":
+        card = {
+            "id": "paddleocr",
+            "name": "PaddleOCR（中层 / Markdown）",
+            "provider": "本地引擎",
+            "type": "visual",
+            "is_local": True,
+            "builtin": True,
+            "model_id": "PP-OCRv5_mobile",
+            "extra": {
+                "client_python": r"D:\path\python.exe",
+                "det_model": "PP-OCRv5_mobile_det",
+                "rec_model": "PP-OCRv5_mobile_rec",
+                "auto_start": True,
+                "output_format": "md",
+            },
+        }
+    if card is None and card_id == "rapid-ocr":
+        card = {
+            "id": "rapid-ocr",
+            "name": "RapidOCR",
+            "provider": "本地引擎",
+            "type": "visual",
+            "is_local": True,
+            "builtin": True,
+            "extra": {},
+        }
     if card is None:
         available = ", ".join(
             str(item.get("id"))
@@ -673,7 +940,7 @@ def _resolve_ocr_card(cards, requested_card_id=None):
     return card, source
 
 
-def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None):
+def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None, mineru_ok=None):
     """Return the non-secret runtime OCR configuration shown in console and logs."""
     card = engine_meta["card"]
     return (
@@ -682,31 +949,89 @@ def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None):
         f"card_name={card.get('name') or '-'} "
         f"model_id={card.get('model_id') or '-'} "
         f"primary={ocr.primary_engine_id} "
-        f"paddle_fallback={'ready' if paddle_ok else 'unavailable'} "
+        f"paddle_mid={'ready' if paddle_ok else 'unavailable'} "
         f"rapid_fallback={'ready' if rapid_ok else 'unavailable'}"
     )
+
+
+def _warmup_local_engines(ocr) -> None:
+    """在批量开始前唤醒需要常驻进程的本地 OCR（PaddleOCR 中层 / MinerU）。
+
+    RapidOCR 进程内加载，无需预热。失败只打日志，不中断流程。
+    """
+    if ocr is None:
+        return
+    engines = []
+    primary = getattr(ocr, "primary", None)
+    primary_id = getattr(ocr, "primary_engine_id", "") or ""
+    if primary is not None:
+        engines.append((primary_id or "primary", primary))
+    for eid, eng in getattr(ocr, "_fallbacks", []) or []:
+        if eng is not None and eng is not primary:
+            engines.append((eid, eng))
+
+    for eid, eng in engines:
+        name = type(eng).__name__.lower()
+        if eid not in ("paddleocr", "mineru") and "paddle" not in name and "mineru" not in name:
+            continue
+        ensure = getattr(eng, "ensure_ready", None)
+        if not callable(ensure):
+            continue
+        if not getattr(eng, "available", True):
+            logger.warning("跳过预热：引擎 %s 当前不可用（路径/依赖缺失）", eid)
+            print(f"   [!] 引擎 {eid} 不可用，跳过预热", flush=True)
+            continue
+        print(f"   [*] 预热本地引擎: {eid} ...", flush=True)
+        _status(stage="预热", engine=eid)
+        try:
+            err = ensure()
+            if err:
+                logger.warning(
+                    "预热失败 engine=%s error_type=%s error=%s",
+                    eid,
+                    err.get("error_type"),
+                    err.get("error"),
+                )
+                print(
+                    f"   [!] 预热失败 {eid}: {err.get('error_type')}: {err.get('error')}",
+                    flush=True,
+                )
+            else:
+                print(f"   [OK] 引擎就绪: {eid}", flush=True)
+        except Exception as exc:
+            logger.warning("预热异常 engine=%s: %s", eid, exc, exc_info=True)
+            print(f"   [!] 预热异常 {eid}: {exc}", flush=True)
 
 
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
     """Create the selected OCR primary with a full fallback chain.
 
-    Fallback order is always: GLM → MinerU → PaddleOCR-VL → Rapid.
-    The selected primary is removed from the fallback list; the rest
-    are tried in order when the primary (or a prior fallback) fails.
+    档位：
+      高 = GLM（云端）
+      中 = 经典 PaddleOCR（默认本地，非 VL）
+      低 = RapidOCR 兜底
+    MinerU 可选（config 默认关闭）；PaddleOCR-VL 已退役。
+    Fallback 顺序：GLM → PaddleOCR → Rapid（+ 可选 MinerU）
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
     card_id = card["id"]
+
     rapid_cfg = (ocr_eng_cfg.get("rapid", {}) or {})
     glm_cfg = (ocr_eng_cfg.get("glm", {}) or {})
-    paddle_cfg = (ocr_eng_cfg.get("paddleocr_vl", {}) or {})
+    paddle_cfg = (ocr_eng_cfg.get("paddleocr", {}) or {})
+    # 兼容旧 key
+    if not paddle_cfg and (ocr_eng_cfg.get("paddleocr_vl") or {}):
+        paddle_cfg = ocr_eng_cfg.get("paddleocr_vl") or {}
+    mineru_cfg = (ocr_eng_cfg.get("mineru", {}) or {})
     rapid_enabled = rapid_cfg.get("enabled", True)
-    paddle_enabled = paddle_cfg.get("enabled", True)
     glm_enabled = glm_cfg.get("enabled", True)
+    paddle_enabled = paddle_cfg.get("enabled", True)
+    mineru_enabled = mineru_cfg.get("enabled", False)
 
     # --- Build all engines by card id ---
     engine_map: dict[str, tuple[str, Any]] = {}  # id -> (engine_id, engine_obj)
 
-    # Rapid (always first to construct, cheap local engine)
+    # Rapid（低档兜底，进程内，带 md_raw）
     rapid = None
     if rapid_enabled:
         try:
@@ -717,80 +1042,99 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
         except Exception as exc:
             logger.error("RapidOCR engine construction failed: %s", exc, exc_info=True)
 
-    # GLM
+    # GLM（高档云端）
     glm_engine = None
     if glm_enabled:
         glm_card = next(
             (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "glm-ocr"),
             None,
-        )
-        if glm_card and glm_card.get("api_key"):
+        ) or {}
+        glm_key = (glm_card.get("api_key") or "").strip() or os.getenv("GLM_API_KEY") or ""
+        if glm_key:
             try:
                 glm_engine = GLMOCREngine(
-                    api_key=glm_card.get("api_key") or None,
+                    api_key=glm_key,
                     base_url=glm_card.get("base_url") or None,
                     model=glm_card.get("model_id") or None,
-                    qpm=glm_card.get("extra", {}).get("qpm", 60),
-                    max_concurrent=glm_card.get("extra", {}).get("max_concurrent", 2),
+                    qpm=(glm_card.get("extra") or {}).get("qpm", 60),
+                    max_concurrent=(glm_card.get("extra") or {}).get("max_concurrent", 2),
                 )
                 engine_map["glm-ocr"] = ("glm", glm_engine)
             except Exception as exc:
                 logger.error("GLM OCR engine construction failed: %s", exc, exc_info=True)
+        else:
+            logger.info("GLM-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
 
-    # MinerU（支持 mineru 和 mineru-pipeline 两张卡片）
-    mineru_card = next(
-        (c for c in (cards or {}).get("visual_cards", [])
-         if c.get("id") in ("mineru", "mineru-pipeline")),
-        None,
-    )
-    # 优先用用户选中的 MinerU 卡片（决定 backend 是 hybrid-engine 还是 pipeline）
-    selected_mineru_card = next(
-        (c for c in (cards or {}).get("visual_cards", [])
-         if card_id == c.get("id") and card_id in ("mineru", "mineru-pipeline")),
-        None,
-    )
-    effective_mineru_card = selected_mineru_card or mineru_card
-    if effective_mineru_card:
-        try:
-            mineru_engine = MinerUOCREngine(effective_mineru_card)
-            engine_map["mineru"] = ("mineru", mineru_engine)
-            engine_map["mineru-pipeline"] = ("mineru", mineru_engine)
-        except Exception as exc:
-            logger.error("MinerU engine construction failed: %s", exc, exc_info=True)
-
-    # PaddleOCR-VL
-    paddle = None
+    # 经典 PaddleOCR（中档默认）
+    paddle_engine = None
     if paddle_enabled:
         paddle_card = next(
-            (c for c in (cards or {}).get("visual_cards", [])
-             if c.get("id") in {"paddleocr-vl", "paddleocr-vl-1.5"}),
+            (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "paddleocr"),
             None,
         )
-        if paddle_card:
+        if paddle_card is None and card_id == "paddleocr":
+            paddle_card = card
+        if paddle_card is None:
+            # 即使卡片未写进 json，也构建默认中层，保证 fallback 可用
+            paddle_card = {
+                "id": "paddleocr",
+                "name": "PaddleOCR（中层 / Markdown）",
+                "model_id": "PP-OCRv5_mobile",
+                "is_local": True,
+                "extra": {
+                    "client_python": r"D:\path\python.exe",
+                    "det_model": "PP-OCRv5_mobile_det",
+                    "rec_model": "PP-OCRv5_mobile_rec",
+                    "auto_start": True,
+                },
+            }
+        try:
+            paddle_engine = PaddleOCREngine(paddle_card)
+            engine_map["paddleocr"] = ("paddleocr", paddle_engine)
+        except Exception as exc:
+            logger.error("PaddleOCR classic engine construction failed: %s", exc, exc_info=True)
+
+    # MinerU（可选，默认关闭）
+    mineru_engine = None
+    if mineru_enabled or card_id in ("mineru", "mineru-pipeline"):
+        mineru_card = next(
+            (c for c in (cards or {}).get("visual_cards", [])
+             if c.get("id") in ("mineru", "mineru-pipeline")),
+            None,
+        )
+        selected_mineru_card = next(
+            (c for c in (cards or {}).get("visual_cards", [])
+             if card_id == c.get("id") and card_id in ("mineru", "mineru-pipeline")),
+            None,
+        )
+        effective_mineru_card = selected_mineru_card or mineru_card
+        if effective_mineru_card:
             try:
-                paddle = PaddleOCRVLEngine(paddle_card)
-                engine_map[paddle_card["id"]] = ("paddleocr-vl", paddle)
+                mineru_engine = MinerUOCREngine(effective_mineru_card)
+                engine_map["mineru"] = ("mineru", mineru_engine)
+                engine_map["mineru-pipeline"] = ("mineru", mineru_engine)
             except Exception as exc:
-                logger.error("PaddleOCR-VL engine construction failed: %s", exc, exc_info=True)
+                logger.error("MinerU engine construction failed: %s", exc, exc_info=True)
 
     # --- Resolve primary ---
     primary = None
     primary_id = "none"
     if card_id in engine_map:
         primary_id, primary = engine_map[card_id]
+    elif paddle_engine is not None:
+        primary = paddle_engine
+        primary_id = "paddleocr"
     elif rapid is not None:
-        # If the selected card failed to construct, fall back to Rapid as primary
         primary = rapid
         primary_id = "rapid"
 
-    # --- Build fallback chain: GLM → MinerU → PaddleOCR-VL → Rapid ---
-    # (excluding the primary itself)
-    fallback_order = ["glm-ocr", "mineru", "paddleocr-vl", "paddleocr-vl-1.5", "rapid-ocr"]
+    # --- Fallback: GLM → PaddleOCR → Rapid（MinerU 若启用则插在 Paddle 前）---
+    fallback_order = ["glm-ocr", "mineru", "paddleocr", "rapid-ocr"]
     fallback_engines: list[tuple[str, Any]] = []
     seen_ids: set[str] = set()
     for fid in fallback_order:
         if fid == card_id:
-            continue  # skip primary
+            continue
         if fid not in engine_map:
             logger.info("Fallback 引擎 %s 未配置或未构建成功，跳过", fid)
             continue
@@ -815,7 +1159,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
         "config_source": config_source,
         "rapid_enabled": rapid_enabled,
         "paddle_enabled": paddle_enabled,
-        "paddle": paddle,
+        "paddle": paddle_engine,
+        "mineru_enabled": mineru_enabled,
+        "mineru": mineru_engine,
     }
 
 
@@ -859,7 +1205,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     by_engine = summary["by_engine"]
     calls_all = db.get_run_calls(run_id)
 
-    engine_order = ["glm", "mineru", "paddleocr-vl", "rapid"]
+    engine_order = ["glm", "paddleocr", "mineru", "rapid"]
     by_engine_sorted = sorted(by_engine, key=lambda x: engine_order.index(x["engine"]) if x["engine"] in engine_order else 99)
     err_by_engine = {}
     for c in calls_all:
@@ -955,10 +1301,13 @@ def main():
     p.add_argument("--input", "-i", required=True, help="输入文件夹或文件")
     p.add_argument("--output", "-o", default="./output", help="输出目录")
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
+    p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：GLM→2，本地→1）")
+    p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
-    p.add_argument("--formats", default="md", choices=["md"], help="输出格式: md")
+    p.add_argument("--formats", default="md", choices=["md", "epub", "md,epub", "epub,md"],
+                   help="输出格式: md / epub / md,epub（默认 md）")
     p.add_argument("--stages", default="recognize,output",
                    help="环节: recognize,output")
     args = p.parse_args()
@@ -1012,21 +1361,36 @@ def main():
     rapid_ok = rapid is not None and getattr(rapid, "available", False)
     paddle = engine_meta.get("paddle")
     paddle_ok = paddle is not None and getattr(paddle, "available", False)
+    mineru = engine_meta.get("mineru")
+    mineru_ok = mineru is not None and getattr(mineru, "available", False)
     primary_ok = ocr.primary_available
     if rapid is not None and not rapid_ok and getattr(rapid, "init_error", None):
         etype, emsg = rapid.init_error
         print(f"   [X] RapidOCR 不可用（{etype}）：{emsg}", flush=True)
     else:
-        print(f"   RapidOCR 兜底: {'就绪' if rapid_ok else ('未启用' if not engine_meta['rapid_enabled'] else '不可用')}", flush=True)
-    print(f"   主引擎 {ocr.primary_engine_id}: {'就绪' if primary_ok else '配置不可用'}", flush=True)
+        print(
+            f"   RapidOCR(低档兜底): "
+            f"{'就绪' if rapid_ok else ('未启用' if not engine_meta['rapid_enabled'] else '不可用')}",
+            flush=True,
+        )
     print(
-        f"   PaddleOCR-VL fallback: {'ready' if paddle_ok else ('disabled' if not engine_meta['paddle_enabled'] else 'unavailable')}",
+        f"   PaddleOCR(中层经典): "
+        f"{'就绪' if paddle_ok else ('未启用' if not engine_meta.get('paddle_enabled', True) else '不可用')}",
         flush=True,
     )
-    config_summary = _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok)
+    print(f"   主引擎 {ocr.primary_engine_id}: {'就绪' if primary_ok else '配置不可用'}", flush=True)
+    if engine_meta.get("mineru_enabled"):
+        print(
+            f"   MinerU(可选): {'ready' if mineru_ok else 'unavailable'}",
+            flush=True,
+        )
+    config_summary = _format_ocr_config_summary(
+        engine_meta, ocr, rapid_ok, paddle_ok, mineru_ok
+    )
     print(f"   模型配置: {config_summary}", flush=True)
     logger.info("OCR runtime configuration: %s", config_summary)
     print(f"   环节: {' → '.join(stages)}", flush=True)
+    print("   输出格式: Markdown (.md) 默认", flush=True)
 
     if not ocr.has_available_engine:
         print("\n[!] 没有可用的 OCR 引擎，无法继续处理：", flush=True)
@@ -1034,35 +1398,76 @@ def main():
         print(f"    · 所选主引擎 {ocr.primary_engine_id} 配置或依赖不可用", flush=True)
         sys.exit(2)
 
-    if paddle_ok and args.workers != 1:
-        logger.info("PaddleOCR-VL requires a single OCR worker; overriding workers=%s to 1", args.workers)
-        print("   PaddleOCR-VL requires one worker; using workers=1", flush=True)
+    # 仅当主引擎要求单 worker 时限制文件级并发（Rapid 不需要）
+    if getattr(ocr, "requires_single_worker", False) and args.workers != 1:
+        logger.info(
+            "Primary engine requires single worker; overriding workers=%s to 1",
+            args.workers,
+        )
+        print(
+            f"   主引擎 {ocr.primary_engine_id} 需要单 worker；使用 workers=1",
+            flush=True,
+        )
         args.workers = 1
 
     ensure_dir(args.output)
 
-    print(f"\n[>] 输出: Markdown")
-    print(f"    目录: {os.path.abspath(args.output)}/")
-    print(f"    环节: {' → '.join(stages)}  并发: {args.workers}")
-    print(f"    共 {len(files)} 个文件\n")
+    # 预唤醒本地服务（MinerU）；Rapid 无需预热
+    _warmup_local_engines(ocr)
 
     global _CURRENT_RUN_ID
     _CURRENT_RUN_ID = uuid.uuid4().hex[:12]
     db.start_run(_CURRENT_RUN_ID,
                  cli_args={"input": args.input, "output": args.output,
-                           "formats": ["md"],
+                           "formats": [f.strip() for f in args.formats.split(",") if f.strip()],
                            "workers": args.workers, "force": args.force},
                  stages=stages, file_count=len(files))
     print(f"    本次运行 ID: {_CURRENT_RUN_ID}")
 
     tm = Timer().start()
     err_cfg = (cfg.get("error_handling", {}) or {})
+    denoise = bool(((cfg.get("ocr", {}) or {}).get("preprocess", {}) or {}).get("denoise", True))
+    # 页面级 OCR 并发：CLI --ocr-workers > config.yaml batch.ocr_workers > 自动默认
+    if args.ocr_workers is not None:
+        effective_ocr_workers = max(1, args.ocr_workers)
+    else:
+        cfg_ocr_workers = int((cfg.get("batch", {}) or {}).get("ocr_workers", 0) or 0)
+        if cfg_ocr_workers > 0:
+            effective_ocr_workers = cfg_ocr_workers
+        else:
+            # 未配置时：GLM/Rapid 可 2；PaddleOCR/MinerU 共享 worker 保持 1
+            if ocr.primary_engine_id in ("glm", "rapid"):
+                effective_ocr_workers = 2
+            else:
+                effective_ocr_workers = 1
+
+    # 预渲染上限：CLI > config.yaml > 自动(ocr_workers × 2)
+    if args.max_inflight is not None:
+        effective_max_inflight = max(0, args.max_inflight)
+    else:
+        effective_max_inflight = int((cfg.get("batch", {}) or {}).get("max_inflight", 0) or 0)
+
+    # 解析输出格式：args.formats 形如 "md,epub"
+    out_formats = [f.strip() for f in args.formats.split(",") if f.strip()]
+    if not out_formats:
+        out_formats = ["md"]
+
+    fmt_labels = {"md": "Markdown", "epub": "EPUB"}
+    print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
+    print(f"    目录: {os.path.abspath(args.output)}/")
+    print(f"    环节: {' → '.join(stages)}")
+    print(f"    文件级并发: {args.workers}  ·  页面级OCR并发: {effective_ocr_workers}  ·  预渲染上限: {effective_max_inflight if effective_max_inflight > 0 else effective_ocr_workers * 2}")
+    print(f"    共 {len(files)} 个文件\n")
+
     results = run_workflow(db, ocr, files, args.output, stages=stages,
                            force=args.force, workers=args.workers,
                            max_retries=int(err_cfg.get("page_max_retries", 2) or 2),
                            report_failed_pages=bool(err_cfg.get("report_failed_pages", True)),
                            force_ocr=args.force_ocr,
-                           ocr_workers=int((cfg.get("batch", {}) or {}).get("ocr_workers", 1) or 1))
+                           ocr_workers=effective_ocr_workers,
+                           denoise=denoise,
+                           max_inflight=effective_max_inflight,
+                           formats=out_formats)
     elapsed = tm.elapsed_str()
     elapsed_sec = tm.elapsed()
     st = db.get_stats()
@@ -1100,7 +1505,7 @@ def main():
             print(f"    ⏭ {fn}: 已跳过（之前已完成）")
             continue
         shown = False
-        for key, label in [("md", "Markdown")]:
+        for key, label in [("md", "Markdown"), ("epub", "EPUB")]:
             p = out.get(key) if isinstance(out, dict) else None
             if p:
                 size_str = ""

@@ -60,18 +60,41 @@ def generate_text_pdf(output_dir: str, filename: str, pages: list,
 
     doc = fitz.open()
     total_pages = len(pages)
+    # 书签：只收结构标题，不用「第 N 页」
     toc_entries = []
+    try:
+        from core.text_utils import classify_heading, _MD_HEADING_RE, _PAGE_NOISE_RE
+    except Exception:
+        classify_heading = None
+        _MD_HEADING_RE = None
+        _PAGE_NOISE_RE = None
 
     for idx, page_data in enumerate(pages):
         text = ""
         if use_ai_text:
             text = page_data.get("translated_text") or page_data.get("proofread_text") or ""
         if not text:
-            text = page_data.get("ocr_text") or ""
+            text = page_data.get("ocr_md_text") or page_data.get("ocr_text") or ""
 
         page_num = page_data.get("page_num", idx + 1)
         page = doc.new_page(width=A4_W, height=A4_H)
-        toc_entries.append([1, f"第 {page_num} 页", idx + 1])
+
+        # 从本页文本抽标题作书签（跳过页码噪声）
+        if text and classify_heading is not None:
+            for line in str(text).splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                title = line
+                if _MD_HEADING_RE is not None:
+                    m = _MD_HEADING_RE.match(line)
+                    if m:
+                        title = m.group(2).strip()
+                if _PAGE_NOISE_RE is not None and _PAGE_NOISE_RE.match(title):
+                    continue
+                is_h, level = classify_heading(title)
+                if is_h:
+                    toc_entries.append([max(1, min(3, level)), title, idx + 1])
 
         # ─── 页眉 ───
         header = f"{filename}  ·  第 {page_num} 页 / 共 {total_pages} 页"
