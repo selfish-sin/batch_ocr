@@ -1,236 +1,82 @@
 # batch_ocr CONTEXT
 
-> v5.0 | 2026-07-26 | 按 §7.3 规范重构；行号基于当前工作区（main.py 1070L / gui.py 2681L）
-> v4.5 变更：translate_batch 批量+缓存；v4.4 变更：--force-ocr、stages 不被 flag 篡改
-> 注意：AI 处理模块（ai_processor.py / quality.py / glossary.py）已移除，当前仅保留 OCR 识别 + Markdown 输出
+> 最近核对：2026-08-07 | 以 `main.py`、`server.py`、`model_cards.json` 为准
 
----
+## 一分钟速览
 
-## 1. 一分钟速览
+批量 PDF/图片 OCR → Markdown / EPUB。正式流程：`recognize` + `output`。
 
-```
-PDF/图片输入 → [①OCR识别] → [②Markdown输出]
-                  ↑ GLM / MinerU / PaddleOCR-VL / Rapid 主引擎
-                  └─ 主引擎失败 → RapidOCR 页面级兜底 → PaddleOCR-VL 二次兜底
-
-状态: SQLite WAL 断点续跑 | GUI: Tkinter 四tab（处理/历史/用量/模型配置）
-入口: python main.py --input ./pdfs --output ./out
-      start.bat → 选 GUI 或 CLI
-      python server.py → FastAPI 异步任务 API (:8003)
+```text
+输入 -> scanner -> Database
+              -> OCREngineRouter
+                 高: GLM（云端）
+                 中: 经典 PaddleOCR PP-OCRv5 mobile（默认本地）  ← 替换常挂的 MinerU
+                 低: RapidOCR 兜底
+                 可选: MinerU（config 默认关）
+              -> output/{markdown,epub}/{name}.{md,epub}
 ```
 
-**技术栈**：Python 3.12 + Tkinter (tkinterdnd2) + FastAPI (server.py) + SQLite WAL + PyMuPDF + RapidOCR | MinerU 环境: `D:\Games\MinerU\.venv`
+## 引擎档位（2026-07-28）
 
----
+| 档位 | 引擎 | 默认 | 说明 |
+|---|---|---|---|
+| 高 | GLM-OCR | 可选 | 云端，需 API Key |
+| **中** | **PaddleOCR 经典** | **是** | `D:\path\python.exe` 常驻 worker；**非 VL**；输出 MD |
+| 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
+| 可选 | MinerU | 关 | 不稳；卡仍在，`mineru.enabled=false` |
+| 退役 | PaddleOCR-VL | — | 太慢；旧槽位自动迁到 `paddleocr` |
 
-## 2. 文件索引表
+Fallback：`GLM → MinerU(若启用) → PaddleOCR → Rapid`
 
-### 根目录入口
+## 关键文件
 
-| 文件 | 行数 | 核心内容（行号） | 何时读 |
-|------|------|-----------------|--------|
-| `main.py` | 1070 | `main()` L901 / `run_workflow()` L458 / `run_recognize()` L122 / `run_output()` L431 / `_status()` L50 / `_skip_requested()` L16 / `_load_config()` L556 / `_resolve_ocr_card()` L615 / `_create_ocr_router()` L653 / `_print_usage_summary()` L800 | 改流程、加环节、调并发策略 |
-| `gui.py` | 2681 | `BatchOCRGUI` L32 / `_build_ui()` L384 / `_build_main_tab()` L493 / `_run_process()` L911 / `_build_process_cmd()` L1019 / `_setup_dnd()` L699 / `_history_rerun()` L1345 / `_reoutput_from_cache()` L1406 / `_load_cards()` L1777 / `_sync_env_file()` L1846 / `_render_card_pools()` L1980 / `_build_usage_tab()` L1558 / `_build_model_tab()` L1891 / `_on_mode_change()` L639 | 改界面、加控件、调 GUI↔CLI 交互 |
-| `server.py` | 202 | FastAPI 薄壳，`POST /api/jobs` 提交任务 / `GET /api/jobs/{id}` 查状态 / `GET /api/jobs/{id}/result` 取产物 | 改 API 服务、对接 Codex X |
-| `config.yaml` | 39 | 引擎开关、QPM、log级别、文件过滤 | 改默认参数 |
-| `model_cards.json` | — | 模型槽位映射 `slots` + 卡片池 `visual_cards`/`text_cards` | 换模型、改端点 |
-| `start.bat` / `start.ps1` | — | 启动菜单 | 不改 |
+| 文件 | 作用 |
+|---|---|
+| `core/paddleocr_adapter.py` | 中层经典 PaddleOCR 适配器 |
+| `core/paddleocr_worker.py` | 隔离进程 worker（stdin/stdout JSON 行） |
+| `core/ocr_engine.py` | RapidOCR + md_raw |
+| `core/text_utils.py` | `words_to_markdown`、`structure_document_markdown`（产出 md body + outline 大纲，epub 复用）；`clean_publish_markdown`（R1-R8 出版清洗，adapter+输出层共用）、`is_toc_page`、`_merge_cross_page_paragraphs`（跨页断句合并） |
+| `core/output_manager.py` | `save_markdown_output` + `_collect_page_blocks`（md/epub 共享页面收集，含跨页合并） |
+| `core/epub_generator.py` | `save_epub_output`（OCR 页面/db记录或 page_blocks → EPUB3，自动探测输入类型）；`save_epub_from_text`（纯文本块/`list[str]` → EPUB，通用入口）；`save_epub_from_file`（txt/md 文件 → EPUB，自动探测封面）；`EpubOptions`（semantic_blocks/soft_headings/rights 通用化开关）。分章+虚拟锚+nav+跨页合并+圈号脚注 EPUB3 化+诗歌 blockquote+中文 CSS |
+| `core/epub_validator.py` | `validate_epub`：调项目内 epubcheck 做 0错误0警告硬验收 |
+| `model_cards.json` | `slots.ocr=paddleocr` |
+| `config.yaml` | `paddleocr.enabled=true`, `mineru.enabled=false` |
 
-### core/ 引擎模块
+> `paddleocr_vl_adapter.py` 源码保留但不接入正式链路。
 
-| 文件 | 行数 | 核心内容（行号） | 何时读 |
-|------|------|-----------------|--------|
-| `glm_ocr_adapter.py` | 321 | `GLMOCREngine.__init__()` L31 / `ocr_image()` L136 / `_classify_error()` L91 / `_record_429()` L74 / `_image_to_base64()` L305 | GLM API 异常、换模型端点 |
-| `mineru_ocr_adapter.py` | — | `MinerUOCREngine.__init__()` L43 / `check_health()` L243 / `_start_service()` L258 / `_ensure_service()` L287 / `ocr_image()` L356 | MinerU 配置、自动启动、HTTP 调用 |
-| `paddleocr_vl_adapter.py` | 457 | `PaddleOCRVLEngine` L48，通过隔离 llama-server 进程调用 PaddleOCR-VL GGUF 模型 | PaddleOCR-VL 配置、本地推理 |
-| `paddleocr_vl_worker.py` | — | 隔离 Python 子进程 worker（避免 PaddleOCR 包污染主进程） | 改 worker 通信协议 |
-| `ocr_engine.py` | 129 | `RapidOCREngine` → `ocr_image()` L56 / `create_engine()` L35 工厂方法 | 本地 OCR 调参 |
-| `ocr_router.py` | — | `OCREngineRouter.get_recommended_dpi()` L73 / `take_usage()` L81 / `ocr_image()` L175 — 主引擎→RapidOCR→PaddleOCR-VL 兜底 | 理解降级决策 |
-| `rate_limiter.py` | 44 | `RateLimiter.__init__(qpm,max_concurrent)` L13 / `acquire()` L23 / `release()` L33 | 调 QPM/并发 |
-| `database.py` | 561 | `Database.__init__()` L19 WAL+Lock / `_create_tables()` L39 / `_migrate_tables()` L139 / `mark_stage()` L168 / `update_page_ai()` L358 / `add_usage_call()` L437 / `list_runs()` L485 | 改 schema、断点逻辑 |
-| `scanner.py` | 116 | `scan_directory()` L19 递归+过滤 / `_is_valid_file()` L92 / `get_file_type()` L111 | 文件过滤逻辑 |
-| `pdf_utils.py` | 206 | `pdf_to_images()` L102 生成器逐页 / `analyze_pdf_text_layer()` L57 / `extract_pdf_text_pages()` L26 | PDF渲染/内存 |
-| `pdf_embedder.py` | 140 | `create_searchable_pdf()` L13 — OCR结果写回PDF不可见文本层 | 生成可搜索PDF |
-| `pdf_generator.py` | 175 | `generate_text_pdf()` L30 — 根据OCR文本重新排版生成干净PDF | 生成出版级PDF |
-| `output_manager.py` | 60 | `save_markdown_output()` L11 优先GLM原始md | Markdown输出样式 |
-| `preprocessor.py` | 191 | `preprocess_image()` L118 低质量增强 / `is_low_quality_image()` L165 | 图像预处理参数 |
-| `text_utils.py` | 153 | `fix_ocr_spacing()` L9 / `fix_ocr_punctuation()` L35 / `smart_segment()` L95 / `detect_language_mode()` L142 | OCR后处理 |
-| `env_loader.py` | 29 | `load_env()` L10 加载.env到os.environ | 环境变量 |
-| `utils.py` | 69 | `setup_logging()` L10 / `ensure_dir()` L46 / `Timer` L53 | 不改 |
+## CLI
 
----
-
-## 3. 数据流/架构
-
-```
-main() L901 ── argparse；stages 仅 recognize/output
-  ├─ scan_directory(args.input) ── 递归+过滤扩展名+跳过output目录
-  ├─ Database(output/batch_ocr.db) ── WAL模式
-  ├─ _resolve_ocr_card(cards,args.ocr_card) L615
-  ├─ _create_ocr_router(ocr_eng_cfg,cards,args.ocr_card) L653
-  │   ├─ card=glm-ocr → GLMOCREngine
-  │   ├─ card=mineru → MinerUOCREngine
-  │   ├─ card=paddleocr-vl → PaddleOCRVLEngine
-  │   └─ card=rapid-ocr → RapidOCREngine
-  └─ run_workflow(db, ocr, files, output_dir, stages, ...) L458
-      └─ workers<=1 顺序 / workers>1 ThreadPoolExecutor
-          ├─ [recognize] run_recognize() L122
-          │   ├─ analyze_pdf_text_layer() 预检 → 可复制件直接抽文本层
-          │   ├─ pdf_to_images() 生成器逐页
-          │   ├─ preprocess_image() 低质量增强
-          │   ├─ ocr_router.ocr_image(image)
-          │   │   ├─ 主引擎（GLM/MinerU/PaddleOCR-VL/Rapid）
-          │   │   └─ 失败 → RapidOCR 兜底 → PaddleOCR-VL 二次兜底
-          │   └─ db.update_page_ocr() → pages表
-          └─ [output] run_output() L431
-              └─ save_markdown_output() → markdown/{name}.md
-
-server.py (:8003) ── FastAPI 薄壳
-  ├─ POST /api/jobs → 提交 OCR 任务（ThreadPoolExecutor 异步）
-  ├─ GET /api/jobs/{id} → 查询状态
-  └─ GET /api/jobs/{id}/result → 获取 Markdown 产物
-
-GUI (gui.py) ── Tkinter subprocess → main.py CLI
-  ├─ 处理 tab: 拖拽输入 + 参数配置 + 实时日志
-  ├─ 历史 tab: 运行记录 + 从缓存重输出
-  ├─ 用量 tab: 资源消耗统计
-  └─ 模型配置 tab: 槽位选择 + 卡片编辑 + GPU/CUDA 状态面板
+```powershell
+python main.py --input ./pdfs --output ./output
+python main.py --input ./pdfs --output ./output --formats md,epub
+python main.py --input ./pdfs --output ./output --ocr-card paddleocr
+python main.py --input ./pdfs --output ./output --ocr-card rapid-ocr
+python gui.py
 ```
 
----
+`--formats`：`md`（默认）/ `epub` / `md,epub`。输出：`output/markdown/{name}.md`、`output/epub/{name}.epub`。
+`--formats` 经 `main()` → `run_workflow(formats=)` → `run_output(formats=)` 透传，按选择调 `save_markdown_output` / `save_epub_output`。
 
-## 4. 启动与部署
+## 注意
 
-```bash
-# CLI 标准流程
-python main.py --input ./pdfs --output ./out
-
-# 强制硬识别（跳过PDF文本层）
-python main.py --input ./pdfs --output ./out --force-ocr
-
-# 指定 OCR 引擎
-python main.py --input ./pdfs --output ./out --ocr-card mineru
-
-# 并发 + 忽略缓存
-python main.py --input ./pdfs --output ./out --workers 2 --force
-
-# FastAPI 服务模式（供 Codex X 调用）
-python server.py   # 监听 :8003
-
-# GUI
-python gui.py      # 或 start.bat 选 GUI
-```
-
-**端口**：server.py :8003 | MinerU 默认 :8000 | PaddleOCR-VL llama-server :8091
-
-**环境变量**（`.env` 或 GUI 模型配置页填写）：
-
-| 变量 | 用途 |
-|------|------|
-| `GLM_API_KEY` | 智谱 GLM-OCR（必需） |
-| `DEEPSEEK_API_KEY` | DeepSeek（已无 AI 处理，历史遗留） |
-| `QWEN_MT_API_KEY` / `QWEN_MT_BASE_URL` / `QWEN_MT_MODEL` | Qwen-MT（已无翻译，历史遗留） |
-
-**MinerU 环境**：`D:\Games\MinerU\.venv`，服务不自动停止，释放显存用 `D:\Games\MinerU\释放内存.bat`
-
----
-
-## 5. 坑点表
-
-| # | 坑 | 表现 | 解法 |
-|---|-----|------|------|
-| 1 | RapidOCR 线程不安全 | 多线程偶发崩溃 | 每 worker 独立 `create_engine()` L35 |
-| 2 | GLM 429 全局冷却 | 一文件429→全部暂停30s | 实例级 `_cooldown_until` |
-| 3 | MinerU hybrid 依赖 `CUDA_PATH` | 服务 healthy 但任务 409 | adapter 对明确 missing CUDA_PATH 自动切 pipeline 并复用 |
-| 4 | output目录被扫描 | 处理完文件再次识别 | scanner 已跳过 output 同名目录 |
-| 5 | 分号文件名误拆 | "主编;Wolfgang.pdf"→两个 | 已做 Path.exists() 兜底 |
-| 6 | 大PDF渲染OOM | >500MB PDF崩溃 | 生成器逐页，大页(>50MP)切4块 |
-| 7 | GUI主页面滚轮不响应 | 文件列表长了滚不动 | Canvas+Scrollbar + root.bind_all |
-| 8 | `run_recognize` 引用入口局部 `cfg` | `NameError: name 'cfg' is not defined` L242 | 改为参数 `ocr_workers` 由 `run_workflow` 透传，入口从 `cfg.batch.ocr_workers` 计算 |
-| 9 | 历史tab"重新处理"是假的 | 以为重输出实则重跑全流程 | 已加"从缓存重输出" `_reoutput_from_cache` L1406 |
-| 10 | PaddleOCR-VL 启动慢 | llama-server 加载 GGUF 需 60-300s | startup_timeout=300，GUI 启动时预启动 |
-| 11 | config.yaml 旧假开关 | deskew/auto_rotate/enhance_dpi 无效 | 已删除，DPI 由引擎类型自动决定 |
-
----
-
-## 6. 当前状态
-
-- **已完成**：OCR 识别管线（GLM/MinerU/RapidOCR/PaddleOCR-VL 四引擎 + 降级路由）、Markdown 输出、GUI 四tab、资源记账、断点续跑、FastAPI 服务（server.py :8003）、PDF 文本层嵌入（pdf_embedder）、PDF 重排版生成（pdf_generator）
-- **已移除**：AI 校订/翻译模块（ai_processor.py / quality.py / glossary.py）、术语表目录（glossary/）
-- **正在做**：PaddleOCR-VL 本地引擎集成优化
-- **下一步**：pdf_embedder / pdf_generator 接入 output 阶段作为可选输出格式
-
----
-
-## 7. 已禁用/废弃功能
-
-| 功能 | 状态 | 说明 |
-|------|------|------|
-| AI 校订 (`proofread`) | 已删除 | `ai_processor.py` 已移除，stages 不再支持 proofread |
-| AI 翻译 (`translate`) | 已删除 | 同上，`--translate`/`--noclean` flag 已无效 |
-| 术语表 (`glossary/`) | 已删除 | `glossary.py` + `glossary/default.yaml` 已移除 |
-| 质量评分 (`quality.py`) | 已删除 | QualityAssessor 已移除 |
-| config.yaml `deskew`/`auto_rotate`/`enhance_dpi` | 已删除 | 从未实现，v4.2 清理 |
-| `DEEPSEEK_API_KEY` / `QWEN_MT_*` 环境变量 | 历史遗留 | 代码不再使用，.env 中可清理 |
-| 输出格式 txt/pdf/report | 已废弃 | 当前仅支持 `--formats md` |
-
----
-
-## 8. 数据库 Schema（database.py L39-133）
-
-```sql
--- files 表：文件级状态
-CREATE TABLE files (
-    id INTEGER PRIMARY KEY, path TEXT UNIQUE, filename TEXT,
-    status TEXT DEFAULT 'pending',  -- pending/processing/done/error/skipped
-    total_pages INTEGER, processed_pages INTEGER, error_msg TEXT,
-    stage_status TEXT DEFAULT '{}',  -- JSON: {"recognize":"done","output":"done"}
-    created_at/updated_at TIMESTAMP);
-
--- pages 表：页面级OCR结果
-CREATE TABLE pages (
-    id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES files(id),
-    page_num INTEGER, ocr_status TEXT, ocr_engine TEXT,
-    ocr_text TEXT, ocr_md_text TEXT, ocr_words_json TEXT,
-    confidence REAL, proofread_text TEXT, translated_text TEXT,
-    quality_score REAL, error_msg TEXT, retry_count INTEGER,
-    UNIQUE(file_id, page_num));
-
--- 资源记账（v4.3）
-CREATE TABLE usage_runs (run_id, started_at, finished_at, elapsed_sec, cli_args, stages, file_count, total_pages, status);
-CREATE TABLE usage_calls (id, run_id, file_id, page_num, engine, model, stage, prompt_tokens, completion_tokens, total_tokens, elapsed_sec, status, error_type, extra);
--- 其他：translation_memory（历史遗留）、glm_usage、logs
-```
-
----
-
-## 9. 模型槽位机制
-
-```
-model_cards.json:
-  "slots": {"ocr": "glm-ocr"}
-  "visual_cards": [glm-ocr / mineru / rapid-ocr / paddleocr-vl]
-
-启动流程:
-  GUI → `--ocr-card <下拉框值>` → 严格查找 visual_cards
-  CLI → 无 --ocr-card → 读取 slots.ocr → 严格查找
-  找不到 → 配置错误退出
-
-GUI 同步:
-  _save_cards() L1834 → 持久化默认槽位
-  _sync_env_file() L1846 → 同步 API Key 到 .env
-  _build_process_cmd() L1019 → 本次运行使用实时选择
-```
-
----
-
-## 10. 输出目录结构
-
-```
-output/
-├── batch_ocr.db          # SQLite（核心，不可删否则丢缓存）
-├── markdown/{name}.md    # 唯一输出文件
-├── usage/{run_id}.md     # 资源消耗报告
-├── api_jobs/             # server.py 任务输出
-└── logs/batch_ocr.log    # 运行日志
-```
+- 中层 worker 首次加载模型约数十秒，批量开始前会 `ensure_ready` 预热。
+- 本机 paddle 为 CPU 版，中层约数秒/页（优于 VL 分钟级）；Rapid 更快。
+- 多 worker 时 Rapid 每线程独立实例；PaddleOCR 共享常驻 worker 故 `requires_single_worker=True`。
+- **EPUB 生成**（`core/epub_generator.py`）依赖 `markdown` 库（MD→XHTML）。
+  - **纯 EPUB3**：nav.xhtml（必填导航）+ `dcterms:modified` + `<html lang xml:lang>` + `xmlns:epub`；**已去 ncx**（不再保留 EPUB2 向后兼容）。
+  - 不喂 `structure_document_markdown` 的 body（含「## 书签」TOC 块和页锚点），而是从 `_collect_page_blocks` 取干净逐页内容，经 `_clean_pages_for_chaptering`（清洗+标题提升+目录页剔除）后按 level≤3 标题切章。
+  - **清洗双防线**（单一数据源，幂等）：① adapter 入库前调 `clean_publish_markdown`（堵源头）；② 输出层 `_clean_pages_for_chaptering` 再调一次（兜底，救已存的脏数据）。R1-R8 见 `core/text_utils.py` 函数文档。
+  - **跨页断句合并**（`_merge_cross_page_paragraphs`）：上页末段不以句末标点收尾 + 下页首段非结构行 → 单 `\n` 连接；目录页（点引线行）不参与合并。
+  - **目录页剔除**：`is_toc_page` 判定必须在 `clean_publish_markdown` 之前（R5 会删点引线，删完判不出）；目录页正文不进切章，只贡献大纲。
+  - **虚拟锚**：印刷目录（`extract_outline_from_pages`）有条目但正文匹配不到（OCR 丢字）时，按顺序插虚拟章，nav 标 `class="virtual"` 灰显。**虚拟锚也进 spine**——EPUB3 规范要求 nav 里每个 href 必须指向 spine item（否则 epubcheck 报 RSC-011），虚拟锚占位 xhtml 有提示内容，进 spine 不影响阅读。
+  - **圈号脚注 EPUB3 化**：R6 把 `$\textcircled{N}$`（含带空格 `$ \textcircled{N} $`、上标 `$^{\textcircled{N}}$` 三变体）→ `[^N]` 脚注引用；markdown extra 扩展渲染后，`_postprocess_footnotes_xhtml` 把 `<a class="footnote-ref">` 加 `epub:type="noteref"`、`<div class="footnote">` → `<aside epub:type="footnote">`。
+  - **诗歌 blockquote**（`_wrap_poetry`）：连续 ≥3 行短句（每行≤20字、无句末标点、非结构行）包成 blockquote，避免每行被 text-indent 缩进。
+  - **第X节升 level 3**：`_STRUCT_RULES` 里「第X节」→level 3（h2），「第X章/篇/部/回/卷/集」→level 2（h1）；nav 里 level 3 嵌套到父章 `<ol>` 内（`<li>...<ol>...</ol></li>` 合法结构）。
+  - 每章 XHTML 经 `ET.fromstring` 校验，畸形内容降级为转义纯文本，不毁全书。
+  - `mimetype` 首位 + `ZIP_STORED` 不压缩；内嵌中文 CSS（含 `.virtual` 灰显、`aside[epub|type="footnote"]` 脚注样式）。
+  - **epubcheck 硬验收**（`core/epub_validator.py`）：生成后调 `tools/epubcheck/epubcheck.jar --failonwarnings`，0 错误 0 警告才算通过。jar 不入 git，用 `tools/epubcheck/下载.sh` 重建。validator 用 `encoding="utf-8", errors="replace"` 读 epubcheck 输出（避免 GBK 终端 UnicodeDecodeError）。
+  - GUI 缺 `markdown` 库时仅禁用 epub（`HAS_EPUB_LIB=False`），md 不受影响。
+  - **通用化（任意中文材料）**：`save_epub_from_text(texts, options)` 接受 `list[str]`（每元素=一页/文本块），`save_epub_from_file(path, ...)` 接受 `.txt`/`.md` 文件，**不依赖 OCR 数据库**。`save_epub_output` 现自动探测 `pages`：含 `content` 键即当作已规整 page_blocks，否则走 `_collect_page_blocks`（db 记录）。通用材料默认 `EpubOptions(semantic_blocks=False)` 避免误标方剂/字段块；`soft_headings=True` 可启用「软标题」识别（无「第X章」字眼的居中短行/独占行补充切章）。封面：传 `cover_path` 或同目录放 `cover.*`/`封面.*` 自动探测。
+  - **可复制件直通**：`run_recognize` 阶段 `_classify_pdf_pages` 已判 text_pdf，`pdf_text` 引擎直接写 `ocr_md_text`（engine="pdf_text"），跳过 OCR；`run_output` 从 db 取干净文本做 EPUB。即「能复制就直接复制成功」已接通，无需改 output 层。
+- **双栏检测**（`core/text_utils.py:_detect_columns` + `words_to_markdown`）：OCR 阶段按词框 x 坐标中缝间隙判 1/2 栏，双栏时先左栏后右栏排版，避免左右栏交错。md 和 epub 共享同一份保真的 `ocr_md_text`（单一数据源），adapter 入库前已调 `clean_publish_markdown` 清洗（GLM/MinerU 适配器均接入；Rapid/Paddle 经典暂未接入，靠输出层兜底）。
+- **server.py 暂不支持 HTTP 选 epub**：`_run_job` 调 `run_workflow` 不传 formats（默认 md）。HTTP epub 选格式需后续给 `JobCreate` 加 `formats` 字段。

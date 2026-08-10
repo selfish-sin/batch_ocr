@@ -1,0 +1,53 @@
+# 全项目可运行性排障
+
+## Goal
+
+以当前已收缩的 Tkinter + CLI 版本为基线，在保留用户现有未提交改动的前提下，修复阻碍启动、OCR、缓存、输出、配置和打包的缺陷，并建立可重复的离线回归验证。
+
+## Background
+
+- 用户要求查找 bug、确保当前功能都能正常使用，并已自行完成压缩包备份。
+- 当前版本明确只保留 OCR 双引擎、PDF 文本层、SQLite 缓存、Markdown 输出、GUI/CLI、历史重输出、模型配置、用量与日志；上一轮已明确删除 AI 校订、翻译、术语表及 TXT/PDF/DOCX/HTML 旧输出。
+- 根目录 Web/Job/Revision 重构 PRD 尚未实施，不是本次交付基线。
+- 初步验证已通过 Python 编译、模块导入、CLI `--help`、依赖一致性、实际 TkinterDnD GUI 构造，以及 RapidOCR 图片 + PDF 文本层 + SQLite + Markdown 离线全链路。
+- 仓库没有现成测试套件，虚拟环境也未安装 pytest；本任务采用标准库 `unittest` 建立无需新增运行依赖的回归基线。
+
+## Requirements
+
+- R1：CLI、GUI 和启动脚本使用当前真实参数与入口；不展示或传递已删除功能。
+- R2：图片和 PDF 均可完成识别；可复制 PDF 默认抽取文本层，只有 `--force-ocr` 才强制硬 OCR，`--force` 只控制缓存重跑。
+- R3：GLM 成功结果的纯文本、Markdown 原文、坐标、置信度和引擎信息在 PDF 并发路径中完整写入数据库；GLM 失败按结构化 `error_type` 降级到 RapidOCR。
+- R4：缺 API Key、429/cooldown、network/server error、sensitive content、空结果和本地引擎不可用均有明确且可测试的行为，单页失败不导致无关文件崩溃。
+- R5：扫描过滤、同名文件输出、缓存命中、强制重跑、失败页、运行状态、日志和用量记录行为一致且可验证。
+- R6：GUI 标准/自定义流程、拖拽、停止/跳过、历史、缓存重输出、用量、模型卡片、连接测试和窗口关闭均有真实后端路径。
+- R7：`config.yaml`、`README.md`、`CONTEXT.md` 只描述当前能力；配置项必须有代码读取点，否则接通或删除。
+- R8：构建脚本与 PyInstaller 配置只引用当前存在的入口、模块、依赖和数据文件，并使用项目虚拟环境。
+- R9：数据库保持 SQLite WAL + `threading.Lock()`；写操作集中在 `Database` 的锁保护接口中，schema 改动必须走 `_migrate_tables`。
+- R10：不恢复已删除旧功能，不实施 Web 重构，不调用会产生费用的真实 API，不创建 Git 分支、不提交、不回退现有改动。
+
+## Confirmed Defects
+
+- D1：`start.bat` 仍展示 AI 模式并传入当前 CLI 不支持的 `--translate` / `--noclean`。
+- D2：`build.spec` 和 `build.bat` 仍引用已删除的 glossary、AI、DOCX/PDF 模块与依赖，且构建没有稳定使用项目虚拟环境。
+- D3：GUI 通用模型连接测试动态导入 `openai`，但当前依赖清单已移除它。
+- D4：`CONTEXT.md` 与 `README.md` 大量描述已删除能力和过期行号；`config.yaml` 的 `report_failed_pages` 未被使用，`preprocess.denoise` 没有传入预处理器。
+- D5：`run_recognize()` 用 `force` 阻断 PDF 文本层路径，使“忽略缓存”错误地变成“强制硬 OCR”。
+- D6：PDF OCR worker 返回值没有携带 `md_raw` 和 `words`，导致 GLM 的 Markdown 原文与坐标在写库前丢失。
+- D7：项目缺少回归测试，关键路由、数据库、缓存、输出和 GUI 命令契约没有自动保护。
+
+## Acceptance Criteria
+
+- [ ] AC1：`compileall`、核心模块导入、CLI `--help`、真实 TkinterDnD GUI 构造全部通过。
+- [ ] AC2：标准库测试覆盖扫描、文本层/强制 OCR 分流、OCR router 错误降级、GLM 元数据透传、数据库迁移与并发写、缓存/强制重跑、同名输出和 Markdown 生成，并全部通过。
+- [ ] AC3：使用本地 RapidOCR fixture 完成图片与可复制 PDF 的扫描、识别、SQLite 持久化和 Markdown 输出；不触发真实 GLM 请求。
+- [ ] AC4：GUI 构造出的当前命令只含有效 CLI 参数；启动菜单、GUI 启动脚本和调试脚本均使用项目虚拟环境并指向有效入口。
+- [ ] AC5：模型连接测试不依赖未声明包，并能离线 mock 认证成功、401、429、超时与无 key 情况。
+- [ ] AC6：当前配置项逐项可追踪到代码读取点，未使用项已删除；README/CONTEXT/构建说明与源码一致。
+- [ ] AC7：PyInstaller spec 的静态引用全部存在；若安装/构建 PyInstaller 后可在合理时间内完成，则执行构建并验证产物启动，否则明确记录唯一剩余人工项。
+- [ ] AC8：最终工作区保留用户原有修改，不执行 Git 备份、分支、提交或回退操作。
+
+## Out of Scope
+
+- AI 校订、翻译、术语表及 TXT/PDF/DOCX/HTML 旧输出。
+- Web 工作台、React、Job/Revision 新架构。
+- 会产生费用或写入外部系统的真实 API 验收。

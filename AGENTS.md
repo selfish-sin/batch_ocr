@@ -30,3 +30,14 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 - **改动前习惯**：用 codegraph 或全局搜索确认没有重复实现，再动手。常量 / 配置单点定义，跨层改动先理清数据流（见 `CONTEXT.md` 第 4、6 节）。
 - **数据库约定**：SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。
 - **错误处理**：OCR / AI 引擎返回带 `error_type`（如 `missing_api_key` / `cooldown` / `network_error` / `sensitive_content`），不要裸抛异常，让 router 走兜底。
+
+## CONTEXT.md 维护（强制）
+
+- 任务归档时必须同步 CONTEXT.md（M/L 级强制，S 级可跳过）
+- 触发条件：新增/删除/重命名源码文件、API/路由/IPC 变化、数据模型变化、架构变化、新坑点、功能状态变化、启动方式变化
+- 文件索引表必须有"何时读"列——标注"改什么功能时需要读它"
+- 行号/函数名与实际代码一致，过时即更新
+- 新文件加入索引，删除的文件移除
+- 当前状态区块每次归档刷新
+- 总长 ≤ 300 行，超出拆子文档
+
