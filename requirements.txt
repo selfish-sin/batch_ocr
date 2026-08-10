@@ -20,15 +20,21 @@ PyYAML>=6.0
 # 命令行
 click>=8.1.0
 
+# EPUB 生成（Markdown→XHTML 转换，core/epub_generator.py 用）
+markdown>=3.5
+
 # 进度条
 tqdm>=4.65.0
 
-# API调用与AI处理
-openai>=1.0.0
+# API调用
 requests>=2.31.0
 
-# 文档输出
-python-docx>=1.1.0
+# GUI 测连 / 可选 AI 接口
+openai>=1.0.0
+
+# FastAPI 薄壳服务（server.py）
+fastapi>=0.100.0
+uvicorn>=0.23.0
 
 # Windows拖拽支持
 tkinterdnd2>=0.4.0

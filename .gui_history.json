@@ -1,159 +1,23 @@
 [
   {
-    "time": "2026-07-06 03:47:50",
-    "input": "C:/Users/21886/Desktop/主体与现象学",
-    "output": "C:/Users/21886/Desktop/主体与现象学/新建文件夹",
-    "mode": "full",
-    "pages": 0,
-    "status": "错误(1)"
-  },
-  {
-    "time": "2026-07-06 03:53:18",
-    "input": "C:/Users/21886/Desktop/主体与现象学",
-    "output": "C:/Users/21886/Desktop/主体与现象学/新建文件夹",
-    "mode": "full",
-    "pages": 0,
-    "status": "错误(1)"
-  },
-  {
-    "time": "2026-07-06 04:01:19",
-    "input": "C:/Users/21886/Desktop/主体与现象学",
-    "output": "C:/Users/21886/Desktop/主体与现象学/新建文件夹",
-    "mode": "full",
-    "pages": 0,
-    "status": "错误(1)"
-  },
-  {
-    "time": "2026-07-06 04:03:44",
-    "input": "C:/Users/21886/Desktop/主体与现象学",
-    "output": "C:/Users/21886/Desktop/主体与现象学/新建文件夹",
-    "mode": "full",
+    "time": "2026-08-07 14:14:20",
+    "input": "C:\\Users\\21886\\Downloads\\世纪.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-07-06 04:10:33",
-    "input": "C:\\Users\\21886\\Downloads\\恐怖主义的幽灵.pdf",
-    "output": "C:/Users/21886/Desktop/主体与现象学/新建文件夹",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-08 23:22:46",
-    "input": "C:/Users/21886/Downloads/三重精彩 笛卡尔的生平、著作与思想 (文聘元著) (z-library.sk, 1lib.sk, z-lib.sk) (1).pdf",
+    "time": "2026-08-10 12:52:07",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-07-10 14:11:24",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 14:40:00",
-    "input": "C:/Users/21886/Downloads/论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:09:46",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:17:18",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:19:48",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:26:49",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:37:44",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:38:01",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 15:43:45",
-    "input": "C:/Users/21886/Downloads/论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 16:04:32",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 16:27:26",
-    "input": "C:\\Users\\21886\\Downloads\\论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 16:33:02",
-    "input": "C:/Users/21886/Downloads/论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "错误(1)"
-  },
-  {
-    "time": "2026-07-10 16:33:09",
-    "input": "C:/Users/21886/Downloads/论齐泽克性化的主体性.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-07-10 16:45:38",
-    "input": "C:/Users/21886/Downloads/论齐泽克性化的主体性.pdf",
+    "time": "2026-08-10 14:38:15",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "custom",
     "pages": 0,
