@@ -1,18 +1,18 @@
 """
 文本工具
-负责：OCR文本后处理、标题/书签结构整理、token估算。
+负责：OCR文本后处理、标题/锚点整理、出版清洗、token估算。
 
-标题策略（单通道，避免多处互相覆盖）：
-1. 行级：只认结构词（第X章/节、一、序言…），不靠「字号大」「数字开头」
-2. 文档级：优先从「目录」页抽权威大纲；再与正文匹配
-3. 清洗：假标题打回正文；真标题加锚点；文首生成书签 TOC（不用「第N页」）
+v2 起（.zcode/plans/v2-refactor-final.md T10）：结构恢复（大纲抽取/标题提升/
+目录判定）已整体移入 core/generation/（LLM cascade + 质检门），本模块只保留
+无 LLM 依赖的基础件：words_to_markdown、inject_heading_anchors_and_toc、
+clean_publish_markdown（R1-R11）、is_toc_page_loose（宽松目录判定单点）、
+_merge_cross_page_paragraphs（跨页断句合并）。
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Iterable
 
 
 def fix_ocr_spacing(text: str) -> str:
@@ -191,16 +191,40 @@ _TOC_DOT_LINE_RE = re.compile(
     r"(?:[\s\u3000]*[\.·…．。…]{2,}[\s\u3000]*|[\s\u3000]{2,}|[\s\u3000]+)"
     r"(?P<page>\d{1,4})\s*$"
 )
-_TOC_SIMPLE_RE = re.compile(
-    r"^(?P<title>(?:第[零一二三四五六七八九十百千〇两0-9]+[章节篇部回卷集].{0,40}"
-    r"|[（(]?[零一二三四五六七八九十]+[)）]?[、．.].{0,40}"
-    r"|Chapter\s+\S+.{0,40}))"
-    r"[\s\u3000]+(?P<page>\d{1,4})\s*$",
-    re.I,
-)
 _TOC_HEADER_RE = re.compile(r"^(?:目\s*录|目录|CONTENTS)\s*$", re.I)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+# 宽松目录页判定（v2 单点定义：evidence 证据收集与跨页合并保护共用同一口径）
+# 目录头：容忍 OCR 把「目录」打成「## 目」等
+_TOC_HEADER_LOOSE_RE = re.compile(r"^#*\s*(?:目\s*录?\s*|CONTENTS)\s*$", re.I)
+# 点引线：连续点/省略号/间隔号
+_TOC_DOT_RE = re.compile(r"(?:\.{2,}|…{2,}|·{2,})")
+# 目录条目行：短内容 + 尾部页码（GLM 把印刷目录渲染成无点引线的「章名 页码」）
+_TOC_ENTRY_NUM_RE = re.compile(r"[\s\.·…．]?\d{1,4}$")
+
+
+def is_toc_page_loose(content: str) -> bool:
+    """宽松目录页判定：三种强特征。
+
+    ① 目录头（含 OCR 打碎的「## 目」）
+    ② 点引线行 ≥2
+    ③ 目录续页：整页都是「短条目 + 尾部页码」且没有长正文句——
+       GLM 常把印刷目录渲染成无点引线的「章名 页码」行，①②都抓不住，
+       不加这条章锚点会落到目录页上（K3 温病学实跑踩过）
+    """
+    lines = [l.strip() for l in (content or "").splitlines() if l.strip()]
+    if not lines:
+        return False
+    dot_lines = sum(1 for l in lines if _TOC_DOT_RE.search(l))
+    has_header = any(_TOC_HEADER_LOOSE_RE.match(l) for l in lines)
+    if has_header or dot_lines >= 2:
+        return True
+    if any(len(l) > 60 for l in lines):
+        return False  # 有长正文句，不是目录续页
+    entry_lines = sum(1 for l in lines
+                      if 2 <= len(l) <= 40 and _TOC_ENTRY_NUM_RE.search(l))
+    return entry_lines >= 6 and entry_lines >= len(lines) * 0.6
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -338,223 +362,6 @@ def heading_slug(title: str, used: dict[str, int] | None = None) -> str:
     return raw if n == 0 else f"{raw}-{n}"
 
 
-def parse_toc_entries(text: str) -> list[dict]:
-    """从一段文本中解析目录条目。返回 [{title, level, page?}, ...]。"""
-    if not text:
-        return []
-    entries: list[dict] = []
-    in_toc = False
-    blank_streak = 0
-
-    for raw_line in text.splitlines():
-        line = _HTML_TAG_RE.sub("", raw_line).strip()
-        line = line.strip("# ").strip()
-        if not line:
-            blank_streak += 1
-            if in_toc and blank_streak >= 4 and entries:
-                break
-            continue
-        blank_streak = 0
-
-        if _TOC_HEADER_RE.match(line):
-            in_toc = True
-            continue
-
-        # 未遇到「目录」头时，也允许连续 TOC 样式行（有的书目录无标题）
-        m = _TOC_DOT_LINE_RE.match(line) or _TOC_SIMPLE_RE.match(line)
-        if m:
-            title = m.group("title").strip(" .·…．。\t")
-            page_s = m.group("page")
-            if not title or _looks_like_body_sentence(title):
-                continue
-            is_h, level = classify_heading(title)
-            if not is_h:
-                # 目录里常见「章名」无「第」字，放宽：短标题 + 有页码
-                if len(title) <= 36 and not re.search(r"[。；]", title):
-                    level = 2
-                else:
-                    continue
-            try:
-                page = int(page_s)
-            except ValueError:
-                page = None
-            entries.append({"title": title, "level": level, "page": page})
-            in_toc = True
-            continue
-
-        # 目录区内的结构标题行（无页码）
-        if in_toc:
-            is_h, level = classify_heading(line)
-            if is_h:
-                entries.append({"title": line, "level": level, "page": None})
-            elif entries and len(line) > 40:
-                # 离开目录区
-                break
-
-    # 去重保序
-    seen = set()
-    out = []
-    for e in entries:
-        key = _normalize_title(e["title"])
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(e)
-    return out
-
-
-def extract_outline_from_pages(page_texts: Iterable[str], *, max_scan_pages: int = 40) -> list[dict]:
-    """从前部页面扫描目录，得到权威大纲。"""
-    chunks: list[str] = []
-    for i, t in enumerate(page_texts):
-        if i >= max_scan_pages:
-            break
-        if t and t.strip():
-            chunks.append(t)
-    if not chunks:
-        return []
-
-    # 优先找含「目录」的连续块
-    joined_early = "\n".join(chunks[: min(25, len(chunks))])
-    entries = parse_toc_entries(joined_early)
-    if len(entries) >= 3:
-        return entries
-
-    # 回退：逐页解析取最长
-    best: list[dict] = []
-    for t in chunks[:max_scan_pages]:
-        cur = parse_toc_entries(t)
-        if len(cur) > len(best):
-            best = cur
-    return best if len(best) >= 3 else []
-
-
-def sanitize_markdown_headings(text: str, keep_norms: set[str] | None = None) -> str:
-    """把假标题打回正文；真标题保留并规范层级。
-
-    keep_norms: 目录大纲命中的标题归一化集合，允许非结构词章名保留。
-    """
-    if not text:
-        return text
-    keep_norms = keep_norms or set()
-    out_lines: list[str] = []
-    for line in text.splitlines():
-        m = _MD_HEADING_RE.match(line.strip())
-        if not m:
-            out_lines.append(line)
-            continue
-        title = m.group(2).strip()
-        if _PAGE_NOISE_RE.match(title) or _looks_like_body_sentence(title):
-            out_lines.append(title)
-            continue
-        is_h, level = classify_heading(title)
-        norm = _normalize_title(title)
-        if is_h:
-            out_lines.append(f"{'#' * level} {title}")
-        elif norm and norm in keep_norms:
-            # 大纲权威标题：即使不像「第X章」也保留
-            out_lines.append(f"## {title}")
-        else:
-            # 假标题 → 普通段落
-            out_lines.append(title)
-    return "\n".join(out_lines)
-
-
-def _is_toc_listing_line(line: str) -> bool:
-    """目录里的「标题 …… 12」列表行：不当正文标题，避免书签重复。"""
-    s = (line or "").strip()
-    if not s:
-        return False
-    return bool(_TOC_DOT_LINE_RE.match(s) or _TOC_SIMPLE_RE.match(s))
-
-
-def _promote_structural_lines(text: str) -> str:
-    """把正文里的结构行提升为标题（仅严格模式）。"""
-    if not text:
-        return text
-    out: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("<"):
-            out.append(line)
-            continue
-        # 跳过图片/表格/目录列表行
-        if stripped.startswith("!") or stripped.startswith("|") or stripped.startswith("<table"):
-            out.append(line)
-            continue
-        if _is_toc_listing_line(stripped):
-            out.append(line)
-            continue
-        is_h, level = classify_heading(stripped)
-        if is_h:
-            out.append(f"{'#' * level} {stripped}")
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
-def _match_outline_title(line: str, outline_norms: dict[str, dict]) -> dict | None:
-    norm = _normalize_title(line)
-    if not norm:
-        return None
-    if norm in outline_norms:
-        return outline_norms[norm]
-    # 前缀/包含匹配（OCR 缺字）
-    for key, ent in outline_norms.items():
-        if len(key) < 4:
-            continue
-        if key in norm or norm in key:
-            if abs(len(key) - len(norm)) <= max(6, len(key) // 3):
-                return ent
-    return None
-
-
-def _clean_toc_title(title: str) -> str:
-    """清理目录条目标题：去开头序号、去点引线+页码尾巴，保留原样格式。
-
-    目录条目常是「1. 黑格尔与古代哲学家的辩证法... ( 1 )」：
-    - 去开头序号「1. 」（正文标题通常无序号）
-    - 去点引线「... ( 1 )」尾巴（保留标题本体）
-    """
-    s = (title or "").strip().strip("#").strip()
-    s = re.sub(r"^\d{1,2}[\.、．]\s*", "", s)
-    s = re.sub(r"^[（(][零一二三四五六七八九十百]+[)）]\s*", "", s)
-    s = re.sub(r"^[零一二三四五六七八九十百]+[、．.]\s*", "", s)
-    # 点引线+页码尾巴：「... ( 1 )」「…… 12」「··· 28」
-    s = re.sub(r"[\.·…．。…]{2,}.*$", "", s)
-    s = re.sub(r"\s*[（(]?\s*\d{1,4}\s*[)）]?\s*$", "", s)
-    return s.strip()
-
-
-def apply_outline_promotion(text: str, outline: list[dict]) -> str:
-    """用权威大纲把正文匹配行升为标题；未匹配的假标题已在 sanitize 去掉。"""
-    if not text or not outline:
-        return text
-    norms = {_normalize_title(e["title"]): e for e in outline if e.get("title")}
-    out: list[str] = []
-    for line in text.splitlines():
-        stripped = _HTML_TAG_RE.sub("", line).strip()
-        plain = stripped.lstrip("# ").strip() if stripped.startswith("#") else stripped
-        if not plain or plain.startswith("!") or plain.startswith("<"):
-            out.append(line)
-            continue
-        # 目录列表行本身不升格，否则书签会和正文章名重复
-        if _is_toc_listing_line(plain):
-            out.append(line)
-            continue
-        ent = _match_outline_title(plain, norms)
-        if ent:
-            level = int(ent.get("level") or 2)
-            level = max(1, min(3, level))
-            # 写回用「清理后的标题」：目录条目常带序号/点引线页码
-            # （「1. 黑格尔…... ( 1 )」），正文标题本身更干净，避免污染。
-            clean_title = _clean_toc_title(ent["title"])
-            out.append(f"{'#' * level} {clean_title}")
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
 def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
     """给标题加锚点，并生成文首书签 TOC。返回 (新文本, 大纲条目)。
 
@@ -613,65 +420,6 @@ def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
     toc_lines.append("")
 
     return "\n".join(toc_lines + body_lines).strip() + "\n", outline
-
-
-def structure_document_markdown(page_blocks: list[dict]) -> tuple[str, list[dict]]:
-    """整份文档一次成型：清洗 → 目录大纲 → 提升标题 → 书签 TOC。
-
-    page_blocks: [{page_num, content, is_error?}, ...] 按页序。
-    返回 (完整 markdown, 大纲)。
-    """
-    if not page_blocks:
-        return "", []
-
-    # 1) 逐页清洗 + 结构提升（页内不写书签，避免和全局打架）
-    cleaned_pages: list[str] = []
-    for block in page_blocks:
-        content = (block.get("content") or "").strip()
-        if block.get("is_error"):
-            pn = block.get("page_num", "?")
-            cleaned_pages.append(f"> ⚠️ 识别失败（页 {pn}）：{content}")
-            continue
-        if not content:
-            cleaned_pages.append("")
-            continue
-        content = sanitize_markdown_headings(content)
-        content = _promote_structural_lines(content)
-        cleaned_pages.append(content)
-
-    # 2) 目录优先大纲
-    outline = extract_outline_from_pages(cleaned_pages)
-
-    # 3) 用大纲对齐正文；无大纲则仅保留严格结构标题
-    keep_norms = {_normalize_title(e["title"]) for e in outline if e.get("title")}
-    aligned: list[str] = []
-    for content in cleaned_pages:
-        if not content:
-            aligned.append("")
-            continue
-        if outline:
-            content = apply_outline_promotion(content, outline)
-            # 只清假标题；大纲命中的章名予以保留（避免两套规则互掐）
-            content = sanitize_markdown_headings(content, keep_norms=keep_norms)
-        # 出版清洗：去元数据/死链/点引线/圈号（outline 已抽完，删点引线无妨）
-        content = clean_publish_markdown(content)
-        aligned.append(content)
-
-    # 4) 拼装：页锚点仅作内部定位，不进书签名
-    body_parts: list[str] = []
-    for block, content in zip(page_blocks, aligned):
-        pn = block.get("page_num", 0)
-        if not content:
-            continue
-        body_parts.append(f'<a id="p{pn}"></a>\n\n{content}')
-
-    body = "\n\n".join(body_parts).strip()
-    if not body:
-        return "", []
-
-    # 5) 注入书签 TOC（标题锚点，不是第N页）
-    final_md, final_outline = inject_heading_anchors_and_toc(body)
-    return final_md, final_outline
 
 
 def _detect_columns(items: list[dict]) -> int:
@@ -1036,88 +784,6 @@ def clean_publish_markdown(md: str) -> str:
     return s.strip() + "\n" if s.strip() else ""
 
 
-# 目录页判据：点引线行或「章名+页码」行达到阈值即认作目录页
-_TOC_LINE_COUNT_RE = re.compile(
-    r"[·\.…．。]{2,}\s*\d{1,4}\s*$"
-)
-# GLM 结构化目录页：`# 第X章` / `## 第X节` 标题行（可带 markdown 前缀或页码尾巴）
-_STRUCT_HEADING_LINE_RE = re.compile(
-    r"^#{1,6}\s*第[零一二三四五六七八九十百千〇两0-9]+\s*[章篇部回卷集节]\b"
-)
-
-
-def is_toc_page(content: str, *, merged_lines: bool = False) -> bool:
-    """判断一页是否为目录页。
-
-    判据（任一即可）：
-    - 页内点引线行（··· / ... + 页码）≥3 条
-    - 目录标题行（「目录」/「CONTENTS」）存在且有点引线行 ≥1 条
-    - 目录标题行存在且页内「第X章/第X节」结构标题行 ≥3 条
-      （GLM 结构化目录页：无点引线，`## 目 录` 头 + 连续 `# 第X章`/`## 第X节`）
-    - 目录标题行存在且整页几乎无长句、短条目行多（梅洛「序 001」连排格式）
-
-    无目录头的目录续页（整页短条目、无长句）按 merged_lines 区分：
-    - merged_lines=True：GLM 等会把正文合并成长段的引擎——正文页必有
-      >60 字长行，整页全短行只能是目录/列表页，直接成立；
-    - merged_lines=False：pdf_text 直通 / paddle / rapid / 纯文本文件等
-      保留印刷断行的来源——正文页同样满足「短行≥10 且长句==0」，
-      必须再有条目形证据：过半短行以页码收尾（或点引线/「N/N」数字对）。
-      否则整本书正文会被误判成目录页、在 EPUB 切章时整本剔除——
-      实测：同志与情人 305 页误杀 268 页、罗莎·卢森堡全集一卷 834 页
-      误杀 789 页、伽达默尔著作集第8卷 600+ 页误杀，EPUB 只剩 1 章空壳。
-
-    目录页正文不进 _split_chapters，但其结构仍供 extract_outline_from_pages 抽大纲。
-    """
-    if not content or not content.strip():
-        return False
-    lines = content.splitlines()
-    dot_count = sum(1 for ln in lines if _TOC_LINE_COUNT_RE.search(ln.strip()))
-    if dot_count >= 3:
-        return True
-    # 目录头（兼容 GLM 输出带 markdown 前缀：`## 目 录`；OCR 丢字 `## 目`）
-    def _has_header(ln: str) -> bool:
-        s = ln.strip().strip("# ").strip()
-        if _TOC_HEADER_RE.match(s):
-            return True
-        # OCR 丢「录」：「目」单独成行且是页内短行（排除正文里的「目的」等）
-        if re.fullmatch(r"目", s):
-            return True
-        return False
-    has_header = any(_has_header(ln) for ln in lines)
-    # 目录页特征：整页几乎无长正文句（目录页全是短条目行）+ 短条目行多。
-    # 有目录头时短行≥5 即可（梅洛-庞蒂 p24「序 001」连排格式只有 9 行短条目），
-    # 且可容忍 1 条长行（作者名/丛书名）。
-    long_sentence = sum(1 for ln in lines if len(ln.strip()) > 60)
-    short_lines = sum(1 for ln in lines if 1 <= len(ln.strip()) <= 40)
-    if has_header and dot_count >= 1:
-        return True
-    # GLM 结构化目录页：目录头 + ≥3 个「第X章/节」标题行（无点引线）
-    if has_header:
-        struct_count = sum(
-            1 for ln in lines
-            if _STRUCT_HEADING_LINE_RE.match(ln.strip())
-        )
-        if struct_count >= 3:
-            return True
-        # 目录头页：整页短条目、几乎无长句
-        if long_sentence <= 1 and short_lines >= 5:
-            return True
-    # 目录续页（多页目录后续页）：无目录头、无点引线、无「第X章」字眼
-    # （金匮「脏腑经络先后病脉证第」、伤寒「伤寒卒病论集(原序)」），
-    # 但整页是短条目行（无长句）—— 目录页特征
-    if not has_header and long_sentence == 0 and short_lines >= 8:
-        if merged_lines and short_lines >= 10:
-            return True
-        # 断行来源（pdf_text/paddle/rapid/文本文件）：须有条目形证据——
-        # 过半短行以页码收尾，或点引线/「N/N」数字对（福柯 p8 目录头丢失页）
-        page_tail = sum(1 for ln in lines if re.search(r"\d{1,4}\s*$", ln.strip()))
-        slash_num = sum(1 for ln in lines if re.search(r"\d{1,4}\s*/\s*\d{1,4}", ln.strip()))
-        entry_like = max(page_tail, slash_num * 2) + dot_count
-        if entry_like >= max(3, short_lines // 2):
-            return True
-    return False
-
-
 def _merge_cross_page_paragraphs(page_blocks: list[dict]) -> list[dict]:
     """合并跨页断句：上页末段与下页首段若属同段则连起来。
 
@@ -1149,10 +815,9 @@ def _merge_cross_page_paragraphs(page_blocks: list[dict]) -> list[dict]:
         if not cur_paras:
             continue
         last_para = cur_paras[-1].strip()
-        # 整页是目录页（结构化标题/点引线）→ 不合并（目录页与正文不连排，
-        # GLM 目录页无点引线，仅靠 is_toc_page 判定；engine 缺省按断行来源
-        # 走严格判据，宁可少合并也不错并正文）
-        if is_toc_page(cur_content, merged_lines=(cur.get("engine") == "glm")):
+        # 整页是目录页 → 不合并（目录页与正文不连排）。宽松判定与
+        # evidence 证据收集共用同一口径（v2 单点定义，旧 is_toc_page 已删）
+        if is_toc_page_loose(cur_content):
             continue
         # 句末标点结尾 → 不合并
         if _SENT_END_RE.search(last_para):

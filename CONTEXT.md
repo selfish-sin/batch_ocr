@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-08-10（EPUB outline 切章+目录识别放宽+GLM标题兜底，通用性实测 70 本中 69 本有解） | 以 `main.py`、`server.py`、`model_cards.json` 为准
+> 最近核对：2026-08-17（v2 重构完成：六阶段管线 + LLM 结构恢复 + 质检门 + 硬交付线；K6 回归全绿，T10 旧规则堆已删）
 
 ## 一分钟速览
 
@@ -8,40 +8,86 @@
 
 ```text
 输入 -> scanner -> Database
-              -> OCREngineRouter
-                 高: GLM（云端）
-                 中: 经典 PaddleOCR PP-OCRv5 mobile（默认本地）
-                 低: RapidOCR 兜底
+              -> OCREngineRouter（vlm/GLM 云端 → Paddle 本地 → Rapid 兜底）
+              -> run_output → core/generation/pipeline（六阶段）
               -> output/{markdown,epub}/{name}.{md,epub}
 ```
 
-## 引擎档位（2026-08-10）
+## 引擎档位（v2 现状）
 
 | 档位 | 引擎 | 默认 | 说明 |
 |---|---|---|---|
-| 高 | GLM-OCR | 可选 | 云端，需 API Key |
-| **中** | **PaddleOCR 经典** | **是** | `D:\path\python.exe` 常驻 worker；**非 VL**；输出 MD |
+| 高 | vlm-ocr / GLM-OCR | 可选 | 云端，需 API Key；vlm 卡片带视觉提示词，长边≤2000px JPEG q85 |
+| **中** | **PaddleOCR 经典** | **是** | 常驻 worker；非 VL；输出 MD |
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
-| 退役 | MinerU | — | 2GB 显存约束下 hybrid 不可用、pipeline 不稳，已移除整套适配器/卡片/进程管理 |
-| 退役 | PaddleOCR-VL | — | 太慢；旧槽位自动迁到 `paddleocr` |
+| 退役 | MinerU / PaddleOCR-VL | — | 已移除整套适配器/卡片/进程管理（含测试） |
 
-Fallback：`GLM → PaddleOCR → Rapid`
+Fallback：`vlm-ocr → glm-ocr → paddleocr → rapid-ocr`（vlm 无 key 自动跳过）。
+
+## v2 生成管线（core/generation/，T1-T6）
+
+`pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, epub, report}` 是唯一入口（main.py `run_output` / `save_markdown_output` / `save_epub_output` / `save_epub_from_text|file` 全部走它）。
+
+```
+db 页记录
+ → ① collect     _collect_page_blocks（沿用）+ 完整性预检（pending/error 计数）
+ → ② page_polish 逐页选优（ocr_md_text > words重排 > ocr_text）+ 内容 hash（缓存 key）
+ → ③ evidence    前40页宽松捞候选（宁滥勿缺，LLM 甄别）
+ → ④ llm_structure 查缓存 output/structure_cache/{hash}.json → miss 则多层 LLM cascade
+                   → 严格 JSON → 【确定性质检门】→ 不过门带反馈重试 ≤2 → 仍不过降级
+ → ⑤ assemble    锚点切章（校验与切章共用 match_title_in_pages）+ 字数守恒 ≥95%
+ → ⑥ render      clean_publish_markdown 唯一出出口 → MD(TOC) + EPUB3 → epubcheck 0错0警
+                  → 【硬交付线】三绿=pass 成品；不达标标「需复核」
+```
+
+- **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
+- **兜底链（永远出书）**：LLM 全败 → GLM 页标题切章 → 整本一章；识别未完成页 → 「⚠️ 识别失败（页 N）」引用块 + 事件 `recognition_incomplete`。
+- **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。
+- **report dict** 不默认落盘，质量信息走前端日志（GUI `[EVENT]` 协议 + 标红）；CLI `--save-report` 可选落盘。
+
+### 确定性质检门（core/generation/llm_structure.py quality_gate）
+
+- no_chapters 合法性核查：LLM 判无章节但证据含目录页/结构词≥3 → 判定矛盾，强制重试（堵漏洞）。
+- 命中率：outline 每条 title 须 norm 命中实际页行（排除目录页）；<60% 不合格，带反馈重问。
+- 单调性：level≤2 page_hint 须单调不减；Sanity：章数 ∈[1,120]，总条目 ≤300。
+- 重试 ≤2 仍不过 → 降级 + 报告记 degradation + 标「需人工复核」。
+
+### 切章与守恒（core/generation/assemble.py）
+
+- 锚点切章：章条目经 `match_title_in_pages`（与校验共用）找首个命中行；两行拆分标题（「第一章」+「绪论」）拼接再匹配；未命中条目内容归前章，**不造占位章**；首锚点前 → 前言章；`back_matter_start_hint` 须 ≥60% 页位才可信 + `_is_back_matter`（epub_generator 保留）命中点起 → 附录章。
+- 切片语义：下一章锚点页的 [0,锚点行) 归前一章（锚点在行 0 时整页属下一章）。
+- 守恒口径：分母 = 非错误、非空白、非目录页（宽松 ∪ LLM toc_pages）、非图表占位页的字符数；<95% 先把被跳过页追加进相邻章重算 → 仍不足尾章收编 → 仍 <95% 标「需复核」但照常出书。
+- 无 outline：GLM 页 level≤2 标题切章（norm 去重）；再无 → 整本一章。
 
 ## 关键文件
 
-| 文件 | 作用 |
+| 文件 | 作用（何时读） |
 |---|---|
-| `core/paddleocr_adapter.py` | 中层经典 PaddleOCR 适配器 |
-| `core/paddleocr_worker.py` | 隔离进程 worker（stdin/stdout JSON 行） |
-| `core/ocr_engine.py` | RapidOCR + md_raw |
-| `core/text_utils.py` | `words_to_markdown`、`structure_document_markdown`（产出 md body + outline 大纲，epub 复用）；`clean_publish_markdown`（R1-R8 出版清洗，adapter+输出层共用）、`is_toc_page`（点引线/目录头/结构化目录页/目录续页判定）、`_merge_cross_page_paragraphs`（跨页断句合并，目录页不与下页合并） |
-| `core/output_manager.py` | `save_markdown_output` + `_collect_page_blocks`（md/epub 共享页面收集，含跨页合并） |
-| `core/epub_generator.py` | `save_epub_output`（OCR 页面/db记录或 page_blocks → EPUB3，自动探测输入类型）；`save_epub_from_text`（纯文本块/`list[str]` → EPUB，通用入口）；`save_epub_from_file`（txt/md 文件 → EPUB，自动探测封面）；`EpubOptions`（semantic_blocks/soft_headings/rights 通用化开关）。**outline 驱动切章**（`_filter_authoritative_outline` 清洗+`_split_chapters` 按权威章切，治碎片）+nav 二级嵌套（`_extract_sections`+`_build_nav`）+跨页合并+圈号脚注 EPUB3 化+诗歌 blockquote+中文 CSS+`_chapter_to_xhtml` h3 锚点+降级章锚点保留 |
-| `core/epub_validator.py` | `validate_epub`：调项目内 epubcheck 做 0错误0警告硬验收 |
-| `model_cards.json` | `slots.ocr=paddleocr` |
-| `config.yaml` | `paddleocr.enabled=true`, `mineru` 已移除 |
+| `core/generation/pipeline.py` | 六阶段编排 + GenerateOptions + 报告契约（改输出流程时读） |
+| `core/generation/providers.py` | LLMLayer/LLMCascade 多层 LLM 级联 + load_struct_layers（配结构层/层降级逻辑） |
+| `core/generation/llm_structure.py` | recover_structure + quality_gate + match_title_in_pages（结构恢复/质检门） |
+| `core/generation/evidence.py` | 前40页证据收集 + is_toc_page_loose（导入自 text_utils） |
+| `core/generation/assemble.py` | 锚点切章 + 守恒 + delivery_verdict（硬交付线） |
+| `core/generation/polish.py` | 逐页规整 + outline 缓存（compute_cache_key/load/save） |
+| `core/generation/render.py` | render_markdown + pack_epub + epubcheck 硬验收 |
+| `core/text_utils.py` | words_to_markdown / clean_publish_markdown（R1-R11 唯一清洗出口）/ inject_heading_anchors_and_toc / is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
+| `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
+| `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline） |
+| `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
+| `core/vlm_ocr_adapter.py` | 云端视觉 OCR（对齐 GLMOCREngine 接口） |
+| `core/ocr_router.py` | 引擎路由/降级 + get_recommended_dpi |
+| `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
+| `model_cards.json` | struct_cards（结构层）+ visual_cards（vlm 卡） |
+| `config.yaml` | ocr.engines 档位（vlm 已加） |
 
-> `paddleocr_vl_adapter.py` 源码保留但不接入正式链路。
+## 配置
+
+- **结构层**（`model_cards.json → struct_cards.layers`，env 兜底 `STRUCT_LLM_*`）：有序多层 LLM，逐层降级。
+  - L1 glm-5.2（SenseNova `https://token.sensenova.cn/v1`）；L2 deepseek-v4-flash（SenseNova，推理模型必须 `reasoning_effort:"none"`，否则 token 全烧在思考里、正文恒空）；L3/L4 OpenCode free 兜底（`api_key_env: OPENCODE_API_KEY` 按层取 Key，Go 端点是 `/zen/go/v1`）。
+  - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
+  - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
+- **vlm 卡**：visual_cards 的 subtype:"vlm" 卡片，extra 字段（prompt/temperature/max_tokens/qpm/max_concurrent/detail/max_image_edge/jpeg_quality），空值=内置默认。GUI 卡片编辑器可配，测试按钮用 PIL 绘 64×128「测」字图断言。
+- 向后兼容：缺字段不崩（C10 有测试）。
 
 ## CLI
 
@@ -49,45 +95,44 @@ Fallback：`GLM → PaddleOCR → Rapid`
 python main.py --input ./pdfs --output ./output
 python main.py --input ./pdfs --output ./output --formats md,epub
 python main.py --input ./pdfs --output ./output --ocr-card paddleocr
-python main.py --input ./pdfs --output ./output --ocr-card rapid-ocr
+python main.py --input ./pdfs --output ./output --repair-blank   # 0.98 阈值复判空白页
 python gui.py
 ```
 
 `--formats`：`md`（默认）/ `epub` / `md,epub`。输出：`output/markdown/{name}.md`、`output/epub/{name}.epub`。
-`--formats` 经 `main()` → `run_workflow(formats=)` → `run_output(formats=)` 透传，按选择调 `save_markdown_output` / `save_epub_output`。
+`--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--save-report` 落盘 JSON 报告。
 
-## 注意
+## 坑点表（都有回归用例锁定，改相关代码前先看测试）
 
-- 中层 worker 首次加载模型约数十秒，批量开始前会 `ensure_ready` 预热。
-- 本机 paddle 为 CPU 版，中层约数秒/页（优于 VL 分钟级）；Rapid 更快。
-- 多 worker 时 Rapid 每线程独立实例；PaddleOCR 共享常驻 worker 故 `requires_single_worker=True`。
-- **EPUB 生成**（`core/epub_generator.py`）依赖 `markdown` 库（MD→XHTML）。
-  - **纯 EPUB3**：nav.xhtml（必填导航）+ `dcterms:modified` + `<html lang xml:lang>` + `xmlns:epub`；**已去 ncx**（不再保留 EPUB2 向后兼容）。
-  - 不喂 `structure_document_markdown` 的 body（含「## 书签」TOC 块和页锚点），而是从 `_collect_page_blocks` 取干净逐页内容，经 `_clean_pages_for_chaptering`（清洗+标题提升+目录页剔除）后按 level≤3 标题切章。
-  - **清洗双防线**（单一数据源，幂等）：① adapter 入库前调 `clean_publish_markdown`（堵源头）；② 输出层 `_clean_pages_for_chaptering` 再调一次（兜底，救已存的脏数据）。R1-R8 见 `core/text_utils.py` 函数文档。
-  - **跨页断句合并**（`_merge_cross_page_paragraphs`）：上页末段不以句末标点收尾 + 下页首段非结构行 → 单 `\n` 连接；目录页（点引线行）不参与合并。
-  - **目录页剔除**：`is_toc_page` 判定必须在 `clean_publish_markdown` 之前（R5 会删点引线，删完判不出）；目录页正文不进切章，只贡献大纲。
-  - **虚拟锚已禁用**：印刷目录（`extract_outline_from_pages`）有条目但正文匹配不到（OCR 丢字）时，**不再补占位章**——缺失条目不出现在 nav（避免尾部大量空壳文件）。outline 仅用于 `apply_outline_promotion` 标题提升；nav 与 spine 全部由实际切出的章组成，manifest==spine 一致（RSC-011 合规）。
-  - **outline 驱动切章**（核心，治本）：`extract_outline_from_pages` 从印刷目录页得到权威大纲，`_filter_authoritative_outline` 按「章序号回退即截断」清洗脏尾部，`_split_chapters(outline=)` 在 outline 非空时**只按精确命中 outline 章级条目的标题切章**，章名用 outline 完整名（去页码尾巴）。**标题拆两行合并**：OCR 把「第一章 绪论」拆成「第一章」+「绪论」两行时，`_split_chapters` 拼下一行再匹配（`第一章`+`绪论`→`第一章 绪论`）。**必须从 db 原始页面走**（`_collect_page_blocks`）；喂 MD 文件时 outline 恒空，退回正则切章。
-  - **目录页判定**（`is_toc_page`，text_utils）：① 点引线行≥3；② 目录头+点引线≥1；③ GLM 结构化目录页（目录头+`第X章/节`标题行≥3）；④ **目录续页**（多页目录后续页，无目录头：整页无长正文句[>60字行==0] 且短条目行≥10）。目录页正文不进切章，只贡献 outline；**正文不插入目录页**（用户明确不要）。
-  - **跨页合并目录页保护**：`_merge_cross_page_paragraphs` 整页是 `is_toc_page` 时不与下页合并，防目录页吞正文首章标题。
-  - **降级章锚点保留**：`_degrade_to_safe` 降级时 `### ` 节标题仍渲染为 `<h3 id>`，保证 nav 二级链接在畸形章里也有锚点可跳。
-  - **nav 二级嵌套目录**（`_build_nav` + `_extract_sections`）：章(一级 `<li>`) > 节(二级嵌套 `<ol>`)，节链接到 `chapter-N.xhtml#slug`。前置章不展开二级。
-  - **重复章去重**（`_split_chapters`，抄 MD 管线 `inject_heading_anchors_and_toc` 的 `seen_norms`）：同名 level≤2 标题第二次出现时不切新章，降为正文行——堵住目录页引用 / 学习目标里提到别章名被误提升成重复章。仅按 `_normalize_title` 完全匹配去重；短标题（「第一章」）与完整章名（「第一章 绪论」）norm 不同，仍需误提升上下文排除（未做）。
-  - **圈号脚注 EPUB3 化**：R6 把 `$\textcircled{N}$`（含带空格 `$ \textcircled{N} $`、上标 `$^{\textcircled{N}}$` 三变体）→ `[^N]` 脚注引用；markdown extra 扩展渲染后，`_postprocess_footnotes_xhtml` 把 `<a class="footnote-ref">` 加 `epub:type="noteref"`、`<div class="footnote">` → `<aside epub:type="footnote">`。
-  - **诗歌 blockquote**（`_wrap_poetry`）：连续 ≥3 行短句（每行≤20字、无句末标点、非结构行）包成 blockquote，避免每行被 text-indent 缩进。
-  - **第X节升 level 3**：`_STRUCT_RULES` 里「第X节」→level 3（渲染为 `<h3 id>`，进 nav 二级），「第X章/篇/部/回/卷/集」→level 2（h1，nav 一级）；level 3 标题留在章内不再单独成文件。
-  - 每章 XHTML 经 `ET.fromstring` 校验，畸形内容降级为转义纯文本，不毁全书。
-  - `mimetype` 首位 + `ZIP_STORED` 不压缩；内嵌中文 CSS（含 `aside[epub|type="footnote"]` 脚注样式）。
-  - **epubcheck 硬验收**（`core/epub_validator.py`）：生成后调 `tools/epubcheck/epubcheck.jar --failonwarnings`，0 错误 0 警告才算通过。jar 不入 git，用 `tools/epubcheck/下载.sh` 重建。validator 用 `encoding="utf-8", errors="replace"` 读 epubcheck 输出（避免 GBK 终端 UnicodeDecodeError）。
-  - GUI 缺 `markdown` 库时仅禁用 epub（`HAS_EPUB_LIB=False`），md 不受影响。
-  - **通用化（任意中文材料）**：`save_epub_from_text(texts, options)` 接受 `list[str]`，`save_epub_from_file(path, ...)` 接受 `.txt`/`.md`，**不依赖 OCR 数据库**；`save_epub_output` 自动探测 page_blocks（含 `content` 键）或 db 记录（`ocr_md_text`）。通用材料默认 `EpubOptions(semantic_blocks=False)`；封面：传 `cover_path` 或同目录 `cover.*`/`封面.*` 自动探测。
-  - **通用性实测（2026-08-10，db 里 70 本有内容书）**：46 本（66%）目录页识别成功并可提 outline，生成 epub 达温病学效果（实测：温病学/伤寒论/古代城邦/重读马克思/梅洛-庞蒂/伽达默尔/金匮 7 本全成功——章结构对、正文归位、二级锚点全可跳）。
-  - **识别放宽**（`is_toc_page`，text_utils）：① 点引线≥3；② 目录头+点引线≥1；③ 目录头+结构行≥3；④ 目录头页短行≥5 长句≤1（梅洛「序 001」连排格式）；⑤ OCR 丢字「## 目」也算目录头；⑥ 无头续页短行≥10 长句==0；⑦ 无头串页排除（短行≥8 但结构词<3 不判，福柯 p8「英语与听力」串页）。**目录页只判前 40 页**（书末索引/丛书书目页整页短条目会误触 toc_like）。
-  - **outline 为空时保留 GLM 原始标题**：无目录页/目录 OCR 丢失的书（福柯），`sanitize_markdown_headings` 用 GLM 标过的标题 norm 做 keep_norms 保护，不被打回正文——福柯 29 章成功。
-  - **标题清理**（`_normalize_title` + `_clean_toc_title`）：去开头序号（「1. 黑格尔…」）、去点引线页码尾巴（「... ( 1 )」），目录条目与正文标题可对齐（伽达默尔 5 章成功）。
-  - **目录层级混乱降级**（`_split_chapters`）：outline L2 >30 判定目录被方剂/小标题污染（金匮 257 条 L2 只 14 条真篇名），只信「篇名/第X章」当章。**古医籍篇名**（`_GUJI_PIAN_RE`「脏腑经络先后病脉证第X」，允许 OCR 丢序号）金匮 12 篇名章。
-  - **物理上限（仅剩）**：目录页 OCR 彻底丢失的书（大通胀：全书无「目录」字样，OCR 串页）——规则无解，需重跑 OCR 或 AI。
-  - **可复制件直通**：`run_recognize` 阶段 `_classify_pdf_pages` 已判 text_pdf，`pdf_text` 引擎直接写 `ocr_md_text`（engine="pdf_text"），跳过 OCR；`run_output` 从 db 取干净文本做 EPUB。即「能复制就直接复制成功」已接通，无需改 output 层。
-  - **双栏检测**（`core/text_utils.py:_detect_columns` + `words_to_markdown`）：OCR 阶段按词框 x 坐标中缝间隙判 1/2 栏，双栏时先左栏后右栏排版，避免左右栏交错。md 和 epub 共享同一份保真的 `ocr_md_text`（单一数据源），adapter 入库前已调 `clean_publish_markdown` 清洗（GLM 适配器已接入；Rapid/Paddle 经典暂未接入，靠输出层兜底）。
-- **server.py 暂不支持 HTTP 选 epub**：`_run_job` 调 `run_workflow` 不传 formats（默认 md）。HTTP epub 选格式需后续给 `JobCreate` 加 `formats` 字段。
+| # | 坑 | 对策 |
+|---|---|---|
+| 1 | 目录页三重排除口径 | 宽松判定（点引线≥2/目录头/「短条目+尾页码」第三特征）∪ LLM toc_pages ∪ 连续块补齐（≤2页空隙，限前40页）；质检门锚点匹配与 assemble 切章**共用同一匹配器**且排除目录页，否则全部章锚到目录页 |
+| 2 | R9 伪链接必须在 R10 之后 | LaTeX 解包会把 `[6]$(p.139\backslash 165)$` 拼成 `[6](p.139 165)` 带空格 URL 死链（RSC-020/007）；R9 殿后兜 R10 产物 |
+| 3 | `_strip_latex` 幂等 | `\epsilon_{\text{x}}` 嵌套花括号在命令剥壳后才变简单形态，须末尾再展开一次（adapter+输出层两遍清洗结果必须一致） |
+| 4 | markdown 扩展禁用 attr_list | OCR/希腊字母残留花括号会被 `extra` 的 attr_list 变成 `<em epołoa="epołoa">` 非法属性（RSC-005）；用显式扩展列表 |
+| 5 | epub 文件名/路径 | pack_epub 文件名 >60 字符截断+散列；输出必须 resolve 绝对路径（validate_epub 以 jar 目录为 cwd） |
+| 6 | epubcheck 校验 | 一律 ASCII 临时副本校验（免疫中文长文件名） |
+| 7 | 推理模型关思考 | OpenCode Zen free 系必须 `reasoning_effort:"none"`；glm-5.2 偶发 429（v4-flash 二层秒接）；OpenCode Go 端点 /zen/go/v1（gpt-5.6-luna 区域封锁不可用） |
+| 8 | 切片语义 | 下一章锚点页 [0,锚点行) 归前一章；back_matter hint 必须 ≥60% 页位才可信，内容检测限书后半部 |
+| 9 | 两行拼接过度匹配 | 仅当首行本身是标题短前缀（如「第一章」）才与下行拼接 |
+| 10 | 单测隔离 | tests/test_epub_generator.py 用 `_NoStructLayers` mixin、tests/generation/test_render_report.py setUp patch——不隔离会打真实 LLM 且污染 output/structure_cache |
+| 11 | 结构层 Key | 卡片留空字段从 STRUCT_LLM_* env 补齐；独立脚本先 load_env() |
+| 12 | 章数 sanity | 质检门 LLM 大纲章数 ∈[1,120]；glm_headings 锚点来自 OCR 实页无幻觉风险，回归判据按页数放宽（680 页辞典 262 词条真实） |
+| 13 | 识别未完成 | blank 0.98 终判 + engine="blank_inferred"；一次性修复函数改写历史 empty_ocr_text 错误页；GUI 批次前弹汇总 |
+
+## 硬交付线（T5）
+
+三绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
+
+## 回归（scripts/regress_v2.py）
+
+`python scripts/regress_v2.py`（全量 ~14min；`--sample N` 快速验证；`--skip-baseline`）。输出 `output/regression/{epub,reports,cache,summary.json}`。第 6 轮（2026-08-17）全达线：epubcheck 108/108、结构 104/108、守恒 108/108、交付 107/108、缓存确定性/no_chapters 防漏/无 LLM 基线全绿。4 本结构不可用均为物理极限（章头不在 OCR 文本，质检门拒绝幻觉锚点是正确行为）。
+
+## 数据库约定
+
+SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`（非卡片 id）。
+
+## 用户待办（提醒过）
+
+- git 历史残留旧 GLM Key，需在智谱平台作废重发。
+- GUI F7 人工走查清单需用户亲手点一遍。

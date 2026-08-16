@@ -36,3 +36,5 @@ tools/epubcheck/*.jar
 
 # 诊断脚本产物（生成的 epub/md，不入库）
 .zcode/tmp/diag_out/
+.zcode/tmp/e2e_in/
+.zcode/tmp/e2e_out/

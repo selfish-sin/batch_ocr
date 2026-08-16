@@ -12,46 +12,20 @@ from __future__ import annotations
 
 import re
 
+from core.text_utils import is_toc_page_loose  # 单点定义在 text_utils（跨页合并保护共用）
+
+__all__ = ["is_toc_page_loose", "collect_candidate_lines",
+           "collect_toc_pages", "collect_evidence"]
+
 _MAX_SCAN_PAGES = 40
 _MAX_CANDIDATES = 400
 _MAX_TOC_PAGE_CHARS = 3000
 _MAX_BODY_PARA_CHARS = 500
 _MAX_EVIDENCE_CHARS = 24000
 
-# 目录头：容忍 OCR 把「目录」打成「目　录」「## 目」等
-_TOC_HEADER_RE = re.compile(r"^#*\s*(?:目\s*录?\s*|CONTENTS)\s*$", re.I)
-# 点引线：连续点/省略号/间隔号
-_TOC_DOT_RE = re.compile(r"(?:\.{2,}|…{2,}|·{2,})")
 # 结构词：第X章/篇/部/卷/回/节/集
 _STRUCT_WORD_RE = re.compile(r"第\s*[0-9零一二三四五六七八九十百千〇两]+\s*[章篇部卷回节集]")
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
-
-
-# 目录条目行：短内容 + 尾部页码（GLM 把印刷目录渲染成无点引线的「章名 页码」）
-_TOC_ENTRY_NUM_RE = re.compile(r"[\s\.·…．]?\d{1,4}$")
-
-
-def is_toc_page_loose(content: str) -> bool:
-    """宽松目录页判定：三种强特征。
-
-    ① 目录头（含 OCR 打碎的「## 目」）
-    ② 点引线行 ≥2
-    ③ 目录续页：整页都是「短条目 + 尾部页码」且没有长正文句——
-       GLM 常把印刷目录渲染成无点引线的「章名 页码」行，①②都抓不住，
-       不加这条章锚点会落到目录页上（K3 温病学实跑踩过）
-    """
-    lines = [l.strip() for l in (content or "").splitlines() if l.strip()]
-    if not lines:
-        return False
-    dot_lines = sum(1 for l in lines if _TOC_DOT_RE.search(l))
-    has_header = any(_TOC_HEADER_RE.match(l) for l in lines)
-    if has_header or dot_lines >= 2:
-        return True
-    if any(len(l) > 60 for l in lines):
-        return False  # 有长正文句，不是目录续页
-    entry_lines = sum(1 for l in lines
-                      if 2 <= len(l) <= 40 and _TOC_ENTRY_NUM_RE.search(l))
-    return entry_lines >= 6 and entry_lines >= len(lines) * 0.6
 
 
 def collect_candidate_lines(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES) -> tuple[list[str], int]:

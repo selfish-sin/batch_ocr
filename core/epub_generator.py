@@ -1,24 +1,18 @@
 """
 EPUB 生成模块
-负责：把 OCR 页面产出为 EPUB3 电子书（分章 + nav 目录 + 圈号脚注 + 中文排版）。
+负责：EPUB3 打包（_chapter_to_xhtml + _build_opf/nav + zip + epubcheck）。
 
-质量对策（对应计划中的风险，勿删）：
-1. 不喂 structure_document_markdown 的 body_md（含「## 书签」TOC 块和 <a id="pN"> 页锚点）
-   —— 自己从 _collect_page_blocks 取干净逐页内容，按 level<=3 标题切章
-2. markdown 输出用 output_format='xhtml5'，<hr/>/<img/> 自闭合（html5 会留 <br> 不自闭合）
-3. 每章 XHTML 用 xml.etree 校验；解析失败则降级为 html.escape 纯文本，绝不毁全书
-4. mimetype 首位 + ZIP_STORE 不压缩，其余 ZIP_DEFLATED（Calibre 合规要求）
-5. 内嵌 main.css：中文教材语义化样式表（字体回退链 + 标题层级 + 字段块 + 复方块 + 三段式 + 表格 + 夜间模式）
-6. 输出层 clean_publish_markdown 兜底清洗（adapter 已清的幂等，脏数据救回来）
-7. 目录页（is_toc_page）不进正文，单独生成目录章，贡献大纲
-8. 圈号 $\textcircled{N}$ 已在清洗阶段转 [^N]，xhtml 后处理补 epub:type="noteref"+footnote
-9. 章节合并：level<=2 标题开新章，level==3 合并入当前章作为 <h2>，不再每条独立成文件
-10. 前置内容识别：版权页/扉页/前言/修订说明等归入 front-matter，不混入正文章
-12. 语义标注：【字段块】→ p.fld+.fld-k；复方块→ .formula；三段式→ blockquote.yw+ol.zj+.sy；表格→ caption+thead+th
-13. 编码安全：标题文本写入 <title> 和 nav 前确保 UTF-8（杜绝 GBK 残留）
-14. 目录页单独成章：目录页从正文分离后，单独生成一个"目录"章插入 nav
-15. 尾部内容归类：索引、参考文献、附录等归入 back-matter 章
-16. 通用化：所有逻辑不依赖特定书名，适用于任何 OCR 中文教材/图书
+v2 起（.zcode/plans/v2-refactor-final.md T10）：分章/结构恢复已整体移入
+core/generation/pipeline（六阶段 + LLM cascade + 质检门），本模块保留渲染打包段：
+1. markdown 输出用 output_format='xhtml5'，<hr/>/<img/> 自闭合（html5 会留 <br> 不自闭合）
+2. 每章 XHTML 用 xml.etree 校验；解析失败则降级为 html.escape 纯文本，绝不毁全书
+3. mimetype 首位 + ZIP_STORE 不压缩，其余 ZIP_DEFLATED（Calibre 合规要求）
+4. 内嵌 main.css：中文教材语义化样式表（字体回退链 + 标题层级 + 字段块 + 复方块 + 三段式 + 表格 + 夜间模式）
+5. 输出层 clean_publish_markdown 兜底清洗（pipeline ⑥ render 已清一次，幂等）
+6. 圈号 $\textcircled{N}$ 已在清洗阶段转 [^N]，xhtml 后处理补 epub:type="noteref"+footnote
+7. 章节合并（_extract_sections）：章内 level-3 节标题注入 <h3 id>，供 nav 二级跳转
+8. 通用化：save_epub_output/from_text/from_file 全部经 pipeline.generate，
+   不依赖特定书名，适用于任何 OCR 中文教材/图书
 """
 
 from __future__ import annotations
@@ -40,15 +34,8 @@ from core.text_utils import (
     _PAGE_NOISE_RE,
     _looks_like_body_sentence,
     _normalize_title,
-    _promote_structural_lines,
-    apply_outline_promotion,
     clean_publish_markdown,
-    _clean_toc_title,
-    extract_outline_from_pages,
     heading_slug,
-    is_toc_page,
-    _match_outline_title,
-    sanitize_markdown_headings,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,26 +61,6 @@ class EpubOptions:
     # v2 管线：结构恢复方式（"llm" 默认走 ④；"none" 跳过 LLM 直接降级切章）
     structure: str = "llm"
 
-
-# 软标题候选：独占一行、偏短、非正文句（句末无标点）、非纯页码/噪声
-_SOFT_HEADING_RE = re.compile(r"^(.{2,30})$")
-_SOFT_HEADING_EXCLUDE_RE = re.compile(r"[。！？!?，,：:；;、、“”""'\"（）()《》<>]")
-
-
-def _looks_like_soft_heading(line: str) -> bool:
-    """软标题启发式：短行、无句末标点、不含常见标点（避免误把正文当标题）。
-
-    保守判定：只捕捉「像标题」的行，宁可漏判不误判。
-    """
-    s = line.strip()
-    if not _SOFT_HEADING_RE.match(s):
-        return False
-    if _SOFT_HEADING_EXCLUDE_RE.search(s):
-        return False
-    # 排除纯数字/罗马数字页码
-    if re.fullmatch(r"[\d\s\-－—~～\.·]+", s):
-        return False
-    return True
 
 # ─── 通用语义化 CSS ───
 # 面向中文 OCR 教材/图书的语义化排版样式，兼容 Kobo / 微信读书 / Apple Books
@@ -330,154 +297,6 @@ blockquote p { text-indent: 0; }
 """
 
 
-_CHAPTER_SEQ_RE = re.compile(r"^第\s*([零一二三四五六七八九十百千〇两0-9]+)\s*[章篇部回卷集]")
-# 古医籍篇名强特征（金匮类）：「脏腑经络先后病脉证第一」「湿渴病脉证治第二」
-# 这类书目录无「第X章」，但篇名固定以「病脉证(并)治第N」结尾，可作权威章识别。
-# 允许 OCR 丢序号：「脏腑经络先后病脉证第」也匹配（第+可选的数字）。
-_GUJI_PIAN_RE = re.compile(r"^[^#\n]{2,20}?病脉证(?:并治|治)?第(?:[零一二三四五六七八九十百]+)?$")
-_CN_NUM = "零一二三四五六七八九十"
-_CN_NUM_MAP = {c: i for i, c in enumerate(_CN_NUM)}
-
-
-def _cn_to_int(s: str) -> int | None:
-    """中文数字 → int（支持个位 + 十位组合，目录常见的一~十九/二十/三十）。"""
-    s = (s or "").strip()
-    if not s:
-        return None
-    if s.isdigit():
-        return int(s)
-    if "十" in s:
-        left, _, right = s.partition("十")
-        tens = _CN_NUM_MAP.get(left, 1) if left else 1
-        ones = _CN_NUM_MAP.get(right, 0) if right else 0
-        return tens * 10 + ones
-    return _CN_NUM_MAP.get(s)
-
-
-def _filter_authoritative_outline(outline: list[dict]) -> list[dict]:
-    """截断 outline 脏尾部：章序号回退/重复即视为目录段结束。
-
-    实测温病学（GLM OCR）：印刷目录页被识别成结构化标题后，
-    extract_outline_from_pages 会连目录页之后的正文标题（「第一章」「绪论」
-    等碎片）也误收进 outline 尾部。规则：跟踪已见最大章序号
-    （第一章=1、第二章=2…），后续 level≤2 条目的序号 ≤ 已见最大 → 截断。
-    【附】等无「第X章」序号的条目不参与序号判定，原样保留。
-    """
-    if not outline:
-        return []
-    seen_max = 0
-    out: list[dict] = []
-    for e in outline:
-        e = dict(e)
-        title = e.get("title") or ""
-        # 去掉标题尾部的目录页码（「第九章 湿热类温病 116」→「第九章 湿热类温病」）
-        title = re.sub(r"\s*\d{1,4}$", "", title)
-        e["title"] = title
-        if e.get("level", 2) <= 2:
-            m = _CHAPTER_SEQ_RE.match(title)
-            if m:
-                seq = _cn_to_int(m.group(1))
-                if seq is not None:
-                    if seq <= seen_max:
-                        break  # 章序号回退/重复 → 目录段结束，丢弃脏尾部
-                    seen_max = seq
-        out.append(e)
-    return out
-
-
-def _clean_pages_for_chaptering(page_blocks: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
-    """逐页清洗 + 标题提升 + 目录页分离（通用化，不依赖特定书名）。
-
-    返回 (cleaned, outline, toc_pages)：
-    - cleaned: [{page_num, content, is_error}, ...]，content 已做结构提升，
-      level<=3 标题已显式化为 ## / # 行，供 _split_chapters 切分。
-      目录页（is_toc_page）正文不进切章，但其结构已贡献给 outline。
-    - outline: 印刷目录大纲 [{title, level, page?}, ...]，供 apply_outline_promotion 标题提升用。
-    - toc_pages: 目录页原文内容列表，供单独生成目录章
-    """
-    # 目录优先大纲：只从 is_toc_page 判定的目录页提取（不扫前 40 页——
-    # 那会把目录续页后的正文标题碎片也收进来，且无「第X章」序号的书
-    # （金匮「脏腑经络先后病脉证第」）无法靠序号截断脏尾部）。
-    # 只判前 40 页：目录页必在书前部，书末的索引/丛书书目页
-    # （整页短条目，同样满足 toc_like）不参与，避免误判。
-    toc_page_contents = [
-        b["content"] for b in page_blocks[:40]
-        if not b.get("is_error")
-        and is_toc_page(b.get("content") or "",
-                        merged_lines=(b.get("engine") == "glm"))
-    ]
-    outline = extract_outline_from_pages(toc_page_contents or [""])
-    # 二次保险：仍按章序号回退截断（温病/伤寒这类有「第X章」的）
-    outline = _filter_authoritative_outline(outline)
-    keep_norms = {_normalize_title(e["title"]) for e in outline if e.get("title")}
-
-    cleaned: list[dict] = []
-    toc_pages: list[dict] = []
-    for idx, block in enumerate(page_blocks):
-        if block.get("is_error"):
-            cleaned.append(block)
-            continue
-        content = block.get("content") or ""
-        if not content.strip():
-            continue
-        # 目录页判定必须在清洗之前：clean_publish_markdown 的 R5 会删点引线，
-        # 删完 is_toc_page 就判不出来了，导致目录页正文混进切章。
-        # 只判前 40 页（与上面 outline 提取同窗口）：目录页必在书前部，
-        # 书末索引/参考文献/丛书书目页整页短条目同样满足 toc 特征，
-        # 判了会把书尾整段内容剔掉（永远的鹰 p178-185 参考文献曾被整段丢弃）。
-        # merged_lines：GLM 正文已合并长段，整页短行即可判目录；
-        # pdf_text/paddle/rapid 断行来源须再有点引线/页码等条目证据。
-        is_toc = idx < 40 and is_toc_page(
-            content, merged_lines=(block.get("engine") == "glm"))
-        # 输出层兜底清洗（adapter 已清的幂等，脏数据救回来）
-        content = clean_publish_markdown(content)
-        # 目录页：正文不进切章，但保留原文用于单独生成目录章
-        if is_toc:
-            toc_pages.append({"page_num": block.get("page_num"), "content": content, "is_error": False})
-            continue
-        # outline 为空时（无印刷目录/目录页 OCR 丢失）：保留 GLM 自己标的
-        # markdown 标题（「## 福柯与萨特」等无结构词标题），不被 sanitize 打回。
-        if outline:
-            content = sanitize_markdown_headings(content)
-            content = _promote_structural_lines(content)
-            content = apply_outline_promotion(content, outline)
-            # 大纲命中的章名予以保留，避免被 sanitize 打回正文
-            content = sanitize_markdown_headings(content, keep_norms=keep_norms)
-        else:
-            glm_norms = {
-                _normalize_title(m.group(2)) for m in
-                (_MD_HEADING_RE.match(ln.strip()) for ln in content.splitlines())
-                if m
-            }
-            content = sanitize_markdown_headings(content, keep_norms=glm_norms)
-            content = _promote_structural_lines(content)
-        cleaned.append({"page_num": block.get("page_num"), "content": content, "is_error": False})
-    return cleaned, outline, toc_pages
-
-
-# 前置内容关键词：版权/扉页/编委/修订说明/前言/序言等
-_FRONT_MATTER_RE = re.compile(
-    r"^(?:"
-    r"版权页|CIP|图书在版编目|责任编辑|封面设计|版次|印次|"
-    r"编委|编辑委员会|主编|副主编|"
-    r"修订说明|第\S+版修订说明|"
-    r"前言|序言|序$|再版前言|"
-    r"出版说明|"
-    r"目\s*录$"
-    r")",
-    re.MULTILINE,
-)
-
-
-def _is_front_matter(content: str) -> bool:
-    """检测内容是否为前置材料（版权/编委/修订说明等）。"""
-    if not content:
-        return False
-    # 前 500 字符内出现前置关键词
-    head = content[:500]
-    return bool(_FRONT_MATTER_RE.search(head))
-
-
 # 后置内容关键词：索引、参考文献、附录等
 _BACK_MATTER_RE = re.compile(
     r"^(?:"
@@ -495,175 +314,6 @@ def _is_back_matter(content: str) -> bool:
         return False
     head = content[:500]
     return bool(_BACK_MATTER_RE.search(head))
-
-
-def _split_chapters(cleaned_pages: list[dict],
-                    options: "EpubOptions | None" = None,
-                    outline: list[dict] | None = None) -> list[dict]:
-    """按 level<=2 标题切成章节。返回 [{title, md, level, front_matter}, ...]。
-
-    改进策略（减少碎片化，通用化）：
-    - level 1/2 标题开新章；level==3 合并入当前章（不再独立成文件）
-    - level 3 标题在 md 中保留为 ### 行，由 markdown 渲染为 <h2>
-    - 前置内容（版权/编委等）归入 front-matter 章
-    - 第一个标题前的内容归入「前言」章（title=None, level=0）
-    - 错误页转引用块，归入当前章
-    - 空内容章（只有标题无正文）合并到下一个有内容的章
-    - options.soft_headings=True 时：对无「第X章」字眼但明显是大标题的
-      居中短行/独占行补充开新章（通用材料：网文/散文/论文/古籍等）。
-    - outline 非空时（印刷目录权威大纲）：level<=2 标题必须模糊匹配到
-      outline 的章级条目才切新章，章名用 outline 完整名；匹配不到的
-      裸标题（OCR 拆碎的「第一章」「绪论」等）降为正文，不再各自成章。
-      这从根上消掉「学习目标里引用别章名被误切」和「章标题拆两行」两类碎片。
-    """
-    soft = bool(options is not None and options.soft_headings)
-    # 权威章集合：outline 里 level<=2 条目 → {norm: 条目}
-    # 目录层级混乱降级：L2 条目过多（>30，正常书 5~20）说明目录被方剂名/小标题
-    # 污染（金匮 outline 257 条 L2 只有 14 条真篇名）。此时只信任「篇名/第X章」
-    # 类条目当章，其余降为正文——「选择性做，不硬分二级」。
-    outline_norms: dict[str, dict] = {}
-    if outline:
-        l2_entries = [e for e in outline if int(e.get("level", 2)) <= 2]
-        chaotic = len(l2_entries) > 30
-        for e in l2_entries:
-            title = e.get("title") or ""
-            if chaotic and not (_GUJI_PIAN_RE.match(title) or _CHAPTER_SEQ_RE.match(title)):
-                continue  # 混乱目录只信篇名/第X章
-            norm = _normalize_title(title)
-            if norm:
-                outline_norms[norm] = e
-    chapters: list[dict] = []
-    current_title: str | None = None
-    current_level: int = 0
-    current_lines: list[str] = []
-    current_front_matter = False
-    # 章级标题去重（抄 MD 管线 inject_heading_anchors_and_toc 的 seen_norms 思路）：
-    # 同名标题第二次出现时不切新章，降为正文行，避免目录页引用 / 学习目标里的
-    # 「第X章」被误提升成重复章（温病学 chapter-17 起的重复"第一章"即此 case）。
-    seen_chapter_norms: dict[str, bool] = {}
-
-    def flush() -> None:
-        nonlocal current_title, current_level, current_lines, current_front_matter
-        md = "\n".join(current_lines).strip()
-        if md or current_title is not None:
-            chapters.append({
-                "title": current_title,
-                "md": md,
-                "level": current_level,
-                "front_matter": current_front_matter,
-            })
-        current_lines = []
-        current_front_matter = False
-
-    for block in cleaned_pages:
-        content = block.get("content") or ""
-        if block.get("is_error"):
-            pn = block.get("page_num", "?")
-            err = content or "OCR 未生成结果"
-            current_lines.append(f"> ⚠️ 识别失败（页 {pn}）：{err}")
-            continue
-        if not content:
-            continue
-
-        # 检测前置内容
-        if _is_front_matter(content) and not current_lines:
-            current_front_matter = True
-
-        lines = content.splitlines()
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            stripped = line.strip()
-            m = _MD_HEADING_RE.match(stripped) if stripped else None
-            if m:
-                title = m.group(2).strip()
-                level = len(m.group(1))
-                # level<=2 且不是页码噪声 / 正文句 → 开新章
-                if (level <= 2
-                        and not _PAGE_NOISE_RE.match(title)
-                        and not _looks_like_body_sentence(title)):
-                    norm = _normalize_title(title)
-                    ent = outline_norms.get(norm) if (norm and outline_norms) else None
-                    # 古医籍篇名（金匮「脏腑经络先后病脉证第X」）强特征：
-                    # 即使 outline 被方剂名污染不含它，也视为权威章切分
-                    if ent is None and _GUJI_PIAN_RE.match(title):
-                        ent = {"title": title, "level": 1}
-                    # 标题拆两行（OCR）：「第一章」+「绪论」=「第一章 绪论」。
-                    # 单行匹配失败但形如「第X章」时，拼上下一行再匹配。
-                    if ent is None and outline_norms and _CHAPTER_SEQ_RE.match(title):
-                        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
-                        nxt_m = _MD_HEADING_RE.match(nxt) if nxt else None
-                        if nxt_m:
-                            joined = title + " " + nxt_m.group(2).strip()
-                            joined_norm = _normalize_title(joined)
-                            ent = outline_norms.get(joined_norm) if joined_norm else None
-                            if ent is not None:
-                                i += 1  # 标题占两行，跳过下一行
-                    if outline_norms and ent is None:
-                        # 不在权威章集合：降为正文（拆碎/引用/OCR 错乱）
-                        current_lines.append(line)
-                        i += 1
-                        continue
-                    if ent is not None:
-                        # 章名用 outline 清洗后的完整名（去掉序号/点引线页码尾巴）
-                        title = _clean_toc_title(ent.get("title") or title)
-                    norm = _normalize_title(title)
-                    if norm and norm in seen_chapter_norms:
-                        # 重复章标题：不切新章，降为正文行
-                        current_lines.append(title)
-                        i += 1
-                        continue
-                    if norm:
-                        seen_chapter_norms[norm] = True
-                    flush()
-                    current_title = title
-                    current_level = level
-                    i += 1
-                    continue  # 标题行不进 md
-                # level 3 标题保留在 md 中（渲染为 <h2>），不开新文件
-            # 软标题（可选）：无 Markdown 标题符号但明显是大标题的独占短行
-            elif soft and stripped and _looks_like_soft_heading(stripped):
-                # 软标题不与正文句混淆：仅当当前也非空行段时切开
-                flush()
-                current_title = stripped
-                current_level = 1
-                i += 1
-                continue
-            current_lines.append(line)
-            i += 1
-    flush()
-
-    # 后处理：合并空内容章（只有标题无正文的章合并到下一个有内容的章）
-    merged: list[dict] = []
-    pending_title: str | None = None
-    pending_level: int = 0
-    pending_fm: bool = False
-    for ch in chapters:
-        md = ch.get("md", "").strip()
-        if not md and ch.get("title") is not None:
-            # 空内容章：暂存标题，等下一个有内容的章
-            if pending_title is None:
-                pending_title = ch["title"]
-                pending_level = ch.get("level", 0)
-                pending_fm = ch.get("front_matter", False)
-            else:
-                # 连续空章：保留最后一个（可能更准确）
-                pending_title = ch["title"]
-                pending_level = ch.get("level", 0)
-                pending_fm = ch.get("front_matter", False)
-        else:
-            if pending_title is not None:
-                # 用暂存的标题替换当前章的标题（保留第一个空章的标题作为章名）
-                ch["title"] = pending_title
-                ch["level"] = pending_level
-                ch["front_matter"] = pending_fm
-                pending_title = None
-                pending_level = 0
-                pending_fm = False
-            merged.append(ch)
-    # 末尾还有暂存的空章 → 丢弃（尾部空章无意义）
-
-    return merged
 
 
 def _extract_sections(chapters: list[dict]) -> None:

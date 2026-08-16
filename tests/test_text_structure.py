@@ -10,9 +10,6 @@ from core.output_manager import save_markdown_output
 from core.text_utils import (
     classify_heading,
     inject_heading_anchors_and_toc,
-    parse_toc_entries,
-    sanitize_markdown_headings,
-    structure_document_markdown,
     words_to_markdown,
 )
 
@@ -44,44 +41,7 @@ class ClassifyHeadingTests(unittest.TestCase):
         self.assertTrue(classify_heading("目录")[0])
 
 
-class SanitizeAndTocTests(unittest.TestCase):
-    def test_sanitize_demotes_false_headings(self):
-        md = "## 96想。一句话，正文被误标\n\n## 第四章\n\n正文"
-        out = sanitize_markdown_headings(md)
-        self.assertIn("96想。一句话，正文被误标", out)
-        self.assertNotIn("## 96想", out)
-        self.assertIn("## 第四章", out)
-
-    def test_parse_toc_entries(self):
-        text = """
-目录
-
-第一章 背景 .......... 1
-第二章 批判 .......... 20
-一、方法 .......... 25
-"""
-        entries = parse_toc_entries(text)
-        titles = [e["title"] for e in entries]
-        self.assertTrue(any("第一章" in t for t in titles))
-        self.assertTrue(any("第二章" in t for t in titles))
-
-    def test_structure_builds_bookmark_not_page_labels(self):
-        pages = [
-            {"page_num": 1, "content": "目录\n\n第一章 背景 .......... 1\n第二章 展开 .......... 10\n"},
-            {"page_num": 2, "content": "第一章 背景\n\n这是正文第一段。\n"},
-            {"page_num": 3, "content": "## 96想。假标题很长被切开了的句子\n\n第二章 展开\n\n更多正文。\n"},
-        ]
-        md, outline = structure_document_markdown(pages)
-        self.assertIn("## 书签", md)
-        self.assertNotIn("第 2 页", md)
-        self.assertNotIn("第 3 页", md)
-        # 假标题不应进书签
-        bookmark_block = md.split("---")[0]
-        self.assertNotIn("96想", bookmark_block)
-        titles = " ".join(e["title"] for e in outline)
-        self.assertIn("第一章", titles)
-        self.assertIn("第二章", titles)
-
+class TocAnchorTests(unittest.TestCase):
     def test_inject_toc_anchors(self):
         text = "## 第一章 测试\n\n正文\n\n## 第二节 方法\n"
         out, outline = inject_heading_anchors_and_toc(text)

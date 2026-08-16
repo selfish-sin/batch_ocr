@@ -53,8 +53,7 @@ def _collect_page_blocks(pages: list) -> list[dict]:
             "page_num": pn,
             "content": content,
             "is_error": False,
-            # 引擎标记：is_toc_page 靠它区分「GLM 长段合并」与「pdf_text/paddle
-            # 印刷断行」来源（断行正文页与目录续页同为整页短行，需不同判据）
+            # 引擎标记：宽松目录判定（is_toc_page_loose）与 assemble 选优用
             "engine": p.get("ocr_engine"),
             "words_json": p.get("ocr_words_json"),
         })
