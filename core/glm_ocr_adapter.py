@@ -14,37 +14,14 @@ from typing import Dict
 
 from PIL import Image
 
+from core.generation.providers import build_retry_session, classify_llm_error
 from core.rate_limiter import RateLimiter
 from core.text_utils import clean_publish_markdown as _clean_ocr_markdown
 
 logger = logging.getLogger(__name__)
 
-
-def _build_retry_session() -> "requests.Session":
-    """构建带自动重试的 requests Session（应对间歇性网络抖动）。"""
-    import requests
-    from requests.adapters import HTTPAdapter
-    try:
-        from urllib3.util.retry import Retry
-    except ImportError:
-        from requests.packages.urllib3.util.retry import Retry
-
-    session = requests.Session()
-    retry_strategy = Retry(
-        total=3,
-        backoff_factor=2,           # 1s → 2s → 4s
-        status_forcelist=[502, 503, 504],
-        allowed_methods=["POST"],
-        raise_on_status=False,
-    )
-    adapter = HTTPAdapter(
-        max_retries=retry_strategy,
-        pool_connections=1,
-        pool_maxsize=2,
-    )
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-    return session
+# 单点定义移到 core/generation/providers.py，这里留别名兼容旧引用
+_build_retry_session = build_retry_session
 
 
 class GLMOCREngine:
@@ -121,39 +98,13 @@ class GLMOCREngine:
             self._cooldown_until = 0.0
 
     def _classify_error(self, status_code=None, body="", exception=None) -> dict:
-        """把GLM失败原因归类，方便日志/报告统计。"""
-        text = (body or "")
-        if exception is not None:
-            text = f"{type(exception).__name__}: {exception}"
-        low = text.lower()
+        """把GLM失败原因归类，方便日志/报告统计。
 
-        if not self.api_key:
-            error_type = "missing_api_key"
-        elif status_code == 429 or "429" in low or "rate" in low or "限流" in text:
-            error_type = "rate_limited"
-        elif status_code in (401, 403) or "unauthorized" in low or "forbidden" in low or "鉴权" in text or "权限" in text:
-            error_type = "auth_error"
-        elif status_code == 404:
-            error_type = "endpoint_error"
-        elif status_code and status_code >= 500:
-            error_type = "server_error"
-        elif any(k in low for k in ["sensitive", "violation", "illegal", "risk", "policy"] ) or any(k in text for k in ["敏感", "内容安全", "安全审核", "违规", "风险"]):
-            error_type = "sensitive_content"
-        elif any(k in low for k in ["timeout", "connection", "connectionreset", "ssl", "proxy"]):
-            # SSL/代理/超时/连接重置都是网络层问题，不是敏感内容
-            error_type = "network_error"
-        elif any(k in low for k in ["quota", "balance", "insufficient"] ) or any(k in text for k in ["余额", "额度", "欠费"]):
-            error_type = "quota_error"
-        elif status_code and 400 <= status_code < 500:
-            error_type = "bad_request"
-        else:
-            error_type = "unknown_glm_error"
-
-        return {
-            "error_type": error_type,
-            "error_code": f"glm_{error_type}",
-            "error": text[:200] if text else f"HTTP {status_code}" if status_code else error_type,
-        }
+        分类口径单点定义在 core.generation.providers.classify_llm_error，
+        这里只带 GLM 前缀（error_code/unknown 兜底与旧值一致）。
+        """
+        return classify_llm_error(status_code, body, exception,
+                                  has_api_key=bool(self.api_key), code_prefix="glm")
 
     def _error_result(self, error_type, error_code, error):
         return {

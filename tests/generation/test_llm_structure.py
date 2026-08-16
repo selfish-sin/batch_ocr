@@ -1,0 +1,176 @@
+"""T2 单测：提示词含书名材料 / 无章节合法不重试(C3) / 矛盾强制重试 / 命中率反馈重问 / 不造占位章。"""
+
+import unittest
+
+from core.generation.evidence import collect_evidence
+from core.generation.llm_structure import (
+    extract_glm_headings,
+    match_title_in_pages,
+    recover_structure,
+)
+
+
+def pages():
+    return [
+        {"page_num": 1, "content": "目录\n第一章 绪论 ...... 1\n第二章 方法 ...... 20",
+         "engine": "pdf_text", "is_error": False},
+        {"page_num": 2, "content": "第一章 绪论\n绪论正文。", "engine": "glm", "is_error": False},
+        {"page_num": 3, "content": "第二章 方法\n方法正文。", "engine": "glm", "is_error": False},
+    ]
+
+
+def body_only():
+    return [
+        {"page_num": 1, "content": "书信集正文，没有章节。", "engine": "glm", "is_error": False},
+        {"page_num": 2, "content": "更多信件内容。", "engine": "glm", "is_error": False},
+    ]
+
+
+class FakeCascade:
+    """按序返回预设结果；记录每次 chat_json 的 user 消息。"""
+
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+        self.usage = [{"layer": "L1", "model": "m", "attempt": 1, "ok": True,
+                       "error_type": None}]
+
+    def chat_json(self, system, user, *, max_retries=1, retry_feedback=None):
+        self.calls.append({"system": system, "user": user, "feedback": retry_feedback})
+        return self.results.pop(0)
+
+    def take_usage(self):
+        return list(self.usage)
+
+
+GOOD_OUTLINE = {
+    "book_title": "测试书", "toc_pages": [1], "front_matter_end_hint": 1,
+    "back_matter_start_hint": None,
+    "outline": [
+        {"title": "第一章 绪论", "level": 2, "page_hint": 2},
+        {"title": "第二章 方法", "level": 2, "page_hint": 3},
+    ],
+}
+
+
+class TestMatchTitleInPages(unittest.TestCase):
+    def test_exact_and_contains(self):
+        pgs = [
+            {"page_num": 5, "content": "正文页 第一章 绪论（上）\n其他内容"},
+            {"page_num": 6, "content": "第一章 绪论\n开始正文"},
+        ]
+        # 首个命中页（排除目录页）：p5 行含「第一章 绪论」且短者≥4 → 命中
+        self.assertEqual(match_title_in_pages("第一章 绪论", pgs), 5)
+
+    def test_skip_pages(self):
+        pgs = [
+            {"page_num": 1, "content": "第一章 绪论 ...... 1"},
+            {"page_num": 2, "content": "第一章 绪论\n正文"},
+        ]
+        self.assertEqual(match_title_in_pages("第一章 绪论", pgs), 1)
+        self.assertEqual(match_title_in_pages("第一章 绪论", pgs, skip_pages={1}), 2)
+
+    def test_short_title_requires_exact(self):
+        pgs = [{"page_num": 1, "content": "之乎者也"}, {"page_num": 2, "content": "之\n正文"}]
+        # 「之」长 1 字：containment 不收，只在完全相等时命中
+        self.assertEqual(match_title_in_pages("之", pgs), 2)
+
+    def test_norm_spaces(self):
+        pgs = [{"page_num": 1, "content": "第一章  绪论\n正文"}]
+        self.assertEqual(match_title_in_pages("第一章 绪论", pgs), 1)
+
+
+class TestRecoverStructure(unittest.TestCase):
+    def test_ok_path(self):
+        c = FakeCascade([GOOD_OUTLINE])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "llm")
+        self.assertEqual([e["anchor_page"] for e in r["outline"]], [2, 3])
+        self.assertEqual(len(r["llm_calls"]), 1)
+        self.assertTrue(r["llm_calls"][0]["ok"])
+        self.assertEqual(r["llm_calls"][0]["returned"], 2)
+        self.assertEqual(r["llm_calls"][0]["matched"], 2)
+
+    def test_no_chapters_legal_no_retry(self):
+        """无章节合法路径不触发重试（C3）。"""
+        c = FakeCascade([{"book_title": "书信集", "toc_pages": [], "outline": []}])
+        r = recover_structure("书信集", collect_evidence(body_only()), body_only(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "no_chapters")
+        self.assertEqual(len(c.calls), 1)
+
+    def test_contradiction_retries_with_feedback(self):
+        """有目录证据却判无章节 → 带反馈重出。"""
+        c = FakeCascade([{"book_title": "测试书", "toc_pages": [], "outline": []}, GOOD_OUTLINE])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(c.calls), 2)
+        self.assertIn("重新分析", c.calls[1]["feedback"])
+        self.assertIn("重新分析", c.calls[1]["user"])  # 反馈已拼进重问的 user
+
+    def test_hit_rate_retry_with_feedback(self):
+        """命中率不足 → 带反馈重问一次后成功。"""
+        bad = {"book_title": "测试书", "toc_pages": [1], "outline": [
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+            {"title": "不存在的章", "level": 2, "page_hint": None},
+        ]}
+        c = FakeCascade([bad, GOOD_OUTLINE])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(c.calls), 2)
+        self.assertIn("找不到", c.calls[1]["feedback"])
+
+    def test_gate_exhausted(self):
+        """质检门重试用尽 → 失败（不造占位章）。"""
+        always_bad = {"book_title": "测试书", "toc_pages": [1], "outline": [
+            {"title": "不存在的章甲", "level": 2, "page_hint": None},
+        ]}
+        c = FakeCascade([always_bad, always_bad, always_bad])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "quality_gate_exhausted")
+        self.assertEqual(len(c.calls), 3)  # 首次 + 最多 2 次重试
+
+    def test_gate_forced_allow(self):
+        """LLM 坚持无章节（证据矛盾）→ 放行 no_chapters 不阻断（质检门误杀防护）。"""
+        empty = {"book_title": "测试书", "toc_pages": [], "outline": []}
+        c = FakeCascade([empty, empty, empty])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "no_chapters")
+        self.assertTrue(r["gate_forced"])
+
+    def test_cascade_layer_failure(self):
+        c = FakeCascade([{"error_type": "rate_limited"}])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "rate_limited")
+        self.assertEqual(len(c.calls), 1)
+
+    def test_malformed_outline(self):
+        # 无目录证据的书：非法 outline 当作空大纲 → 合法 no_chapters
+        c = FakeCascade([{"book_title": "书信集", "toc_pages": [], "outline": "不是列表"}])
+        r = recover_structure("书信集", collect_evidence(body_only()), body_only(), c)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "no_chapters")
+        self.assertEqual(len(c.calls), 1)
+
+
+class TestExtractGlmHeadings(unittest.TestCase):
+    def test_extracts_only_glm_level12(self):
+        pgs = [
+            {"page_num": 1, "content": "## 第一章 绪论\n正文", "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "# 序言\n正文", "engine": "glm", "is_error": False},
+            {"page_num": 3, "content": "### 第一节 小节\n正文", "engine": "glm", "is_error": False},
+            {"page_num": 4, "content": "## 不参与\n正文", "engine": "pdf_text", "is_error": False},
+            {"page_num": 5, "content": "## 错误页不算", "engine": "glm", "is_error": True},
+        ]
+        hs = extract_glm_headings(pgs)
+        titles = [h["title"] for h in hs]
+        self.assertEqual(titles, ["第一章 绪论", "序言"])
+        self.assertEqual(hs[0]["page_num"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

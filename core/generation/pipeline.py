@@ -1,0 +1,303 @@
+"""
+T6 生成管线唯一入口
+负责：db 页记录 → 六阶段（collect → polish → evidence → llm_structure → assemble → render）
+      → {md, epub, report}。任何阶段失败都自动兜底 + 报告标 review，绝不中断出书。
+
+progress_cb 协议（供 GUI/CLI 消费）：
+- {"type": "stage", "stage": "...", ...}  六阶段进度（对应 [STATUS]）
+- {"type": "event", "event": "llm_degraded"|"recognition_incomplete"|"book_done", ...}
+"""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timezone
+
+from core.epub_generator import EpubOptions
+from core.generation.assemble import assemble_blocks, delivery_verdict
+from core.generation.evidence import collect_evidence
+from core.generation.llm_structure import extract_glm_headings, recover_structure
+from core.generation.polish import (
+    compute_cache_key,
+    load_outline_cache,
+    polish_page_blocks,
+    save_outline_cache,
+)
+from core.generation.providers import LLMCascade, load_struct_layers
+from core.generation.render import pack_epub, render_markdown
+from core.output_manager import _collect_page_blocks
+
+
+class GenerateOptions:
+    """管线选项（向后兼容：缺省全用 v2 默认）。
+
+    - structure: "llm"（默认，走 ④）| "none"（跳过结构恢复，直接降级切章）
+    - epub: 是否生成 EPUB（缺 markdown 库时上层禁用，md 不受影响）
+    """
+
+    def __init__(self, file_path: str = "", cache_dir: str = "",
+                 structure: str | None = None, epub: bool = True,
+                 epub_options: "EpubOptions | None" = None,
+                 cover_path: str | None = None,
+                 save_report_path: str | None = None):
+        self.file_path = file_path
+        self.cache_dir = cache_dir or "output/structure_cache"
+        self.epub_options = epub_options or EpubOptions()
+        # structure 单点定义在 EpubOptions（计划 T10）；这里解析默认值
+        self.structure = (structure or self.epub_options.structure or "llm")
+        self.epub = bool(epub)
+        self.epub_options = epub_options or EpubOptions()
+        self.cover_path = cover_path
+        self.save_report_path = save_report_path
+
+
+def _emit(progress_cb, payload: dict) -> None:
+    if progress_cb is not None:
+        try:
+            progress_cb(payload)
+        except Exception:
+            pass  # 进度回调失败不能影响出书
+
+
+def _normalize_pages(pages: list) -> list:
+    """输入归一化：db 页记录原样；已是 page_blocks（含 content 无 ocr_status 键）
+    的转伪 db 行，让 _collect_page_blocks 统一处理（含跨页合并）。
+
+    save_epub_output 的调用方（GUI 重输出 / 通用入口）两种输入都要支持。
+    """
+    if not pages:
+        return pages
+    first = pages[0] if isinstance(pages[0], dict) else None
+    if first is None or "content" not in first or "ocr_status" in first:
+        return pages
+    out: list[dict] = []
+    for p in pages:
+        if not isinstance(p, dict):
+            continue
+        is_err = bool(p.get("is_error"))
+        out.append({
+            "page_num": p.get("page_num", 0),
+            "ocr_status": "error" if is_err else "done",
+            "ocr_md_text": (p.get("content") or "") if not is_err else "",
+            "ocr_text": "",
+            "ocr_engine": p.get("engine"),
+            "ocr_words_json": p.get("words_json"),
+            "error_msg": (p.get("content") or "OCR 未生成结果") if is_err else None,
+        })
+    return out
+
+
+def generate(output_dir: str, filename: str, pages: list,
+             options: "GenerateOptions | None" = None,
+             progress_cb=None) -> dict:
+    """唯一入口。pages: db 页面记录（含 ocr_status/ocr_md_text/...）。
+
+    返回 {"md": str|None, "epub": str|None, "report": dict}。
+    """
+    t_all = time.time()
+    options = options or GenerateOptions()
+    stages: dict = {}
+    report: dict = {
+        "file": options.file_path or filename,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pipeline": "v2",
+        "structure_mode": None,
+        "cache_hit": False,
+        "quality": {},
+        "llm_calls": [],
+        "outline_final": [],
+        "degradation": None,
+        "chapters": [],
+        "recognition": {"pending_pages": 0, "error_pages": 0},
+        "epubcheck": {"pass": True, "message": ""},
+    }
+
+    # ── ① collect ──
+    t0 = time.time()
+    pages = _normalize_pages(list(pages))
+    blocks = _collect_page_blocks(pages)
+    rec = {"pending_pages": 0, "error_pages": 0}
+    for p in pages:
+        status = p.get("ocr_status")
+        if status == "pending":
+            rec["pending_pages"] += 1
+        elif status == "error":
+            rec["error_pages"] += 1
+    report["recognition"] = rec
+    stages["collect"] = {"ms": int((time.time() - t0) * 1000), "pages": len(blocks)}
+    _emit(progress_cb, {"type": "stage", "stage": "collect", "pages": len(blocks),
+                        "pending": rec["pending_pages"], "error": rec["error_pages"]})
+    if rec["pending_pages"] or rec["error_pages"]:
+        _emit(progress_cb, {"type": "event", "event": "recognition_incomplete",
+                            "file": report["file"], **rec})
+
+    # ── ② page_polish + 缓存 key ──
+    t0 = time.time()
+    blocks = polish_page_blocks(blocks)
+    cache_key = compute_cache_key(options.file_path or filename, blocks)
+    stages["polish"] = {"ms": int((time.time() - t0) * 1000), "pages": len(blocks)}
+    _emit(progress_cb, {"type": "stage", "stage": "polish", "pages": len(blocks)})
+
+    # ── ③ evidence ──
+    t0 = time.time()
+    evidence = collect_evidence(blocks)
+    stages["evidence"] = {"ms": int((time.time() - t0) * 1000),
+                          "candidate_lines": evidence["meta"]["candidate_lines"],
+                          "toc_pages": evidence["toc_pages"]}
+    _emit(progress_cb, {"type": "stage", "stage": "evidence",
+                        "candidate_lines": evidence["meta"]["candidate_lines"],
+                        "toc_pages": evidence["toc_pages"]})
+
+    # ── ④ llm_structure（含缓存）──
+    t0 = time.time()
+    book_title = filename
+    structure = {
+        "outline": [], "mode": None, "toc_pages": [],
+        "loose_toc_pages": list(evidence["toc_pages"]),
+        "front_matter_end_hint": None, "back_matter_start_hint": None,
+        "cache_hit": False, "llm_calls": [], "gate_forced": False,
+    }
+    if options.structure == "none":
+        # 显式跳过 ④：直接走降级切章
+        pass
+    else:
+        cached = load_outline_cache(options.cache_dir, cache_key)
+        if cached:
+            structure.update({
+                "outline": cached.get("outline") or [],
+                "mode": cached.get("structure_mode"),
+                "toc_pages": cached.get("toc_pages") or [],
+                "front_matter_end_hint": cached.get("front_matter_end_hint"),
+                "back_matter_start_hint": cached.get("back_matter_start_hint"),
+                "cache_hit": True,
+            })
+            # llm_calls 只记「本次运行」的调用——缓存命中 = 本次零调用（C2 口径）
+            report["cache_hit"] = True
+        else:
+            cascade = LLMCascade(load_struct_layers())
+            if not cascade.layers:
+                # 未配置结构层：降级，不假装成品
+                structure["llm_calls"] = []
+            else:
+                rec_struct = recover_structure(book_title, evidence, blocks, cascade)
+                structure.update({
+                    "llm_calls": rec_struct.get("llm_calls") or [],
+                    "gate_forced": bool(rec_struct.get("gate_forced")),
+                })
+                if rec_struct.get("ok"):
+                    structure.update({
+                        "outline": rec_struct.get("outline") or [],
+                        "mode": rec_struct.get("mode"),
+                        "toc_pages": rec_struct.get("toc_pages") or [],
+                        "front_matter_end_hint": rec_struct.get("front_matter_end_hint"),
+                        "back_matter_start_hint": rec_struct.get("back_matter_start_hint"),
+                    })
+                    save_outline_cache(options.cache_dir, cache_key, {
+                        "book": book_title, "content_hash": cache_key,
+                        "outline": structure["outline"],
+                        "structure_mode": structure["mode"],
+                        "toc_pages": structure["toc_pages"],
+                        "front_matter_end_hint": structure["front_matter_end_hint"],
+                        "back_matter_start_hint": structure["back_matter_start_hint"],
+                        "llm_stats": structure["llm_calls"],
+                        "created_at": report["generated_at"],
+                    })
+                else:
+                    # 层失败/质检用尽 → 降级（GLM 标题或整本一章）
+                    _emit(progress_cb, {"type": "event", "event": "llm_degraded",
+                                        "file": report["file"],
+                                        "error_type": rec_struct.get("error"),
+                                        "mode": "glm_headings|single_chapter"})
+    stages["llm"] = {"ms": int((time.time() - t0) * 1000),
+                     "cache_hit": structure["cache_hit"],
+                     "calls": len(structure["llm_calls"])}
+    _emit(progress_cb, {"type": "stage", "stage": "llm",
+                        "cache_hit": structure["cache_hit"],
+                        "calls": len(structure["llm_calls"])})
+
+    # 结构模式判定（含降级）与 degradation 记账
+    mode = structure.get("mode")
+    degradation = None
+    if mode is None:
+        if extract_glm_headings(blocks):
+            mode, degradation = "glm_headings", "glm_headings"
+        else:
+            mode, degradation = "single_chapter", "single_chapter"
+    elif mode == "no_chapters" and structure.get("gate_forced"):
+        degradation = "gate_forced_no_chapters"
+    report["structure_mode"] = mode
+    report["degradation"] = degradation
+    report["llm_calls"] = list(structure.get("llm_calls") or [])
+
+    # ── ⑤ assemble ──
+    t0 = time.time()
+    structure["mode"] = mode
+    assembled = assemble_blocks(blocks, structure)
+    report["outline_final"] = assembled["outline_final"]
+    report["conservation"] = assembled["conservation"]
+    report["chapters"] = [{"title": c["title"], "start_page": c["start_page"],
+                           "chars": c["chars"]} for c in assembled["chapters"]]
+    stages["assemble"] = {"ms": int((time.time() - t0) * 1000),
+                          "chapters": len(assembled["chapters"]),
+                          "ratio": assembled["conservation"]["ratio"]}
+    _emit(progress_cb, {"type": "stage", "stage": "assemble",
+                        "chapters": len(assembled["chapters"]),
+                        "ratio": assembled["conservation"]["ratio"]})
+
+    # ── ⑥ render ──
+    t0 = time.time()
+    # 每章 clean_publish_markdown 一次（幂等），MD/EPUB 共用——
+    # 计划 T6「唯一出出口」：圈号脚注/点引线/元数据清洗对两种格式同时生效
+    from core.text_utils import clean_publish_markdown
+    for ch in assembled["chapters"]:
+        ch["md"] = clean_publish_markdown(ch.get("md") or "")
+    md_text = render_markdown(assembled["chapters"], book_title)
+    epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
+    if options.epub:
+        epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
+                                         output_dir, options.epub_options,
+                                         options.cover_path)
+    report["epubcheck"] = epubcheck
+    stages["render"] = {"ms": int((time.time() - t0) * 1000),
+                        "epubcheck": epubcheck["pass"]}
+    _emit(progress_cb, {"type": "stage", "stage": "render",
+                        "epubcheck": epubcheck["pass"]})
+
+    # ── 硬交付线 ──
+    overall = delivery_verdict(report)
+    report["stages"] = stages
+    report["total_ms"] = int((time.time() - t_all) * 1000)
+
+    # 需复核原因（前端日志标红用）
+    reasons: list[str] = []
+    if report["structure_mode"] == "single_chapter":
+        reasons.append("LLM 结构恢复失败，整本一章兜底")
+    if report.get("degradation") == "gate_forced_no_chapters":
+        reasons.append("质检门放行：LLM 坚持无章节但与证据矛盾")
+    if not report["conservation"].get("ok"):
+        reasons.append(f"字数守恒 {report['conservation']['ratio']:.0%} < 95%")
+    if not report["epubcheck"].get("pass"):
+        reasons.append("epubcheck 未通过")
+    if report["recognition"].get("pending_pages") or report["recognition"].get("error_pages"):
+        reasons.append("存在识别未完成页（正文中以⚠块标注）")
+    report["review_reasons"] = reasons
+
+    if options.save_report_path:
+        try:
+            import json
+            from pathlib import Path
+            p = Path(options.save_report_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception:
+            pass  # 报告落盘失败不阻断
+
+    _emit(progress_cb, {"type": "event", "event": "book_done",
+                        "file": report["file"], "overall": overall,
+                        "structure_mode": report["structure_mode"],
+                        "ratio": report["conservation"]["ratio"],
+                        "chapters": len(assembled["chapters"]),
+                        "review_reasons": reasons,
+                        "report_path": options.save_report_path})
+
+    return {"md": md_text, "epub": epub_path, "report": report}

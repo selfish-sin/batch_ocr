@@ -33,26 +33,26 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertEqual(glm.calls, 1)
         self.assertEqual(rapid.calls, 0)
 
-    def test_mineru_failure_falls_back_to_rapid(self):
-        mineru = FakeEngine(
-            {"text": "", "error": "offline", "error_type": "network_error", "engine": "mineru"},
-            usage=[{"engine": "mineru", "status": "error", "_thread_id": 1}],
+    def test_primary_failure_falls_back_to_rapid(self):
+        primary = FakeEngine(
+            {"text": "", "error": "offline", "error_type": "network_error", "engine": "primary"},
+            usage=[{"engine": "primary", "status": "error", "_thread_id": 1}],
         )
         rapid = FakeEngine({"text": "fallback", "confidence": 0.7, "elapsed_sec": 0.1})
         router = OCREngineRouter(
-            rapid_engine=rapid, primary_engine=mineru, primary_engine_id="mineru"
+            rapid_engine=rapid, primary_engine=primary, primary_engine_id="primary"
         )
 
         result = router.ocr_image(object())
 
         self.assertEqual(result["text"], "fallback")
-        self.assertEqual(result["fallback_from"], "mineru")
+        self.assertEqual(result["fallback_from"], "primary")
         self.assertEqual(result["fallback_error_type"], "network_error")
-        self.assertEqual(mineru.calls, 1)
+        self.assertEqual(primary.calls, 1)
         self.assertEqual(rapid.calls, 1)
         usage = router.take_usage()
-        self.assertEqual([item["engine"] for item in usage], ["mineru", "rapid"])
-        self.assertEqual(usage[1]["extra"]["fallback_from"], "mineru")
+        self.assertEqual([item["engine"] for item in usage], ["primary", "rapid"])
+        self.assertEqual(usage[1]["extra"]["fallback_from"], "primary")
 
     def test_paddle_fallback_runs_before_rapid(self):
         primary = FakeEngine({"text": "", "error": "glm down", "error_type": "network_error"})
@@ -111,10 +111,6 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertEqual(
             OCREngineRouter(primary_engine=engine, primary_engine_id="glm").get_recommended_dpi(1),
             100,
-        )
-        self.assertEqual(
-            OCREngineRouter(primary_engine=engine, primary_engine_id="mineru").get_recommended_dpi(1),
-            150,
         )
         rapid_router = OCREngineRouter(primary_engine=engine, primary_engine_id="rapid")
         self.assertEqual(rapid_router.get_recommended_dpi(1), 200)

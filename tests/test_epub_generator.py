@@ -1,4 +1,4 @@
-"""EPUB 生成测试：合法性、目录、空白页、错误页、畸形内容降级、EPUB3、虚拟锚、双栏、清洗、脚注。
+"""EPUB 生成测试：合法性、目录、空白页、错误页、畸形内容降级、EPUB3、双栏、清洗、脚注。
 
 用 zipfile 读回 epub 断言，不引入新依赖。
 这些用例对应 epub_generator 的质量对策，是「一定能成」的回归保障。
@@ -24,7 +24,21 @@ def _read_epub(path):
     return out
 
 
-class EpubStructureTests(unittest.TestCase):
+class _NoStructLayers(unittest.TestCase):
+    """隔离真实结构层与 outline 缓存（.env 配了 STRUCT_LLM_* 后，不隔离单测
+    会打真实 LLM 并把结果写进 output/structure_cache 污染后续运行）。"""
+
+    def setUp(self):
+        from unittest.mock import patch
+        self._lp = patch("core.generation.pipeline.load_struct_layers", return_value=[])
+        self._lp.start()
+        self.addCleanup(self._lp.stop)
+        self._lc = patch("core.generation.pipeline.load_outline_cache", return_value=None)
+        self._lc.start()
+        self.addCleanup(self._lc.stop)
+
+
+class EpubStructureTests(_NoStructLayers):
     def test_epub_valid_structure(self):
         """含 mimetype(首位/STORE/无换行)、container.xml、content.opf、nav.xhtml（纯 EPUB3，无 ncx）。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -50,13 +64,16 @@ class EpubStructureTests(unittest.TestCase):
             self.assertTrue(any(n.startswith("OEBPS/Text/chapter-") for n in names))
 
     def test_epub_toc_from_chapters(self):
-        """含「第一章」「第二章」→ nav 有对应条目，spine 数一致。"""
+        """GLM ## 标题 → 切章 → nav 有对应条目，spine 数一致。
+
+        v2 语义：无 LLM 层时按 GLM 引擎 ## 标题兜底切章（C4 基线）。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             pages = [
-                {"page_num": 1, "ocr_status": "done",
-                 "ocr_md_text": "第一章 开端\n\n内容一。", "ocr_text": ""},
-                {"page_num": 2, "ocr_status": "done",
-                 "ocr_md_text": "第二章 发展\n\n内容二。", "ocr_text": ""},
+                {"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 开端\n\n内容一。", "ocr_text": ""},
+                {"page_num": 2, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第二章 发展\n\n内容二。", "ocr_text": ""},
             ]
             p = save_epub_output(tmp, "双章书", pages)
             files = _read_epub(p)
@@ -134,7 +151,7 @@ class EpubStructureTests(unittest.TestCase):
             self.assertIn("畸形", joined)
 
 
-class Epub3Tests(unittest.TestCase):
+class Epub3Tests(_NoStructLayers):
     def test_epub3_has_nav_and_modified(self):
         """EPUB3：nav.xhtml 存在、opf 含 version=3.0 + dcterms:modified + nav properties。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,35 +172,54 @@ class Epub3Tests(unittest.TestCase):
             # nav.xhtml 可解析
             ET.fromstring(files["OEBPS/nav.xhtml"])
 
-    def test_virtual_anchor_for_missing_outline(self):
-        """outline 有但正文匹配不到的条目 → epub 含虚拟章（nav 可见，标 virtual 灰显）。"""
+    def test_no_attr_list_illegal_attributes(self):
+        """markdown 转换禁用 attr_list：OCR/希腊字母 LaTeX 残留花括号不得变成
+        <em epołoa="epołoa"> 非法属性（epubcheck RSC-005，伽达默尔著作集实测）；
+        LaTeX 拼出的伪链接也不得成死链（第1/4辑 RSC-007/020）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = [{"page_num": 1, "ocr_status": "done",
+                      "ocr_md_text": ("观点若是由问题所唤醒($\\epsilon_{\\text{povotov}} "
+                                      "\\epsilon_{\\text{epołoa}}$)的话。"
+                                      "取得了。”[3]$(\\mathrm{p}1)$这种责任。"),
+                      "ocr_text": ""}]
+            p = save_epub_output(tmp, "花括号属性书", pages)
+            files = _read_epub(p)
+            ch0 = files["OEBPS/Text/chapter-0.xhtml"].decode("utf-8")
+            self.assertNotIn("epołoa=", ch0)          # attr_list 已禁用
+            self.assertNotIn('href="p1"', ch0)        # R9 兜住 R10 拼出的死链
+            # 整章 xhtml 可被 XML 解析
+            ET.fromstring(ch0.encode("utf-8"))
+
+    def test_missing_outline_entry_not_in_nav(self):
+        """正文只有第一/三章（第二章 OCR 丢字）→ 只切命中的章，不造占位章。
+
+        v2 语义：GLM ## 标题兜底，缺失章天然不出现（不造占位章）。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             pages = [
-                # 目录页列三章
-                {"page_num": 1, "ocr_status": "done",
-                 "ocr_md_text": "目录\n\n第一章 起源 …… 1\n第二章 发展 …… 5\n第三章 结局 …… 9", "ocr_text": ""},
-                # 正文只有第一章和第三章（第二章 OCR 丢字）
-                {"page_num": 2, "ocr_status": "done",
-                 "ocr_md_text": "第一章 起源\n\n起源正文。", "ocr_text": ""},
-                {"page_num": 3, "ocr_status": "done",
-                 "ocr_md_text": "第三章 结局\n\n结局正文。", "ocr_text": ""},
+                {"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 起源\n\n起源正文。", "ocr_text": ""},
+                {"page_num": 2, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第三章 结局\n\n结局正文。", "ocr_text": ""},
             ]
-            p = save_epub_output(tmp, "虚拟锚书", pages)
+            p = save_epub_output(tmp, "缺失章书", pages)
             files = _read_epub(p)
             nav = files["OEBPS/nav.xhtml"].decode("utf-8")
             opf = files["OEBPS/content.opf"].decode("utf-8")
-            # 虚拟章在 nav 可见
-            self.assertIn("第二章", nav)
-            # 虚拟章标 virtual class（灰显）
-            self.assertIn('class="virtual"', nav)
+            self.assertIn("第一章", nav)
+            self.assertIn("第三章", nav)
+            # 缺失的第二章不造占位章
+            toc_part = nav[nav.find('epub:type="toc"'):nav.find('epub:type="landmarks"')]
+            self.assertNotIn("第二章", toc_part)
+            self.assertNotIn('class="virtual"', nav)
             # EPUB3 合规：nav 引用的章必须都在 spine（RSC-011）
             import re
             manifest_chaps = set(re.findall(r'<item id="(chap-\d+)"', opf))
             spine_refs = set(re.findall(r'<itemref idref="(chap-\d+)"', opf))
-            self.assertEqual(manifest_chaps, spine_refs, "manifest 与 spine 应一致（虚拟锚也进 spine）")
+            self.assertEqual(manifest_chaps, spine_refs, "manifest 与 spine 应一致")
 
-    def test_virtual_anchor_in_spine_and_marked(self):
-        """虚拟锚章进 spine（EPUB3 要求 nav href 必须是 spine item）+ nav 标 virtual 灰显。"""
+    def test_manifest_spine_consistency(self):
+        """EPUB3 合规：manifest 章与 spine itemref 完全一致（nav href 必须指向 spine item）。"""
         with tempfile.TemporaryDirectory() as tmp:
             pages = [
                 {"page_num": 1, "ocr_status": "done",
@@ -193,18 +229,13 @@ class Epub3Tests(unittest.TestCase):
                 {"page_num": 3, "ocr_status": "done",
                  "ocr_md_text": "第三章 合\n\n正文三。", "ocr_text": ""},
             ]
-            p = save_epub_output(tmp, "虚拟锚spine书", pages)
+            p = save_epub_output(tmp, "spine一致性书", pages)
             files = _read_epub(p)
             opf = files["OEBPS/content.opf"].decode("utf-8")
-            nav = files["OEBPS/nav.xhtml"].decode("utf-8")
             import re
             manifest_chaps = set(re.findall(r'<item id="(chap-\d+)"', opf))
             spine_refs = set(re.findall(r'<itemref idref="(chap-\d+)"', opf))
-            # EPUB3 合规：manifest 章与 spine 完全一致（虚拟锚也进 spine）
-            self.assertEqual(manifest_chaps, spine_refs, "虚拟锚应进 spine（RSC-011 合规）")
-            # 第二章 是虚拟锚，nav 里标 virtual class
-            self.assertIn("第二章", nav)
-            self.assertIn('class="virtual"', nav)
+            self.assertEqual(manifest_chaps, spine_refs, "manifest 章与 spine 应完全一致（RSC-011 合规）")
 
     @unittest.skipUnless(find_epubcheck_jar() is not None, "epubcheck未安装")
     def test_epubcheck_passes(self):
@@ -221,24 +252,95 @@ class Epub3Tests(unittest.TestCase):
             ok, msg = validate_epub(p)
             self.assertTrue(ok, f"epubcheck未通过: {msg}")
 
-    def test_h3_nav_nested(self):
-        """###（第X节，level 3）在 nav 嵌套到父章 <ol> 内。"""
+    def test_h3_in_nested_nav(self):
+        """###（第X节，level 3）渲染为 <h3 id>，进 nav 二级嵌套 <ol>。"""
         with tempfile.TemporaryDirectory() as tmp:
             pages = [
-                {"page_num": 1, "ocr_status": "done",
-                 "ocr_md_text": "第一章 起\n\n第一节 探寻\n\n正文。\n\n第二节 野兽\n\n正文二。",
+                {"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 起\n\n### 第一节 探寻\n\n正文。\n\n### 第二节 野兽\n\n正文二。",
                  "ocr_text": ""},
             ]
             p = save_epub_output(tmp, "嵌套书", pages)
             files = _read_epub(p)
             nav = files["OEBPS/nav.xhtml"].decode("utf-8")
-            # 嵌套 <ol> 必须包在父 <li> 内：<li>...第一章 起...<ol>...<li>第一节...
+            ch0 = files["OEBPS/Text/chapter-0.xhtml"].decode("utf-8")
+            # level 3 标题留在章内，渲染为 <h3>（带锚点 id）
+            self.assertIn("第一节 探寻", ch0)
+            self.assertIn("第二节 野兽", ch0)
+            self.assertIn('<h3 id="', ch0)  # 锚点注入
+            # nav 列章级标题 + 二级嵌套节标题
+            toc_part = nav[nav.find('epub:type="toc"'):nav.find('epub:type="landmarks"')]
+            self.assertIn("第一章 起", toc_part)
+            self.assertIn("第一节 探寻", toc_part)  # 现在进 nav 二级
+            self.assertIn("第二节 野兽", toc_part)
+            # 二级条目链接到章内锚点
+            self.assertIn("chapter-0.xhtml#第一节-探寻", toc_part)
+            self.assertIn("chapter-0.xhtml#第二节-野兽", toc_part)
+            # nav 合法 XML
+            ET.fromstring(files["OEBPS/nav.xhtml"])
+
+    def test_nav_nested_sections(self):
+        """一章含多节 → nav 嵌套 <ol>，每节 href 指向章内锚点，manifest==spine 一致。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = [
+                {"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 起\n\n### 第一节 A\n\n正文一。\n\n### 第二节 B\n\n正文二。",
+                 "ocr_text": ""},
+            ]
+            p = save_epub_output(tmp, "多节书", pages)
+            files = _read_epub(p)
+            nav = files["OEBPS/nav.xhtml"].decode("utf-8")
+            opf = files["OEBPS/content.opf"].decode("utf-8")
+            ch0 = files["OEBPS/Text/chapter-0.xhtml"].decode("utf-8")
+            toc_part = nav[nav.find('epub:type="toc"'):nav.find('epub:type="landmarks"')]
+            # 嵌套 <ol>：外层章 <li> 内套 <ol> 含两节 <li>
+            self.assertIn("<ol><li><a href=\"Text/chapter-0.xhtml\">第一章 起</a><ol>",
+                          toc_part)
+            self.assertIn("第一节 A", toc_part)
+            self.assertIn("第二节 B", toc_part)
+            # xhtml 有对应 <h3 id>
+            self.assertIn('<h3 id="第一节-A">', ch0)
+            self.assertIn('<h3 id="第二节-B">', ch0)
+            # manifest == spine（RSC-011）
             import re
-            # 找「第一章 起」所在 li 后是否紧跟 <ol>（同一 li 内）
-            m = re.search(r"<li>[^<]*<a[^>]*>第一章 起</a><ol>", nav)
-            self.assertIsNotNone(m, "第一节 应嵌套在 第一章 的 <li><ol> 内")
-            self.assertIn("第一节 探寻", nav)
-            self.assertIn("第二节 野兽", nav)
+            manifest_chaps = set(re.findall(r'<item id="(chap-\d+)"', opf))
+            spine_refs = set(re.findall(r'<itemref idref="(chap-\d+)"', opf))
+            self.assertEqual(manifest_chaps, spine_refs)
+
+    def test_duplicate_chapter_dedup(self):
+        """同名 ## 章标题重复出现 → 只切一次章，nav 只一条，两页内容合在一章。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = [
+                {"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 起\n\n起源正文。", "ocr_text": ""},
+                {"page_num": 2, "ocr_status": "done", "ocr_engine": "glm",
+                 "ocr_md_text": "## 第一章 起\n\n更多起源正文。", "ocr_text": ""},
+            ]
+            p = save_epub_output(tmp, "重复章书", pages)
+            files = _read_epub(p)
+            nav = files["OEBPS/nav.xhtml"].decode("utf-8")
+            opf = files["OEBPS/content.opf"].decode("utf-8")
+            toc_part = nav[nav.find('epub:type="toc"'):nav.find('epub:type="landmarks"')]
+            # nav 里「第一章 起」只出现一次
+            self.assertEqual(toc_part.count("第一章 起"), 1)
+            # 只 1 个 chapter 文件（不是 2 个）
+            chap_files = [n for n in files if n.startswith("OEBPS/Text/chapter-")]
+            self.assertEqual(len(chap_files), 1)
+            # 两页内容都在 body 里
+            ch0 = files["OEBPS/Text/chapter-0.xhtml"].decode("utf-8")
+            self.assertIn("起源正文", ch0)
+            self.assertIn("更多起源正文", ch0)
+            # manifest == spine
+            import re
+            manifest_chaps = set(re.findall(r'<item id="(chap-\d+)"', opf))
+            spine_refs = set(re.findall(r'<itemref idref="(chap-\d+)"', opf))
+            self.assertEqual(manifest_chaps, spine_refs)
+
+    # test_outline_driven_chaptering / test_outline_cut_dirty_tail：
+    # 旧印刷目录规则栈（_filter_authoritative_outline/_split_chapters(outline=)）行为，
+    # v2 已由 LLM 结构恢复 + 质检门替代，等价覆盖见
+    # tests/generation/test_assemble.py（两行拼接/未命中归前章）与
+    # tests/generation/test_quality_gate.py（命中率/单调性），随 T10 删除。
 
 
 class CleanTests(unittest.TestCase):
@@ -290,6 +392,67 @@ class CleanTests(unittest.TestCase):
         self.assertNotIn("md5", out)
         self.assertIn("正文末尾", out)
 
+    def test_clean_pseudo_links(self):
+        """R9：OCR 引注伪链接去链接语法留文字；合法链接保留。"""
+        from core.text_utils import clean_publish_markdown
+        md = ("见 [注释](p.159) 与 [前言](p. XVII)，另见[附录说明](见附录)。"
+              "真链接 [目录](#toc)、[官网](https://example.com)、[图](img/a.png) 保留。")
+        out = clean_publish_markdown(md)
+        self.assertIn("注释", out)
+        self.assertNotIn("](p.159)", out)
+        self.assertNotIn("](p. XVII)", out)
+        self.assertNotIn("](见附录)", out)
+        self.assertIn("[目录](#toc)", out)
+        self.assertIn("[官网](https://example.com)", out)
+        self.assertIn("[图](img/a.png)", out)
+
+    def test_clean_md_images_and_html_img(self):
+        """R3/R4 扩展：markdown 图片引用与 <img> 残片全清（EPUB 无图片资源）。"""
+        from core.text_utils import clean_publish_markdown
+        md = ('前文\n\n![](images/630c4795b33387bcdf.jpg)\n\n'
+              '<div style="text-align: center;"><img src="imgs/img_in_image_box.jpg" '
+              'alt="Image" width="19%" /></div>\n\n后文')
+        out = clean_publish_markdown(md)
+        self.assertNotIn("images/", out)
+        self.assertNotIn("<img", out)
+        self.assertNotIn("width=", out)
+        self.assertIn("前文", out)
+        self.assertIn("后文", out)
+
+    def test_clean_latex_remnants(self):
+        """R10：LaTeX 残片清洗；美元金额不动；圈号(R6)不受影响。"""
+        from core.text_utils import clean_publish_markdown
+        md = "熵变 $\\mathrm{\\Delta}S$ 与能级 $E_{n}$，价 100$ 不动，圈号 $\\textcircled{2}$ 保留。"
+        out = clean_publish_markdown(md)
+        self.assertNotIn("\\mathrm", out)
+        self.assertNotIn("\\Delta", out)
+        self.assertIn("[^2]", out)          # R6 先于 R10，圈号已转脚注
+        self.assertIn("$", out) or self.assertIn("100", out)
+        self.assertIn("100$", out)          # 美元金额原样保留
+
+    def test_latex_unwrap_creates_pseudo_link(self):
+        """R9 须在 R10 之后：LaTeX 解包把「[6]$(p.139\\backslash 165)$」「[3]$(\\mathrm{p}1)$」
+        拼成带空格 URL / 死链的伪链接，同遍清洗必须兜住（回归实测第1/4辑 RSC-007/020）。"""
+        from core.text_utils import clean_publish_markdown
+        md = ("前提，[6]$(p.139\\backslash 165)$也可从这种私人占有制中摆脱。"
+              "支撑是断然不能取得的。”[3]$(\\mathrm{p}1)$这种民族的责任感。")
+        out = clean_publish_markdown(md)
+        self.assertNotIn("](p.139", out)
+        self.assertNotIn("](p1)", out)
+        self.assertIn("也可从这种私人占有制中摆脱", out)   # 链接文字保留、语义不断
+        self.assertIn("这种民族的责任感", out)
+
+    def test_clean_idempotent_nested_latex(self):
+        """幂等：\\epsilon_{\\text{x}} 嵌套花括号在命令剥壳后成 _{x}，
+        同遍末尾再展开——两遍清洗（adapter+输出层）结果必须一致（伽达默尔著作集实测）。"""
+        from core.text_utils import clean_publish_markdown
+        md = "观点若是由问题所唤醒($\\epsilon_{\\text{povotov}} \\epsilon_{\\text{epołoa}}$)的话。"
+        once = clean_publish_markdown(md)
+        twice = clean_publish_markdown(once)
+        self.assertEqual(once, twice)
+        self.assertNotIn("\\text", once)
+        self.assertNotIn("{povotov}", once)   # 展开为 _povotov，不给 attr_list 留花括号
+
 
 class CrossPageMergeTests(unittest.TestCase):
     def test_cross_page_merge(self):
@@ -313,13 +476,13 @@ class CrossPageMergeTests(unittest.TestCase):
         self.assertNotIn("\n新段落", merged[0]["content"])
 
 
-class CircledNoteTests(unittest.TestCase):
+class CircledNoteTests(_NoStructLayers):
     def test_circled_note_to_epub3_footnote(self):
         """圈号→noteref+footnote，xhtml 含 xmlns:epub。"""
         with tempfile.TemporaryDirectory() as tmp:
-            # 真实 LaTeX 圈号（反斜杠+t）
-            md = "第一章 起\n\nI. $\\textcircled{1}$供注释内容。后文。"
-            pages = [{"page_num": 1, "ocr_status": "done",
+            # 真实 LaTeX 圈号（反斜杠+t）；GLM 引擎页（v2 兜底按 ## 切章）
+            md = "## 第一章 起\n\nI. " + r"$\textcircled{1}$供注释内容。后文。"
+            pages = [{"page_num": 1, "ocr_status": "done", "ocr_engine": "glm",
                       "ocr_md_text": md, "ocr_text": ""}]
             p = save_epub_output(tmp, "圈号书", pages)
             files = _read_epub(p)
@@ -367,16 +530,19 @@ class TwoColumnTests(unittest.TestCase):
         self.assertIn("正文", out)
 
 
-class GenericInputTests(unittest.TestCase):
+class GenericInputTests(_NoStructLayers):
     """通用化：任何中文材料（纯文本/可复制件/现成文字）都能转 EPUB，不依赖 OCR 库。"""
 
     def test_save_epub_from_text_basic(self):
-        """纯文本块 → EPUB 结构合法，且通用材料默认不误标教材语义块。"""
+        """纯文本块 → EPUB 结构合法；自带 ## 标题可切章；语义块默认不误标。
+
+        v2 语义：通用材料页标 engine=glm，无 LLM 层时按 ## 标题兜底切章。
+        """
         from core.epub_generator import save_epub_from_text, EpubOptions
         with tempfile.TemporaryDirectory() as tmp:
             texts = [
-                "第一章 开篇\n\n这是正文内容，包含【证候】这样的词不应被标成字段块。",
-                "第二章 续篇\n\n更多正文。",
+                "## 第一章 开篇\n\n这是正文内容，包含【证候】这样的词不应被标成字段块。",
+                "## 第二章 续篇\n\n更多正文。",
             ]
             p = save_epub_from_text(tmp, "通用书", texts, options=EpubOptions(semantic_blocks=False))
             files = _read_epub(p)
@@ -390,7 +556,7 @@ class GenericInputTests(unittest.TestCase):
             self.assertNotIn('class="fld"', files[chap].decode("utf-8"))
 
     def test_save_epub_from_text_soft_headings(self):
-        """软标题开启：无「第X章」字眼但明显的居中短标题应被切章。"""
+        """无结构纯文本（软标题规则已删，v2 无 LLM 层时整本一章）→ 内容完整保留。"""
         from core.epub_generator import save_epub_from_text, EpubOptions
         with tempfile.TemporaryDirectory() as tmp:
             # 标题行无 Markdown 符号、无标点、独占一行、偏短
@@ -404,9 +570,13 @@ class GenericInputTests(unittest.TestCase):
                 options=EpubOptions(semantic_blocks=False, soft_headings=True),
             )
             files = _read_epub(p)
-            nav = files["OEBPS/nav.xhtml"].decode("utf-8")
-            self.assertIn("春日的庭院", nav)
-            self.assertIn("秋夜的思绪", nav)
+            joined = b"\n".join(files[n] for n in files if n.endswith(".xhtml")).decode("utf-8")
+            # v2：无 ## 标题且无 LLM 层 → 整本一章，但内容一字不丢
+            self.assertIn("春日的庭院", joined)
+            self.assertIn("秋夜的思绪", joined)
+            self.assertIn("较长的一段正文", joined)
+            chap_files = [n for n in files if n.startswith("OEBPS/Text/chapter-")]
+            self.assertEqual(len(chap_files), 1)
 
     def test_save_epub_from_text_with_cover(self):
         """带封面图 → opf 含 cover meta 与 Images/cover 资源。"""

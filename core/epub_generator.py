@@ -12,9 +12,8 @@ EPUB 生成模块
 6. 输出层 clean_publish_markdown 兜底清洗（adapter 已清的幂等，脏数据救回来）
 7. 目录页（is_toc_page）不进正文，单独生成目录章，贡献大纲
 8. 圈号 $\textcircled{N}$ 已在清洗阶段转 [^N]，xhtml 后处理补 epub:type="noteref"+footnote
-9. 虚拟锚机制已禁用：不再为 OCR 丢字的目录条目生成空壳文件，避免尾部大量空壳
-10. 章节合并：level<=2 标题开新章，level==3 合并入当前章作为 <h2>，不再每条独立成文件
-11. 前置内容识别：版权页/扉页/前言/修订说明等归入 front-matter，不混入正文章
+9. 章节合并：level<=2 标题开新章，level==3 合并入当前章作为 <h2>，不再每条独立成文件
+10. 前置内容识别：版权页/扉页/前言/修订说明等归入 front-matter，不混入正文章
 12. 语义标注：【字段块】→ p.fld+.fld-k；复方块→ .formula；三段式→ blockquote.yw+ol.zj+.sy；表格→ caption+thead+th
 13. 编码安全：标题文本写入 <title> 和 nav 前确保 UTF-8（杜绝 GBK 残留）
 14. 目录页单独成章：目录页从正文分离后，单独生成一个"目录"章插入 nav
@@ -44,8 +43,11 @@ from core.text_utils import (
     _promote_structural_lines,
     apply_outline_promotion,
     clean_publish_markdown,
+    _clean_toc_title,
     extract_outline_from_pages,
+    heading_slug,
     is_toc_page,
+    _match_outline_title,
     sanitize_markdown_headings,
 )
 
@@ -69,6 +71,8 @@ class EpubOptions:
     semantic_blocks: bool = True
     soft_headings: bool = False
     rights: str = "OCR 识别生成，仅供学习参考"
+    # v2 管线：结构恢复方式（"llm" 默认走 ④；"none" 跳过 LLM 直接降级切章）
+    structure: str = "llm"
 
 
 # 软标题候选：独占一行、偏短、非正文句（句末无标点）、非纯页码/噪声
@@ -326,6 +330,61 @@ blockquote p { text-indent: 0; }
 """
 
 
+_CHAPTER_SEQ_RE = re.compile(r"^第\s*([零一二三四五六七八九十百千〇两0-9]+)\s*[章篇部回卷集]")
+# 古医籍篇名强特征（金匮类）：「脏腑经络先后病脉证第一」「湿渴病脉证治第二」
+# 这类书目录无「第X章」，但篇名固定以「病脉证(并)治第N」结尾，可作权威章识别。
+# 允许 OCR 丢序号：「脏腑经络先后病脉证第」也匹配（第+可选的数字）。
+_GUJI_PIAN_RE = re.compile(r"^[^#\n]{2,20}?病脉证(?:并治|治)?第(?:[零一二三四五六七八九十百]+)?$")
+_CN_NUM = "零一二三四五六七八九十"
+_CN_NUM_MAP = {c: i for i, c in enumerate(_CN_NUM)}
+
+
+def _cn_to_int(s: str) -> int | None:
+    """中文数字 → int（支持个位 + 十位组合，目录常见的一~十九/二十/三十）。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = _CN_NUM_MAP.get(left, 1) if left else 1
+        ones = _CN_NUM_MAP.get(right, 0) if right else 0
+        return tens * 10 + ones
+    return _CN_NUM_MAP.get(s)
+
+
+def _filter_authoritative_outline(outline: list[dict]) -> list[dict]:
+    """截断 outline 脏尾部：章序号回退/重复即视为目录段结束。
+
+    实测温病学（GLM OCR）：印刷目录页被识别成结构化标题后，
+    extract_outline_from_pages 会连目录页之后的正文标题（「第一章」「绪论」
+    等碎片）也误收进 outline 尾部。规则：跟踪已见最大章序号
+    （第一章=1、第二章=2…），后续 level≤2 条目的序号 ≤ 已见最大 → 截断。
+    【附】等无「第X章」序号的条目不参与序号判定，原样保留。
+    """
+    if not outline:
+        return []
+    seen_max = 0
+    out: list[dict] = []
+    for e in outline:
+        e = dict(e)
+        title = e.get("title") or ""
+        # 去掉标题尾部的目录页码（「第九章 湿热类温病 116」→「第九章 湿热类温病」）
+        title = re.sub(r"\s*\d{1,4}$", "", title)
+        e["title"] = title
+        if e.get("level", 2) <= 2:
+            m = _CHAPTER_SEQ_RE.match(title)
+            if m:
+                seq = _cn_to_int(m.group(1))
+                if seq is not None:
+                    if seq <= seen_max:
+                        break  # 章序号回退/重复 → 目录段结束，丢弃脏尾部
+                    seen_max = seq
+        out.append(e)
+    return out
+
+
 def _clean_pages_for_chaptering(page_blocks: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
     """逐页清洗 + 标题提升 + 目录页分离（通用化，不依赖特定书名）。
 
@@ -333,18 +392,28 @@ def _clean_pages_for_chaptering(page_blocks: list[dict]) -> tuple[list[dict], li
     - cleaned: [{page_num, content, is_error}, ...]，content 已做结构提升，
       level<=3 标题已显式化为 ## / # 行，供 _split_chapters 切分。
       目录页（is_toc_page）正文不进切章，但其结构已贡献给 outline。
-    - outline: 印刷目录大纲 [{title, level, page?}, ...]，供虚拟锚补缺失章。
+    - outline: 印刷目录大纲 [{title, level, page?}, ...]，供 apply_outline_promotion 标题提升用。
     - toc_pages: 目录页原文内容列表，供单独生成目录章
     """
-    # 目录优先大纲（仅从非错误页抽，含目录页本身——目录页结构是大纲来源）
-    outline = extract_outline_from_pages(
-        [b["content"] for b in page_blocks if not b.get("is_error")]
-    )
+    # 目录优先大纲：只从 is_toc_page 判定的目录页提取（不扫前 40 页——
+    # 那会把目录续页后的正文标题碎片也收进来，且无「第X章」序号的书
+    # （金匮「脏腑经络先后病脉证第」）无法靠序号截断脏尾部）。
+    # 只判前 40 页：目录页必在书前部，书末的索引/丛书书目页
+    # （整页短条目，同样满足 toc_like）不参与，避免误判。
+    toc_page_contents = [
+        b["content"] for b in page_blocks[:40]
+        if not b.get("is_error")
+        and is_toc_page(b.get("content") or "",
+                        merged_lines=(b.get("engine") == "glm"))
+    ]
+    outline = extract_outline_from_pages(toc_page_contents or [""])
+    # 二次保险：仍按章序号回退截断（温病/伤寒这类有「第X章」的）
+    outline = _filter_authoritative_outline(outline)
     keep_norms = {_normalize_title(e["title"]) for e in outline if e.get("title")}
 
     cleaned: list[dict] = []
     toc_pages: list[dict] = []
-    for block in page_blocks:
+    for idx, block in enumerate(page_blocks):
         if block.get("is_error"):
             cleaned.append(block)
             continue
@@ -353,33 +422,37 @@ def _clean_pages_for_chaptering(page_blocks: list[dict]) -> tuple[list[dict], li
             continue
         # 目录页判定必须在清洗之前：clean_publish_markdown 的 R5 会删点引线，
         # 删完 is_toc_page 就判不出来了，导致目录页正文混进切章。
-        is_toc = is_toc_page(content)
+        # 只判前 40 页（与上面 outline 提取同窗口）：目录页必在书前部，
+        # 书末索引/参考文献/丛书书目页整页短条目同样满足 toc 特征，
+        # 判了会把书尾整段内容剔掉（永远的鹰 p178-185 参考文献曾被整段丢弃）。
+        # merged_lines：GLM 正文已合并长段，整页短行即可判目录；
+        # pdf_text/paddle/rapid 断行来源须再有点引线/页码等条目证据。
+        is_toc = idx < 40 and is_toc_page(
+            content, merged_lines=(block.get("engine") == "glm"))
         # 输出层兜底清洗（adapter 已清的幂等，脏数据救回来）
         content = clean_publish_markdown(content)
         # 目录页：正文不进切章，但保留原文用于单独生成目录章
         if is_toc:
             toc_pages.append({"page_num": block.get("page_num"), "content": content, "is_error": False})
             continue
-        content = sanitize_markdown_headings(content)
-        content = _promote_structural_lines(content)
+        # outline 为空时（无印刷目录/目录页 OCR 丢失）：保留 GLM 自己标的
+        # markdown 标题（「## 福柯与萨特」等无结构词标题），不被 sanitize 打回。
         if outline:
+            content = sanitize_markdown_headings(content)
+            content = _promote_structural_lines(content)
             content = apply_outline_promotion(content, outline)
             # 大纲命中的章名予以保留，避免被 sanitize 打回正文
             content = sanitize_markdown_headings(content, keep_norms=keep_norms)
+        else:
+            glm_norms = {
+                _normalize_title(m.group(2)) for m in
+                (_MD_HEADING_RE.match(ln.strip()) for ln in content.splitlines())
+                if m
+            }
+            content = sanitize_markdown_headings(content, keep_norms=glm_norms)
+            content = _promote_structural_lines(content)
         cleaned.append({"page_num": block.get("page_num"), "content": content, "is_error": False})
     return cleaned, outline, toc_pages
-
-
-def _inject_virtual_anchors(chapters: list[dict], outline: list[dict]) -> list[dict]:
-    """虚拟锚机制已禁用：不再为 OCR 丢字的目录条目生成空壳文件。
-
-    原方案会为 outline 中未匹配到正文的条目创建虚拟章（空壳 xhtml），
-    导致 EPUB 尾部出现大量无内容文件（如原 EPUB 的 chapter-595~616）。
-    新方案直接跳过未匹配条目，读者从 nav 点击时不会遇到空壳页。
-
-    保留函数签名以维持调用链兼容，但直接返回 chapters 不做任何注入。
-    """
-    return chapters
 
 
 # 前置内容关键词：版权/扉页/编委/修订说明/前言/序言等
@@ -425,7 +498,8 @@ def _is_back_matter(content: str) -> bool:
 
 
 def _split_chapters(cleaned_pages: list[dict],
-                    options: "EpubOptions | None" = None) -> list[dict]:
+                    options: "EpubOptions | None" = None,
+                    outline: list[dict] | None = None) -> list[dict]:
     """按 level<=2 标题切成章节。返回 [{title, md, level, front_matter}, ...]。
 
     改进策略（减少碎片化，通用化）：
@@ -437,13 +511,36 @@ def _split_chapters(cleaned_pages: list[dict],
     - 空内容章（只有标题无正文）合并到下一个有内容的章
     - options.soft_headings=True 时：对无「第X章」字眼但明显是大标题的
       居中短行/独占行补充开新章（通用材料：网文/散文/论文/古籍等）。
+    - outline 非空时（印刷目录权威大纲）：level<=2 标题必须模糊匹配到
+      outline 的章级条目才切新章，章名用 outline 完整名；匹配不到的
+      裸标题（OCR 拆碎的「第一章」「绪论」等）降为正文，不再各自成章。
+      这从根上消掉「学习目标里引用别章名被误切」和「章标题拆两行」两类碎片。
     """
     soft = bool(options is not None and options.soft_headings)
+    # 权威章集合：outline 里 level<=2 条目 → {norm: 条目}
+    # 目录层级混乱降级：L2 条目过多（>30，正常书 5~20）说明目录被方剂名/小标题
+    # 污染（金匮 outline 257 条 L2 只有 14 条真篇名）。此时只信任「篇名/第X章」
+    # 类条目当章，其余降为正文——「选择性做，不硬分二级」。
+    outline_norms: dict[str, dict] = {}
+    if outline:
+        l2_entries = [e for e in outline if int(e.get("level", 2)) <= 2]
+        chaotic = len(l2_entries) > 30
+        for e in l2_entries:
+            title = e.get("title") or ""
+            if chaotic and not (_GUJI_PIAN_RE.match(title) or _CHAPTER_SEQ_RE.match(title)):
+                continue  # 混乱目录只信篇名/第X章
+            norm = _normalize_title(title)
+            if norm:
+                outline_norms[norm] = e
     chapters: list[dict] = []
     current_title: str | None = None
     current_level: int = 0
     current_lines: list[str] = []
     current_front_matter = False
+    # 章级标题去重（抄 MD 管线 inject_heading_anchors_and_toc 的 seen_norms 思路）：
+    # 同名标题第二次出现时不切新章，降为正文行，避免目录页引用 / 学习目标里的
+    # 「第X章」被误提升成重复章（温病学 chapter-17 起的重复"第一章"即此 case）。
+    seen_chapter_norms: dict[str, bool] = {}
 
     def flush() -> None:
         nonlocal current_title, current_level, current_lines, current_front_matter
@@ -472,7 +569,10 @@ def _split_chapters(cleaned_pages: list[dict],
         if _is_front_matter(content) and not current_lines:
             current_front_matter = True
 
-        for line in content.splitlines():
+        lines = content.splitlines()
+        i = 0
+        while i < len(lines):
+            line = lines[i]
             stripped = line.strip()
             m = _MD_HEADING_RE.match(stripped) if stripped else None
             if m:
@@ -482,9 +582,43 @@ def _split_chapters(cleaned_pages: list[dict],
                 if (level <= 2
                         and not _PAGE_NOISE_RE.match(title)
                         and not _looks_like_body_sentence(title)):
+                    norm = _normalize_title(title)
+                    ent = outline_norms.get(norm) if (norm and outline_norms) else None
+                    # 古医籍篇名（金匮「脏腑经络先后病脉证第X」）强特征：
+                    # 即使 outline 被方剂名污染不含它，也视为权威章切分
+                    if ent is None and _GUJI_PIAN_RE.match(title):
+                        ent = {"title": title, "level": 1}
+                    # 标题拆两行（OCR）：「第一章」+「绪论」=「第一章 绪论」。
+                    # 单行匹配失败但形如「第X章」时，拼上下一行再匹配。
+                    if ent is None and outline_norms and _CHAPTER_SEQ_RE.match(title):
+                        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                        nxt_m = _MD_HEADING_RE.match(nxt) if nxt else None
+                        if nxt_m:
+                            joined = title + " " + nxt_m.group(2).strip()
+                            joined_norm = _normalize_title(joined)
+                            ent = outline_norms.get(joined_norm) if joined_norm else None
+                            if ent is not None:
+                                i += 1  # 标题占两行，跳过下一行
+                    if outline_norms and ent is None:
+                        # 不在权威章集合：降为正文（拆碎/引用/OCR 错乱）
+                        current_lines.append(line)
+                        i += 1
+                        continue
+                    if ent is not None:
+                        # 章名用 outline 清洗后的完整名（去掉序号/点引线页码尾巴）
+                        title = _clean_toc_title(ent.get("title") or title)
+                    norm = _normalize_title(title)
+                    if norm and norm in seen_chapter_norms:
+                        # 重复章标题：不切新章，降为正文行
+                        current_lines.append(title)
+                        i += 1
+                        continue
+                    if norm:
+                        seen_chapter_norms[norm] = True
                     flush()
                     current_title = title
                     current_level = level
+                    i += 1
                     continue  # 标题行不进 md
                 # level 3 标题保留在 md 中（渲染为 <h2>），不开新文件
             # 软标题（可选）：无 Markdown 标题符号但明显是大标题的独占短行
@@ -493,8 +627,10 @@ def _split_chapters(cleaned_pages: list[dict],
                 flush()
                 current_title = stripped
                 current_level = 1
+                i += 1
                 continue
             current_lines.append(line)
+            i += 1
     flush()
 
     # 后处理：合并空内容章（只有标题无正文的章合并到下一个有内容的章）
@@ -530,12 +666,66 @@ def _split_chapters(cleaned_pages: list[dict],
     return merged
 
 
-def _degrade_to_safe(md_text: str) -> str:
-    """畸形内容降级：全转义，按空行切段落包 <p>。保证合法 XHTML。"""
-    paras = [p.strip() for p in md_text.split("\n\n") if p.strip()]
-    if not paras:
-        return "<p></p>"
-    return "".join(f"<p>{_html.escape(p)}</p>" for p in paras)
+def _extract_sections(chapters: list[dict]) -> None:
+    """给每章提取章内节标题（level 3 `### ` 行），供 nav 二级嵌套 + 锚点。
+
+    - 扫描 md 里的 `### ` 行（_promote_structural_lines 提上来的「第X节」「一、」等）
+    - 每条用 heading_slug 生成稳定 id（per-chapter 去重）
+    - 存 ch["sections"] = [{"title": t, "slug": s}, ...]
+    - 前置/目录章（front_matter）跳过，不展开二级（符合「前置/目录章保留一级」）
+    - 章内同名节也只取首次（与 MD 管线 seen_norms 一致）
+
+    _annotate_semantic_blocks 只加 `###### `（小标题），不加 `### `；
+    _wrap_poetry 跳过 `#` 开头行——故 `### ` 行数稳定 == md 里节标题数，
+    不会与 _chapter_to_xhtml 注入的 <h3> 错位。
+    """
+    for ch in chapters:
+        if ch.get("front_matter"):
+            ch["sections"] = []
+            continue
+        md = ch.get("md", "") or ""
+        sections: list[dict] = []
+        used: dict[str, int] = {}
+        seen_norms: set[str] = set()
+        for line in md.splitlines():
+            m = _MD_HEADING_RE.match(line.strip())
+            if not m or len(m.group(1)) != 3:
+                continue
+            title = m.group(2).strip()
+            if _PAGE_NOISE_RE.match(title) or _looks_like_body_sentence(title):
+                continue
+            norm = _normalize_title(title)
+            if norm and norm in seen_norms:
+                continue
+            if norm:
+                seen_norms.add(norm)
+            slug = heading_slug(title, used)
+            sections.append({"title": title, "slug": slug})
+        ch["sections"] = sections
+
+
+def _degrade_to_safe(md_text: str, section_slugs: list[str] | None = None) -> str:
+    """畸形内容降级：正文全转义，但保留 `### ` 节标题为 <h3 id>（供 nav 二级跳转）。
+
+    按空行切段落包 <p>；`### ` 开头行转 <h3 id="slug"> 而不是转义成文本，
+    保证降级章的 nav 二级链接仍有锚点可跳（避免死链）。
+    """
+    slug_iter = iter(section_slugs or [])
+    parts: list[str] = []
+    for para in [p.strip() for p in md_text.split("\n\n") if p.strip()]:
+        lines = para.split("\n")
+        for ln in lines:
+            stripped = ln.strip()
+            m = _MD_HEADING_RE.match(stripped)
+            if m and len(m.group(1)) == 3:
+                sid = next(slug_iter, "")
+                if sid:
+                    parts.append(f'<h3 id="{_xml_escape(sid)}">{_xml_escape(m.group(2).strip())}</h3>')
+                else:
+                    parts.append(f'<h3>{_xml_escape(m.group(2).strip())}</h3>')
+            else:
+                parts.append(f"<p>{_html.escape(ln)}</p>")
+    return "".join(parts) if parts else "<p></p>"
 
 
 # 圈号脚注引用 [^N]（清洗阶段由 $\textcircled{N}$ 转来）
@@ -763,12 +953,15 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
 
 def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
                       front_matter: bool = False,
-                      options: "EpubOptions | None" = None) -> str:
+                      options: "EpubOptions | None" = None,
+                      section_slugs: list[str] | None = None) -> str:
     """单章 markdown → 完整 XHTML 文档（含风险3的校验+降级）。
 
     title 非 None 时在 body 开头插 <h1>（level<=2）；
     md 转 xhtml5 片段，经语义后处理补 class/epub:type。
     options.semantic_blocks=False 时跳过教材语义块标注（通用材料）。
+    section_slugs：章内 <h3> 的锚点 id 列表（来自 _extract_sections），
+                  按序注入，供 nav 二级链接跳转。长度应 == md 里 ### 行数。
     """
     import markdown  # 局部导入，避免无 epub 需求时强依赖
 
@@ -787,13 +980,25 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
     md = _extract_inline_footnotes(md)
 
     try:
+        # extra 除 attr_list 外全保留：attr_list 会把 OCR 残留花括号
+        # （希腊字母 LaTeX 展开后的 {epołoa}）变成 <em epołoa="epołoa"> 非法属性
+        # （epubcheck RSC-005 实测伽达默尔著作集）；本项目 md 生成端从不用 attr_list 语法
         body_fragment = markdown.markdown(
-            md, output_format="xhtml5", extensions=["extra", "sane_lists"]
+            md, output_format="xhtml5",
+            extensions=["abbr", "def_list", "fenced_code", "footnotes",
+                        "md_in_html", "tables", "sane_lists"],
         )
         # 语义后处理：加粗字段 → p.fld，表标题 → caption，表格 → thead/th
         body_fragment = _postprocess_semantic_xhtml(body_fragment)
         # 圈号脚注后处理：epub:type
         body_fragment = _postprocess_footnotes_xhtml(body_fragment)
+        # 节锚点：按序给 <h3> 注入 id（供 nav 二级链接跳转）
+        if section_slugs:
+            it = iter(section_slugs)
+            def _inject_h3_id(m: re.Match) -> str:
+                sid = next(it, "")
+                return f'<h3 id="{_xml_escape(sid)}">' if sid else m.group(0)
+            body_fragment = re.sub(r'<h3>', _inject_h3_id, body_fragment)
         # 风险3：校验整章能被 XML 解析
         ET.fromstring(
             f'<div xmlns="{_XHTML_NS}" '
@@ -802,9 +1007,9 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
         )
         body_html = title_html + body_fragment
     except Exception as e:
-        # 降级：标题保留 + 正文全转义
+        # 降级：标题保留 + 正文全转义（但保留节标题为 <h3 id>，供 nav 二级跳转）
         logger.warning("EPUB 章节 XHTML 校验失败，降级为纯文本: %s", e)
-        body_html = title_html + _degrade_to_safe(md)
+        body_html = title_html + _degrade_to_safe(md, section_slugs)
 
     # 编码安全：确保 title 是合法 UTF-8（杜绝 GBK 残留）
     head_title = title or "正文"
@@ -836,7 +1041,7 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章，spine 含全部章。
 
     EPUB3 必填：version=3.0、dcterms:modified、nav(properties=nav)。
-    全部章进 spine（虚拟锚已禁用，无空壳章）。
+    全部章进 spine。
     cover_path：可选封面图（自动识别扩展名写 manifest + cover meta）。
     rights：版权声明，可配（通用材料覆盖默认 OCR 口径）。
     """
@@ -861,7 +1066,7 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
             f'<item id="chap-{i}" href="Text/chapter-{i}.xhtml" '
             f'media-type="application/xhtml+xml"/>'
         )
-    # spine：全部章（虚拟锚也进，保证 nav 引用合法）
+    # spine：全部章（nav 引用必须指向 spine item，否则 epubcheck 报 RSC-011）
     spine_items = "".join(
         f'<itemref idref="chap-{i}"/>' for i in range(len(chapters))
     )
@@ -905,10 +1110,11 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
 
 
 def _build_nav(chapters: list[dict]) -> str:
-    """nav.xhtml (EPUB3 必填导航文档)：toc nav（level 嵌套）+ landmarks。
+    """nav.xhtml (EPUB3 必填导航文档)：toc nav（章 > 节 二级嵌套）+ landmarks。
 
-    改进：
-    - level<=2 顶层；level==3 标题已在章内渲染为 <h2>，不在 nav 单独列出
+    - 章为一级条目；章内节标题（ch["sections"]，来自 md 里 `### ` 行）作为
+      二级嵌套 <ol> 挂在章 <li> 下，链接到章内 <h3 id="slug"> 锚点
+    - 前置/目录章（front_matter）不展开二级，保留为一级条目
     - 编码安全：确保标题是合法 UTF-8
     - 前置内容标记为 frontmatter landmark
     """
@@ -917,7 +1123,6 @@ def _build_nav(chapters: list[dict]) -> str:
     body_start_idx = -1
 
     for i, ch in enumerate(chapters):
-        level = ch.get("level", 0) or 0
         title = ch["title"] or ("前言" if i == 0 else f"第 {i} 节")
 
         # 编码安全：确保 UTF-8
@@ -927,7 +1132,6 @@ def _build_nav(chapters: list[dict]) -> str:
             title = title.encode('utf-8', errors='replace').decode('utf-8', errors='replace')
 
         esc = _xml_escape(title)
-        li_cls = ' class="virtual"' if not ch.get("in_spine", True) else ""
         href = f'<a href="Text/chapter-{i}.xhtml">{esc}</a>'
 
         if ch.get("front_matter") and front_matter_idx < 0:
@@ -935,11 +1139,16 @@ def _build_nav(chapters: list[dict]) -> str:
         elif not ch.get("front_matter") and front_matter_idx >= 0 and body_start_idx < 0:
             body_start_idx = i
 
-        if level <= 2:
-            entries.append(f'<li{li_cls}>{href}</li>')
+        sections = ch.get("sections") or []
+        if sections and not ch.get("front_matter"):
+            sub_items = "".join(
+                f'<li><a href="Text/chapter-{i}.xhtml#{_xml_escape(s["slug"])}">'
+                f'{_xml_escape(s["title"])}</a></li>'
+                for s in sections
+            )
+            entries.append(f'<li>{href}<ol>{sub_items}</ol></li>')
         else:
-            # level==3 孤立项当顶层处理
-            entries.append(f'<li{li_cls}>{href}</li>')
+            entries.append(f'<li>{href}</li>')
 
     toc_items = "<ol>" + "".join(entries) + "</ol>"
 
@@ -979,11 +1188,6 @@ def _build_nav(chapters: list[dict]) -> str:
     )
 
 
-def _build_ncx(book_id: str, chapters: list[dict]) -> str:
-    """已弃用：纯 EPUB3 不再生成 ncx。保留空实现避免外部调用报错。"""
-    return ""
-
-
 _CONTAINER_XML = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     '<container version="1.0" '
@@ -1000,130 +1204,48 @@ def save_epub_output(output_dir: str, filename: str, pages: list,
                      cover_path: str | None = None) -> str:
     """生成 EPUB 电子书。输出 output/epub/{filename}.epub。
 
+    v2 起（.zcode/plans/v2-refactor-final.md T10）：保留旧签名，内部改走
+    core.generation.pipeline（结构恢复 + 锚点切章 + 硬交付线），GUI 零改动。
+
     Args:
         output_dir: 输出根目录
         filename: 文件名（不含扩展名，用作书名）
         pages: 数据库页面记录列表，或已规整的 page_blocks
-               [{page_num, content, is_error}, ...]（save_epub_from_text 走这条）
-        options: EpubOptions 通用化开关（语义块/软标题/rights）
+               [{page_num, content, is_error}, ...]
+        options: EpubOptions 通用化开关（语义块/软标题/rights/structure）
         cover_path: 可选封面图路径
     Returns:
         epub 文件绝对路径
     Raises:
         RuntimeError: 无可用页面时
     """
-    options = options or EpubOptions()
-    out_dir = Path(output_dir) / "epub"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{filename}.epub"
-
-    # 自动探测：已是 page_blocks（含 content 键）还是数据库记录（含 ocr_md_text）
-    if pages and isinstance(pages[0], dict) and "content" in pages[0]:
-        page_blocks = pages
-    else:
-        page_blocks = _collect_page_blocks(pages)
-    if not page_blocks:
+    if not pages:
         raise RuntimeError("无可用页面，无法生成 EPUB")
+    # 延迟导入避免环：pipeline ① collect 复用 output_manager._collect_page_blocks
+    from core.generation.pipeline import GenerateOptions, generate
 
-    cleaned, outline, toc_pages = _clean_pages_for_chaptering(page_blocks)
-    chapters = _split_chapters(cleaned, options=options)
-    if not chapters:
-        # 全是空内容：造一个占位章，避免空书
-        chapters = [{"title": filename, "md": "", "level": 1}]
-    # 虚拟锚：补 outline 里未匹配到正文的目录条目
-    chapters = _inject_virtual_anchors(chapters, outline)
-
-    # 目录页单独成章（如果有目录页的话）
-    if toc_pages:
-        toc_md = "\n\n".join(tp.get("content", "") for tp in toc_pages)
-        # 插到正文章之前（front_matter 章之后，如果有的话）
-        toc_insert_idx = 0
-        for i, ch in enumerate(chapters):
-            if not ch.get("front_matter"):
-                toc_insert_idx = i
-                break
-        chapters.insert(toc_insert_idx, {
-            "title": "目录",
-            "md": toc_md,
-            "level": 1,
-            "front_matter": True,
-        })
-
-    # 后置内容（索引/参考文献/附录等）归入 back-matter 章
-    back_matter_md: list[str] = []
-    front_chapters: list[dict] = []
-    body_chapters: list[dict] = []
-    back_chapters: list[dict] = []
-    in_back = False
-    for ch in chapters:
-        if not in_back and _is_back_matter(ch.get("md", "")):
-            in_back = True
-        if in_back:
-            back_matter_md.append(ch.get("md", ""))
-            back_chapters.append(ch)
-        elif ch.get("front_matter"):
-            front_chapters.append(ch)
-        else:
-            body_chapters.append(ch)
-    # 如果有后置内容被合并，移除散碎的尾部章
-    if len(back_matter_md) > 1:
-        combined_back = "\n\n".join(back_matter_md)
-        back_chapters = [{"title": "附录", "md": combined_back, "level": 1, "front_matter": False}]
-    chapters = front_chapters + body_chapters + back_chapters
-
-    book_id = "urn:batch_ocr:" + hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
-    # EPUB3 必填：dcterms:modified（每次生成刷新，UTC ISO 8601）
-    modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    opf = _build_opf(book_id, filename, chapters, modified,
-                    cover_path=cover_path, rights=options.rights)
-    nav = _build_nav(chapters)
-
-    # 风险4：mimetype 首位 + STORE 不压缩
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
-        z.writestr("META-INF/container.xml", _CONTAINER_XML)
-        z.writestr("OEBPS/content.opf", opf)
-        z.writestr("OEBPS/nav.xhtml", nav)
-        z.writestr("OEBPS/Styles/main.css", _CSS)
-        # 封面图（若有）
-        if cover_path:
-            ext = Path(cover_path).suffix.lower().lstrip(".")
-            z.write(cover_path, f"OEBPS/Images/cover.{ext}")
-        for i, ch in enumerate(chapters):
-            xhtml = _chapter_to_xhtml(
-                ch["title"], ch["md"], ch.get("level", 0),
-                front_matter=ch.get("front_matter", False),
-                options=options,
-            )
-            z.writestr(f"OEBPS/Text/chapter-{i}.xhtml", xhtml)
-
-    # epubcheck 硬验收（缺工具则跳过，不阻断生成）
-    try:
-        from core.epub_validator import validate_epub
-        ok, msg = validate_epub(str(out_path))
-        if ok:
-            logger.info("生成EPUB: %s (%d章, %d页) epubcheck通过", out_path, len(chapters), len(page_blocks))
-        else:
-            logger.error("生成EPUB: %s epubcheck失败: %s", out_path, msg)
-    except ImportError:
-        logger.info("生成EPUB: %s (%d章, %d页) [epubcheck未安装，跳过校验]",
-                    out_path, len(chapters), len(page_blocks))
-
-    return str(out_path)
+    result = generate(output_dir, filename, pages, GenerateOptions(
+        epub=True, epub_options=options or EpubOptions(), cover_path=cover_path))
+    epub_path = result.get("epub")
+    if not epub_path:
+        raise RuntimeError("v2 管线未能生成 EPUB")
+    return epub_path
 
 
 def _texts_to_page_blocks(texts: list[str]) -> list[dict]:
     """把纯文本块列表规整为 page_blocks（供 save_epub_from_text 复用下游）。
 
     每元素视为一「页」：空元素跳过（不占位），其余作为 content。
-    跨页断句合并交给下游 _clean_pages_for_chaptering 后的逻辑处理。
+    engine 标 "glm"：v2 无 LLM 层时的兜底按 ## 标题切章——
+    用户自备 Markdown 材料的 #/## 标题因此仍能切章（软标题规则已删）。
     """
     blocks: list[dict] = []
     for i, t in enumerate(texts):
         content = (t or "").strip()
         if not content:
             continue
-        blocks.append({"page_num": i + 1, "content": content, "is_error": False})
+        blocks.append({"page_num": i + 1, "content": content, "is_error": False,
+                       "engine": "glm"})
     return blocks
 
 
@@ -1133,7 +1255,7 @@ def save_epub_from_text(output_dir: str, filename: str, texts: list[str],
     """通用入口：任意中文文本块 → EPUB（不依赖 OCR 数据库）。
 
     适用于：纯文本 / Markdown / 已复制的可复制件 / 现成文字材料等。
-    直接复用 save_epub_output 的全部下游逻辑（分章/目录/虚拟锚/品注/降级/验收）。
+    直接复用 save_epub_output 的全部下游逻辑（分章/目录/品注/降级/验收）。
 
     Args:
         output_dir: 输出根目录

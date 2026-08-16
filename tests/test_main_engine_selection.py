@@ -17,19 +17,16 @@ class MainEngineSelectionTests(unittest.TestCase):
         return {"slots": {"ocr": card["id"]}, "visual_cards": [card]}
 
     @patch("main.PaddleOCREngine", StubEngine)
-    @patch("main.MinerUOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
     @patch("main.RapidOCREngine", StubEngine)
-    def test_selects_glm_mineru_and_rapid_primaries(self):
+    def test_selects_glm_paddle_and_rapid_primaries(self):
         config = {
             "rapid": {"enabled": True},
             "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
-            "mineru": {"enabled": True},
         }
         cases = (
             ({"id": "glm-ocr", "model_id": "glm-ocr", "extra": {}}, "glm"),
-            ({"id": "mineru", "model_id": "hybrid-engine", "is_local": True, "extra": {}}, "mineru"),
             ({"id": "paddleocr", "model_id": "PP-OCRv5_mobile", "is_local": True, "extra": {}}, "paddleocr"),
             ({"id": "rapid-ocr", "is_local": True, "extra": {}}, "rapid"),
         )
@@ -41,30 +38,28 @@ class MainEngineSelectionTests(unittest.TestCase):
                     self.assertIs(router.primary, router.rapid)
 
     @patch("main.PaddleOCREngine", StubEngine)
-    @patch("main.MinerUOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
     @patch("main.RapidOCREngine", StubEngine)
-    def test_explicit_card_overrides_persisted_slot(self):
+    def test_retired_mineru_card_migrates_to_paddleocr(self):
+        """MinerU 已退役：显式请求 mineru 卡时解析为 paddleocr（中层）。"""
         config = {
             "rapid": {"enabled": True},
             "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
-            "mineru": {"enabled": True},
         }
         cards = {
             "slots": {"ocr": "glm-ocr"},
             "visual_cards": [
                 {"id": "glm-ocr", "name": "GLM-OCR", "model_id": "glm-ocr", "extra": {}},
-                {"id": "mineru", "name": "MinerU", "model_id": "hybrid-engine", "is_local": True, "extra": {}},
                 {"id": "paddleocr", "name": "PaddleOCR", "model_id": "PP-OCRv5_mobile", "is_local": True, "extra": {}},
             ],
         }
 
         router, meta = main._create_ocr_router(config, cards, requested_card_id="mineru")
 
-        self.assertEqual(router.primary_engine_id, "mineru")
-        self.assertEqual(meta["config_source"], "--ocr-card")
-        self.assertEqual(meta["card"]["id"], "mineru")
+        self.assertEqual(router.primary_engine_id, "paddleocr")
+        self.assertIn("migrated", meta["config_source"])
+        self.assertEqual(meta["card"]["id"], "paddleocr")
 
     @patch("main.PaddleOCREngine")
     @patch("main.RapidOCREngine")

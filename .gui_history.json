@@ -1,13 +1,5 @@
 [
   {
-    "time": "2026-08-07 14:14:20",
-    "input": "C:\\Users\\21886\\Downloads\\世纪.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
     "time": "2026-08-10 12:52:07",
     "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
@@ -20,6 +12,86 @@
     "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 17:50:53",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 18:02:12",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 18:14:43",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 18:19:39",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 18:51:01",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 20:47:44",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\金匮要略讲义（第4版）人卫十四五林昌松,贾春华.pdf;D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-10 20:51:05",
+    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf;D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-14 02:58:20",
+    "input": "C:\\Users\\21886\\Downloads\\观影动机对观影心理的影响——兼论电影性爱场面的观看_郑宜庸.pdf;C:\\Users\\21886\\Downloads\\审美之难——电影性爱场面的观看心理研究-郑宜庸.pdf;C:\\Users\\21886\\Downloads\\张艺谋电影的情爱与性爱叙事及其跨文化解读-田华.pdf;C:\\Users\\21886\\Downloads\\观看电影性爱场面之身心快感研究-李秋阳.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-16 18:38:57",
+    "input": "C:\\Users\\21886\\Downloads\\中国融入全球经济.pdf;C:\\Users\\21886\\Downloads\\中国的参与 与全球经济的一体化.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-16 18:46:12",
+    "input": "C:\\Users\\21886\\Downloads\\中国融入全球经济.pdf;C:\\Users\\21886\\Downloads\\中国的参与 与全球经济的一体化.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
     "pages": 0,
     "status": "完成"
   }

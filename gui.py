@@ -44,6 +44,23 @@ SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".skip_signal")
 
 MODEL_CARDS_FILE = os.path.join(os.path.dirname(__file__), "model_cards.json")
 
+# F4：LLM/引擎 error_type → 人话（日志分类呈现，用户是非工程师）
+_ERROR_TYPE_HUMAN = {
+    "missing_api_key": "未配置 API Key",
+    "rate_limited": "限流，已自动退避",
+    "network_error": "网络不通",
+    "timeout": "请求超时",
+    "auth_error": "鉴权失败（Key 无效或过期）",
+    "quota_error": "额度不足",
+    "sensitive_content": "内容被安全策略拦截",
+    "server_error": "服务端错误",
+    "endpoint_error": "端点不存在（检查 Base URL）",
+    "json_parse_error": "模型输出无法解析为 JSON",
+    "quality_gate_exhausted": "质检门多次未通过",
+    "empty_response": "模型返回了空内容",
+    "cooldown": "限流冷却中",
+}
+
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
@@ -145,10 +162,6 @@ class BatchOCRGUI:
         except Exception:
             pass
 
-        # MinerU 进程管理
-        self._mineru_process = None
-        self._mineru_pid = None
-
         self._apply_theme()
         self._build_ui()
         self._setup_dnd()
@@ -157,198 +170,7 @@ class BatchOCRGUI:
         # 窗口关闭时清理所有子进程
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
-        # 启动时自动拉起 MinerU 服务
-        self._start_mineru_on_startup()
-
         self._update_status("就绪")
-
-    # ═══════════════════════════════════════════════════════
-    #  MinerU 生命周期管理
-    # ═══════════════════════════════════════════════════════
-
-    def _find_mineru_card(self):
-        """从已加载的模型卡片中找到 MinerU 卡片。"""
-        for card in self.cards.get("visual_cards", []):
-            if card.get("id") == "mineru":
-                return card
-        return None
-
-    def _start_mineru_on_startup(self):
-        """程序启动时自动拉起 MinerU API 服务（如果配置了 auto_start）。"""
-        card = self._find_mineru_card()
-        if not card:
-            return
-        extra = card.get("extra", {}) or {}
-        if not extra.get("auto_start", True):
-            return
-
-        import threading
-        threading.Thread(target=self._launch_mineru_service, daemon=True).start()
-
-    def _launch_mineru_service(self, card=None):
-        """后台启动 MinerU API 服务，轮询等待就绪后更新状态栏。
-
-        Args:
-            card: 可选的 MinerU 模型卡片。如果不传，使用已加载的默认卡片。
-
-        Returns:
-            str: "already_running" | "ok" | error message string
-        """
-        import requests as _req
-        from pathlib import Path
-        from urllib.parse import urlparse
-
-        if card is None:
-            card = self._find_mineru_card()
-        if not card:
-            return "未找到 MinerU 配置卡片"
-        extra = card.get("extra", {}) or {}
-        root_dir = extra.get("root_dir", r"D:\Games\MinerU")
-        base_url = card.get("base_url", "http://127.0.0.1:8000").rstrip("/")
-        startup_timeout = float(extra.get("startup_timeout", 120) or 120)
-        poll_interval = 2.0
-
-        # ── 先检查是否已经在运行 ──
-        try:
-            resp = _req.get(f"{base_url}/health", timeout=2,
-                            proxies={"http": None, "https": None})
-            if resp.status_code == 200:
-                self.root.after(0, lambda: self._update_status("✅ MinerU 已运行"))
-                return "already_running"
-        except Exception:
-            pass
-
-        # ── 验证启动文件 ──
-        root_path = Path(root_dir)
-        gpu_env = root_path / "gpu_env.bat"
-        api_exe = root_path / ".venv" / "Scripts" / "mineru-api.exe"
-
-        if not gpu_env.is_file() or not api_exe.is_file():
-            err = f"启动文件缺失: {gpu_env} / {api_exe}"
-            self.root.after(0, lambda: self._update_status(
-                f"❌ MinerU {err}"))
-            return err
-
-        # ── 启动进程 ──
-        parsed = urlparse(base_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8000
-        launch_cmd = (
-            f"call gpu_env.bat && "
-            f".venv\\Scripts\\mineru-api.exe --host {host} --port {port}"
-        )
-
-        try:
-            self._mineru_process = subprocess.Popen(
-                ["cmd.exe", "/d", "/c", launch_cmd],
-                cwd=str(root_path),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            self._mineru_pid = self._mineru_process.pid
-            self.root.after(0, lambda: self._update_status(
-                f"⏳ MinerU 启动中... (PID={self._mineru_pid})"))
-        except Exception as e:
-            err = f"进程启动失败: {e}"
-            self.root.after(0, lambda: self._update_status(
-                f"❌ MinerU {err}"))
-            return err
-
-        # ── 轮询等待 health check 通过 ──
-        deadline = time.monotonic() + startup_timeout
-        while time.monotonic() < deadline:
-            if self._mineru_process.poll() is not None:
-                code = self._mineru_process.returncode
-                err = f"进程异常退出 (code={code})"
-                self.root.after(0, lambda: self._update_status(
-                    f"❌ MinerU {err}"))
-                return err
-
-            time.sleep(poll_interval)
-            try:
-                resp = _req.get(f"{base_url}/health", timeout=2,
-                                proxies={"http": None, "https": None})
-                if resp.status_code == 200:
-                    self.root.after(0, lambda: self._update_status(
-                        "✅ MinerU 就绪"))
-                    return "ok"
-            except Exception:
-                pass
-
-        # 超时
-        err = f"启动超时 ({startup_timeout}s)"
-        self.root.after(0, lambda: self._update_status(
-            f"❌ MinerU {err}"))
-        return err
-
-    def _launch_mineru_from_card(self, card, dialog=None):
-        """从模型配置页面的按钮启动 MinerU 服务（后台线程+弹窗反馈）。"""
-        if not self._is_mineru_card(card):
-            return
-        base_url = card.get("base_url", "http://127.0.0.1:8000").rstrip("/")
-
-        self.root.after(0, lambda: self._update_status("⏳ 正在启动 MinerU..."))
-
-        def _run():
-            result = self._launch_mineru_service(card)
-
-            if result == "already_running":
-                msg = f"MinerU 服务已在运行 ✅\n服务地址: {base_url}"
-            elif result == "ok":
-                pid_info = f" (PID={self._mineru_pid})" if self._mineru_pid else ""
-                msg = f"MinerU 启动成功 ✅{pid_info}\n服务地址: {base_url}"
-            else:
-                msg = f"MinerU 启动失败 ❌\n\n原因: {result}"
-
-            if dialog:
-                self.root.after(0, lambda: messagebox.showinfo(
-                    "MinerU 启动", msg, parent=dialog))
-            else:
-                self.root.after(0, lambda: messagebox.showinfo(
-                    "MinerU 启动", msg))
-
-        threading.Thread(target=_run, daemon=True).start()
-
-    def _cleanup_mineru(self):
-        """关闭 GUI 时杀死 MinerU 服务进程树。"""
-        if self._mineru_process is not None:
-            try:
-                pid = self._mineru_pid or self._mineru_process.pid
-                # 先尝试 terminate
-                self._mineru_process.terminate()
-                try:
-                    self._mineru_process.wait(timeout=5)
-                except Exception:
-                    # 5 秒没退出，taskkill 强杀进程树
-                    subprocess.run(
-                        f"taskkill /F /T /PID {pid}",
-                        shell=True, capture_output=True, timeout=10
-                    )
-            except Exception:
-                pass
-            self._mineru_process = None
-            self._mineru_pid = None
-
-        # 额外保险：按端口查找并杀死残留的 mineru-api 进程
-        try:
-            import subprocess as _sp
-            # 查找监听 8000 端口的进程
-            result = _sp.run(
-                "netstat -ano | findstr :8000 | findstr LISTENING",
-                shell=True, capture_output=True, text=True, timeout=5
-            )
-            if result.stdout.strip():
-                for line in result.stdout.strip().splitlines():
-                    parts = line.split()
-                    if parts:
-                        pid_str = parts[-1]
-                        if pid_str.isdigit() and int(pid_str) != os.getpid():
-                            _sp.run(f"taskkill /F /T /PID {pid_str}",
-                                    shell=True, capture_output=True, timeout=5)
-        except Exception:
-            pass
 
     def _on_window_close(self):
         """窗口关闭事件：清理所有子进程后退出。"""
@@ -367,98 +189,10 @@ class BatchOCRGUI:
         except Exception:
             pass
 
-        # 清理 MinerU 服务进程
-        self._cleanup_mineru()
-
         # 销毁窗口
         self.root.destroy()
         # 兜底：强杀残留线程（reader 线程等）
         os._exit(0)
-
-    # ═══════════════════════════════════════════════════════
-    #  GPU 状态检测
-    # ═══════════════════════════════════════════════════════
-
-    def _refresh_gpu_status(self):
-        """后台检测 CUDA/GPU 状态并更新面板。"""
-        import threading
-
-        def _check():
-            card = self._find_mineru_card()
-            extra = (card.get("extra") or {}) if card else {}
-            root_dir = extra.get("root_dir", r"D:\Games\MinerU")
-            python_exe = os.path.join(root_dir, ".venv", "Scripts", "python.exe")
-
-            cuda_ok = False
-            gpu_name = ""
-            vram_total = ""
-            backend_info = ""
-
-            # 1) 通过 MinerU venv 的 python 检测 torch CUDA
-            if os.path.isfile(python_exe):
-                try:
-                    check_code = (
-                        "import torch;"
-                        "print(torch.cuda.is_available());"
-                        "print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '');"
-                        "print(f'{torch.cuda.get_device_properties(0).total_memory/1024**3:.1f}' "
-                        "if torch.cuda.is_available() else '')"
-                    )
-                    result = subprocess.run(
-                        [python_exe, "-c", check_code],
-                        capture_output=True, text=True, timeout=15,
-                        cwd=root_dir,
-                    )
-                    lines = result.stdout.strip().splitlines()
-                    if len(lines) >= 1 and lines[0].strip() == "True":
-                        cuda_ok = True
-                        gpu_name = lines[1].strip() if len(lines) > 1 else ""
-                        vram_gb = lines[2].strip() if len(lines) > 2 else ""
-                        if vram_gb:
-                            vram_total = f"{vram_gb} GB"
-                except Exception:
-                    pass
-
-            # 2) 检查 MinerU 服务健康状态和 backend 模式
-            base_url = (card.get("base_url") or "http://127.0.0.1:8000").rstrip("/") if card else "http://127.0.0.1:8000"
-            service_online = False
-            try:
-                import requests as _req
-                resp = _req.get(f"{base_url}/health", timeout=2,
-                                proxies={"http": None, "https": None})
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    service_online = payload.get("status") == "healthy"
-            except Exception:
-                pass
-
-            if service_online:
-                backend_info = "服务运行中 · hybrid-engine (CUDA)" if cuda_ok else "服务运行中 · pipeline (CPU)"
-            else:
-                backend_info = "服务未启动" if not service_online else ""
-
-            # 3) 更新 UI（主线程）
-            def _update():
-                if cuda_ok:
-                    self.gpu_indicator.config(fg=T.SUCCESS)
-                    self.gpu_status_var.set(f"CUDA 就绪 · {gpu_name}")
-                    detail_parts = []
-                    if vram_total:
-                        detail_parts.append(f"显存 {vram_total}")
-                    detail_parts.append(f"CUDA_PATH → torch/lib")
-                    detail_parts.append(f"设备模式: cuda")
-                    self.gpu_detail_var.set("  |  ".join(detail_parts))
-                else:
-                    self.gpu_indicator.config(fg=T.DANGER)
-                    self.gpu_status_var.set("CUDA 不可用（将使用 CPU pipeline）")
-                    self.gpu_detail_var.set(
-                        f"检查路径: {python_exe}  |  确认 gpu_env.bat 设置了 CUDA_PATH")
-                self.gpu_backend_var.set(backend_info)
-
-            self.root.after(0, _update)
-
-        threading.Thread(target=_check, daemon=True).start()
-
 
     # ═══════════════════════════════════════════════════════
     #  主题 / 控件工厂
@@ -903,7 +637,7 @@ class BatchOCRGUI:
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE, buttonbackground=T.SURFACE_2,
         ).pack(side="left", padx=(4, 8))
-        tk.Label(row1, text="同时处理几个PDF  ·  PaddleOCR/MinerU 作主引擎时建议=1",
+        tk.Label(row1, text="同时处理几个PDF  ·  PaddleOCR 作主引擎时建议=1",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
 
         # 行2：页面级 OCR 并发
@@ -1888,6 +1622,47 @@ class BatchOCRGUI:
             self.root.after(0, lambda: self._finish(""))
             return
 
+        # ── F6：输出前识别未完整汇总（一次弹全批，不逐书打扰）──
+        if "output" in stages and not self.force_var.get():
+            pending_books = self._pending_recognition_summary()
+            if pending_books:
+                total_p = sum(p[1] for p in pending_books)
+                total_e = sum(p[2] for p in pending_books)
+                pages_n = sum(p[3] for p in pending_books)
+                # 耗时预估按当前所选引擎档
+                card_id = self.slot_vars["ocr"].get().strip()
+                per_page = 2.0
+                for k, v in (("vlm", 4.0), ("glm", 2.0), ("paddle", 3.0), ("rapid", 1.0)):
+                    if k in card_id:
+                        per_page = v
+                        break
+                est_min = int((total_p + total_e) * per_page / 60) + 1
+                listing = "\n".join(
+                    f"  · {b[0][:36]}（待识别 {b[1]} / 失败 {b[2]} 页）"
+                    for b in pending_books[:8])
+                more = f"\n  …共 {len(pending_books)} 本" if len(pending_books) > 8 else ""
+                msg = (f"以下 {len(pending_books)} 本书识别未完整"
+                       f"（共 {pages_n} 页中：待识别 {total_p} 页、失败 {total_e} 页）：\n\n"
+                       f"{listing}{more}\n\n"
+                       f"补跑约需 {est_min} 分钟（约 {(total_p + total_e)} 页 × "
+                       f"{per_page:.0f}s/页）。\n\n"
+                       "「是」= 先补跑识别再输出（推荐）\n"
+                       "「否」= 照常输出（失败页将以 ⚠ 块标注，不影响出书）\n"
+                       "「取消」= 停止本次运行")
+                ans = self._ask_main_thread("识别未完整", msg)
+                if ans is None:
+                    self._append_log("已取消运行（识别未完整确认）\n", "warning")
+                    self.root.after(0, lambda: self._finish("已取消"))
+                    return
+                if ans and "recognize" not in stages:
+                    stages = ["recognize", "output"]
+                    self._append_log("将先补跑识别环节再输出\n", "info")
+                    cmd = self._build_process_cmd(main_py, stages, formats)
+
+        # v2 批次统计（F4）
+        self._v2_stats = {"books": 0, "pass": 0, "review": 0,
+                          "degraded": 0, "calls": 0, "cache_hits": 0}
+
         self._append_log(f"环节：{' → '.join(stages)}\n", "info")
         self._append_log(f"命令：{' '.join(cmd)}\n\n", "info")
 
@@ -1952,10 +1727,11 @@ class BatchOCRGUI:
 
             code = self.process.wait()
             self._add_history("完成" if code == 0 else f"错误({code})")
+            self._v2_batch_summary()
             if code == 0:
                 self._append_log("\n✅ 处理完成！\n", "success")
                 self.root.after(0, lambda: self._finish("处理完成"))
-                self.root.after(100, self._ask_open_output)
+                self.root.after(100, self._show_completion_summary)
             else:
                 self._append_log(f"\n❌ 进程退出码：{code}\n", "error")
                 self.root.after(0, lambda: self._finish(f"异常退出(code={code})"))
@@ -2054,9 +1830,6 @@ class BatchOCRGUI:
             elif engine in ("glm", "glm-ocr"):
                 eng_text = f"🔍 OCR · GLM 视觉模型"
                 color = "#1677ff"
-            elif engine == "mineru":
-                eng_text = "🔍 OCR · MinerU 本地服务"
-                color = "#7a4f00"
             elif engine == "rapid":
                 eng_text = "🔍 OCR · Rapid 本地引擎"
                 color = "#9a6700"
@@ -2078,6 +1851,14 @@ class BatchOCRGUI:
             if step:
                 self.root.after(0, lambda s=f"📦 生成: {step}": (
                     self.engine_var.set(s), self.engine_label.config(fg="#555")))
+            # v2 结构分析阶段统计（F4 批次汇总口径）
+            if step == "结构分析":
+                st = getattr(self, "_v2_stats", None)
+                if st is not None:
+                    if data.get("cache_hit"):
+                        st["cache_hits"] += 1
+                    else:
+                        st["calls"] += int(data.get("calls") or 0)
 
         elif stage == "跳过":
             self.root.after(0, lambda: (
@@ -2094,6 +1875,104 @@ class BatchOCRGUI:
                 except ValueError:
                     pass
 
+    def _handle_event(self, ev):
+        """F1/F4：v2 质量事件呈现（失败标红、完成摘要、批次统计）。"""
+        name = ev.get("event")
+        st = getattr(self, "_v2_stats", None)
+        if st is None:
+            st = self._v2_stats = {"books": 0, "pass": 0, "review": 0,
+                                   "degraded": 0, "calls": 0, "cache_hits": 0}
+        if name == "book_done":
+            st["books"] += 1
+            overall = ev.get("overall")
+            st["pass" if overall == "pass" else "review"] += 1
+            ratio = ev.get("ratio")
+            ratio_s = f"{ratio:.0%}" if isinstance(ratio, (int, float)) else "-"
+            base = os.path.basename(str(ev.get("file", "")))
+            if overall == "pass":
+                self._append_log(
+                    f"📗 完成：{base} · {ev.get('structure_mode')} · 守恒 {ratio_s} · "
+                    f"{ev.get('chapters')} 章 · ✅ 可交付\n", "success")
+            else:
+                self._append_log(
+                    f"📕 完成：{base} · {ev.get('structure_mode')} · 守恒 {ratio_s} · "
+                    f"{ev.get('chapters')} 章 · ⚠️ 需人工复核\n", "error")
+                for r in ev.get("review_reasons") or []:
+                    self._append_log(f"     └ {r}\n", "warning")
+        elif name == "llm_degraded":
+            st["degraded"] += 1
+            reason = _ERROR_TYPE_HUMAN.get(ev.get("error_type"),
+                                           ev.get("error_type") or "未知原因")
+            self._append_log(
+                f"  ⚠ 结构恢复降级：{reason} → 改用 {ev.get('mode', '兜底切章')}\n",
+                "warning")
+        elif name == "recognition_incomplete":
+            base = os.path.basename(str(ev.get("file", "")))
+            self._append_log(
+                f"  ⚠ 识别未完整：{base}（待识别 {ev.get('pending_pages', 0)} 页 / "
+                f"失败 {ev.get('error_pages', 0)} 页，将以 ⚠ 块标注）\n", "warning")
+
+    def _v2_batch_summary(self):
+        """F4：批次结束汇总一行。"""
+        st = getattr(self, "_v2_stats", None)
+        if not st or not st["books"]:
+            return
+        self._append_log(
+            f"\n📊 批次汇总：结构恢复 {st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
+            f"降级 {st['degraded']} 本 · ✅ 可交付 {st['pass']} 本 · "
+            f"⚠️ 需复核 {st['review']} 本\n", "info")
+
+    def _ask_main_thread(self, title, message, kind="yesnocancel", timeout=300):
+        """工作线程里同步弹窗：主线程执行 messagebox，Event 等结果。"""
+        result = {"v": None}
+        done = threading.Event()
+
+        def _show():
+            try:
+                if kind == "yesnocancel":
+                    result["v"] = messagebox.askyesnocancel(title, message)
+                else:
+                    result["v"] = messagebox.askyesno(title, message)
+            finally:
+                done.set()
+
+        self.root.after(0, _show)
+        done.wait(timeout=timeout)
+        return result["v"]
+
+    def _pending_recognition_summary(self):
+        """F6：只读查 db——本批输入里识别未完整（pending/error）的书。
+
+        返回 [(书名, 待识别页, 失败页, 总页)]；只读连接不碰 WAL 写锁。
+        """
+        try:
+            import sqlite3
+            db_path = os.path.join(self.output_var.get(), "batch_ocr.db")
+            if not os.path.isfile(db_path):
+                return []
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                prefixes = tuple(os.path.normpath(p.strip())
+                                 for p in self.input_var.get().split(";") if p.strip())
+                rows = con.execute(
+                    "select f.path, f.filename, f.total_pages, "
+                    "sum(case when p.ocr_status='pending' then 1 else 0 end) pending, "
+                    "sum(case when p.ocr_status='error' then 1 else 0 end) err "
+                    "from files f join pages p on p.file_id=f.id "
+                    "group by f.id having pending>0 or err>0").fetchall()
+                out = []
+                for path, fname, total, pending, err in rows:
+                    np = os.path.normpath(path or "")
+                    if prefixes and not any(np.startswith(p) for p in prefixes):
+                        continue
+                    out.append((fname or path, int(pending or 0), int(err or 0),
+                                int(total or 0)))
+                return out
+            finally:
+                con.close()
+        except Exception:
+            return []
+
     def _set_progress(self, done, total):
         if total > 0:
             self.progress.stop(); self.progress["mode"] = "determinate"
@@ -2106,6 +1985,22 @@ class BatchOCRGUI:
             if messagebox.askyesno("完成", "处理完成！是否打开输出目录？"):
                 os.startfile(out)
 
+    def _show_completion_summary(self):
+        """F5：完成弹窗——批次摘要 + 红绿灯区分 + 需复核原因入口。"""
+        st = getattr(self, "_v2_stats", None)
+        lines = ["✅ 处理完成！"]
+        if st and st["books"]:
+            lines.append("")
+            lines.append(f"结构恢复：{st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
+                         f"降级 {st['degraded']} 本")
+            lines.append(f"交付判定：🟢 可交付 {st['pass']} 本 · 🟡 需人工复核 {st['review']} 本")
+            if st["review"]:
+                lines.append("（需复核的书与原因见日志中的黄色/红色行）")
+        messagebox.showinfo("批次完成", "\n".join(lines))
+        out = self.output_var.get()
+        if os.path.isdir(out) and messagebox.askyesno("完成", "是否打开输出目录？"):
+            os.startfile(out)
+
     def _append_log(self, text, tag=None):
         def do():
             if tag: self.log.insert(tk.END, text, tag)
@@ -2116,6 +2011,16 @@ class BatchOCRGUI:
 
     def _render_log_line(self, line):
         """将子进程输出行解析为结构化日志显示。"""
+        # [EVENT] JSON → v2 质量事件（F1 协议：llm_degraded / recognition_incomplete / book_done）
+        if "[EVENT]" in line:
+            m = re.match(r'\[EVENT\]\s+(\{.+\})', line)
+            if m:
+                try:
+                    self._handle_event(json.loads(m.group(1)))
+                except json.JSONDecodeError:
+                    self._append_log(line)
+            return
+
         # [STATUS] JSON → 已由 _parse_status 处理，输出结构化摘要
         if "[STATUS]" in line:
             m = re.match(r'\[STATUS\]\s+(\{.+\})', line)
@@ -2143,7 +2048,7 @@ class BatchOCRGUI:
             return
 
         # 引擎初始化/配置信息
-        if any(k in line for k in ("主引擎", "兜底", "fallback", "模型配置", "RapidOCR", "MinerU")):
+        if any(k in line for k in ("主引擎", "兜底", "fallback", "模型配置", "RapidOCR")):
             self._append_log(f"  {line.rstrip()}\n", "engine")
             return
 
@@ -2223,7 +2128,7 @@ class BatchOCRGUI:
             eng_names = {
                 "glm": "GLM云端", "glm-ocr": "GLM云端",
                 "paddleocr": "PaddleOCR中层", "paddleocr-vl": "PaddleOCR中层",
-                "mineru": "MinerU本地", "rapid": "RapidOCR兜底",
+                "rapid": "RapidOCR兜底",
                 "rapid-ocr": "RapidOCR兜底",
                 "pdf_text": "PDF文本提取",
             }
@@ -2825,18 +2730,6 @@ class BatchOCRGUI:
                  "provider": "本地引擎", "type": "visual",
                  "is_local": True, "builtin": True,
                  "extra": {"output_format": "md"}},
-                {"id": "mineru", "name": "MinerU (混合引擎·可选)", "provider": "本地服务", "type": "visual",
-                 "model_id": "hybrid-engine", "base_url": "http://127.0.0.1:8000",
-                 "is_local": True, "builtin": True,
-                 "extra": {"root_dir": r"D:\Games\MinerU", "auto_start": True,
-                           "effort": "medium", "parse_method": "ocr",
-                           "startup_timeout": 300, "request_timeout": 600}},
-                {"id": "mineru-pipeline", "name": "MinerU (流水线·可选)", "provider": "本地服务",
-                 "type": "visual", "model_id": "pipeline", "base_url": "http://127.0.0.1:8000",
-                 "is_local": True, "builtin": True,
-                 "extra": {"root_dir": r"D:\Games\MinerU", "auto_start": True,
-                           "effort": "medium", "parse_method": "ocr",
-                           "startup_timeout": 300, "request_timeout": 600}},
             ],
             "text_cards": []
         }
@@ -2849,8 +2742,9 @@ class BatchOCRGUI:
         cards.setdefault("visual_cards", [])
         cards.setdefault("text_cards", [])
 
-        # 退役 VL 卡；旧槽位迁到经典 PaddleOCR 中层
-        retired = {"paddleocr-vl", "paddleocr-vl-1.5"}
+        # 退役卡：旧 VL 槽位、MinerU 槽位都迁到经典 PaddleOCR 中层
+        retired = {"paddleocr-vl", "paddleocr-vl-1.5",
+                   "mineru", "mineru-pipeline"}
         cards["visual_cards"] = [
             c for c in cards["visual_cards"]
             if c.get("id") not in retired
@@ -2858,7 +2752,7 @@ class BatchOCRGUI:
         if cards["slots"].get("ocr") in retired or not cards["slots"].get("ocr"):
             cards["slots"]["ocr"] = "paddleocr"
         if cards["slots"].get("ocr") == "rapid-ocr":
-            # 若用户仍停在纯 Rapid，升级提示为中层默认（不强制改用户主动选择 mineru/glm）
+            # 若用户仍停在纯 Rapid，升级提示为中层默认（不强制改用户主动选择 glm）
             pass
         cards["slots"].setdefault("ocr", "paddleocr")
 
@@ -2885,36 +2779,9 @@ class BatchOCRGUI:
             rapid["name"] = "RapidOCR（低档兜底）"
         return cards
 
-    @staticmethod
-    def _is_mineru_card(card):
-        return bool(card) and card.get("id", "") in ("mineru", "mineru-pipeline")
-
     def _on_ocr_slot_change(self):
-        """OCR 槽位选择变化时，显示/隐藏 MinerU 模式选择器。"""
-        current_id = self.slot_vars["ocr"].get()
-        card = self._find_card(current_id, "visual")
-        if self._is_mineru_card(card):
-            # 同步 radio 按钮到当前卡片
-            backend = card.get("model_id", "hybrid-engine")
-            if backend == "pipeline":
-                self._mineru_mode_var.set("pipeline")
-            else:
-                self._mineru_mode_var.set("hybrid-engine")
-            self._mineru_mode_frame.pack(fill="x", pady=4, after=self.slot_combos["ocr"].master.master)
-        else:
-            self._mineru_mode_frame.pack_forget()
+        """OCR 槽位选择变化时保存配置。"""
         self._save_cards()
-
-    def _on_mineru_mode_change(self):
-        """用户点击 MinerU 模式 radio 按钮时，切换对应卡片。"""
-        target_backend = self._mineru_mode_var.get()
-        target_id = "mineru" if target_backend == "hybrid-engine" else "mineru-pipeline"
-        current_id = self.slot_vars["ocr"].get()
-        if current_id != target_id:
-            self.slot_vars["ocr"].set(target_id)
-            self._save_cards()
-            # 更新卡片池高亮
-            self._render_card_pools()
 
     def _sync_concurrency_defaults(self, *_args):
         """OCR 卡片切换时联动并发默认值：网络引擎→2，本地引擎→1。"""
@@ -2966,6 +2833,23 @@ class BatchOCRGUI:
         glm_card = self._find_card("glm-ocr", "visual")
         if glm_card:
             _set_env("GLM_API_KEY", glm_card.get("api_key", ""))
+
+        # F2：VLM 卡与结构恢复层同步写 .env（此前只写 GLM_API_KEY）。
+        # 空 值跳过：卡片 Key 留空（Key 只存 .env，防 git 泄露）时不能反向清空
+        vlm_card = next((c for c in self.cards.get("visual_cards", [])
+                         if c.get("subtype") == "vlm" or c.get("id") == "vlm-ocr"), None)
+        if vlm_card:
+            if vlm_card.get("api_key"):
+                _set_env("VLM_API_KEY", vlm_card.get("api_key", ""))
+            _set_env("VLM_BASE_URL", vlm_card.get("base_url", ""))
+            _set_env("VLM_MODEL", vlm_card.get("model_id", ""))
+        layers = ((self.cards.get("struct_cards") or {}).get("layers")) or []
+        if layers:
+            l0 = layers[0]
+            if l0.get("api_key"):
+                _set_env("STRUCT_LLM_API_KEY", l0.get("api_key", ""))
+            _set_env("STRUCT_LLM_BASE_URL", l0.get("base_url", ""))
+            _set_env("STRUCT_LLM_MODEL", l0.get("model", ""))
 
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(env_lines) + "\n")
@@ -3048,73 +2932,13 @@ class BatchOCRGUI:
         self.slot_vars["ocr"].trace_add("write", self._sync_concurrency_defaults)
         self._sync_concurrency_defaults()
 
-        # ── MinerU 引擎模式选择（仅当 MinerU 卡片被选中时显示）──
-        self._mineru_mode_frame = tk.LabelFrame(
-            tab, text="  MinerU 引擎模式  ", padx=14, pady=8,
-            bg=T.SURFACE, fg=T.ACCENT, font=self._font(9, bold=True),
-            bd=1, relief="solid", highlightbackground=T.LINE,
-        )
-        self._mineru_mode_var = tk.StringVar(value="hybrid-engine")
-
-        mineru_mode_row = tk.Frame(self._mineru_mode_frame, bg=T.SURFACE)
-        mineru_mode_row.pack(fill="x")
-
-        self._mineru_hybrid_rb = tk.Radiobutton(
-            mineru_mode_row, text="混合引擎  ·  VLM+OCR  ·  精度优先",
-            variable=self._mineru_mode_var, value="hybrid-engine",
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9), command=self._on_mineru_mode_change)
-        self._mineru_hybrid_rb.pack(side="left", padx=(0, 20))
-
-        self._mineru_pipeline_rb = tk.Radiobutton(
-            mineru_mode_row, text="流水线  ·  纯 OCR  ·  速度优先",
-            variable=self._mineru_mode_var, value="pipeline",
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9), command=self._on_mineru_mode_change)
-        self._mineru_pipeline_rb.pack(side="left")
-
-        # 初始隐藏，等 OCR 槽位选择后再决定
-        self._mineru_mode_frame.pack_forget()
-
         # 绑定 OCR 槽位变化事件
         cb.bind("<<ComboboxSelected>>", lambda e: self._on_ocr_slot_change(), add="+")
 
-        # ── GPU / CUDA 状态 ──
-        gpu_frame = tk.LabelFrame(
-            tab, text="  GPU 加速状态  ", padx=14, pady=10,
-            bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
-            bd=1, relief="solid", highlightbackground=T.LINE,
-        )
-        gpu_frame.pack(fill="x", pady=(0, 8))
-
-        self.gpu_status_var = tk.StringVar(value="检测中...")
-        self.gpu_detail_var = tk.StringVar(value="")
-        self.gpu_backend_var = tk.StringVar(value="")
-
-        gpu_row1 = tk.Frame(gpu_frame, bg=T.SURFACE); gpu_row1.pack(fill="x")
-        self.gpu_indicator = tk.Label(
-            gpu_row1, text="●", font=("Segoe UI", 12), fg=T.MUTED, width=2, bg=T.SURFACE,
-        )
-        self.gpu_indicator.pack(side="left")
-        tk.Label(
-            gpu_row1, textvariable=self.gpu_status_var, bg=T.SURFACE, fg=T.INK,
-            font=self._font(10, bold=True),
-        ).pack(side="left", padx=4)
-        tk.Label(
-            gpu_row1, textvariable=self.gpu_backend_var, bg=T.SURFACE, fg=T.MUTED,
-            font=self._font(9),
-        ).pack(side="left", padx=8)
-        self._btn(gpu_row1, "刷新", self._refresh_gpu_status, "ghost").pack(side="right")
-
-        gpu_row2 = tk.Frame(gpu_frame, bg=T.SURFACE); gpu_row2.pack(fill="x", pady=(4, 0))
-        tk.Label(
-            gpu_row2, textvariable=self.gpu_detail_var, bg=T.SURFACE, fg=T.MUTED,
-            font=self._font(8), anchor="w",
-        ).pack(side="left")
-
-        self._refresh_gpu_status()
-
         # ── 卡片池 ──
+        # ── F3：结构恢复层（v2 章节大纲 LLM cascade，可选）──
+        self._build_struct_section(tab)
+
         pools_frame = tk.Frame(tab, bg=T.BG); pools_frame.pack(fill="both", expand=True, pady=4)
 
         self.visual_pool_frame = tk.LabelFrame(
@@ -3130,6 +2954,172 @@ class BatchOCRGUI:
         self._btn(btn_frame, "  保存配置  ", self._save_cards, "primary").pack(side="left", padx=(0, 8))
         self._btn(btn_frame, "测试全部连接", self._test_all_connections, "accent").pack(side="left", padx=4)
         self._btn(btn_frame, "从 .env 重新加载", self._reload_from_env, "ghost").pack(side="left", padx=4)
+
+    def _build_struct_section(self, tab):
+        """F3：结构恢复层编辑器——有序层列表（启用/排序/编辑/测试）。
+
+        未配置层时明确告知「跳过 LLM 结构恢复，仍会出书」（C4 预期管理）。
+        """
+        frame = tk.LabelFrame(
+            tab, text=" 结构恢复（v2 章节大纲 LLM 层，可选） ",
+            bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9, bold=True), padx=6, pady=4)
+        frame.pack(fill="x", pady=(0, 8))
+        self._struct_frame = frame
+        self._btn(frame, "＋ 添加层", self._add_struct_layer, "ghost").pack(
+            anchor="e", padx=4, pady=(2, 0))
+        self._render_struct_layers()
+
+    def _struct_layers(self):
+        sc = self.cards.get("struct_cards")
+        if not isinstance(sc, dict):
+            sc = self.cards["struct_cards"] = {"layers": []}
+        if not isinstance(sc.get("layers"), list):
+            sc["layers"] = []
+        return sc["layers"]
+
+    def _render_struct_layers(self):
+        frame = getattr(self, "_struct_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            if isinstance(child, tk.Button):
+                continue
+            child.destroy()
+        layers = self._struct_layers()
+        if not layers:
+            tk.Label(
+                frame,
+                text="未配置结构恢复层：跳过 LLM 结构恢复，章节将依赖引擎标题或整本一章（仍会出书）。\n"
+                     "配置后每本书约 1 次文本调用（非每页），成本远低于 OCR。",
+                font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
+                anchor="w", justify="left").pack(fill="x", padx=8, pady=6)
+            return
+        for i, l in enumerate(layers):
+            row = tk.Frame(frame, bg=T.SURFACE)
+            row.pack(fill="x", padx=6, pady=2)
+            enabled = tk.BooleanVar(value=bool(l.get("enabled", True)))
+
+            def _toggle(v=enabled, idx=i):
+                self._struct_layers()[idx]["enabled"] = v.get()
+                self._save_cards_quiet()
+
+            tk.Checkbutton(row, text=f"L{i + 1}", variable=enabled, command=_toggle,
+                           font=self._font(8), bg=T.SURFACE).pack(side="left")
+            info = f"{l.get('name') or f'L{i + 1}'} · {l.get('model', '')} @ {l.get('base_url', '')}"
+            key_mark = " · 🔑" if l.get("api_key") else " · ⚠️无Key"
+            tk.Label(row, text=info + key_mark, font=self._font(8), fg=T.INK_SOFT,
+                     bg=T.SURFACE, anchor="w").pack(side="left", padx=6, fill="x",
+                                                     expand=True)
+            for text, cmd in (("↑", lambda idx=i: self._move_struct_layer(idx, -1)),
+                              ("↓", lambda idx=i: self._move_struct_layer(idx, 1)),
+                              ("编辑", lambda idx=i: self._edit_struct_layer(idx)),
+                              ("测试", lambda idx=i: self._test_struct_layer(idx)),
+                              ("删除", lambda idx=i: self._del_struct_layer(idx))):
+                tk.Button(row, text=text, width=4 if len(text) > 1 else 2,
+                          font=self._font(8), command=cmd).pack(side="left", padx=1)
+
+    def _save_cards_quiet(self):
+        with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.cards, f, ensure_ascii=False, indent=2)
+        self._sync_env_file()
+
+    def _add_struct_layer(self):
+        self._struct_layers().append({
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "api_key": "", "model": "", "enabled": True, "name": "",
+        })
+        self._save_cards_quiet()
+        self._render_struct_layers()
+        self._edit_struct_layer(len(self._struct_layers()) - 1)
+
+    def _del_struct_layer(self, idx):
+        layers = self._struct_layers()
+        if 0 <= idx < len(layers):
+            layers.pop(idx)
+            self._save_cards_quiet()
+            self._render_struct_layers()
+
+    def _move_struct_layer(self, idx, delta):
+        layers = self._struct_layers()
+        j = idx + delta
+        if 0 <= idx < len(layers) and 0 <= j < len(layers):
+            layers[idx], layers[j] = layers[j], layers[idx]
+            self._save_cards_quiet()
+            self._render_struct_layers()
+
+    def _edit_struct_layer(self, idx):
+        layer = self._struct_layers()[idx]
+        w = tk.Toplevel(self.root)
+        w.title(f"编辑结构恢复层 L{idx + 1}")
+        w.geometry("480x240")
+        w.transient(self.root)
+        w.grab_set()
+        fields = {}
+        for r, (label, key, show) in enumerate((
+                ("名称(可选)", "name", None),
+                ("Base URL", "base_url", None),
+                ("模型ID", "model", None),
+                ("API Key", "api_key", "*"))):
+            tk.Label(w, text=f"{label}：", font=("Microsoft YaHei", 9),
+                     anchor="e").grid(row=r, column=0, padx=8, pady=6, sticky="e")
+            fields[key] = tk.StringVar(value=layer.get(key, ""))
+            tk.Entry(w, textvariable=fields[key], width=36,
+                     show=show).grid(row=r, column=1, padx=8, pady=6, sticky="w")
+
+        def _save():
+            for k, v in fields.items():
+                layer[k] = v.get().strip()
+            self._save_cards_quiet()
+            self._render_struct_layers()
+            w.destroy()
+
+        tk.Button(w, text="保存", command=_save, bg=T.PRIMARY, fg=T.PRIMARY_FG,
+                  font=("Microsoft YaHei", 9), width=10).grid(row=4, column=0,
+                                                              columnspan=2, pady=12)
+
+    def _test_struct_layer(self, idx):
+        layer = self._struct_layers()[idx]
+
+        def _run():
+            import requests as _req
+            base = (layer.get("base_url") or "").rstrip("/")
+            endpoint = base if base.endswith("/chat/completions") \
+                else base + "/chat/completions"
+            key = layer.get("api_key") or ""
+            model = layer.get("model") or ""
+            name = f"结构层 L{idx + 1}"
+            if not (key and model and base):
+                self.root.after(0, lambda: self._show_test_result(
+                    False, name, "配置不全（Base URL / 模型 / API Key）", None))
+                return
+            try:
+                resp = _req.post(endpoint, json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "回复：OK"}],
+                    "max_tokens": 8, "temperature": 0,
+                }, headers={"Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json"},
+                    timeout=(10, 30), proxies={"http": None, "https": None})
+                if resp.status_code == 200:
+                    data = resp.json() if resp.text else {}
+                    content = ""
+                    ch = (data.get("choices") or [])
+                    if ch:
+                        content = (ch[0].get("message") or {}).get("content") or ""
+                    ok = bool(content.strip())
+                    self.root.after(0, lambda: self._show_test_result(
+                        ok, name,
+                        f"端点: {endpoint}\n模型: {model}\n返回: {content[:60]}", None))
+                else:
+                    self.root.after(0, lambda: self._show_test_result(
+                        False, name,
+                        f"端点: {endpoint}\nHTTP {resp.status_code}\n{resp.text[:200]}",
+                        None))
+            except Exception as e:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, name, f"端点: {endpoint}\n连接失败: {str(e)[:200]}", None))
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _render_card_pools(self):
         if hasattr(self, "slot_combos") and "ocr" in self.slot_combos:
@@ -3201,13 +3191,7 @@ class BatchOCRGUI:
             sub_row = tk.Frame(card_frame, bg=bg)
             sub_row.pack(fill="x", pady=(2, 0))
             sub_text = card.get("model_id", "")
-            if self._is_mineru_card(card):
-                extra = card.get("extra", {}) or {}
-                sub_text = (
-                    f"{card.get('base_url', '')} · {card.get('model_id', '')}"
-                    f"/{extra.get('effort', 'medium')} · {extra.get('root_dir', '')}"
-                )
-            elif is_local:
+            if is_local:
                 sub_text = "本地免配置"
             elif card.get("provider"):
                 sub_text = f"{card['provider']} · {sub_text}"
@@ -3227,14 +3211,7 @@ class BatchOCRGUI:
                     side="left", padx=4
                 )
 
-            if self._is_mineru_card(card):
-                self._btn(
-                    btn_row, "启动", lambda c=card: self._launch_mineru_from_card(c), "accent",
-                ).pack(side="left", padx=4)
-                self._btn(btn_row, "测试", lambda c=card: self._test_card(c), "ghost").pack(
-                    side="left", padx=4
-                )
-            elif not is_local:
+            if not is_local:
                 self._btn(btn_row, "测试", lambda c=card: self._test_card(c), "ghost").pack(
                     side="left", padx=4
                 )
@@ -3266,8 +3243,7 @@ class BatchOCRGUI:
     def _edit_card_dialog(self, card):
         w = tk.Toplevel(self.root)
         w.title(f"编辑模型 - {card.get('name', card['id'])}")
-        is_mineru = self._is_mineru_card(card)
-        w.geometry("560x610" if is_mineru else "480x420")
+        w.geometry("480x420")
         w.transient(self.root)
         w.grab_set()
 
@@ -3290,11 +3266,7 @@ class BatchOCRGUI:
             return var, entry
 
         fields["name"], _ = _add_field("显示名称", "name")
-        if is_mineru:
-            fields["provider"], _ = _add_field("提供商", "provider")
-            fields["model_id"], _ = _add_field("Backend", "model_id")
-            fields["base_url"], _ = _add_field("服务 URL", "base_url")
-        elif not is_local:
+        if not is_local:
             fields["provider"], _ = _add_field("提供商", "provider")
             fields["model_id"], model_id_entry = _add_field("模型ID", "model_id")
             fields["base_url"], _ = _add_field("Base URL", "base_url")
@@ -3317,28 +3289,8 @@ class BatchOCRGUI:
         row += 1
 
         extra = card.get("extra", {})
-        if is_mineru:
-            root_var = tk.StringVar(value=str(extra.get("root_dir", r"D:\Games\MinerU")))
-            tk.Label(w, text="安装根目录：", font=("Microsoft YaHei", 9)).grid(row=row, column=0, padx=8, pady=3, sticky="e")
-            tk.Entry(w, textvariable=root_var, width=38).grid(row=row, column=1, padx=8, pady=3, columnspan=3, sticky="w")
-            row += 1
-
-            effort_var = tk.StringVar(value=str(extra.get("effort", "medium")))
-            tk.Label(w, text="Effort：", font=("Microsoft YaHei", 9)).grid(row=row, column=0, padx=8, pady=3, sticky="e")
-            ttk.Combobox(w, textvariable=effort_var, values=("medium", "high"), state="readonly", width=12).grid(row=row, column=1, padx=8, pady=3, sticky="w")
-            auto_start_var = tk.BooleanVar(value=bool(extra.get("auto_start", True)))
-            tk.Checkbutton(w, text="服务不可达时自动启动", variable=auto_start_var,
-                           font=("Microsoft YaHei", 9)).grid(row=row, column=2, columnspan=2, padx=8, pady=3, sticky="w")
-            row += 1
-
-            startup_timeout_var = tk.StringVar(value=str(extra.get("startup_timeout", 300)))
-            request_timeout_var = tk.StringVar(value=str(extra.get("request_timeout", 600)))
-            tk.Label(w, text="启动超时(秒)：", font=("Microsoft YaHei", 9)).grid(row=row, column=0, padx=8, pady=3, sticky="e")
-            tk.Entry(w, textvariable=startup_timeout_var, width=10).grid(row=row, column=1, padx=8, pady=3, sticky="w")
-            tk.Label(w, text="单页超时(秒)：", font=("Microsoft YaHei", 9)).grid(row=row, column=2, padx=8, pady=3, sticky="e")
-            tk.Entry(w, textvariable=request_timeout_var, width=10).grid(row=row, column=3, padx=8, pady=3, sticky="w")
-            row += 1
-        elif is_visual and not is_local:
+        is_vlm = is_visual and not is_local and card.get("subtype") == "vlm"
+        if is_visual and not is_local:
             qpm_var = tk.StringVar(value=str(extra.get("qpm", 60)))
             tk.Label(w, text="QPM限速：", font=("Microsoft YaHei", 9)).grid(row=row, column=0, padx=8, pady=3, sticky="e")
             tk.Entry(w, textvariable=qpm_var, width=8).grid(row=row, column=1, padx=8, pady=3, sticky="w")
@@ -3347,27 +3299,35 @@ class BatchOCRGUI:
             tk.Entry(w, textvariable=conc_var, width=8).grid(row=row, column=3, padx=8, pady=3, sticky="w")
             row += 1
 
+        vlm_vars = {}
+        if is_vlm:
+            # F2：vlm 卡专属参数（空值=内置默认：t0/8192/high/2000/85）
+            w.geometry("520x600")
+            pairs = [("温度", "temperature", "0"), ("最大tokens", "max_tokens", "8192"),
+                     ("detail", "detail", "high"), ("图片长边px", "max_image_edge", "2000")]
+            for i, (label, key, default) in enumerate(pairs):
+                r, c = row + i // 2, (i % 2) * 2
+                vlm_vars[key] = tk.StringVar(value=str(extra.get(key, default)))
+                tk.Label(w, text=f"{label}：", font=("Microsoft YaHei", 9)).grid(
+                    row=r, column=c, padx=8, pady=3, sticky="e")
+                tk.Entry(w, textvariable=vlm_vars[key], width=12).grid(
+                    row=r, column=c + 1, padx=8, pady=3, sticky="w")
+            row += 2
+            vlm_vars["jpeg_quality"] = tk.StringVar(value=str(extra.get("jpeg_quality", 85)))
+            tk.Label(w, text="JPEG质量：", font=("Microsoft YaHei", 9)).grid(
+                row=row, column=0, padx=8, pady=3, sticky="e")
+            tk.Entry(w, textvariable=vlm_vars["jpeg_quality"], width=12).grid(
+                row=row, column=1, padx=8, pady=3, sticky="w")
+            vlm_vars["prompt"] = tk.StringVar(value=extra.get("prompt") or "")
+            tk.Label(w, text="提示词(空=内置)：", font=("Microsoft YaHei", 9)).grid(
+                row=row, column=2, padx=8, pady=3, sticky="e")
+            tk.Entry(w, textvariable=vlm_vars["prompt"], width=24).grid(
+                row=row, column=3, padx=8, pady=3, sticky="w")
+            row += 1
+
         def _apply_fields(target):
             target["name"] = fields["name"].get()
-            if is_mineru:
-                target["provider"] = fields["provider"].get()
-                target["model_id"] = fields["model_id"].get().strip() or "hybrid-engine"
-                target["base_url"] = fields["base_url"].get().strip().rstrip("/")
-                target["is_local"] = True
-                target["api_key"] = ""
-                new_extra = dict(target.get("extra", {}) or {})
-                new_extra.update({
-                    "root_dir": root_var.get().strip(),
-                    "auto_start": auto_start_var.get(),
-                    "effort": effort_var.get(),
-                    "parse_method": "ocr",
-                })
-                try: new_extra["startup_timeout"] = float(startup_timeout_var.get())
-                except ValueError: pass
-                try: new_extra["request_timeout"] = float(request_timeout_var.get())
-                except ValueError: pass
-                target["extra"] = new_extra
-            elif not is_local:
+            if not is_local:
                 target["provider"] = fields.get("provider", tk.StringVar(value="")).get()
                 target["model_id"] = fields.get("model_id", tk.StringVar(value="")).get()
                 target["base_url"] = fields.get("base_url", tk.StringVar(value="")).get()
@@ -3378,6 +3338,15 @@ class BatchOCRGUI:
                     except ValueError: pass
                     try: new_extra["max_concurrent"] = int(conc_var.get())
                     except ValueError: pass
+                if is_vlm:
+                    try: new_extra["temperature"] = float(vlm_vars["temperature"].get())
+                    except ValueError: pass
+                    for k in ("max_tokens", "max_image_edge", "jpeg_quality"):
+                        try: new_extra[k] = int(vlm_vars[k].get())
+                        except ValueError: pass
+                    new_extra["detail"] = vlm_vars["detail"].get().strip() or "high"
+                    p = vlm_vars["prompt"].get().strip()
+                    if p: new_extra["prompt"] = p
                 target["extra"] = new_extra
 
         def _save():
@@ -3392,22 +3361,7 @@ class BatchOCRGUI:
             w.destroy()
 
         btn_row = tk.Frame(w); btn_row.grid(row=row, column=0, columnspan=4, pady=14)
-        if is_mineru:
-            def _test_mineru_from_dialog():
-                temp_card = json.loads(json.dumps(card))
-                _apply_fields(temp_card)
-                self._do_test_connection(temp_card, dialog=w)
-            def _launch_mineru_from_dialog():
-                temp_card = json.loads(json.dumps(card))
-                _apply_fields(temp_card)
-                self._launch_mineru_from_card(temp_card, dialog=w)
-            tk.Button(btn_row, text="🚀 启动服务",
-                      command=_launch_mineru_from_dialog,
-                      font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
-            tk.Button(btn_row, text="🔍 测试健康状态",
-                      command=_test_mineru_from_dialog,
-                      font=("Microsoft YaHei", 9), width=14).pack(side="left", padx=4)
-        elif not is_local:
+        if not is_local:
             tk.Button(btn_row, text="🔍 测试连接",
                       command=lambda kv=key_var, c=card, d=w: self._test_card_from_dialog(c, kv.get(), d),
                       font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
@@ -3631,10 +3585,6 @@ class BatchOCRGUI:
                 self._do_test_connection(card)
 
     def _do_test_connection(self, card, api_key_override=None, dialog=None):
-        if self._is_mineru_card(card):
-            self._update_status(f"正在测试 {card['name']}（/health）...")
-            self._test_mineru_card(card, dialog)
-            return
         is_local = card.get("is_local", False)
         if is_local:
             messagebox.showinfo("测试结果", f"✅ {card['name']}\n本地引擎，无需网络连接", parent=dialog)
@@ -3654,48 +3604,88 @@ class BatchOCRGUI:
         model_id = card.get("model_id", "")
 
         if is_visual:
-            self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
-            self._test_visual_card(card, api_key, base_url, model_id, dialog)
+            subtype = card.get("subtype", "")
+            if subtype == "vlm":
+                self._update_status(f"正在测试 {card['name']}（VLM 视觉 OCR）...")
+                self._test_vlm_card(card, api_key, base_url, model_id, dialog)
+            else:
+                self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
+                self._test_visual_card(card, api_key, base_url, model_id, dialog)
         else:
             self._update_status(f"正在测试 {card['name']} ...")
             self._test_text_card(card, api_key, base_url, model_id, dialog)
 
-    def _test_mineru_card(self, card, dialog):
+    def _test_vlm_card(self, card, api_key, base_url, model_id, dialog):
+        """F2：VLM 卡连接测试——PIL 画一张含「测」字的图，断言返回含该字。
+
+        （_test_visual_card 硬编码 layout_parsing 端点，vlm 卡走 chat.completions，
+        不修的话测试必坏——计划 F2 明确要求）
+        """
         def _run():
-            from core.mineru_ocr_adapter import MinerUOCREngine
-
-            health = MinerUOCREngine(card).check_health()
-            base_url = card.get("base_url", "http://127.0.0.1:8000").rstrip("/")
-            lines = [f"MinerU 健康检查：{base_url}/health", ""]
-            if health.get("ok"):
-                details = health.get("details", {}) or {}
-                lines.append("服务状态：healthy")
-                if details.get("version"):
-                    lines.append(f"版本：{details['version']}")
-                if details.get("protocol_version"):
-                    lines.append(f"协议：{details['protocol_version']}")
-                if details.get("max_concurrent_requests") is not None:
-                    lines.append(f"最大并发：{details['max_concurrent_requests']}")
-                ok = True
-            elif health.get("reachable"):
-                lines.append(f"服务可达但不健康：HTTP {health.get('status_code', '?')}")
-                lines.append(f"状态：{health.get('status', 'unknown')}")
-                lines.append(f"详情：{health.get('error', '')}")
-                ok = False
-            else:
-                extra = card.get("extra", {}) or {}
-                lines.append("服务不可达")
-                lines.append(f"详情：{health.get('error', '')}")
-                _default_mineru_dir = r'D:\Games\MinerU'
-                lines.append(f"安装目录：{extra.get('root_dir', _default_mineru_dir)}")
-                if extra.get("auto_start", True):
-                    lines.append("正式 OCR 请求会尝试自动启动服务。")
+            import base64 as _b64
+            import io
+            import requests as _req
+            try:
+                from PIL import Image, ImageDraw, ImageFont
+            except ImportError:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
+                return
+            img = Image.new("RGB", (64, 128), (255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            font = None
+            for fp in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf",
+                       r"C:\Windows\Fonts\simsun.ttc"):
+                try:
+                    font = ImageFont.truetype(fp, 48)
+                    break
+                except Exception:
+                    continue
+            if font is not None:
+                draw.text((8, 40), "测", fill=(0, 0, 0), font=font)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            img_b64 = _b64.b64encode(buf.getvalue()).decode("ascii")
+            prompt = ((card.get("extra") or {}).get("prompt")
+                      or "把图片里的文字原样输出，不要任何解释。")
+            endpoint = (base_url or "").rstrip("/")
+            if not endpoint.endswith("/chat/completions"):
+                endpoint += "/chat/completions"
+            lines = [f"🔍 {card['name']} 连接测试（VLM chat.completions）", "",
+                     f"   端点: {endpoint}", f"   模型: {model_id}"]
+            try:
+                resp = _req.post(endpoint, json={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/jpeg;base64,{img_b64}",
+                                       "detail": "high"}},
+                        {"type": "text", "text": prompt}]}],
+                    "temperature": 0, "max_tokens": 64,
+                }, headers={"Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json"},
+                    timeout=(10, 60), proxies={"http": None, "https": None})
+                if resp.status_code == 200:
+                    data = resp.json() if resp.text else {}
+                    content = ""
+                    ch = (data.get("choices") or [])
+                    if ch:
+                        content = (ch[0].get("message") or {}).get("content") or ""
+                    ok = "测" in content
+                    lines.append("")
+                    lines.append("✅ 连接成功，视觉识别正常（读出「测」字）" if ok
+                                 else "⚠️ 连接成功但未读出测试字，请确认模型支持图片输入")
+                    lines.append(f"   返回: {content[:60]}")
+                    self.root.after(0, lambda: self._show_test_result(
+                        ok, card['name'], "\n".join(lines), dialog))
                 else:
-                    lines.append("当前已关闭自动启动，请先手动启动 MinerU API。")
-                ok = False
-
-            self.root.after(0, lambda: self._show_test_result(
-                ok, card["name"], "\n".join(lines), dialog))
+                    lines += ["", f"❌ HTTP {resp.status_code}", f"   {resp.text[:200]}"]
+                    self.root.after(0, lambda: self._show_test_result(
+                        False, card['name'], "\n".join(lines), dialog))
+            except Exception as e:
+                lines += ["", f"❌ 连接失败: {str(e)[:200]}"]
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "\n".join(lines), dialog))
 
         threading.Thread(target=_run, daemon=True).start()
 

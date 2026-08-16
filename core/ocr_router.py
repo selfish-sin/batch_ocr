@@ -65,8 +65,6 @@ class OCREngineRouter:
         if engine is None:
             return "none"
         name = type(engine).__name__.lower()
-        if "mineru" in name:
-            return "mineru"
         if "rapid" in name:
             return "rapid"
         if "glm" in name:
@@ -111,7 +109,8 @@ class OCREngineRouter:
         if self.primary_engine_id in ("paddleocr", "paddleocr-vl"):
             # 中层：150 兼顾 CPU 速度与清晰度
             return 150
-        if self.primary_engine_id == "mineru":
+        if self.primary_engine_id in ("vlm", "vlm-ocr"):
+            # 云端视觉 OCR：150 够用（模型端还会压到长边 ≤2000px）
             return 150
         if self.primary_engine_id == "rapid":
             return 150 if total_pages > 200 else 200

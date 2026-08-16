@@ -1,0 +1,375 @@
+"""
+通用多层 LLM cascade provider
+负责：OpenAI-compatible chat.completions 调用 + 层间降级 + 有限重试 + usage 记账。
+
+设计约束（.zcode/plans/v2-refactor-final.md T1）：
+- 错误一律返回 {"error_type": ...} 不抛异常，让上层兜底（项目硬约定）
+- 单层内网络/限流类错误指数退避重试 max_retries 次；JSON 解析失败不重试网络
+- 带 retry_feedback 时可对同层重问一次（把反馈拼进 user 消息）
+- 错误分类与 glm_ocr_adapter._classify_error 单点统一（本模块为唯一定义处）
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from core.rate_limiter import RateLimiter
+
+# 项目根（core/generation/providers.py 上两级）
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# 可重试的错误类型：网络/限流/服务端抖动，重试有意义
+_RETRYABLE_ERRORS = {"network_error", "rate_limited", "server_error", "timeout"}
+
+
+def build_retry_session() -> "requests.Session":
+    """构建带自动重试的 requests Session（应对间歇性网络抖动）。
+
+    glm_ocr_adapter 与本模块共用同一实现（单点定义）。
+    """
+    import requests
+    from requests.adapters import HTTPAdapter
+    try:
+        from urllib3.util.retry import Retry
+    except ImportError:
+        from requests.packages.urllib3.util.retry import Retry
+
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=3,
+        backoff_factor=2,           # 1s → 2s → 4s
+        status_forcelist=[502, 503, 504],
+        allowed_methods=["POST"],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(
+        max_retries=retry_strategy,
+        pool_connections=1,
+        pool_maxsize=2,
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def classify_llm_error(status_code=None, body="", exception=None, *,
+                       has_api_key=True, code_prefix="llm") -> dict:
+    """把 LLM API 失败原因归类，方便日志/报告统计。
+
+    单点定义：glm_ocr_adapter._classify_error 委托本函数（前缀 glm），
+    vlm/struct 层直接使用（前缀 llm）。分类口径必须与旧 GLM 行为逐分支一致。
+    """
+    text = (body or "")
+    if exception is not None:
+        text = f"{type(exception).__name__}: {exception}"
+    low = text.lower()
+
+    if not has_api_key:
+        error_type = "missing_api_key"
+    elif status_code == 429 or "429" in low or "rate" in low or "限流" in text:
+        error_type = "rate_limited"
+    elif status_code in (401, 403) or "unauthorized" in low or "forbidden" in low or "鉴权" in text or "权限" in text:
+        error_type = "auth_error"
+    elif status_code == 404:
+        error_type = "endpoint_error"
+    elif status_code and status_code >= 500:
+        error_type = "server_error"
+    elif any(k in low for k in ["sensitive", "violation", "illegal", "risk", "policy"]) or any(k in text for k in ["敏感", "内容安全", "安全审核", "违规", "风险"]):
+        error_type = "sensitive_content"
+    elif any(k in low for k in ["timeout", "connection", "connectionreset", "ssl", "proxy"]):
+        # SSL/代理/超时/连接重置都是网络层问题，不是敏感内容
+        error_type = "network_error"
+    elif any(k in low for k in ["quota", "balance", "insufficient"]) or any(k in text for k in ["余额", "额度", "欠费"]):
+        error_type = "quota_error"
+    elif status_code and 400 <= status_code < 500:
+        error_type = "bad_request"
+    else:
+        # 前缀区分来源（glm 保持旧值 unknown_glm_error，避免日志口径漂移）
+        error_type = f"unknown_{code_prefix}_error"
+
+    return {
+        "error_type": error_type,
+        "error_code": f"{code_prefix}_{error_type}",
+        "error": text[:200] if text else f"HTTP {status_code}" if status_code else error_type,
+    }
+
+
+def parse_json_loose(text: str) -> dict | None:
+    """宽松 JSON 解析：剥 markdown 围栏、截取首尾大括号间内容。
+
+    LLM 常在 JSON 外加解释文字或 ```json 围栏，这里都容忍；
+    解析失败返回 None（由调用方决定降级/重问）。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", s)
+        s = re.sub(r"\s*```\s*$", "", s)
+    i, j = s.find("{"), s.rfind("}")
+    if i >= 0 and j > i:
+        s = s[i:j + 1]
+    try:
+        data = json.loads(s)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+@dataclass
+class LLMLayer:
+    """cascade 的一层：一个 OpenAI-compatible 端点。"""
+    base_url: str
+    api_key: str
+    model: str
+    temperature: float = 0.0
+    # 结构恢复单次要生成大 JSON（30+ 章 × 条目），4096 会掐断输出
+    # （K3 温病学实跑：截断的 JSON 解析失败→整层降级）——默认给 8192
+    max_tokens: int = 8192
+    # 读超时给到 300s：结构恢复单次要生成大 JSON（30+ 章 × 条目），
+    # GLM-flash 级模型 120s 读超时会掐断长输出（K3 温病学实跑踩过）
+    timeout: tuple = (10, 300)
+    qpm: int = 30
+    max_concurrent: int = 2
+    name: str = ""          # 报告显示名，缺省用 model
+    # 推理模型的关思考开关（OpenAI 风格 "none"）：deepseek-v4-flash-free 等
+    # 不关会把全部 token 烧在 reasoning_content 上、正文永远为空（实测踩过）
+    reasoning_effort: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.model
+
+
+class LLMCascade:
+    """多层 LLM 调用器：逐层尝试，层内有限重试，全败返回 error_type 不抛。"""
+
+    def __init__(self, layers: list[LLMLayer | dict] | None, *,
+                 session=None, sleep=None):
+        self.layers: list[LLMLayer] = []
+        for l in layers or []:
+            self.layers.append(l if isinstance(l, LLMLayer) else LLMLayer(**l))
+        self._session = session if session is not None else build_retry_session()
+        # sleep 可注入：单测不真等退避
+        self._sleep = sleep or time.sleep
+        self._limiters = [
+            RateLimiter(qpm=l.qpm, max_concurrent=l.max_concurrent)
+            for l in self.layers
+        ]
+        self._usage_log: list[dict] = []
+        self._usage_lock = threading.Lock()
+
+    # ---------- 对外主入口 ----------
+
+    def chat_json(self, system: str, user: str, *,
+                  max_retries: int = 1,
+                  retry_feedback: str | None = None) -> dict:
+        """请求一个严格 JSON 对象。成功返回解析后的 dict；
+        全层失败返回 {"error_type": ..., "error": ..., "layer": ...}，绝不抛异常。
+        """
+        last_err = {"error_type": "no_layer", "error": "未配置任何可用的 LLM 层", "layer": None}
+        for idx, layer in enumerate(self.layers):
+            result = self._chat_layer(idx, layer, system, user,
+                                      max_retries=max_retries, retry_feedback=retry_feedback)
+            if "error_type" not in result:
+                return result
+            last_err = result
+        return dict(last_err)
+
+    def take_usage(self) -> list[dict]:
+        """取出并清空 usage 记录（调用方持锁调用）。"""
+        with self._usage_lock:
+            items = self._usage_log
+            self._usage_log = []
+            return items
+
+    # ---------- 内部 ----------
+
+    def _push_usage(self, meta: dict):
+        with self._usage_lock:
+            self._usage_log.append(dict(meta))
+
+    def _chat_layer(self, idx: int, layer: LLMLayer, system: str, user: str,
+                    *, max_retries: int, retry_feedback: str | None) -> dict:
+        limiter = self._limiters[idx]
+        # 配置不全：直接跳到下一层（记账 missing_api_key）
+        if not (layer.base_url and layer.api_key and layer.model):
+            err = classify_llm_error(has_api_key=bool(layer.api_key), code_prefix="llm")
+            self._push_usage({
+                "layer": layer.display_name, "model": layer.model, "attempt": 0,
+                "ok": False, "error_type": err["error_type"], "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+                "stage": "structure",
+            })
+            return {"error_type": err["error_type"], "error": err["error"],
+                    "layer": layer.display_name}
+
+        attempt = 0
+        reasked = False
+        current_user = user
+        while True:
+            attempt += 1
+            limiter.acquire()
+            t0 = time.time()
+            try:
+                outcome = self._post_chat(layer, system, current_user)
+            except Exception as e:  # requests 未装/代理炸等，归类为网络错误
+                err = classify_llm_error(exception=e, code_prefix="llm")
+                outcome = {"ok": False, "error_type": err["error_type"],
+                           "error": err["error"], "retryable": err["error_type"] in _RETRYABLE_ERRORS,
+                           "usage_tokens": None}
+            finally:
+                limiter.release()
+            elapsed = time.time() - t0
+
+            if outcome["ok"]:
+                data = outcome.get("data")
+                if data is not None:
+                    self._push_usage({
+                        "layer": layer.display_name, "model": layer.model,
+                        "attempt": attempt, "ok": True, "error_type": None,
+                        "elapsed_sec": elapsed, **(outcome.get("usage_tokens") or {}),
+                        "stage": "structure",
+                    })
+                    return data
+                # JSON 解析失败：不重试网络；带反馈可对同层重问一次
+                if retry_feedback is not None and not reasked:
+                    reasked = True
+                    current_user = (
+                        f"{user}\n\n你上一次的输出无法解析为 JSON。问题反馈：{retry_feedback}\n"
+                        "请重新输出，只输出严格的 JSON 本身。"
+                    )
+                    continue
+                self._push_usage({
+                    "layer": layer.display_name, "model": layer.model,
+                    "attempt": attempt, "ok": False, "error_type": "json_parse_error",
+                    "elapsed_sec": elapsed, "prompt_tokens": None,
+                    "completion_tokens": None, "total_tokens": None, "stage": "structure",
+                })
+                return {"error_type": "json_parse_error",
+                        "error": "LLM 返回内容无法解析为 JSON",
+                        "layer": layer.display_name}
+
+            # 请求失败：可重试错误在层内退避重试
+            self._push_usage({
+                "layer": layer.display_name, "model": layer.model,
+                "attempt": attempt, "ok": False,
+                "error_type": outcome["error_type"], "elapsed_sec": elapsed,
+                **(outcome.get("usage_tokens") or {}), "stage": "structure",
+            })
+            if outcome.get("retryable") and attempt <= max_retries:
+                # 指数退避：1s → 2s → 4s，封顶 8s
+                self._sleep(min(2 ** (attempt - 1), 8))
+                continue
+            return {"error_type": outcome["error_type"], "error": outcome.get("error", ""),
+                    "layer": layer.display_name}
+
+    def _post_chat(self, layer: LLMLayer, system: str, user: str) -> dict:
+        """发一次 chat.completions 请求。返回:
+        {"ok": True, "data": dict|None, "usage_tokens": {...}}  或
+        {"ok": False, "error_type", "error", "retryable", "usage_tokens"}
+        """
+        url = layer.base_url.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            # 兼容写法差异：base_url 给到 /v1 根或完整端点都可以
+            url = url + "/chat/completions"
+        payload = {
+            "model": layer.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": layer.temperature,
+            "max_tokens": layer.max_tokens,
+        }
+        if layer.reasoning_effort:
+            payload["reasoning_effort"] = layer.reasoning_effort
+        headers = {
+            "Authorization": f"Bearer {layer.api_key}",
+            "Content-Type": "application/json",
+        }
+        resp = self._session.post(url, json=payload, headers=headers,
+                                  timeout=layer.timeout,
+                                  proxies={"http": None, "https": None})
+        tokens = None
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            usage = (data or {}).get("usage") or {}
+            tokens = {
+                "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"),
+                "total_tokens": usage.get("total_tokens"),
+            }
+            content = ""
+            choices = (data or {}).get("choices") or []
+            if choices:
+                msg = choices[0].get("message") or {}
+                content = msg.get("content") or ""
+            if not str(content).strip():
+                err = classify_llm_error(resp.status_code, "", code_prefix="llm")
+                return {"ok": False, "error_type": "empty_response",
+                        "error": "LLM 返回 200 但 content 为空", "retryable": False,
+                        "usage_tokens": tokens}
+            parsed = parse_json_loose(content)
+            return {"ok": True, "data": parsed, "usage_tokens": tokens}
+
+        err = classify_llm_error(resp.status_code, resp.text, code_prefix="llm")
+        return {"ok": False, "error_type": err["error_type"], "error": err["error"],
+                "retryable": err["error_type"] in _RETRYABLE_ERRORS,
+                "usage_tokens": tokens}
+
+
+def load_struct_layers(model_cards_path: str | Path | None = None) -> list[LLMLayer]:
+    """加载结构恢复 cascade 层配置。
+
+    优先 model_cards.json 的 struct_cards.layers；卡片里留空的字段（典型：api_key
+    —— Key 绝不进 git 跟踪的 model_cards.json）从 .env 的 STRUCT_LLM_* 补齐。
+    卡片全空时回落 .env 单层。任何配置缺失/损坏都返回 []（C10），走无层兜底。
+    """
+    path = Path(model_cards_path) if model_cards_path else PROJECT_ROOT / "model_cards.json"
+    env_base = os.getenv("STRUCT_LLM_BASE_URL", "").strip()
+    env_key = os.getenv("STRUCT_LLM_API_KEY", "").strip()
+    env_model = os.getenv("STRUCT_LLM_MODEL", "").strip()
+    layers: list[LLMLayer] = []
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            raw_layers = ((data.get("struct_cards") or {}).get("layers")) or []
+            for i, raw in enumerate(raw_layers):
+                if not isinstance(raw, dict) or not raw.get("enabled", True):
+                    continue
+                base = (raw.get("base_url") or "").strip() or env_base
+                # Key 优先级：层内显式 key > 层指定的 api_key_env 环境变量 > 全局 STRUCT_LLM_API_KEY
+                # （多 provider 级联时各层 Key 不同，全靠一个全局 env 会串门）
+                key = ((raw.get("api_key") or "").strip()
+                       or os.getenv(raw.get("api_key_env") or "", "").strip()
+                       or env_key)
+                model = (raw.get("model") or "").strip() or env_model
+                if not (base and key and model):
+                    continue
+                layers.append(LLMLayer(
+                    base_url=base, api_key=key, model=model,
+                    temperature=float(raw.get("temperature", 0.0)),
+                    max_tokens=int(raw.get("max_tokens", 8192)),
+                    qpm=int(raw.get("qpm", 30)),
+                    max_concurrent=int(raw.get("max_concurrent", 2)),
+                    name=raw.get("name") or f"L{i + 1}",
+                    reasoning_effort=(raw.get("reasoning_effort") or None),
+                ))
+    except Exception:
+        # 配置损坏不能阻断出书：当作无层处理
+        layers = []
+
+    if not layers and env_base and env_key and env_model:
+        layers.append(LLMLayer(base_url=env_base, api_key=env_key,
+                               model=env_model, name="env"))
+    return layers

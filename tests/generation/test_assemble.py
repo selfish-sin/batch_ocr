@@ -1,0 +1,254 @@
+"""T5 单测：锚点切章（排除目录页）/ 两行拼接 / 未命中归前章 / 前言附录 / 守恒 / GLM标题兜底 / 整本一章 / 硬交付线。"""
+
+import unittest
+
+from core.generation.assemble import assemble_blocks, delivery_verdict
+
+
+def book_a():
+    """标准书：目录页 + 三章 + 参考文献（附录）。"""
+    return [
+        {"page_num": 1, "content": "目录\n第一章 绪论 ...... 1\n第二章 方法 ...... 20\n第三章 结论 ...... 40",
+         "engine": "pdf_text", "is_error": False},
+        {"page_num": 2, "content": "第一章 绪论\n绪论正文第一段。\n绪论正文第二段。",
+         "engine": "glm", "is_error": False},
+        {"page_num": 3, "content": "第二章 方法\n方法正文内容。", "engine": "glm", "is_error": False},
+        {"page_num": 4, "content": "第三章 结论\n结论正文内容。", "engine": "glm", "is_error": False},
+        {"page_num": 5, "content": "参考文献\n[1] 某书。\n[2] 某文。", "engine": "glm", "is_error": False},
+    ]
+
+
+def structure_llm(toc_pages=(1,), outline=None, back_hint=None):
+    return {
+        "outline": outline or [
+            {"title": "第一章 绪论", "level": 2, "page_hint": 2},
+            {"title": "第二章 方法", "level": 2, "page_hint": 3},
+            {"title": "第三章 结论", "level": 2, "page_hint": 4},
+        ],
+        "mode": "llm", "toc_pages": list(toc_pages), "loose_toc_pages": list(toc_pages),
+        "back_matter_start_hint": back_hint, "front_matter_end_hint": None,
+    }
+
+
+class TestAssemble(unittest.TestCase):
+    def test_chapters_exclude_toc_page(self):
+        r = assemble_blocks(book_a(), structure_llm())
+        chapters = r["chapters"]
+        titles = [c["title"] for c in chapters]
+        # 目录页不出现；参考文献页 → 附录章
+        self.assertEqual(titles, ["第一章 绪论", "第二章 方法", "第三章 结论", "附录"])
+        self.assertNotIn("目录", chapters[0]["md"])
+        self.assertIn("参考文献", chapters[3]["md"])
+        self.assertEqual([c["start_page"] for c in chapters], [2, 3, 4, 5])
+
+    def test_outline_final(self):
+        r = assemble_blocks(book_a(), structure_llm())
+        self.assertEqual([e["anchor_page"] for e in r["outline_final"]], [2, 3, 4])
+        self.assertEqual(r["mode"], "llm")
+
+    def test_two_line_split_title(self):
+        """「第一章」+「绪论」拆两行 → 拼接匹配，整行入章。"""
+        pages = [
+            {"page_num": 1, "content": "第一章\n绪论\n绪论正文。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "第二章 方法\n方法正文。",
+             "engine": "glm", "is_error": False},
+        ]
+        r = assemble_blocks(pages, structure_llm(toc_pages=(), outline=[
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+            {"title": "第二章 方法", "level": 2, "page_hint": None},
+        ]))
+        self.assertEqual([c["title"] for c in r["chapters"]], ["第一章 绪论", "第二章 方法"])
+        self.assertIn("第一章\n绪论", r["chapters"][0]["md"])
+
+    def test_unmatched_entry_folds_into_previous(self):
+        """未命中条目不造占位章，内容归前章。"""
+        outline = [
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+            {"title": "目录里才有的章名", "level": 2, "page_hint": None},
+            {"title": "第二章 方法", "level": 2, "page_hint": None},
+        ]
+        r = assemble_blocks(book_a(), structure_llm(outline=outline))
+        # 未命中的「目录里才有的章名」不产生章节；第 4 页内容归入「第二章 方法」章
+        self.assertEqual([c["title"] for c in r["chapters"]],
+                         ["第一章 绪论", "第二章 方法", "附录"])
+
+    def test_front_matter_chapter(self):
+        """首锚点前有非目录内容 → 前言章。"""
+        pages = [
+            {"page_num": 1, "content": "封面\n出版社信息\n编者按。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "第一章 绪论\n正文。",
+             "engine": "glm", "is_error": False},
+        ]
+        r = assemble_blocks(pages, structure_llm(toc_pages=()))
+        self.assertEqual(r["chapters"][0]["title"], "前言")
+        self.assertTrue(r["chapters"][0]["front_matter"])
+        self.assertIn("封面", r["chapters"][0]["md"])
+
+    def test_front_matter_merges_into_preamble_chapter(self):
+        """首锚点本身就是「序/前言」→ 前置内容并入该章，不重复造「前言」章。"""
+        pages = [
+            {"page_num": 1, "content": "封面信息。", "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "序\n这是序的内容。", "engine": "glm", "is_error": False},
+            {"page_num": 3, "content": "第一章 绪论\n正文。", "engine": "glm", "is_error": False},
+        ]
+        r = assemble_blocks(pages, structure_llm(toc_pages=(), outline=[
+            {"title": "序", "level": 2, "page_hint": None},
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+        ]))
+        titles = [c["title"] for c in r["chapters"]]
+        self.assertNotIn("前言", titles)
+        self.assertEqual(titles, ["序", "第一章 绪论"])
+        self.assertIn("封面信息", r["chapters"][0]["md"])
+        self.assertIn("这是序的内容", r["chapters"][0]["md"])
+
+    def test_back_matter_hint(self):
+        """LLM 显式 hint 优先切附录。"""
+        r = assemble_blocks(book_a(), structure_llm(back_hint=5))
+        self.assertEqual(r["chapters"][-1]["title"], "附录")
+        self.assertEqual(r["chapters"][-1]["start_page"], 5)
+
+    def test_front_position_hint_ignored(self):
+        """回归（K3 温病学）：hint 在书前部（目录区）→ 忽略，不许全书并成附录。
+
+        book_a 共 5 页，hint=1 占 20% < 60% 线 → hint 无效，按正常章切。
+        """
+        r = assemble_blocks(book_a(), structure_llm(back_hint=1))
+        titles = [c["title"] for c in r["chapters"]]
+        self.assertIn("第一章 绪论", titles)
+        self.assertNotEqual(titles, ["附录"])
+        # 附录仍由内容检测切出（参考文献页）
+        self.assertEqual(titles[-1], "附录")
+
+    def test_glm_heading_fallback(self):
+        """无 outline → GLM 页 level≤2 标题切章。"""
+        pages = [
+            {"page_num": 1, "content": "## 第一章 绪论\n正文。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "### 第一节 小节\n小节内容。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 3, "content": "## 第二章 方法\n方法正文。",
+             "engine": "glm", "is_error": False},
+        ]
+        r = assemble_blocks(pages, {"outline": [], "mode": "glm_headings",
+                                    "toc_pages": [], "loose_toc_pages": [],
+                                    "back_matter_start_hint": None,
+                                    "front_matter_end_hint": None})
+        # level≤2 才切章；level 3 留在章内
+        self.assertEqual([c["title"] for c in r["chapters"]], ["第一章 绪论", "第二章 方法"])
+        self.assertIn("第一节 小节", r["chapters"][0]["md"])
+
+    def test_single_chapter_when_no_structure(self):
+        pages = [{"page_num": 1, "content": "正文第一页。", "engine": "glm", "is_error": False},
+                 {"page_num": 2, "content": "正文第二页。", "engine": "glm", "is_error": False}]
+        r = assemble_blocks(pages, {"outline": [], "mode": "no_chapters",
+                                    "toc_pages": [], "loose_toc_pages": [],
+                                    "back_matter_start_hint": None,
+                                    "front_matter_end_hint": None})
+        self.assertEqual(len(r["chapters"]), 1)
+        self.assertEqual(r["chapters"][0]["title"], "")
+        self.assertIn("正文第一页", r["chapters"][0]["md"])
+        self.assertIn("正文第二页", r["chapters"][0]["md"])
+
+    def test_conservation_excludes_toc(self):
+        """守恒分母排除目录页（C1）；错误页/图表占位页也不进分母。"""
+        pages = book_a()
+        pages.append({"page_num": 6, "content": "[图]", "engine": "glm", "is_error": False})
+        pages.append({"page_num": 7, "content": "识别失败页", "engine": "glm", "is_error": True})
+        r = assemble_blocks(pages, structure_llm())
+        c = r["conservation"]
+        self.assertEqual(c["excluded"]["toc_pages"], 1)
+        self.assertEqual(c["excluded"]["chart"], 1)
+        self.assertEqual(c["excluded"]["error"], 1)
+        self.assertGreaterEqual(c["ratio"], 0.95)
+        self.assertTrue(c["ok"])
+
+    def test_conservation_catches_content_loss(self):
+        """分子明显少于分母（内容被吞）→ 守恒不达标。"""
+        r = assemble_blocks(book_a(), structure_llm())
+        r["conservation"]["numerator"] = int(r["conservation"]["denominator"] * 0.5)
+        r["conservation"]["ratio"] = 0.5
+        r["conservation"]["ok"] = False
+        self.assertEqual(delivery_verdict(r), "review")
+
+    def test_level3_entries_do_not_create_chapters(self):
+        """节级（level 3）条目留在章内，不切碎片章。"""
+        outline = [
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+            {"title": "第一节 卫气营血", "level": 3, "page_hint": None},
+            {"title": "第二节 三焦辨证", "level": 3, "page_hint": None},
+            {"title": "第二章 方法", "level": 2, "page_hint": None},
+        ]
+        pages = book_a()
+        r = assemble_blocks(pages, structure_llm(outline=outline))
+        titles = [c["title"] for c in r["chapters"]]
+        self.assertNotIn("第一节 卫气营血", titles)
+        self.assertNotIn("第二节 三焦辨证", titles)
+        self.assertIn("第一章 绪论", titles)
+        self.assertIn("第二章 方法", titles)
+
+    def test_mid_page_anchor_preserves_preceding_content(self):
+        """回归（K3 温病守恒 67% 根因）：下一章锚点在页中间时，
+        该页锚点前的内容必须归入前一章，不能静默丢弃。"""
+        pages = [
+            {"page_num": 1, "content": "第一章 绪论\n前章内容开头。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "前章内容结尾。\n第二章 方法\n后章内容。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 3, "content": "后章内容继续。", "engine": "glm", "is_error": False},
+        ]
+        r = assemble_blocks(pages, structure_llm(toc_pages=(), outline=[
+            {"title": "第一章 绪论", "level": 2, "page_hint": None},
+            {"title": "第二章 方法", "level": 2, "page_hint": None},
+        ]))
+        self.assertIn("前章内容结尾", r["chapters"][0]["md"])
+        self.assertIn("后章内容", r["chapters"][1]["md"])
+        self.assertGreaterEqual(r["conservation"]["ratio"], 0.99)
+
+    def test_error_page_renders_warning_block(self):
+        pages = [
+            {"page_num": 1, "content": "第一章 绪论\n正文。", "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "OCR 超时", "engine": None, "is_error": True},
+        ]
+        r = assemble_blocks(pages, structure_llm(toc_pages=()))
+        self.assertIn("⚠️ 识别失败（页 2）", r["chapters"][0]["md"])
+
+
+class TestDeliveryVerdict(unittest.TestCase):
+    def _report(self, **kw):
+        base = {"structure_mode": "llm",
+                "epubcheck": {"pass": True, "message": ""},
+                "conservation": {"ok": True, "ratio": 0.97},
+                "quality": {}}
+        base.update(kw)
+        return base
+
+    def test_all_green_pass(self):
+        self.assertEqual(delivery_verdict(self._report()), "pass")
+
+    def test_single_chapter_review(self):
+        """single_chapter 是 LLM 全败兜底 → review。"""
+        self.assertEqual(delivery_verdict(self._report(structure_mode="single_chapter")),
+                         "review")
+
+    def test_epubcheck_fail_review(self):
+        self.assertEqual(delivery_verdict(
+            self._report(epubcheck={"pass": False, "message": "x"})), "review")
+
+    def test_conservation_fail_review(self):
+        self.assertEqual(delivery_verdict(
+            self._report(conservation={"ok": False, "ratio": 0.90})), "review")
+
+    def test_glm_headings_pass(self):
+        """glm_headings 降级但有标题 → 结构有依据，算 pass（其余绿时）。"""
+        self.assertEqual(delivery_verdict(self._report(structure_mode="glm_headings")),
+                         "pass")
+
+    def test_no_chapters_pass(self):
+        self.assertEqual(delivery_verdict(self._report(structure_mode="no_chapters")),
+                         "pass")
+
+
+if __name__ == "__main__":
+    unittest.main()

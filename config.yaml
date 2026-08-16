@@ -11,16 +11,17 @@ ocr:
       confidence_threshold: 0.0
     glm:
       enabled: true                  # 云端高档（可选）
-    mineru:
-      enabled: false                 # 可选；默认关（不稳）。选中 MinerU 卡时仍会构建
+    vlm:
+      enabled: true                  # 云端视觉 OCR 档（无 key 时构造自动跳过）
     # paddleocr_vl 已退役，请用 paddleocr
+    # MinerU 已退役（2GB 显存约束下 hybrid 不可用、pipeline 不稳）
 
   preprocess:
     denoise: true
 
 batch:
   max_workers: 1
-  ocr_workers: 0                     # 0=自动（GLM/Rapid→2，PaddleOCR/MinerU→1）
+  ocr_workers: 0                     # 0=自动（GLM/Rapid→2，PaddleOCR→1）
   file_filter:
     extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"]
     min_size: 0

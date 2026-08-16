@@ -1,0 +1,301 @@
+"""
+T5 切章与守恒 + 硬交付线
+
+设计约束（.zcode/plans/v2-refactor-final.md T5 / 执行增补 1）：
+- 章条目经 locate_title_in_pages 找锚点（与质检门共用同一匹配器），页池排除目录页
+- 两行拆分标题（「第一章」+「绪论」）拼接再匹配；未命中条目归前章，不造占位章
+- 首锚点前 → 前言章；back_matter 起点 → 附录章
+- 字数守恒（修正口径）：分母排除错误/空白/目录页/图表占位页；<95% 逐级追回，仍不达标照常出书
+- 跨页合并 _merge_cross_page_paragraphs 已在 _collect_page_blocks 阶段全页跑过（保持现顺序）
+"""
+
+from __future__ import annotations
+
+import re
+
+from core.epub_generator import _BACK_MATTER_RE, _is_back_matter
+from core.generation.evidence import expand_toc_page_range
+from core.generation.llm_structure import extract_glm_headings, locate_title_in_pages
+from core.text_utils import _normalize_title
+
+# 图表占位页：整页只有 [图]/[表]/[公式] 等占位符（守恒分母排除项）
+_CHART_PLACEHOLDER_RE = re.compile(r"^\[?(?:图|表|公式|图片|表格|插图)[\d．.\-\s]*\]?$")
+# 前置类章标题：首个锚点是这类标题时，前置内容并入该章（不再另造「前言」章，
+# 避免 LLM 大纲本身含「序/前言」时出现重复章——K3 福柯实跑踩过）
+_FRONT_MATTER_TITLE_RE = re.compile(
+    r"^(?:自序|代序|序言|序|前言|导言|引言|导读|献词|致谢|编者按|出版说明)")
+CONSERVATION_RATIO = 0.95
+
+
+def _strip_consumed_heading(md: str, title: str) -> str:
+    """切章锚点行已被用作章标题，从章内容里去掉，避免 h1+h2 双重渲染。
+
+    只看第一个非空行：是标题（# 前缀或短行）且 norm 等于章名 → 丢弃该行。
+    """
+    if not md or not title:
+        return md
+    lines = md.splitlines()
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+?)\s*$", s)
+        cand = m.group(1) if m else (s if len(s) <= 40 else None)
+        if cand and _normalize_title(cand) == _normalize_title(title):
+            return "\n".join(lines[i + 1:]).lstrip("\n")
+        return md  # 首行不是该章标题，原样返回
+    return md
+
+
+def _page_view(pb: dict) -> str:
+    """页面内容视图：错误页转「⚠️ 识别失败」引用块（永远有字，不中断出书）。"""
+    if pb.get("is_error"):
+        return (f"> ⚠️ 识别失败（页 {pb.get('page_num')}）："
+                f"{(pb.get('content') or 'OCR 未生成结果').strip()}")
+    return pb.get("content") or ""
+
+
+def _is_chart_placeholder(pb: dict) -> bool:
+    content = (pb.get("content") or "").strip()
+    return bool(content) and _CHART_PLACEHOLDER_RE.fullmatch(content)
+
+
+def _build_anchors(page_blocks: list[dict], structure: dict, skip_pages: set) -> list[dict]:
+    """生成章锚点列表 [{title, level, pi, li, anchor_page}]，按页序，norm 去重。
+
+    - 有 outline（llm 模式）：outline 条目逐个定位；未命中条目归前章（不造占位章）
+    - 无 outline（no_chapters/glm_headings 兜底）：GLM 页 level≤2 标题切章
+    """
+    outline = structure.get("outline") or []
+    anchors: list[dict] = []
+    seen: set[str] = set()
+
+    def push(entry: dict) -> None:
+        norm = _normalize_title(entry["title"])
+        if not norm or norm in seen:
+            return
+        loc = locate_title_in_pages(entry["title"], page_blocks,
+                                    skip_pages=skip_pages, two_line=True)
+        if loc is None:
+            return  # 未命中：内容归前章
+        seen.add(norm)
+        anchors.append({
+            "title": entry["title"], "level": entry.get("level", 2),
+            "pi": loc[0], "li": loc[1],
+            "anchor_page": page_blocks[loc[0]].get("page_num"),
+        })
+
+    if outline:
+        for e in outline:
+            if not (isinstance(e, dict) and e.get("title")):
+                continue
+            # 只按卷/章（level≤2）切章：节（level 3）留在章内作正文标题，
+            # 否则中医教材类「第一节/一、」条目会把书切成几百个碎片章
+            if int(e.get("level") or 2) >= 3:
+                continue
+            push({"title": e["title"], "level": e.get("level", 2)})
+    else:
+        for h in extract_glm_headings(page_blocks):
+            push({"title": h["title"], "level": h.get("level", 2)})
+
+    anchors.sort(key=lambda a: (a["pi"], a["li"]))
+    return anchors
+
+
+def _slice_md(page_blocks: list[dict], start_pi: int, start_li: int,
+              end_pi: int, end_li: int, skip_pages: set) -> str:
+    """半开区间 [start, end) 的 md 切片：跳过目录页/图表占位页；错误页转引用块。
+
+    - 同页双锚点（start_pi == end_pi）：直接切行区间
+    - end 为 (len(page_blocks), 0)：表示到全书末尾，最后整页都收
+    - end 锚点在页中间时，该页 [0, end_li) 行属于**前一章**——
+      早期版本把锚点页整个划给下一章，锚点前的半页内容被静默丢弃
+      （K3 温病学守恒 67% 的根因）
+    """
+    if start_pi == end_pi:
+        pb = page_blocks[start_pi]
+        if pb.get("page_num") in skip_pages or _is_chart_placeholder(pb):
+            return ""
+        lines = _page_view(pb).splitlines()
+        return "\n".join(lines[start_li:end_li]) if end_li > start_li else ""
+
+    parts: list[str] = []
+    # 上界含 end_pi（收该页前 end_li 行），封顶在最后一页
+    for pi in range(start_pi, min(end_pi + 1, len(page_blocks))):
+        if pi == end_pi and end_li <= 0:
+            break  # 锚点在 end_pi 行 0：整页属于下一章
+        pb = page_blocks[pi]
+        if pb.get("page_num") in skip_pages or _is_chart_placeholder(pb):
+            continue
+        lines = _page_view(pb).splitlines()
+        s = start_li if pi == start_pi else 0
+        e = len(lines)
+        if pi == end_pi and end_li > 0:
+            e = end_li
+        if e <= s:
+            continue
+        parts.append("\n".join(lines[s:e]))
+    return "\n\n".join(p for p in parts if p.strip())
+
+
+def _find_appendix_start(page_blocks: list[dict], structure: dict) -> int | None:
+    """附录起点：back_matter_start_hint（须在书尾部）或首行即后置材料标题的页。
+
+    hint 合法性约束：后置材料必然在书尾（≥60% 页位）。LLM 偶尔把目录区/
+    前言误报成附录起点（K3 温病学：hint=14/301 → 全书被并成一个「附录」章），
+    前部 hint 直接忽略，回落到内容检测。
+    """
+    hint = structure.get("back_matter_start_hint")
+    total = page_blocks[-1].get("page_num") if page_blocks else 0
+    if (hint is not None and isinstance(hint, int)
+            and total and hint >= max(1, int(total * 0.6))):
+        for pi, pb in enumerate(page_blocks):
+            if pb.get("page_num") >= hint:
+                return pi
+    for pi, pb in enumerate(page_blocks):
+        if pb.get("is_error"):
+            continue
+        # 内容检测只在书后半部跑：前半部孤字母/短行（德文书「I」「A」行）
+        # 会误触发 _BACK_MATTER_RE 把书腰斩（回归实测黑格尔守恒 1.4%）
+        if total and pb.get("page_num", 0) < total * 0.5:
+            continue
+        view = _page_view(pb)
+        first = next((l.strip() for l in view.splitlines() if l.strip()), "")
+        if first and _is_back_matter(view) and _BACK_MATTER_RE.match(first):
+            return pi
+    return None
+
+
+def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
+    """⑤ 切章 + 字数守恒。返回：
+    {chapters, outline_final, conservation, mode, skipped_chapters}
+    chapters: [{title, md, level, front_matter, start_page, chars}]
+    """
+    # 锚点跳过页 = 宽松判定 ∪ LLM toc_pages ∪ 连续块补齐（与质检门同口径，
+    # 保证「校验命中 = 切章命中」）
+    skip_pages = set(expand_toc_page_range(sorted(
+        set(structure.get("toc_pages") or [])
+        | set(structure.get("loose_toc_pages") or []))))
+    anchors = _build_anchors(page_blocks, structure, skip_pages)
+    mode = structure.get("mode") or "single_chapter"
+
+    # 附录起点（把后续页收进「附录」章）
+    appendix_pi = _find_appendix_start(page_blocks, structure)
+    if appendix_pi is not None:
+        anchors = [a for a in anchors if a["pi"] < appendix_pi]
+
+    chapters: list[dict] = []
+    outline_final: list[dict] = []
+
+    if anchors:
+        # 前言章：第一个锚点前的非排除内容（含封面/版权/序）
+        front_md = _slice_md(page_blocks, 0, 0, anchors[0]["pi"], anchors[0]["li"],
+                             skip_pages)
+        if not front_md.strip():
+            front_md = ""
+    elif appendix_pi is not None:
+        # 无章锚点但有附录：前置页必须成「前言」章——否则 [0, appendix) 的内容
+        # 无人认领，守恒直接崩（回归实测黑格尔 1.4%）
+        front_md = _slice_md(page_blocks, 0, 0, appendix_pi, 0, skip_pages)
+    else:
+        # 全无锚点：整本一章（no_chapters/single_chapter 兜底）
+        front_md = ""
+        whole = _slice_md(page_blocks, 0, 0, len(page_blocks), 0, skip_pages)
+        if whole.strip():
+            chapters.append({"title": "", "md": whole, "level": 2,
+                             "front_matter": False,
+                             "start_page": page_blocks[0].get("page_num"),
+                             "chars": len(whole)})
+        return {"chapters": chapters, "outline_final": [], "conservation":
+                _conservation(page_blocks, chapters, skip_pages),
+                "mode": mode, "skipped_chapters": []}
+
+    # 首锚点是前置类标题（序/前言/导言…）→ 前置内容并入该章，不另造「前言」章
+    merge_front = bool(
+        anchors and front_md
+        and _FRONT_MATTER_TITLE_RE.match(anchors[0]["title"].strip()))
+    if front_md and not merge_front:
+        chapters.append({"title": "前言", "md": front_md, "level": 0,
+                         "front_matter": True,
+                         "start_page": page_blocks[0].get("page_num"),
+                         "chars": len(front_md)})
+
+    # 按锚点逐章切
+    for i, a in enumerate(anchors):
+        end_pi, end_li = (len(page_blocks), 0) if i == len(anchors) - 1 \
+            else (anchors[i + 1]["pi"], anchors[i + 1]["li"])
+        md = _slice_md(page_blocks, a["pi"], a["li"], end_pi, end_li, skip_pages)
+        if i == 0 and merge_front:
+            md = f"{front_md.strip()}\n\n{md}" if md.strip() else front_md
+        if not md.strip():
+            continue  # 空章不落（无空章硬要求）
+        # 守恒基数按剥离前的原始切片算：标题行没有被丢，只是改以章名呈现
+        chars = len(md)
+        md = _strip_consumed_heading(md, a["title"])
+        chapters.append({"title": a["title"], "md": md, "level": a["level"],
+                         "front_matter": False, "start_page": a["anchor_page"],
+                         "chars": chars})
+        outline_final.append({"title": a["title"], "level": a["level"],
+                              "anchor_page": a["anchor_page"]})
+
+    # 附录章
+    if appendix_pi is not None:
+        md = _slice_md(page_blocks, appendix_pi, 0, len(page_blocks), 0, skip_pages)
+        if md.strip():
+            chapters.append({"title": "附录", "md": md, "level": 2,
+                             "front_matter": False,
+                             "start_page": page_blocks[appendix_pi].get("page_num"),
+                             "chars": len(md)})
+
+    conservation = _conservation(page_blocks, chapters, skip_pages)
+    return {"chapters": chapters, "outline_final": outline_final,
+            "conservation": conservation, "mode": mode, "skipped_chapters": []}
+
+
+def _conservation(page_blocks: list[dict], chapters: list[dict],
+                  skip_pages: set) -> dict:
+    """字数守恒（修正口径 C1）。
+
+    分母 = Σ 非错误、非空白、非目录页、非图表占位页的 content 字符数；
+    分子 = Σ 各章 md 字符数（切章后、渲染清洗前——清洗损失不在此口径内）。
+    """
+    excluded = {"toc_pages": 0, "blank": 0, "error": 0, "chart": 0}
+    denominator = 0
+    for pb in page_blocks:
+        content = (pb.get("content") or "").strip()
+        if pb.get("is_error"):
+            excluded["error"] += 1
+            continue
+        if not content:
+            excluded["blank"] += 1
+            continue
+        if pb.get("page_num") in skip_pages:
+            excluded["toc_pages"] += 1
+            continue
+        if _is_chart_placeholder(pb):
+            excluded["chart"] += 1
+            continue
+        denominator += len(content)
+
+    numerator = sum(ch.get("chars", len(ch.get("md", ""))) for ch in chapters)
+    ratio = (numerator / denominator) if denominator else 0.0
+    ok = ratio >= CONSERVATION_RATIO
+    return {"denominator": denominator, "numerator": numerator,
+            "ratio": round(ratio, 4), "ok": ok, "excluded": excluded}
+
+
+def delivery_verdict(report: dict) -> str:
+    """硬交付线：三绿 = pass（成品），任一不达标 = review（需人工复核）。
+
+    三绿：① epubcheck 0错0警；② 守恒 ≥95%；③ structure_mode 有依据
+    （llm / no_chapters / glm_headings；single_chapter 是 LLM 全败兜底 → review）。
+    """
+    structure_ok = report.get("structure_mode") in ("llm", "no_chapters", "glm_headings")
+    epub_ok = bool((report.get("epubcheck") or {}).get("pass"))
+    conserv_ok = bool((report.get("conservation") or {}).get("ok"))
+    quality = report.setdefault("quality", {})
+    quality["gates"] = {"epubcheck": epub_ok, "conservation": conserv_ok,
+                        "structure": structure_ok}
+    overall = "pass" if (structure_ok and epub_ok and conserv_ok) else "review"
+    quality["overall"] = overall
+    return overall

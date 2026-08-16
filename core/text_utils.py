@@ -122,6 +122,11 @@ _PAGE_NOISE_RE = re.compile(
 # 结构标题（严格）：只认这些，不靠字号/裸数字
 # 顺序敏感：更具体的规则放前面（第X节 先于 第X章/篇/…）
 _STRUCT_RULES: list[tuple[re.Pattern[str], int]] = [
+    # 后缀序号篇名（古籍/类书）：「湿渴病脉证治第二」「脏腑经络先后病脉证第一」
+    # 金匮要略各篇格式，序号在末尾。正文行极少以「第X」结尾（全库误伤 5 行/1 本）。
+    (re.compile(
+        r"^.{2,24}第[零一二三四五六七八九十百]+$"
+    ), 2),
     # 第X节 …（章下小节，level 3，nav 嵌套用）
     (re.compile(
         r"^第[零一二三四五六七八九十百千〇两0-9]+\s*节"
@@ -238,13 +243,23 @@ def _median(values: list[float], default: float = 0.0) -> float:
 
 
 def _normalize_title(text: str) -> str:
-    """归一化标题，便于目录与正文对齐。"""
+    """归一化标题，便于目录与正文对齐。
+
+    - 去 HTML/空白/markdown 前缀
+    - 去掉开头序号（「1. 黑格尔…」「（一）基本内容」「一、温病」→ 正文无序号标题可对齐）
+    - 去掉目录点引线+页码尾巴（「… ( 1 )」「... ( 1 )」「…… 12」）
+    """
     s = _HTML_TAG_RE.sub("", text or "")
     s = s.strip().strip("#").strip()
     s = s.replace("　", " ")
+    # 去掉开头序号：数字点「1. 」/ 中文括号序号「（一）」/ 中文顿号序号「一、」
+    s = re.sub(r"^\d{1,2}[\.、．]\s*", "", s)
+    s = re.sub(r"^[（(][零一二三四五六七八九十百]+[)）]\s*", "", s)
+    s = re.sub(r"^[零一二三四五六七八九十百]+[、．.]\s*", "", s)
     s = re.sub(r"\s+", "", s)
     s = s.replace("—", "-").replace("–", "-").replace("：", ":").replace("．", ".")
     # 去掉目录常见页码尾巴
+    s = re.sub(r"[\.·…．。…]{2,}.*$", "", s)  # 点引线「...（1）」尾巴
     s = re.sub(r"[\.·…．。…]{2,}\d{1,4}$", "", s)
     s = re.sub(r"/\s*\d{1,4}$", "", s)
     s = re.sub(r"\d{1,4}$", "", s) if re.search(r"[章节篇部回卷集节]$", s[:-1] if len(s) > 1 else "") else s
@@ -494,6 +509,23 @@ def _match_outline_title(line: str, outline_norms: dict[str, dict]) -> dict | No
     return None
 
 
+def _clean_toc_title(title: str) -> str:
+    """清理目录条目标题：去开头序号、去点引线+页码尾巴，保留原样格式。
+
+    目录条目常是「1. 黑格尔与古代哲学家的辩证法... ( 1 )」：
+    - 去开头序号「1. 」（正文标题通常无序号）
+    - 去点引线「... ( 1 )」尾巴（保留标题本体）
+    """
+    s = (title or "").strip().strip("#").strip()
+    s = re.sub(r"^\d{1,2}[\.、．]\s*", "", s)
+    s = re.sub(r"^[（(][零一二三四五六七八九十百]+[)）]\s*", "", s)
+    s = re.sub(r"^[零一二三四五六七八九十百]+[、．.]\s*", "", s)
+    # 点引线+页码尾巴：「... ( 1 )」「…… 12」「··· 28」
+    s = re.sub(r"[\.·…．。…]{2,}.*$", "", s)
+    s = re.sub(r"\s*[（(]?\s*\d{1,4}\s*[)）]?\s*$", "", s)
+    return s.strip()
+
+
 def apply_outline_promotion(text: str, outline: list[dict]) -> str:
     """用权威大纲把正文匹配行升为标题；未匹配的假标题已在 sanitize 去掉。"""
     if not text or not outline:
@@ -514,7 +546,10 @@ def apply_outline_promotion(text: str, outline: list[dict]) -> str:
         if ent:
             level = int(ent.get("level") or 2)
             level = max(1, min(3, level))
-            out.append(f"{'#' * level} {ent['title']}")
+            # 写回用「清理后的标题」：目录条目常带序号/点引线页码
+            # （「1. 黑格尔…... ( 1 )」），正文标题本身更干净，避免污染。
+            clean_title = _clean_toc_title(ent["title"])
+            out.append(f"{'#' * level} {clean_title}")
         else:
             out.append(line)
     return "\n".join(out)
@@ -837,10 +872,16 @@ _SOURCE_LINK_RE = re.compile(
     r"^[^\n]*\b(?:annas\.blog\.org|duxu-exclusive\.html|z-lib\.sk|1lib\.sk|z-lib\.org|libgen)[^\n]*$",
     re.I | re.M,
 )
-# R3 图片占位符：![](page=N,bbox=[...]) —— 无图片资源落地，删死链
+# R3 图片占位符/死链：![](page=N,bbox=[...]) 及一切 markdown 图片引用
+# （OCR 残留的 ![](images/xxx.jpg) 指向不存在的本地资源，epubcheck RSC-007 实测）
 _IMG_PLACEHOLDER_RE = re.compile(r"!\[\]\(page=[^\)]*\)")
-# R4 HTML 标签：<div ...>...</div> 等 —— 去标签留内容（成对块级标签）
-_HTML_BLOCK_TAG_RE = re.compile(r"</?(?:div|span|p|center|font|b|i|strong|em)\b[^>]*>")
+_ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+# R4 HTML 标签：<div ...>...</div> 等 —— 去标签留内容（成对块级标签）。
+# 含表格族/img/a：OCR 残片里的 <a href="p1">、<img width>、<caption> 等错位标签
+# 会让 epubcheck RSC-005/007 报错（K3 温病学/回归实跑踩过）
+_HTML_BLOCK_TAG_RE = re.compile(
+    r"</?(?:div|span|p|center|font|b|i|strong|em|a"
+    r"|table|thead|tbody|tfoot|caption|tr|td|th|img|figure|figcaption)\b[^>]*>")
 # R5 目录点引线 + 页码：行内 「··· 28」 / 「... 28」 / 「. . . 28」
 # 保留标题，只删点引线和页码尾巴
 _TOC_DOTS_TAIL_RE = re.compile(
@@ -860,12 +901,63 @@ _PAGE_CONT_RE = re.compile(r"【接上页】|【接下页】")
 _LONE_PAGE_NUM_RE = re.compile(
     r"^\s*(?:—\s*\d{1,4}\s*—|\d{1,4})\s*$"
 )
+# R9 伪链接：OCR 引注把「（见 p.159）」识别成 [text](p.159) 这类 markdown 链接，
+# 渲染成非法/死 URL（epubcheck RSC-020/RSC-007 实测）。去链接语法、保留文字。
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(([^)\n]{1,120})\)")
+# 合法链接目标：锚点 / 绝对 URL / 带常见文件扩展名的相对路径
+_LINK_TARGET_OK_RE = re.compile(
+    r"\.(?:html?|xhtml|css|png|jpe?g|gif|svg|webp|md|pdf|epub|txt)$", re.I)
+
+
+def _md_link_target_ok(url: str) -> bool:
+    u = url.strip()
+    if not u:
+        return False
+    if u.startswith(("#", "http://", "https://", "mailto:", "/")):
+        return True
+    # 相对资源必须有文件扩展名——「p.159」「p. XVII」「见附录」都不是链接
+    return bool(_LINK_TARGET_OK_RE.search(u))
+
+
+# R10 LaTeX 数学残片：\mathrm{Z} → Z、\dot{x} → x、$...$（数学式）→ 内容。
+# 学术书 OCR 常带 LaTeX，渲染后 \mathrm 会变成非法 XHTML 属性（epubcheck RSC-005 实测）
+_LATEX_CMD_BRACE_RE = re.compile(r"\\[a-zA-Z]+\{([^{}]*)\}")
+_LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
+_MATH_DOLLAR_RE = re.compile(r"\$([^$\n]{1,120})\$")
+
+
+def _strip_latex(s: str) -> str:
+    """LaTeX 残片清洗（须在 R6 圈号转换之后跑，别抢 \\textcircled 的活）。
+
+    顺序：先解包 $..$（此时反斜杠还在，能判别数学式），再剥 \\cmd{..} 与裸命令
+    ——反过来会先把判别依据吃掉。
+    """
+    # 下标/上标花括号先展开：X_{k} → X_k。不展开的话 markdown 的 attr_list
+    # 扩展会把 {k} 当属性表，渲染出 <em k="k"> 这种非法 XHTML（回归实测）
+    s = re.sub(r"([_^])\{([^{}]*)\}", r"\1\2", s)
+
+    def _unmath(m):
+        inner = m.group(1)
+        # 只有确实像数学式（含反斜杠/花括号/上下标符）才解包 $..$，
+        # 普通美元金额（$100）不动
+        return inner if re.search(r"[\\{}^_]", inner) else m.group(0)
+
+    s = _MATH_DOLLAR_RE.sub(_unmath, s)
+    for _ in range(3):
+        new = _LATEX_CMD_BRACE_RE.sub(r"\1", s)
+        if new == s:
+            break
+        s = new
+    s = _LATEX_CMD_RE.sub("", s)
+    # 命令展开后可能新产生简单花括号（\epsilon_{\text{x}} 剥壳后成 _{x}）——
+    # 末尾再展开一次，否则第二遍清洗（adapter+输出层各一遍）结果不一致
+    return re.sub(r"([_^])\{([^{}]*)\}", r"\1\2", s)
 
 
 def clean_publish_markdown(md: str) -> str:
     """出版前清洗 OCR/MD 杂字。adapter 入库前 + 输出层兜底共用此函数。
 
-    按 R1-R8 顺序应用（每条都有世纪.epub 实测样本支撑）：
+    按 R1-R11 顺序应用（每条都有实测样本支撑）：
       R1 删源文件元数据 JSON 块 + 前导英文说明
       R2 删来源链接行（annas.blog.org 等）
       R3 删图片占位符死链 ![](page=N,bbox=[...])
@@ -874,6 +966,9 @@ def clean_publish_markdown(md: str) -> str:
       R6 $\textcircled{N}$ → [^N] 脚注引用
       R7 删【接上页】/【接下页】
       R8 删孤立页码行
+      R10 LaTeX 残片清洗（先于 R9：解包会拼出新伪链接）
+      R9 伪链接去链接语法留文字（殿后兜 R10 的产物）
+      R11 删控制字符
 
     幂等：多次调用结果一致（adapter 清一遍、输出层再清一遍不叠加副作用）。
     """
@@ -890,8 +985,9 @@ def clean_publish_markdown(md: str) -> str:
     # R2 来源链接
     s = _SOURCE_LINK_RE.sub("", s)
 
-    # R3 图片死链占位符
+    # R3 图片死链占位符 + 一切 markdown 图片引用（EPUB 不内嵌图片，全是死链）
     s = _IMG_PLACEHOLDER_RE.sub("", s)
+    s = _ANY_MD_IMG_RE.sub("", s)
 
     # R4 HTML 块标签（去标签留内容）
     s = _HTML_BLOCK_TAG_RE.sub("", s)
@@ -921,6 +1017,20 @@ def clean_publish_markdown(md: str) -> str:
         if not _LONE_PAGE_NUM_RE.match(line.strip())
     )
 
+    # R10 LaTeX 残片（在 R6 之后，避免抢 \textcircled）
+    s = _strip_latex(s)
+
+    # R9 伪链接：非法/死目标去链接语法留文字。
+    # 必须在 R10 之后：LaTeX 解包会把「[6]$(p.139\backslash 165)$」拼成
+    # 「[6](p.139 165)」这种带空格 URL 的伪链接（回归实测第1/4辑 RSC-007/020）
+    s = _MD_LINK_RE.sub(
+        lambda m: m.group(1) if not _md_link_target_ok(m.group(2)) else m.group(0),
+        s)
+
+    # R11 控制字符：OCR 源数据偶带 NUL(0x0) 等，是非法 XML 字符
+    # （epubcheck RSC-016 实测剑桥欧洲经济史）
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+
     # 收尾：压掉清洗产生的连续空行（>2 连续空行压成 2）
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip() + "\n" if s.strip() else ""
@@ -930,14 +1040,31 @@ def clean_publish_markdown(md: str) -> str:
 _TOC_LINE_COUNT_RE = re.compile(
     r"[·\.…．。]{2,}\s*\d{1,4}\s*$"
 )
+# GLM 结构化目录页：`# 第X章` / `## 第X节` 标题行（可带 markdown 前缀或页码尾巴）
+_STRUCT_HEADING_LINE_RE = re.compile(
+    r"^#{1,6}\s*第[零一二三四五六七八九十百千〇两0-9]+\s*[章篇部回卷集节]\b"
+)
 
 
-def is_toc_page(content: str) -> bool:
+def is_toc_page(content: str, *, merged_lines: bool = False) -> bool:
     """判断一页是否为目录页。
 
     判据（任一即可）：
     - 页内点引线行（··· / ... + 页码）≥3 条
     - 目录标题行（「目录」/「CONTENTS」）存在且有点引线行 ≥1 条
+    - 目录标题行存在且页内「第X章/第X节」结构标题行 ≥3 条
+      （GLM 结构化目录页：无点引线，`## 目 录` 头 + 连续 `# 第X章`/`## 第X节`）
+    - 目录标题行存在且整页几乎无长句、短条目行多（梅洛「序 001」连排格式）
+
+    无目录头的目录续页（整页短条目、无长句）按 merged_lines 区分：
+    - merged_lines=True：GLM 等会把正文合并成长段的引擎——正文页必有
+      >60 字长行，整页全短行只能是目录/列表页，直接成立；
+    - merged_lines=False：pdf_text 直通 / paddle / rapid / 纯文本文件等
+      保留印刷断行的来源——正文页同样满足「短行≥10 且长句==0」，
+      必须再有条目形证据：过半短行以页码收尾（或点引线/「N/N」数字对）。
+      否则整本书正文会被误判成目录页、在 EPUB 切章时整本剔除——
+      实测：同志与情人 305 页误杀 268 页、罗莎·卢森堡全集一卷 834 页
+      误杀 789 页、伽达默尔著作集第8卷 600+ 页误杀，EPUB 只剩 1 章空壳。
 
     目录页正文不进 _split_chapters，但其结构仍供 extract_outline_from_pages 抽大纲。
     """
@@ -947,8 +1074,48 @@ def is_toc_page(content: str) -> bool:
     dot_count = sum(1 for ln in lines if _TOC_LINE_COUNT_RE.search(ln.strip()))
     if dot_count >= 3:
         return True
-    has_header = any(_TOC_HEADER_RE.match(ln.strip()) for ln in lines)
-    return has_header and dot_count >= 1
+    # 目录头（兼容 GLM 输出带 markdown 前缀：`## 目 录`；OCR 丢字 `## 目`）
+    def _has_header(ln: str) -> bool:
+        s = ln.strip().strip("# ").strip()
+        if _TOC_HEADER_RE.match(s):
+            return True
+        # OCR 丢「录」：「目」单独成行且是页内短行（排除正文里的「目的」等）
+        if re.fullmatch(r"目", s):
+            return True
+        return False
+    has_header = any(_has_header(ln) for ln in lines)
+    # 目录页特征：整页几乎无长正文句（目录页全是短条目行）+ 短条目行多。
+    # 有目录头时短行≥5 即可（梅洛-庞蒂 p24「序 001」连排格式只有 9 行短条目），
+    # 且可容忍 1 条长行（作者名/丛书名）。
+    long_sentence = sum(1 for ln in lines if len(ln.strip()) > 60)
+    short_lines = sum(1 for ln in lines if 1 <= len(ln.strip()) <= 40)
+    if has_header and dot_count >= 1:
+        return True
+    # GLM 结构化目录页：目录头 + ≥3 个「第X章/节」标题行（无点引线）
+    if has_header:
+        struct_count = sum(
+            1 for ln in lines
+            if _STRUCT_HEADING_LINE_RE.match(ln.strip())
+        )
+        if struct_count >= 3:
+            return True
+        # 目录头页：整页短条目、几乎无长句
+        if long_sentence <= 1 and short_lines >= 5:
+            return True
+    # 目录续页（多页目录后续页）：无目录头、无点引线、无「第X章」字眼
+    # （金匮「脏腑经络先后病脉证第」、伤寒「伤寒卒病论集(原序)」），
+    # 但整页是短条目行（无长句）—— 目录页特征
+    if not has_header and long_sentence == 0 and short_lines >= 8:
+        if merged_lines and short_lines >= 10:
+            return True
+        # 断行来源（pdf_text/paddle/rapid/文本文件）：须有条目形证据——
+        # 过半短行以页码收尾，或点引线/「N/N」数字对（福柯 p8 目录头丢失页）
+        page_tail = sum(1 for ln in lines if re.search(r"\d{1,4}\s*$", ln.strip()))
+        slash_num = sum(1 for ln in lines if re.search(r"\d{1,4}\s*/\s*\d{1,4}", ln.strip()))
+        entry_like = max(page_tail, slash_num * 2) + dot_count
+        if entry_like >= max(3, short_lines // 2):
+            return True
+    return False
 
 
 def _merge_cross_page_paragraphs(page_blocks: list[dict]) -> list[dict]:
@@ -982,6 +1149,11 @@ def _merge_cross_page_paragraphs(page_blocks: list[dict]) -> list[dict]:
         if not cur_paras:
             continue
         last_para = cur_paras[-1].strip()
+        # 整页是目录页（结构化标题/点引线）→ 不合并（目录页与正文不连排，
+        # GLM 目录页无点引线，仅靠 is_toc_page 判定；engine 缺省按断行来源
+        # 走严格判据，宁可少合并也不错并正文）
+        if is_toc_page(cur_content, merged_lines=(cur.get("engine") == "glm")):
+            continue
         # 句末标点结尾 → 不合并
         if _SENT_END_RE.search(last_para):
             continue

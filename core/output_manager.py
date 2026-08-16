@@ -1,39 +1,31 @@
 """
 输出管理模块
-负责：Markdown 输出（连续内容 + 结构书签 TOC）与共享页面收集。
+负责：Markdown 输出（v2 生成管线）与共享页面收集。
 
-书签规则：
-- 用章节标题做大纲，不用「第 N 页」
-- 页锚点 <a id="pN"> 仅内部定位，不出现在书签名
-- 标题/大纲只在文档级 structure_document_markdown 处理一次，避免多处互相覆盖
-
-页面收集不变量（md / epub 共享，勿让两套漂移）：
-- 文本优先级：ocr_md_text > ocr_text（写入侧保证二者同次更新，避免脏链）
-- 空白页跳过不占位
-- 识别失败页标记 is_error，由各 writer 自行决定呈现（md 转引用块、epub 同理）
+v2 起（.zcode/plans/v2-refactor-final.md T10）：
+- save_markdown_output 保留旧签名，内部改走 core.generation.pipeline（六阶段），
+  GUI/调用方零改动；旧 structure_document_markdown 调用点已移除。
+- _collect_page_blocks 仍是 md/epub 共享的页面收集不变量（md>text、空白跳过、
+  错误页标记、跨页合并），供 v2 管线 ① collect 复用。
 """
 
 from pathlib import Path
-
-from core.text_utils import (
-    _merge_cross_page_paragraphs,
-    structure_document_markdown,
-)
 
 
 def _collect_page_blocks(pages: list) -> list[dict]:
     """把数据库页面记录归一化为统一的 page_blocks。
 
     返回 [{page_num, content, is_error}, ...]，按页序。
-    供 save_markdown_output / save_epub_output 共用，避免两条收集逻辑漂移。
+    供 v2 pipeline.collect / save_epub_output 共用，避免两条收集逻辑漂移。
 
     - ocr_md_text 优先于 ocr_text；二者皆空则跳过（空白页不占位）
     - ocr_status != done 视为错误页，错误信息进 content 且 is_error=True
     - 跨页断句合并：上页末段与下页首段若属同段则连起来
-    - 清洗（clean_publish_markdown）不在本函数做：留给 epub 的
-      _clean_pages_for_chaptering 和 md 的 structure_document_markdown 各自做，
+    - 清洗（clean_publish_markdown）不在本函数做：留给管线 ⑥ render 统一做，
       因为 outline 抽取需要原始点引线（清洗会删点引线，须在大纲抽取之后）
     """
+    from core.text_utils import _merge_cross_page_paragraphs
+
     page_blocks: list[dict] = []
 
     for p in pages:
@@ -61,6 +53,9 @@ def _collect_page_blocks(pages: list) -> list[dict]:
             "page_num": pn,
             "content": content,
             "is_error": False,
+            # 引擎标记：is_toc_page 靠它区分「GLM 长段合并」与「pdf_text/paddle
+            # 印刷断行」来源（断行正文页与目录续页同为整页短行，需不同判据）
+            "engine": p.get("ocr_engine"),
             "words_json": p.get("ocr_words_json"),
         })
 
@@ -70,18 +65,18 @@ def _collect_page_blocks(pages: list) -> list[dict]:
 
 
 def save_markdown_output(output_dir: str, filename: str, pages: list) -> str:
-    """生成连续 Markdown 输出。
+    """生成 Markdown 输出（v2 管线：结构恢复 + 锚点切章 + 出版清洗 + 书签 TOC）。
 
     - 文本优先级：ocr_md_text > ocr_text（由 _collect_page_blocks 保证）
-    - 空白页跳过不占位
-    - 文首生成「书签」TOC（真标题锚点）
+    - 空白页跳过不占位；识别失败页以「⚠️ 识别失败」引用块呈现
     """
+    # 延迟导入避免环：pipeline ① collect 复用本模块 _collect_page_blocks
+    from core.generation.pipeline import GenerateOptions, generate
+
     out_dir = Path(output_dir) / "markdown"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}.md"
 
-    page_blocks = _collect_page_blocks(pages)
-
-    body, _outline = structure_document_markdown(page_blocks)
-    out_path.write_text(body if body else "", encoding="utf-8")
+    result = generate(output_dir, filename, pages, GenerateOptions(epub=False))
+    out_path.write_text(result.get("md") or "", encoding="utf-8")
     return str(out_path)

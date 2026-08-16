@@ -1,0 +1,290 @@
+"""
+T2 结构恢复 + 确定性质检门 + 自动重试回路（本版核心）
+
+设计约束（.zcode/plans/v2-refactor-final.md T2 / 执行增补 1）：
+- LLM 结构输出不轻信：过确定性质检门（代码裁决）才用
+- 不过门带反馈自动重试最多 2 次；重试用尽 → 返回失败由 pipeline 降级
+- 匹配器 match_title_in_pages 校验与切章共用；搜索页池排除目录页——
+  章名必然出现在目录页，不排除会把所有章锚到目录页
+- 错误一律带 error_type 不抛（项目硬约定）
+"""
+
+from __future__ import annotations
+
+import re
+
+from core.generation.evidence import build_evidence_prompt, expand_toc_page_range
+from core.text_utils import _normalize_title
+
+SYSTEM_PROMPT = """你是专业的书籍结构分析引擎。你的任务是分析一本中文书 OCR 后的前部页面，
+恢复这本书的权威章节大纲。规则：
+- 只依据给出的材料判断，绝不臆造书中不存在的章节
+- outline 条目的标题必须能在正文里逐字或近似找到（OCR 可能有少量错字）
+- outline 只要卷/章两级：level 1=部件(卷/篇)，level 2=章；不要输出节/小节条目
+  （全书 outline 控制在 60 条以内，宁缺勿滥）
+- page_hint 是该标题可能出现的页码（1-based，按给出材料的页码），不确定填 null
+- 如果这本书没有明确的章节结构（如小说、散文、书信集），outline 返回空数组 []，
+  这是完全合法的答案，不要硬凑
+- 输出严格的 JSON，不加任何解释文字、不用 markdown 围栏"""
+
+_MD_HEADING_RE = re.compile(r"^(#{1,2})\s+(.+?)\s*$")
+_MIN_HIT_RATE = 0.6
+_MAX_CHAPTERS = 120
+_MAX_ENTRIES = 300
+# 兜底：产出 Markdown 标题的云端引擎（db 里的 engine 字符串，不是卡片 id）
+_HEADING_ENGINES = ("glm", "vlm")
+
+
+def _norm_hit(ln: str, norm: str) -> bool:
+    """单行归一化后与目标标题是否命中：完全相等，或一侧含另一侧且短者 ≥4 字。"""
+    if not ln:
+        return False
+    if ln == norm:
+        return True
+    shorter = norm if len(norm) <= len(ln) else ln
+    if len(shorter) < 4:
+        return False
+    return norm in ln or ln in norm
+
+
+def locate_title_in_pages(title: str, pages: list[dict], *, skip_pages=None,
+                          two_line: bool = True) -> tuple[int, int] | None:
+    """在页池里定位标题，返回 (page_idx, line_idx) 或 None。
+
+    - 校验（match_title_in_pages）与切章共用本定位器，保证「校验命中 = 切章命中」
+    - two_line：支持「第一章」+「绪论」拆两行的标题拼接再匹配（计划 T5）
+    - skip_pages：目录页页码集合，锚点与校验都必须排除（执行增补 1）
+    """
+    norm = _normalize_title(title)
+    if not norm:
+        return None
+    skip = set(skip_pages or ())
+    for pi, pb in enumerate(pages):
+        if pb.get("page_num") in skip:
+            continue
+        lines = (pb.get("content") or "").splitlines()
+        for li, line in enumerate(lines):
+            ln = _normalize_title(line.strip())
+            if _norm_hit(ln, norm):
+                return (pi, li)
+            if two_line and li + 1 < len(lines) and ln:
+                # 拆两行的标题：仅当首行本身是标题的短前缀（如「第一章」）
+                # 才与下一行拼接——否则任意上文行拼上标题行都会误命中
+                # （K3 温病守恒回归：正文末句+章标题被拼成假锚点）
+                if 2 <= len(ln) <= 12 and norm.startswith(ln):
+                    joined = ln + _normalize_title(lines[li + 1].strip())
+                    if _norm_hit(joined, norm):
+                        return (pi, li)
+    return None
+
+
+def match_title_in_pages(title: str, pages: list[dict], *, skip_pages=None) -> int | None:
+    """在页池里找标题的首个命中页（校验与切章共用同一命中逻辑）。"""
+    loc = locate_title_in_pages(title, pages, skip_pages=skip_pages, two_line=True)
+    if loc is None:
+        return None
+    return pages[loc[0]].get("page_num")
+
+
+def quality_gate(outline, evidence: dict, pages: list[dict]) -> dict:
+    """确定性质检门（代码裁决，不信任 LLM）。
+
+    返回 {"ok", "feedback", "mode", "outline", "dropped"}：
+    - mode: "no_chapters"（合法空大纲）| "llm"（大纲过门）| None（不合格）
+    - outline: 过门后的清洗版（含 anchor_page），不合格时为空列表
+    - dropped: 被丢弃的标题列表（报告用）
+    """
+    dropped: list[str] = []
+
+    if not isinstance(outline, list) or not outline:
+        # no_chapters 合法性核查（堵原计划漏洞）：有目录证据却判无章节 = 矛盾
+        meta = evidence.get("meta", {}) if isinstance(evidence, dict) else {}
+        if meta.get("has_toc_evidence") or meta.get("struct_word_count", 0) >= 3:
+            return {"ok": False,
+                    "feedback": "材料中含目录页或结构词（第X章/节/篇/卷≥3处）但判定无章节，请重新分析",
+                    "mode": None, "outline": [], "dropped": []}
+        return {"ok": True, "feedback": None, "mode": "no_chapters", "outline": [], "dropped": []}
+
+    # 层级合法性：只收 1|2|3，越界（LLM 乱标 4/5）直接丢弃，不猜测
+    clean: list[dict] = []
+    for e in outline:
+        title = (e.get("title") or "").strip() if isinstance(e, dict) else ""
+        if not title:
+            dropped.append("")
+            continue
+        lv = e.get("level")
+        if isinstance(lv, str) and lv.strip().isdigit():
+            lv = int(lv.strip())
+        if not isinstance(lv, int) or lv not in (1, 2, 3):
+            lv = 2 if lv is None else lv  # None 按提示词「不确定用 2」
+        if lv not in (1, 2, 3):
+            dropped.append(title)
+            continue
+        clean.append({"title": title, "level": lv, "page_hint": e.get("page_hint")})
+    if not clean:
+        return {"ok": False, "feedback": "outline 全部条目层级非法或被清空",
+                "mode": None, "outline": [], "dropped": dropped}
+
+    # Sanity：章数(level≤2) ∈ [1,120]，总条目 ≤300
+    chapters = [e for e in clean if e["level"] in (1, 2)]
+    if not chapters:
+        return {"ok": False, "feedback": "outline 没有任何 level≤2 的章级条目",
+                "mode": None, "outline": [], "dropped": dropped}
+    if len(clean) > _MAX_ENTRIES:
+        return {"ok": False, "feedback": f"outline 总条目 {len(clean)} 超过上限 {_MAX_ENTRIES}",
+                "mode": None, "outline": [], "dropped": dropped}
+    if len(chapters) > _MAX_CHAPTERS:
+        return {"ok": False, "feedback": f"章数 {len(chapters)} 超过上限 {_MAX_CHAPTERS}",
+                "mode": None, "outline": [], "dropped": dropped}
+
+    # 命中率：每条 title 须在正文页（排除目录页）实际命中
+    skip = set(evidence.get("toc_pages") or ()) if isinstance(evidence, dict) else set()
+    kept: list[dict] = []
+    for e in clean:
+        anchor = match_title_in_pages(e["title"], pages, skip_pages=skip)
+        if anchor is None:
+            dropped.append(e["title"])
+        else:
+            kept.append({**e, "anchor_page": anchor})
+    if not kept:
+        return {"ok": False, "feedback": "outline 所有条目都未在正文命中",
+                "mode": None, "outline": [], "dropped": dropped}
+    hit_rate = len(kept) / len(clean)
+    if hit_rate < _MIN_HIT_RATE:
+        return {"ok": False,
+                "feedback": (f"outline 命中率 {hit_rate:.0%} < {_MIN_HIT_RATE:.0%}，"
+                             f"以下标题在正文找不到：{'、'.join(d for d in dropped if d)[:200]}"),
+                "mode": None, "outline": [], "dropped": dropped}
+
+    # 单调性：章(level≤2) 的 page_hint 须单调不减，违者丢弃
+    prev = -1
+    kept2: list[dict] = []
+    for e in kept:
+        ph = e["page_hint"]
+        if e["level"] in (1, 2) and isinstance(ph, int) and ph < prev:
+            dropped.append(e["title"])
+            continue
+        if isinstance(ph, int):
+            prev = ph
+        kept2.append(e)
+    kept = kept2
+    if not kept:
+        return {"ok": False, "feedback": "outline 全部条目被单调性过滤",
+                "mode": None, "outline": [], "dropped": dropped}
+
+    # 按实际锚点页排序（LLM 顺序基本就是页序，防御性重排）
+    kept.sort(key=lambda e: e["anchor_page"])
+    return {"ok": True, "feedback": None, "mode": "llm", "outline": kept, "dropped": dropped}
+
+
+def _call_entry(usage: dict, *, returned: int, matched: int, dropped: list[str],
+                retry_feedback: bool) -> dict:
+    """把 providers 的 usage 记录映射为报告 llm_calls 条目（T6 schema）。"""
+    return {
+        "layer": usage.get("layer"),
+        "model": usage.get("model"),
+        "attempt": usage.get("attempt"),
+        "ok": bool(usage.get("ok")),
+        "returned": returned,
+        "matched": matched,
+        "dropped": list(dropped),
+        "retry_feedback": retry_feedback,
+        "error_type": usage.get("error_type"),
+    }
+
+
+def recover_structure(book_title: str, evidence: dict, pages: list[dict],
+                      cascade, *, max_retries: int = 2) -> dict:
+    """跑 ④ 阶段：cascade 重出 + 质检门带反馈重试回路。
+
+    返回：
+    - ok=True: outline/mode/toc_pages/front_matter_end_hint/back_matter_start_hint/llm_calls
+    - ok=False: error=error_type 或 "quality_gate_exhausted"（pipeline 决定降级）
+    - gate_forced=True：质检门误杀放行（LLM 坚持无章节但证据矛盾，按 no_chapters 放行不阻断）
+    """
+    system = SYSTEM_PROMPT
+    user = build_evidence_prompt(book_title, evidence)
+    feedback: str | None = None
+    llm_calls: list[dict] = []
+    all_empty = True  # 每次重试都判无章节 → 最后放行（质检门误杀防护）
+
+    for attempt in range(max_retries + 1):
+        # retry_feedback 首轮就带 JSON 提示：LLM 输出非法 JSON 时 providers
+        # 会在同一调用里立即重问一次（比等质检门重试更快拿到可解析输出）
+        result = cascade.chat_json(
+            system, user,
+            retry_feedback=feedback or "上一次输出不是合法 JSON。请检查是否被截断，"
+                                        "只输出严格、完整、闭合的 JSON 本身")
+        usage = cascade.take_usage()
+        if "error_type" in result:
+            # 层失败：不重试质检（网络/配置问题，重试无意义），交 pipeline 降级
+            for u in usage:
+                llm_calls.append(_call_entry(u, returned=0, matched=0, dropped=[],
+                                             retry_feedback=bool(feedback)))
+            return {"ok": False, "outline": [], "mode": None, "toc_pages": [],
+                    "front_matter_end_hint": None, "back_matter_start_hint": None,
+                    "llm_calls": llm_calls, "error": result.get("error_type"),
+                    "gate_forced": False}
+
+        outline = result.get("outline")
+        if not isinstance(outline, list):
+            outline = []
+        toc_pages = result.get("toc_pages") if isinstance(result.get("toc_pages"), list) else []
+        # 质检门的跳过页池 = 宽松判定 ∪ LLM 判定的 toc_pages，再做连续块补齐——
+        # 目录续页（无点引线的「章名 页码」行）常只有 LLM 认得出，
+        # 不并入的话章名会命中在目录页上、命中率和锚点全错
+        ev_for_gate = dict(evidence)
+        ev_for_gate["toc_pages"] = expand_toc_page_range(sorted(
+            set(evidence.get("toc_pages") or []) | {int(t) for t in toc_pages if isinstance(t, int)}))
+        gate = quality_gate(outline, ev_for_gate, pages)
+        for u in usage:
+            llm_calls.append(_call_entry(
+                u, returned=len(outline), matched=len(gate["outline"]),
+                dropped=gate["dropped"], retry_feedback=bool(feedback)))
+
+        if gate["ok"]:
+            return {"ok": True, "outline": gate["outline"], "mode": gate["mode"],
+                    "toc_pages": toc_pages,
+                    "front_matter_end_hint": result.get("front_matter_end_hint"),
+                    "back_matter_start_hint": result.get("back_matter_start_hint"),
+                    "llm_calls": llm_calls, "error": None, "gate_forced": False}
+
+        if outline:
+            all_empty = False
+        feedback = gate["feedback"]
+        # 带反馈重出：把质检意见拼进下一次 user 消息
+        # （providers 的 retry_feedback 只在 JSON 解析失败时生效，质检重试靠这里）
+        if feedback:
+            user = (f"{user}\n\n你上一次的输出未通过确定性校验。"
+                    f"反馈：{feedback}\n请修正后重新输出，只输出严格的 JSON 本身。")
+
+    # 重试用尽
+    if all_empty:
+        # 质检门误杀防护（计划 §10）：LLM 坚持无章节，放行不阻断，标 gate_forced
+        return {"ok": True, "outline": [], "mode": "no_chapters", "toc_pages": [],
+                "front_matter_end_hint": None, "back_matter_start_hint": None,
+                "llm_calls": llm_calls, "error": None, "gate_forced": True}
+    return {"ok": False, "outline": [], "mode": None, "toc_pages": [],
+            "front_matter_end_hint": None, "back_matter_start_hint": None,
+            "llm_calls": llm_calls, "error": "quality_gate_exhausted", "gate_forced": False}
+
+
+def extract_glm_headings(pages: list[dict]) -> list[dict]:
+    """从 GLM 引擎页抽取 level≤2 原始标题，作 glm_headings 降级兜底。
+
+    pages: page_blocks（含 engine 字段，db 里 GLM 引擎字符串是 "glm"）。
+    """
+    out: list[dict] = []
+    for pb in pages:
+        if pb.get("is_error") or pb.get("engine") not in _HEADING_ENGINES:
+            continue
+        content = pb.get("content") or ""
+        for line in content.splitlines():
+            m = _MD_HEADING_RE.match(line.strip())
+            if not m:
+                continue
+            title = m.group(2).strip()
+            if title and not title.startswith("!"):
+                out.append({"title": title, "level": len(m.group(1)),
+                            "page_num": pb.get("page_num")})
+    return out
