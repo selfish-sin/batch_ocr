@@ -16,7 +16,7 @@
 | 能力 | 说明 |
 |------|------|
 | 多格式输入 | PDF（扫描件/可复制）、JPG/JPEG/PNG/TIFF/TIF/BMP/WEBP |
-| 多引擎 OCR | 默认 RapidOCR；可选 GLM / MinerU；兜底链 GLM → MinerU → Rapid |
+| 多引擎 OCR | 可选 GLM / PaddleOCR / MinerU 主引擎；逐页兜底链 GLM → PaddleOCR → RapidOCR；文档级 MinerU 默认兜底：主引擎漏页先 MinerU 补漏，再 paddle/rapid |
 | 文本层抽取 | 可复制 PDF 直接抽文本层跳过 OCR（可用 `--force-ocr` 强制硬识别） |
 | AI 校订 | 修正 OCR 错字、标点、断行；支持跨页断句修复、NGram 防重复 |
 | 外文中译 | 学术出版级翻译，术语表强制统一，脚注/编号保留 |
@@ -126,12 +126,23 @@ v4.2 起以下项均被代码真正读取：
 ocr:
   engines:
     rapid:
-      enabled: true                  # 默认本地主引擎（快 + Markdown）
+      enabled: true                  # 低档兜底（快 + Markdown）
       confidence_threshold: 0.0
     glm:
-      enabled: true                  # 云端高精度（可选）
+      enabled: true                  # 云端高精度（可选，需 API Key）
     mineru:
-      enabled: true                  # 可选高质量本地；不稳时 Rapid 兜底
+      enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY）
+      fallback: true                 # 主引擎（如 GLM）漏页 → 先 MinerU 补漏，MinerU 仍漏的页再 paddle/rapid
+    # 逐页 fallback 链顺序（卡片 id；文档级引擎 mineru-ocr 只能当主引擎，不进此链）
+    fallback_order: ["glm-ocr", "paddleocr", "rapid-ocr"]
+  # 熔断器：主引擎连续失败 failure_threshold 次后直接走 fallback；
+  # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
+  circuit_breaker:
+    failure_threshold: 5
+    cooldown_seconds: 30
+    max_cooldown_seconds: 300
+  # 主引擎冷却/熔断时，整本切 MinerU 前先轮询等待恢复的上限（秒）；恢复即提前继续
+  document_fallback_wait_seconds: 120
   preprocess:
     denoise: true
 
@@ -182,10 +193,14 @@ OCR 槽位 `slots.ocr` 指向 `visual_cards` 中的卡片。内置 MinerU 卡主
 
 ```bash
 python gui.py
-# 或双击 start.bat 选 [2]
+# 或双击 start.bat（GUI 模式）；推荐直接双击 start.vbs —— 全程无黑窗口
 ```
 
 界面包含：主处理页（标准/自定义模式、拖拽区、环节勾选、实时日志）、历史记录（含「从缓存重新输出」）、模型配置和 📊 用量。开始处理时，GUI 会把模型配置页当前选中的 OCR 卡片显式写入命令；无需先额外点击“保存配置”才能让本次选择生效。
+
+**系统托盘与桌面通知**：关闭主窗口会收进系统托盘（处理在后台继续），真正退出用托盘图标右键菜单「退出」；退出时自动强杀全部后台子进程。桌面通知只发「必须人工处理」的事件（批次完成 / 单本需复核 / 识别未完整 / API Key 缺失、鉴权失败、额度不足 / 批次异常），自动兜底处理的不打扰。行为由 `config.yaml` 的 `gui:` 段控制。
+
+**单实例**：软件运行期间再次双击桌面图标（或任何启动方式）不会另开新进程，而是唤起已运行实例的主窗口（包括从托盘收回）——重复点击永远只有一个实例。
 
 ### 7.2 命令行（CLI）
 

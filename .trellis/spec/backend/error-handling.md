@@ -51,28 +51,27 @@ class ErrorInfo:
 
 ## Fallback Chain
 
-The OCR pipeline follows a priority-based fallback chain:
+The OCR pipeline follows a priority-based fallback chain. Per-page engine order is configured by `ocr.engines.fallback_order` (default `glm-ocr → paddleocr → rapid-ocr`, card ids; the primary card is skipped; document-level engines never enter the chain):
 
 ```
 PDF Text Layer (priority 0, no API key)
   ├── available → extract directly, skip OCR
   └── not available (scan) →
         │
-        GLM-OCR (priority 1, requires API key)
+        Primary engine (card-selected: GLM / VLM / PaddleOCR / RapidOCR / MinerU document-level)
         ├── success → return OcrResult
-        ├── missing_api_key → event → RapidOCR
-        ├── cooldown → event → RapidOCR
-        ├── sensitive_content → event + page flag → RapidOCR
-        ├── network_error → retry 3x → still fail → event → RapidOCR
-        ├── timeout → retry 3x → still fail → event → RapidOCR
-        └── server_error → retry 3x → still fail → event → RapidOCR
-              │
-              RapidOCR (priority 2, no API key)
-              ├── success → return OcrResult
-              └── any error → event → page marked as error
+        ├── failure/empty →
+        │     fallback chain in configured order (default VLM → GLM → PaddleOCR → RapidOCR)
+        │     ├── success → return OcrResult (carries fallback_from / fallback_error_type)
+        │     └── all fail → page marked error → blank 0.98 复判 / text-layer fallback
+        └── circuit breaker: after `failure_threshold` consecutive failures (default 5) →
+             skip primary for `cooldown_seconds` (default 30s), then half-open probe once:
+             success resets, failure re-opens immediately
 ```
 
 **Rule**: Every page MUST produce at least one artifact (even RapidOCR empty result has an artifact with empty text).
+
+**Document-level fallback** (`ocr.engines.mineru.fallback`, default `true`): when a `document_fallback` (MinerU cloud) is configured, a primary-engine page failure (e.g. GLM 断页漏页) makes the router return the `document_fallback_needed` marker instead of trying paddle/rapid. `run_recognize` then (1) rescues the failed pages in one batch via `ocr_document` — and the pre-loop hook routes the whole book to MinerU first when the primary is unhealthy (`available=False` or breaker open) — then (2) remaining pages are finally rescued page-by-page through `ocr_fallback_only` (paddle→rapid). Non-breaker failures keep their retry budget; breaker-open markers are not retried.
 
 ---
 
@@ -133,65 +132,36 @@ Every page-level error generates a `job_event`:
 | `stage_error` | Entire stage failed | stage, error_msg, attempts |
 | `job_cancelled` | User cancelled job | user_initiated (true/false) |
 
-## Scenario: MinerU Backend Capability Fallback
+## Scenario: MinerU Cloud Document-Level Fallback
 
 ### 1. Scope / Trigger
 
-- Trigger: MinerU `/health` is healthy, but the selected backend fails because a backend-specific runtime dependency is absent.
-- A healthy service proves process availability only; it does not prove every backend can execute.
+- Trigger: `ocr.engines.mineru.fallback: true` and the primary engine is unhealthy — `available=False` (e.g. GLM 429 cooldown) or the circuit breaker is open.
+- MinerU Cloud (`MinerUCloudEngine`) is document-level: the whole PDF is uploaded/parsed and pages are written back as Markdown; it never joins the per-page fallback chain (primary or document-level fallback only).
 
 ### 2. Signatures
 
-- Request: `POST /file_parse` multipart form field `backend=hybrid-engine|pipeline`.
-- Adapter: `MinerUOCREngine.ocr_image(image) -> Dict[str, Any]`.
-- Runtime state: one adapter instance owns a lock-protected effective backend reused by later pages.
+- Adapter: `MinerUCloudEngine.ocr_document(filepath, page_nums) -> Dict`; `document_level=True`.
+- Router: `OCREngineRouter(..., document_fallback=mineru_engine)`; `primary_ok` = primary available AND breaker closed.
+- Marker: breaker open + document_fallback configured → `ocr_image` returns `error_type="document_fallback_needed"` (local fallbacks skipped).
 
 ### 3. Contracts
 
-- Requested backend remains the model-card `model_id`.
-- Only `hybrid-engine` plus an explicit missing `CUDA_PATH` response may switch to `pipeline`.
-- The switch happens inside MinerU before the router-level RapidOCR fallback.
-- Successful results keep `engine=mineru` and include `effective_backend`.
-- Usage records set `model` to the effective backend and include `requested_backend`, `effective_backend`, and optional `backend_fallback_*` fields.
+- With the breaker open, the per-page loop skips local fallbacks; `_ocr_worker` treats `document_fallback_needed` as fail-fast (no retry).
+- `run_recognize` pre-loop hook: primary unhealthy → whole book goes through `_document_ocr_pages` first (zero wasted page attempts).
+- `run_recognize` post-loop rescue: remaining `error_pages` are re-submitted to `ocr_document` in one batch.
+- Empty Markdown pages are left to per-page engines (blank 0.98 final verdict); written pages are recorded as `engine="mineru"`.
 
 ### 4. Validation & Error Matrix
 
-- `409` + `Can not find $env:CUDA_PATH` -> retry once with `pipeline`, then reuse pipeline.
-- Other `409` or `5xx` -> `server_error`; do not switch backend.
-- Network/timeout -> `network_error`; do not switch backend.
-- Pipeline retry fails -> preserve its structured error; router may then use RapidOCR.
-- Pipeline retry succeeds -> return MinerU result; router must not invoke RapidOCR.
+- MinerU errors (`auth_error` / `task_failed` / rate-limit / network) → page falls to per-page engines; breaker open + no doc fallback → page marked error (visible failure, no silent slow crawl).
+- No `MINERU_API_KEY` → engine not constructed; primary falls to paddle; no error.
 
 ### 5. Good/Base/Bad Cases
 
-- Good: first page tries hybrid then pipeline; later pages use pipeline directly.
-- Base: hybrid succeeds; no backend fallback metadata is added.
-- Bad: generic task failure silently changes backend, or every page repeats the known failing hybrid request.
-
-### 6. Tests Required
-
-- Mock response sequence `hybrid 409 missing CUDA_PATH -> pipeline 200 -> pipeline 200`.
-- Assert request backends are exactly `hybrid-engine, pipeline, pipeline`.
-- Assert final results remain `engine=mineru` and usage `model=pipeline`.
-- Assert a non-CUDA 409 sends one request and remains `server_error`.
-- Run a local service integration when available; it must recognize two consecutive images with the second request reusing pipeline.
-
-### 7. Wrong vs Correct
-
-#### Wrong
-
-```python
-if response.status_code != 200:
-    return server_error()  # Router drops directly to RapidOCR on every page.
-```
-
-#### Correct
-
-```python
-if backend == "hybrid-engine" and missing_cuda_path(response):
-    switch_effective_backend_once("pipeline")
-    return retry_mineru_with("pipeline")
-```
+- Good: GLM 429 cooldown → whole book via MinerU, missing pages to paddle, all pages done.
+- Base: primary healthy → MinerU document fallback never engaged.
+- Bad: GLM and MinerU both down → pages marked error instead of silently retrying.
 
 ---
 
@@ -204,62 +174,3 @@ if backend == "hybrid-engine" and missing_cuda_path(response):
 | Retry forever | No retry limit for transient errors | Max 3 retries per engine per page |
 | Error in event payload | API key in error message | Strip secrets before storing |
 | Overwrite original | AI correction replaces raw text | Correction is a suggestion; raw is immutable |
-
-## Scenario: PaddleOCR-VL Local Fallback
-
-### 1. Scope / Trigger
-
-- Trigger: the selected OCR engine returns an empty/error result and the local PaddleOCR-VL card is enabled.
-- The integration is cross-process: `batch_ocr` must not import PaddleOCR, PaddlePaddle, or llama bindings into its own virtual environment.
-
-### 2. Signatures
-
-- Adapter: `PaddleOCRVLEngine.ocr_image(image) -> Dict[str, Any]`.
-- Router: `OCREngineRouter(..., fallback_engines=[("paddleocr-vl", engine)])`.
-- Client protocol: one JSON request line with `image_path`, followed by one JSON response line.
-
-### 3. Contracts
-
-- The model card supplies `model_path`, `mmproj_path`, `server_executable`, and `client_python`.
-- `llama-server` starts with `--mmproj`, `--parallel 1`, bounded `--ctx-size`, and a stable `--alias`.
-- The PaddleOCR client runs in its independent Python environment and owns layout detection plus Markdown assembly.
-- Success returns `engine="paddleocr-vl"`, `text`, `md_raw`, `confidence`, and `words`.
-- Fallback order is selected primary -> PaddleOCR-VL -> RapidOCR; RapidOCR is the final local fallback.
-
-### 4. Validation & Error Matrix
-
-- Either GGUF file missing -> `missing_dependency`; router may continue to RapidOCR.
-- llama-server unreachable or exits -> `service_unavailable`; router may continue to RapidOCR.
-- server/client startup exceeds timeout -> `timeout`; router may continue to RapidOCR.
-- malformed worker response -> `invalid_response`; router may continue to RapidOCR.
-- PaddleOCR result empty -> `empty_result` or structured worker error; router may continue to RapidOCR.
-- Any successful PaddleOCR result -> do not call RapidOCR.
-
-### 5. Good/Base/Bad Cases
-
-- Good: both GGUF files are present, client and server start independently, one page returns Markdown, and the next page reuses both processes.
-- Base: primary fails, PaddleOCR-VL succeeds, and the result carries `fallback_from` without a RapidOCR call.
-- Bad: importing PaddleOCR into the main `venv`, starting the server without `-mmproj`, or allowing page workers above one.
-
-### 6. Tests Required
-
-- Router unit test: assert PaddleOCR-VL is called before RapidOCR and RapidOCR is not called after PaddleOCR success.
-- Router unit test: assert `requires_single_worker` is propagated.
-- Adapter smoke test: assert both model paths, `--parallel 1`, bounded context, server startup, and a non-empty recognition result.
-- Configuration test: assert the client Python path is independent from the project Python path.
-
-### 7. Wrong vs Correct
-
-#### Wrong
-
-```python
-from paddleocr import PaddleOCRVL
-pipeline = PaddleOCRVL(...)
-```
-
-#### Correct
-
-```python
-PaddleOCRVLEngine(card).ocr_image(image)
-# The adapter launches D:\\path\\python.exe and exchanges JSON lines.
-```

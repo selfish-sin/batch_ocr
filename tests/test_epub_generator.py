@@ -600,5 +600,41 @@ class GenericInputTests(_NoStructLayers):
             self.assertTrue(any(n.endswith("Images/cover.png") for n in files))
 
 
+class TableCaptionTests(unittest.TestCase):
+    """表标题(caption)后处理回归：caption 必须在 <table> 开头、表头行不得丢失。
+
+    温病学 2026-08-10 实测（epubcheck RSC-005，重试 4 次仍失败）：
+    旧实现把 caption 包进 <tbody>（非法 XHTML），且把转好的 thead 用
+    replace 删掉 → 表格第一行（表头）静默丢失。修复后两者都应正确。
+    """
+
+    def _postprocess(self, body):
+        from core.epub_generator import _postprocess_semantic_xhtml
+        return _postprocess_semantic_xhtml(body)
+
+    def test_caption_not_wrapped_in_tbody_and_header_kept(self):
+        body = ('<p><strong>表4.1 卫气营血辨证表</strong></p>\n'
+                '<table><tr><td>卫</td><td>湿热初袭</td></tr>'
+                '<tr><td>卫气</td><td>发热</td></tr>'
+                '<tr><td>营</td><td>神昏</td></tr></table>')
+        out = self._postprocess(body)
+        self.assertIn(
+            '<table><caption>表4.1 卫气营血辨证表</caption><thead><tr><th>卫</th><th>湿热初袭</th></tr></thead>',
+            out,
+        )
+        self.assertNotIn('<tbody><caption>', out)
+        # 表头行不得丢失：3 行输入 → 1 thead + 2 tbody
+        self.assertEqual(out.count('<tr>'), 3)
+
+    def test_caption_alone_without_header_conversion(self):
+        """表标题 + 单行表格：不转 thead，caption 仍在 table 开头。"""
+        body = ('<p><strong>表6-7 治法</strong></p>\n'
+                '<table><tr><td>清心开窍</td><td>安宫牛黄丸</td></tr></table>')
+        out = self._postprocess(body)
+        self.assertTrue(out.startswith('<table><caption>表6-7 治法</caption>'))
+        self.assertNotIn('<tbody><caption>', out)
+        self.assertNotIn('<thead>', out)
+
+
 if __name__ == "__main__":
     unittest.main()

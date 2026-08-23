@@ -581,21 +581,29 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
     # 只处理第一个 <tr>，如果全是 <td> 则转为 <tr><th>
     def _table_thead(m: re.Match) -> str:
         table_content = m.group(1)
+        # caption 必须是 <table> 的第一个子元素：先剥离，行结构处理完再放回最前。
+        # 不剥离会被下面的 tbody 包裹 → 非法 XHTML（epubcheck RSC-005），
+        # 且原实现把转好的 thead 又 replace 删掉 → 表头行静默丢失（温病学 8-10 实测）。
+        caption_m = re.match(r'^(<caption>.*?</caption>)\s*', table_content, re.S)
+        caption = caption_m.group(1) if caption_m else ''
+        if caption:
+            table_content = table_content[caption_m.end():].lstrip()
         # 拆分 tr
         trs = re.findall(r'<tr>(.*?)</tr>', table_content, re.S)
+        thead = ''
+        body_rows = table_content
         if len(trs) >= 2:
             first_tr = trs[0]
             # 如果第一行全是 <td>，转为 <th>
             if '<td>' in first_tr and '<th>' not in first_tr:
                 first_tr_th = re.sub(r'<td>', '<th>', first_tr)
                 first_tr_th = re.sub(r'</td>', '</th>', first_tr_th)
-                new_first = f'<thead><tr>{first_tr_th}</tr></thead>'
+                thead = f'<thead><tr>{first_tr_th}</tr></thead>'
                 old_first = f'<tr>{trs[0]}</tr>'
-                table_content = table_content.replace(old_first, new_first, 1)
-                table_content = '<tbody>' + table_content.replace(new_first, '', 1).lstrip() + '</tbody>'
-                # 清理可能的多余 tbody
-                table_content = re.sub(r'</tbody>\s*<tbody>', '', table_content)
-        return f'<table>{table_content}</table>'
+                body_rows = table_content.replace(old_first, '', 1).lstrip()
+        if body_rows.strip():
+            body_rows = f'<tbody>{body_rows}</tbody>'
+        return f'<table>{caption}{thead}{body_rows}</table>'
 
     body_html = re.sub(r'<table>(.*?)</table>', _table_thead, body_html, flags=re.S)
     return body_html
@@ -613,7 +621,13 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
     section_slugs：章内 <h3> 的锚点 id 列表（来自 _extract_sections），
                   按序注入，供 nav 二级链接跳转。长度应 == md 里 ### 行数。
     """
-    import markdown  # 局部导入，避免无 epub 需求时强依赖
+    try:
+        import markdown  # 局部导入，避免无 epub 需求时强依赖
+    except ImportError:
+        raise RuntimeError(
+            "缺少 markdown 包（EPUB 渲染依赖）。请运行: "
+            "venv\\Scripts\\python -m pip install markdown"
+        ) from None
 
     # 章标题：level 1/2 → h1（level==1 是篇/章级，level==2 是章级）
     if title:

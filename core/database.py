@@ -10,6 +10,7 @@ import sqlite3
 import os
 import json
 import threading
+import time
 from datetime import datetime
 
 
@@ -200,16 +201,38 @@ class Database:
     # ===== 文件操作 =====
 
     def add_file(self, path, total_pages=0):
-        """添加文件记录（如果已存在则跳过）"""
+        """添加文件记录（如果已存在则跳过）。
+
+        INSERT 受 WAL 写锁竞争影响会抛 SQLITE_BUSY/OperationalError——不能吞掉：
+        吞掉后下方 SELECT 落空返回 None，调用方 fr["id"] 崩成
+        'NoneType' object is not subscriptable（2026-08-20/08-24 实测整批崩溃）。
+        此处 INSERT 重试 + SELECT 结果校验：仍取不回记录则上抛带诊断的
+        RuntimeError，让 run_workflow._safe_do 把单本失败隔离成 error，
+        而不是 main.py:464 直接崩掉整批。
+        """
         filename = os.path.basename(path)
-        try:
-            self._exec(
-                "INSERT OR IGNORE INTO files (path, filename, total_pages) VALUES (?, ?, ?)",
-                (path, filename, total_pages)
-            )
-        except sqlite3.Error:
-            pass
-        return self.get_file_by_path(path)
+        last_exc = None
+        for attempt in range(1, 4):
+            try:
+                self._exec(
+                    "INSERT OR IGNORE INTO files (path, filename, total_pages) VALUES (?, ?, ?)",
+                    (path, filename, total_pages)
+                )
+            except sqlite3.OperationalError as e:
+                last_exc = e
+                if attempt == 3:
+                    raise
+                time.sleep(0.2 * attempt)
+                continue
+            row = self.get_file_by_path(path)
+            if row is not None:
+                return row
+            last_exc = None
+            time.sleep(0.2 * attempt)
+        raise RuntimeError(
+            f"add_file 插入后取不回记录: path={path!r} db={self.db_path!r}"
+            + (f" 最后异常: {last_exc}" if last_exc else "")
+        )
 
     def get_file_by_path(self, path):
         """根据路径获取文件记录"""

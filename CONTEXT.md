@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-08-17（v2 重构完成：六阶段管线 + LLM 结构恢复 + 质检门 + 硬交付线；K6 回归全绿，T10 旧规则堆已删）
+> 最近核对：2026-08-24（MinerU 瞬时失败带退避重试 + take_usage 纳入 document_fallback + 熔断排除内容拒绝 + add_file SELECT 校验 + GUI 续跑前 db 同步，坑点 22）
 
 ## 一分钟速览
 
@@ -8,21 +8,24 @@
 
 ```text
 输入 -> scanner -> Database
-              -> OCREngineRouter（vlm/GLM 云端 → Paddle 本地 → Rapid 兜底）
+              -> OCREngineRouter（GLM 云端 → Paddle 本地 → Rapid 兜底）
               -> run_output → core/generation/pipeline（六阶段）
               -> output/{markdown,epub}/{name}.{md,epub}
 ```
+
+GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出」（强杀全部子进程树）；桌面通知只发必须人工处理的事件（见坑点 18）。批处理干净完成后：导入栏自动清空（有失败/跳过则保留）、弹「批次完成」结算页（重新处理 / 一键重试未成功 / 打开输出目录，见坑点 21）；任务清单每行显示实时页级进度、头部计数按已完成/失败/跳过/剩余分开统计。
 
 ## 引擎档位（v2 现状）
 
 | 档位 | 引擎 | 默认 | 说明 |
 |---|---|---|---|
-| 高 | vlm-ocr / GLM-OCR | 可选 | 云端，需 API Key；vlm 卡片带视觉提示词，长边≤2000px JPEG q85 |
+| 高 | GLM-OCR | 可选 | 云端，需 API Key |
+| 高·文档级 | MinerU 云（mineru-ocr 卡） | 可选 | mineru.net v4 API，整 PDF 上传按页回填 md；免费 1000 页/天高优先；卡 key 留空走 `MINERU_API_KEY` |
 | **中** | **PaddleOCR 经典** | **是** | 常驻 worker；非 VL；输出 MD |
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
-| 退役 | MinerU / PaddleOCR-VL | — | 已移除整套适配器/卡片/进程管理（含测试） |
+| 退役 | 本地 MinerU / PaddleOCR-VL / VLM-OCR | — | 已删除适配器/worker 文件（git 历史可回溯），卡片与进程管理早前已移除 |
 
-Fallback：`vlm-ocr → glm-ocr → paddleocr → rapid-ocr`（vlm 无 key 自动跳过）。
+Fallback（逐页）：`glm-ocr → paddleocr → rapid-ocr`（默认，顺序可配 `ocr.engines.fallback_order`；**文档级引擎 MinerU 不进此链**）。配了 `mineru.fallback: true`（默认，需 key）时主引擎（如 GLM）**单页失败/漏页 → 不直接掉 paddle/rapid → 循环后整批交 MinerU 文档级补漏 → 仍漏的页再走 paddle→rapid**（router.ocr_fallback_only，坑点 16）；**MinerU 补漏只吃漏页额度**（fitz doc.select 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度）；主引擎不健康（available=False 或熔断）→ **轮询等恢复**（每 2s 查 `primary_ok`，恢复即提前继续；上限 `ocr.document_fallback_wait_seconds` 默认 120s，**预计恢复超上限则不等待直接切**）→ 仍不可用才整本先走 MinerU。无 MinerU key → 不挂文档级兜底，失败页直接走 per-page 链。熔断参数可配（`ocr.circuit_breaker`：默认 5 次 / 30s 起步，**反复熔断冷却翻倍 30→60→120…封顶 `max_cooldown_seconds` 300s，成功归零**）。
 
 ## v2 生成管线（core/generation/，T1-T6）
 
@@ -74,11 +77,16 @@ db 页记录
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline） |
 | `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
-| `core/vlm_ocr_adapter.py` | 云端视觉 OCR（对齐 GLMOCREngine 接口） |
-| `core/ocr_router.py` | 引擎路由/降级 + get_recommended_dpi |
+| `core/mineru_api.py` | MinerU 云客户端：file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块） |
+| `core/mineru_cloud_adapter.py` | MinerUCloudEngine：文档级引擎（document_level），usage 按文档一条（extra.batch_pages） |
+| `core/desktop_notify.py` | 托盘气泡通知（Shell_NotifyIconW NIF_INFO）+ Notifier 限流策略（改通知口径/样式时读） |
+| `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
+| `core/single_instance.py` | 单实例锁：命名互斥体判重 + 命名事件唤起（重复点桌面图标 → 唤起已有进程，不另开） |
+| `core/ocr_router.py` | 引擎路由/降级（熔断阈值/冷却可配）+ get_recommended_dpi + document_level |
+| `gui.py` | Tkinter 主界面：任务清单/导入栏/结算页（重新处理·一键重试）、批次完成态（改队列交互/结算页/导入栏自动清空时读） |
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
-| `model_cards.json` | struct_cards（结构层）+ visual_cards（vlm 卡） |
-| `config.yaml` | ocr.engines 档位（vlm 已加） |
+| `model_cards.json` | struct_cards（结构层）+ visual_cards |
+| `config.yaml` | ocr.engines 档位 |
 
 ## 配置
 
@@ -86,7 +94,8 @@ db 页记录
   - L1 glm-5.2（SenseNova `https://token.sensenova.cn/v1`）；L2 deepseek-v4-flash（SenseNova，推理模型必须 `reasoning_effort:"none"`，否则 token 全烧在思考里、正文恒空）；L3/L4 OpenCode free 兜底（`api_key_env: OPENCODE_API_KEY` 按层取 Key，Go 端点是 `/zen/go/v1`）。
   - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
-- **vlm 卡**：visual_cards 的 subtype:"vlm" 卡片，extra 字段（prompt/temperature/max_tokens/qpm/max_concurrent/detail/max_image_edge/jpeg_quality），空值=内置默认。GUI 卡片编辑器可配，测试按钮用 PIL 绘 64×128「测」字图断言。
+- **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限。
+- **GUI 行为**（`config.yaml` 的 `gui:` 段，gui.py `_load_gui_config` 读取，缺字段用内置默认）：`tray.{enabled, close_to_tray}`（默认开）——关窗=收进托盘后台继续，真正退出走托盘菜单「退出」；`notifications.{enabled, min_interval_seconds}`（默认开，同类 10s 限流）——通知口径见坑点 18。
 - 向后兼容：缺字段不崩（C10 有测试）。
 
 ## CLI
@@ -119,6 +128,15 @@ python gui.py
 | 11 | 结构层 Key | 卡片留空字段从 STRUCT_LLM_* env 补齐；独立脚本先 load_env() |
 | 12 | 章数 sanity | 质检门 LLM 大纲章数 ∈[1,120]；glm_headings 锚点来自 OCR 实页无幻觉风险，回归判据按页数放宽（680 页辞典 262 词条真实） |
 | 13 | 识别未完成 | blank 0.98 终判 + engine="blank_inferred"；一次性修复函数改写历史 empty_ocr_text 错误页；GUI 批次前弹汇总 |
+| 14 | 批量静默丢书 | `run_recognize/run_output` 前置段（add_file/update_file_status 等）在各自 try 之外，WAL 锁竞争会抛；旧串行循环（PaddleOCR 单 worker 强制 workers=1）无 try/except，一本抛错即中断后续书且不入库→凭空消失（实测 6 本只做 3 本）。`run_workflow._safe_do` 兜底：隔离未捕获异常 + 尽力补 error 行 + 标失败，串行/并发两条路径共用（tests/test_batch_isolation.py 锁） |
+| 15 | MinerU 云文档级 | 契约：`POST /api/v4/file-urls/batch`（JSON 拿预签名 PUT）→ `PUT` 原字节（无 Content-Type）→ 系统自动提交 → 轮询 `extract-results/batch/{batch_id}`；单文件 ≤200 页/200MB（client 按 190 页切块，fitz `doc.select` 只导需 OCR 页省额度）；按页切分用 `*_content_list_v2.json`（**每页一个块列表**，文本嵌 `content.paragraph_content[]`，页序即 0 基 page_idx）或 `*_content_list.json`（扁平带 page_idx）；页眉/页脚/页码块丢弃，API 水印横幅 `...... MinerU · API ......` 过滤（免费档偶发注入）。run_recognize 检测 `document_level` 走 `_document_ocr_pages`，空 md 页留给逐页兜底（blank 0.98 终判），全失败全部页走逐页；无 key 时主引擎落 paddle（tests/test_mineru_api.py + test_document_ocr.py 锁） |
+| 16 | MinerU 文档级兜底 | `config ocr.engines.mineru.fallback`（**默认 true**，需 key）时：主引擎（GLM）**单页失败/漏页** → `ocr_image` 返回 `document_fallback_needed` 标记（不试 paddle/rapid 链，非熔断原因保留逐页重试），循环后 `_rescue_with_document_fallback` 整批走 `_document_ocr_pages` 补漏，仍漏的页 `_fallback_rescue_pages` 用 `ocr_fallback_only`（paddle→rapid）逐页补；**补漏省额度**：fitz `doc.select` 只把漏页抽成临时 PDF 上传（漏 N 页花 N 页额度，`extra.batch_pages` 记实际页数），不是整本；主引擎不健康（`available=False` 或熔断开）→ **轮询等恢复**（每 2s 查 `primary_ok`，`_wait_for_primary_recovery`；上限 `ocr.document_fallback_wait_seconds` 默认 120s，预计恢复超上限不等待直接切），恢复后 2.7 前用主引擎重试失败页（`_retry_pages_with_primary`），仍失败才整本/整批走 MinerU；熔断+document_fallback 时标记原因含 circuit_breaker、`_ocr_worker` 不重试；GLM 与 MinerU 同时挂 → 页 error 可见失败而非静默慢爬（tests/test_document_ocr.py + test_ocr_router.py 锁） |
+| 17 | 多路径分隔符用 `\|` 不用 `;` | Windows 文件名**允许 `;`**（书名「作者;作者」常见，实测卷1/卷3 文件名含分号），GUI 曾用 `;` 连接多路径 + scanner 按 `;` 拆分 → 含分号文件名被切碎报「输入路径不存在」；改用 `\|`（Windows 文件名禁止 `\|`）做分隔（scanner.py + gui.py 全部 join/split，tests/test_scanner.py 锁）；CLI 手输多路径用 `\|` |
+| 18 | 托盘/通知口径 | 关窗=收托盘（`root.withdraw()`，后台继续），真正退出只能走托盘菜单「退出」（`_quit_app`：taskkill 树 + `os._exit`）；气泡 `NIM_MODIFY` 必须用注册时同一 hWnd+uID（pystray 注册 uID=`id(icon)` 截断 32 位，core/tray_icon.py 暴露 hwnd/uid，core/desktop_notify.py 构造 NOTIFYICONDATAW）；通知**只发必须人工处理**的事件（批次完成/需复核 book_done review/识别未完整/llm_degraded 的 missing_api_key·auth_error·quota_error/批次异常退出），自动兜底（network、rate_limited、cooldown、逐页失败）不弹只进日志；`start.bat` 必须 `start "" wscript` 让 cmd 立即退出，否则黑窗挂全程；**任务栏/弹窗图标**用项目 `QQ_...ico`（gui.py `WINDOW_ICON_FILE`：`iconbitmap(path)` 设当前窗口 + `iconbitmap(default=path)` 让弹窗继承；tkinter getter 读不回路径属正常，用 WM_GETICON 验证）（tests/test_desktop_notify.py 锁） |
+| 19 | 单实例 | `gui.py __main__` 先 `is_first_instance()`（命名互斥体 `Local\BatchOCR_SingleInstance`）：非首个 → `signal_show_window()` + `sys.exit(0)`；首个实例 `create_show_event()` + `root.after(300)` 轮询（core/single_instance.py），收到信号调 `_show_window()` 恢复并聚焦。注意：venv 的 `pythonw.exe` 是重定向器，会再拉起真解释器（一次启动两个进程属正常，别当双实例）；双实例冒烟按 `ExecutablePath=D:\path\pythonw.exe`（真解释器）计数（tests/test_single_instance.py 锁） |
+| 20 | venv 依赖不完整（双 Python 环境） | 机器上有两套环境：系统 Python `D:\path`（包完整，有 markdown/fastapi/uvicorn）与项目 venv（07-12 建，**自创建起就没装过这三个**，与 requirements.txt 声明不符）。`gui.py` 用 pythonw 启动时子进程解释器 = 同目录 python.exe（gui.py:1900），即 **GUI 从哪套环境启动，OCR 就走哪套**。8-19 托盘上线切 `start.vbs`（venv pythonw）后，EPUB 批量挂 `No module named 'markdown'`（epub_generator.py:616 局部 import，md-only 不触发，所以温病学没暴露）。对策：venv 必须与 requirements.txt 同步（`venv\Scripts\python -m pip install -r requirements.txt`，2026-08-20 已补装）；epub_generator import 失败抛带修复命令的 RuntimeError（不再裸 ModuleNotFoundError）；`Database.add_file` 不再吞 INSERT 的 SQLITE_BUSY（重试 1 次仍失败上抛，`_safe_do` 记真实原因），否则返回 None → `fr["id"]` 崩成 'NoneType'（实测丢书） |
+| 21 | 结算页/导入栏完成态 | 「批次完成」结算页（`_show_completion_summary`）**只在整批真正完成时弹**：触发点从 `_run_process` 每段子进程退出移到 `_finish` 干净完成分支（msg=="处理完成"），自动续跑不再中途弹；重试/重处理**路径取自任务清单 `_task_items`**（不是 input_var——导入栏可能已自动清空），`_retry_paths` 去重后写 input_var 再 `start()` 复用当前 GUI 设置；一键重试 = error+skipped（失败+跳过），`should_autoclear_import` 仅在两者皆 0 才自动清空导入栏（有失败保留便于重跑）；头部计数 `task_breakdown` 分 已完成/失败/跳过/剩余，不再把失败混算进"完成"（tests/test_task_list_state.py 锁） |
+| 22 | 08-24 事故链四件套 | ① **MinerU `task_failed` 不再一刀切不可重试**（`mineru_api._extract_chunk`）：报错含 "try again later"/"temporar"/"please retry" 等瞬时措辞 → 带退避重试（2s/4s/6s 最多 3 次），否则仍直接抛——否则云端抖一下 27 页整块被弃、退化成 paddle 逐页慢爬（08-23/24 实测）；② **`take_usage` 必须收集 `document_fallback`**（`ocr_router.take_usage` engines 加一项）——08-18 接入后 MinerU 云端用量从未落 usage_calls，想核对配额查无数据；③ **熔断只计真实基础设施错误**：`sensitive_content` 与 `empty_response`（返回200但正文空的软拒绝）不计入，内容拒绝≠引擎故障，否则敏感书一页接一页被拒瞬间打满熔断来回抖（30 次熔断/197 次探针）；④ **`add_file` INSERT 后 SELECT 落空要重试取回**、仍取不回上抛带诊断的 RuntimeError（不再返回 None 让 main.py:464 `fr["id"]` 崩整批——08-20 只修 INSERT 重试没修 SELECT 校验，08-24 复发 5 次）；GUI `_finish` 自动续跑前先 `_sync_task_items_with_db()` 对齐 db 状态（跳过已 done/error），否则子进程崩溃后视图滞后会把已 done 的书整批重跑（实测 512/514/515 processed>total）。另：`_status()` print 对子进程 stdout 管道写失败会抛 Errno 22，把已处理完的书误标 error（16 本一批，非 OCR 问题） |
 
 ## 硬交付线（T5）
 
@@ -130,9 +148,12 @@ python gui.py
 
 ## 数据库约定
 
-SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`（非卡片 id）。
+SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`/`mineru`（非卡片 id）。
 
 ## 用户待办（提醒过）
 
-- git 历史残留旧 GLM Key，需在智谱平台作废重发。
+- git 历史 GLM Key 已清洗（2026-08-18：filter-branch 重写 17 commits，验证可达历史 0 残留；备份 `../batch_ocr_hist_backup_20260818.bundle` + `.git` 副本在 `D:\projects\`）。用户决定不作废重发（未外传）。
 - GUI F7 人工走查清单需用户亲手点一遍。
+- GUI 托盘/通知走查需用户亲手点一遍（2026-08-19 上线）：关窗收托盘、托盘菜单恢复/退出、批次完成气泡、收托盘后完成不弹窗。
+- GUI 单实例走查（2026-08-19 上线）：运行中重复点桌面图标 → 只唤起已有窗口不另开进程；托盘状态下点图标 → 窗口恢复。
+- GUI 队列 UX 走查需用户亲手点一遍（2026-08-20 上线）：结算页「重新处理 / 一键重试未成功」、导入栏整批完成后自动清空（有失败/跳过则保留）、任务清单每行实时页级进度、停止/异常退出不弹结算页。
