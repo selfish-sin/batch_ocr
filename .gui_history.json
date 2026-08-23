@@ -1,95 +1,159 @@
 [
   {
-    "time": "2026-08-10 12:52:07",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "time": "2026-08-18 20:34:14",
+    "input": "C:\\Users\\21886\\Downloads\\法国文化史  卷3  启蒙与自由  十八世纪和十九世纪  第3版 -- 让·皮埃尔·里乌,让·弗朗索瓦·西里内利著;朱静,许光华译, 让-皮埃尔 里乌, 让-弗朗索瓦 西里内利主编 -- 2012, 2012 -- 上海_华东师范大学出版社 -- isbn13 9787561799130 -- f9f0bb798f05e746f5f544b5eb56f90e -- Anna’s Archive.pdf|C:\\Users\\21886\\Downloads\\法国文化史  卷1  中世纪  第3版 -- (法)里乌,(法)西里内利主编;杨剑译 -- 2012_10, 2012 -- 上海：华东师范大学出版社 -- isbn13 9787561799130 -- 42192ba842e176c22096c0e8d7bfc357 -- Anna’s Archive.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-10 14:38:15",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "time": "2026-08-18 20:51:42",
+    "input": "C:\\Users\\21886\\Downloads\\政治学概论(第2版) (复旦博学·政治学系列) -- Unknown -- 2008 -- 復旦大学出版社 -- ab628ed920ab34e4fac5b217f3fd31e0 -- Anna’s Archive.pdf|C:\\Users\\21886\\Downloads\\历史政治学_中国政治学的范式革命(历史政治学与中国政治学自主知识体系论丛) -- 杨光斌 -- 2023 -- 中国人民大学出版社 -- 73f79414cf20efa4de6d9647c3db1fd3 -- Anna’s Archive.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "custom",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-10 17:50:53",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-10 18:02:12",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-10 18:14:43",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-10 18:19:39",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-10 18:51:01",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "time": "2026-08-19 00:07:35",
+    "input": "C:\\Users\\21886\\Downloads\\领导权与社会主义的策略 走向激进民主政治 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-10 20:47:44",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\金匮要略讲义（第4版）人卫十四五林昌松,贾春华.pdf;D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf",
+    "time": "2026-08-19 01:20:57",
+    "input": "C:\\Users\\21886\\Downloads\\西方马克思主义哲学的历史逻辑 (张一兵，胡大平著, 张一兵, 1956-, 張一兵, 1956-) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-10 20:51:05",
-    "input": "D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\伤寒论讲义（第4版）人卫十四五 李赛美,李宇航.pdf;D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\温病学（第4版）人卫十四五 冯全生,吕文亮.pdf",
+    "time": "2026-08-19 02:47:17",
+    "input": "C:\\Users\\21886\\Downloads\\当代国外马克思主义哲学思潮 西方马克思主义的科学主义思潮、法兰克福学派和英国“新左派” 中 (张一兵主编, 張一兵, (1956- ), 主編, Zhang Yi Bing etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\国外马克思主义研究报告 2009 (复旦大学国外马克思主义与国外思潮研究国家创新基地编著, 俞吾金主编 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第一卷，20世纪上半叶三大马克思主义哲学思潮的先后形成与相互角逐 (陈学明主编, 陈学明主编, 陈学明) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第二卷，20世纪下半叶三大马克思主义哲学思潮的部分“合流”与马克思主义哲学发展多元化格局的形成 (陈学明主编,... (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第三卷，20世纪下半叶“西方马克思主义”内部两种倾向的对立与新派别的涌现 (陈学明主编, 陈学明主编, 陈学明) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第四卷20世纪末21世纪初马克思主义哲学研究的全面复兴与各种马克思主义哲学流派的新发展 (陈学明主编, 陈学明主编,... (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\当代国外马克思主义哲学思潮 西方马克思主义的早期发展和人本主义思潮 上 (张一兵主编, 張一兵, (1956- ), 主編, Zhang Yi Bing etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\国外马克思主义研究报告2013 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\西方马克思主义哲学的历史逻辑 (张一兵，胡大平著, 张一兵, 1956-, 張一兵, 1956-) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-14 02:58:20",
-    "input": "C:\\Users\\21886\\Downloads\\观影动机对观影心理的影响——兼论电影性爱场面的观看_郑宜庸.pdf;C:\\Users\\21886\\Downloads\\审美之难——电影性爱场面的观看心理研究-郑宜庸.pdf;C:\\Users\\21886\\Downloads\\张艺谋电影的情爱与性爱叙事及其跨文化解读-田华.pdf;C:\\Users\\21886\\Downloads\\观看电影性爱场面之身心快感研究-李秋阳.pdf",
+    "time": "2026-08-19 12:13:34",
+    "input": "C:\\Users\\21886\\Downloads\\数学分析教程 下 (常庚哲，史济怀编, 常庚哲, 史济怀编, 常庚哲, 史济怀, 常庚哲, 史濟懷) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\数学分析教程 上 (常庚哲，史济怀编, 常庚哲, 史济怀编, 常庚哲, 史济怀, 常庚哲, 史濟懷) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-19 18:08:49",
+    "input": "C:\\Users\\21886\\Downloads\\欲望与解放德勒兹、加塔利《反俄狄浦斯》导读 (王琦,陈琛) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\德勒兹与当代性：西方后结构主义思潮研究 麦永雄著 广西师范大学出版社 2007_11964266 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "custom",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-16 18:38:57",
-    "input": "C:\\Users\\21886\\Downloads\\中国融入全球经济.pdf;C:\\Users\\21886\\Downloads\\中国的参与 与全球经济的一体化.pdf",
+    "time": "2026-08-20 14:43:46",
+    "input": "C:\\Users\\21886\\Documents\\xwechat_files\\wxid_tt969qxiwtlf22_9d78\\msg\\file\\2026-08\\《温病学》复习重点_0_1787196636900.pdf|C:\\Users\\21886\\Documents\\xwechat_files\\wxid_tt969qxiwtlf22_9d78\\msg\\file\\2026-08\\温病学_0_1787207163294.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
     "status": "完成"
   },
   {
-    "time": "2026-08-16 18:46:12",
-    "input": "C:\\Users\\21886\\Downloads\\中国融入全球经济.pdf;C:\\Users\\21886\\Downloads\\中国的参与 与全球经济的一体化.pdf",
+    "time": "2026-08-20 16:59:29",
+    "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\人民的春天_阿拉伯革命的未来_萨米尔阿明_嵇飞译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\世界一体化的挑战_萨米尔阿明_任友谅等译_全球化译丛_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\自由主义病毒_欧洲中心论批判_萨米尔阿明_王麟进译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\资本主义的危机_萨米尔阿明_彭姝祎_贾瑞坤译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\不平等的发展_论外围资本主义的社会形态_萨米尔阿明_高铦译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\多极世界与第五国际_萨米尔阿明_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\抵抗的全球化_上下册合订_刘健芝_萨米尔阿明_人民文学出版社2008_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\社会水泥_阿多诺_马尔库塞_本杰明论大众文化_陈学明编_扫描版.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-20 17:20:08",
+    "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\多极世界与第五国际_萨米尔阿明_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\资本主义的危机_萨米尔阿明_彭姝祎_贾瑞坤译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\世界一体化的挑战_萨米尔阿明_任友谅等译_全球化译丛_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\人民的春天_阿拉伯革命的未来_萨米尔阿明_嵇飞译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\自由主义病毒_欧洲中心论批判_萨米尔阿明_王麟进译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\不平等的发展_论外围资本主义的社会形态_萨米尔阿明_高铦译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\社会水泥_阿多诺_马尔库塞_本杰明论大众文化_陈学明编_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\抵抗的全球化_上下册合订_刘健芝_萨米尔阿明_人民文学出版社2008_扫描版.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-20 17:20:44",
+    "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\多极世界与第五国际_萨米尔阿明_扫描版.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-21 17:16:14",
+    "input": "C:\\Users\\21886\\Downloads\\[人文科学译丛]有限性之后【数字版】 ([法]让丹.梅亚苏 著；吴燕 译) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\[人文科学译丛]形而上学与科学外世界的虚构 (甘丹·梅亚苏著马莎译) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-21 17:21:46",
+    "input": "C:\\Users\\21886\\Downloads\\[人文科学译丛]形而上学与科学外世界的虚构 (甘丹·梅亚苏著马莎译) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-21 21:44:16",
+    "input": "C:\\Users\\21886\\Downloads\\西方经济学说史 (葛扬，李晓蓉编著, 葛扬 (经济学)) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-22 03:20:24",
+    "input": "C:\\Users\\21886\\Downloads\\话语、权力和主体性 福柯与社会工作的对话 (Pdg2Pic etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-22 13:14:20",
+    "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\冷记忆1991-1995.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\快感大转移：妇女和因果性六论.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\恶的透明性：关于诸多极端现象的随笔.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\消费社会（波德里亚著）.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\声名狼藉者的生活（福柯文选Ⅰ）.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\形象的修辞：广告与当代社会理论.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\冷记忆1980-1985.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\完美的罪行（现代性研究译丛）.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\冷记忆1987-1990.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\法国理论在美国.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\技术统治与审美自由：福柯与波德里亚思想研究.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\鲍德里亚（玛琳·鲍德里亚著）.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\冷记忆2000-2004.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-22 14:04:59",
+    "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\法国理论文献整理\\待OCR扫描件\\快感大转移：妇女和因果性六论.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-24 00:22:11",
+    "input": "C:\\Users\\21886\\Downloads\\三个国际的历史 (齐世荣主编；高放等著, 高放 ... [等] 著 , 齊世榮主編, 高放 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\三个国际的历史 1848年至1955年的国际社会主义和共产主义运动 (（美）福斯特（W.Z.Foster）著；李潞等译) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\卢森堡文选 (（德）罗莎·卢森堡著, (德)罗莎·卢森堡著 , 李宗禹编, 卢森堡, 李宗禹) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-24 00:39:11",
+    "input": "C:\\Users\\21886\\Downloads\\三个国际的历史 (齐世荣主编；高放等著, 高放 ... [等] 著 , 齊世榮主編, 高放 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\卢森堡文选 (（德）罗莎·卢森堡著, (德)罗莎·卢森堡著 , 李宗禹编, 卢森堡, 李宗禹) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-24 01:08:07",
+    "input": "C:\\Users\\21886\\Downloads\\卢森堡文选 (（德）罗莎·卢森堡著, (德)罗莎·卢森堡著 , 李宗禹编, 卢森堡, 李宗禹) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,

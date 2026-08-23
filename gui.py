@@ -1,6 +1,19 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
 import os, sys, json, subprocess, threading, time, re
+
+# Windows 下隐藏控制台黑窗口：必须在任何 heavy import 之前执行，
+# 否则启动阶段（导入 tkinterdnd2 等）黑窗会一直可见。start.bat 一闪即退后，
+# 这里是 `python gui.py` 等直接启动方式的兜底。
+if sys.platform == "win32":
+    import ctypes
+    try:
+        _hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if _hwnd:
+            ctypes.windll.user32.ShowWindow(_hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -29,12 +42,23 @@ try:
 except ImportError:
     HAS_DND = False
 
-# Windows 下隐藏控制台黑窗口
-if sys.platform == "win32":
-    import ctypes
-    _hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-    if _hwnd:
-        ctypes.windll.user32.ShowWindow(_hwnd, 0)  # SW_HIDE
+# 托盘图标 + 桌面通知（pystray 缺失时功能降级，不影响主流程）
+try:
+    from core.desktop_notify import Notifier
+    from core.tray_icon import TrayIcon
+except Exception:
+    Notifier = None
+    TrayIcon = None
+
+# 单实例：重复点击桌面图标 → 唤起已有进程的主窗口，不另开新进程
+try:
+    from core.single_instance import (is_first_instance, signal_show_window,
+                                      create_show_event, wait_show_event)
+except Exception:
+    is_first_instance = lambda *a, **k: True
+    signal_show_window = lambda *a, **k: None
+    create_show_event = lambda *a, **k: None
+    wait_show_event = lambda *a, **k: False
 
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
 
@@ -43,6 +67,33 @@ SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".skip_signal")
 
 
 MODEL_CARDS_FILE = os.path.join(os.path.dirname(__file__), "model_cards.json")
+
+# 主窗口/任务栏图标（与托盘、桌面快捷方式同款品牌图标）
+WINDOW_ICON_FILE = os.path.join(os.path.dirname(__file__),
+                                "QQ_1783700246356_256x256.ico")
+
+# ── GUI 行为配置（config.yaml 的 gui: 段，缺字段用内置默认，不崩）────────
+_GUI_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.yaml")
+
+
+def _load_gui_config():
+    """读取 config.yaml 的 gui: 段；文件缺失/损坏时返回内置默认。"""
+    default = {
+        "tray": {"enabled": True, "close_to_tray": True},
+        "notifications": {"enabled": True, "min_interval_seconds": 10},
+    }
+    try:
+        import yaml
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        gui = cfg.get("gui") or {}
+        tray = dict(default["tray"])
+        tray.update(gui.get("tray") or {})
+        notif = dict(default["notifications"])
+        notif.update(gui.get("notifications") or {})
+        return {"tray": tray, "notifications": notif}
+    except Exception:
+        return default
 
 # F4：LLM/引擎 error_type → 人话（日志分类呈现，用户是非工程师）
 _ERROR_TYPE_HUMAN = {
@@ -60,6 +111,33 @@ _ERROR_TYPE_HUMAN = {
     "empty_response": "模型返回了空内容",
     "cooldown": "限流冷却中",
 }
+
+# ── 任务清单状态纯函数（_recount_task_header / 结算页共用，可离线单测）─────
+def task_breakdown(statuses):
+    """按行状态统计任务清单，返回 (已完成, 失败, 跳过, 剩余待处理)。
+
+    剩余 = pending / running 等一切未结束状态。
+    """
+    done = error = skipped = remain = 0
+    for s in statuses:
+        if s == "done":
+            done += 1
+        elif s == "error":
+            error += 1
+        elif s == "skipped":
+            skipped += 1
+        else:
+            remain += 1
+    return done, error, skipped, remain
+
+
+def should_autoclear_import(error_cnt, skipped_cnt):
+    """整批完成后是否自动清空导入栏：仅当没有失败/跳过文件时。
+
+    失败/跳过意味着可能有书没出来，保留导入列表便于用户重跑。
+    """
+    return error_cnt == 0 and skipped_cnt == 0
+
 
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
@@ -126,6 +204,14 @@ class BatchOCRGUI:
         self.root.title("批量 OCR  ·  BatchOCR")
         self.root.configure(bg=T.BG)
 
+        # 任务栏/窗口图标：与桌面快捷方式同款；缺失时静默用默认图标
+        if os.path.isfile(WINDOW_ICON_FILE):
+            try:
+                self.root.iconbitmap(WINDOW_ICON_FILE)              # 当前窗口（任务栏）
+                self.root.iconbitmap(default=WINDOW_ICON_FILE)      # 后续弹窗继承
+            except Exception:
+                pass
+
         try:
             sw = self.root.winfo_screenwidth()
             sh = self.root.winfo_screenheight()
@@ -167,14 +253,60 @@ class BatchOCRGUI:
         self._setup_dnd()
         self._setup_traces()
 
-        # 窗口关闭时清理所有子进程
+        # 窗口关闭时收进托盘（真正退出走托盘菜单「退出」）
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
+        # 托盘图标 + 桌面通知（config.yaml 的 gui: 段控制，缺依赖自动降级）
+        self._trayed = False
+        self._tray = None
+        self._notifier = None
+        self._gui_cfg = _load_gui_config()
+        if TrayIcon is not None and self._gui_cfg["tray"].get("enabled", True):
+            try:
+                self._tray = TrayIcon("批量 OCR · BatchOCR",
+                                      on_show=self._show_window,
+                                      on_quit=self._quit_app)
+                self._tray.start()
+            except Exception:
+                self._tray = None
+        notif_cfg = self._gui_cfg["notifications"]
+        self._notifier = Notifier(
+            enabled=bool(notif_cfg.get("enabled", True)),
+            min_interval=float(notif_cfg.get("min_interval_seconds", 10)),
+            sender=(self._tray_notify if self._tray is not None else None),
+        )
+
+        # 单实例唤起事件轮询：桌面图标重复点击 → 恢复并聚焦主窗口
+        try:
+            self._show_event = create_show_event()
+        except Exception:
+            self._show_event = None
+        if self._show_event:
+            self._poll_show_event()
 
         self._update_status("就绪")
 
+    def _poll_show_event(self):
+        """单实例唤起事件轮询（300ms）：收到信号即恢复并聚焦主窗口。"""
+        try:
+            if wait_show_event(self._show_event):
+                self._show_window()
+        except Exception:
+            pass
+        self.root.after(300, self._poll_show_event)
+
     def _on_window_close(self):
-        """窗口关闭事件：清理所有子进程后退出。"""
-        # 标记停止，避免 _run_process 线程在窗口销毁后仍触发 _finish 的 UI 操作
+        """窗口关闭事件：收进系统托盘（后台继续），托盘菜单「退出」才真正退出。"""
+        if self._tray is not None and self._gui_cfg["tray"].get("close_to_tray", True):
+            self._trayed = True
+            self.root.withdraw()
+            self._notify("tray", "已收进系统托盘",
+                         "处理仍在后台继续，双击托盘图标可重新打开窗口")
+            return
+        self._quit_app()
+
+    def _quit_app(self):
+        """真正退出：清理所有子进程后退出（托盘菜单「退出」/ 未开托盘时关闭窗口）。"""
         self._stop_requested = True
         try:
             # 先停止正在运行的 OCR 处理
@@ -189,10 +321,48 @@ class BatchOCRGUI:
         except Exception:
             pass
 
-        # 销毁窗口
-        self.root.destroy()
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+
+        # 销毁窗口（仅主线程直接调；托盘线程走 os._exit 兜底）
+        if threading.current_thread() is threading.main_thread():
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
         # 兜底：强杀残留线程（reader 线程等）
         os._exit(0)
+
+    def _show_window(self):
+        """从托盘恢复主窗口（pystray 线程回调，转主线程执行）。"""
+        try:
+            self.root.after(0, self._restore_window)
+        except Exception:
+            pass
+
+    def _restore_window(self):
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+            self._trayed = False
+        except Exception:
+            pass
+
+    def _tray_notify(self, title, message):
+        """Notifier 的发送器：走托盘气泡；托盘未就绪返回 False 静默降级。"""
+        if self._tray is not None:
+            return self._tray.notify(title, message)
+        return False
+
+    def _notify(self, kind, title, message):
+        """桌面通知（带 None 保护；通知器未启用/被限流时静默跳过）。"""
+        if self._notifier is not None:
+            self._notifier.notify(kind, title, message)
 
     # ═══════════════════════════════════════════════════════
     #  主题 / 控件工厂
@@ -1032,7 +1202,7 @@ class BatchOCRGUI:
             frame.pack_forget()
             return
 
-        paths = [p.strip() for p in current.split(";") if p.strip()]
+        paths = [p.strip() for p in current.split("|") if p.strip()]
         if not paths:
             frame.pack_forget()
             return
@@ -1171,7 +1341,7 @@ class BatchOCRGUI:
         existing = set()
         current = self.input_var.get().strip()
         if current:
-            for p in current.split(";"):
+            for p in current.split("|"):
                 p = p.strip()
                 if p:
                     existing.add(os.path.normpath(p))
@@ -1192,7 +1362,7 @@ class BatchOCRGUI:
 
         if added:
             all_paths = list(existing)
-            self.input_var.set(";".join(all_paths))
+            self.input_var.set("|".join(all_paths))
             msg = f"已导入 {len(all_paths)} 个文件（新增 {len(added)}）"
             if skipped:
                 msg += f"，跳过 {skipped} 个不支持类型"
@@ -1219,15 +1389,15 @@ class BatchOCRGUI:
                                       bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
                     rm_btn.pack(side="right")
                     rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
+                    progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
+                                            fg=T.MUTED, font=self._font(8))
+                    progress_lbl.pack(side="right", padx=(0, 6))
                     self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                               "status": "pending", "row": row,
-                                              "rm_btn": rm_btn, "path": p}
+                                              "rm_btn": rm_btn, "path": p,
+                                              "progress": progress_lbl}
                     self._task_order.append(name)
-                total = len(self._task_order)
-                done = sum(1 for v in self._task_items.values()
-                           if v["status"] in ("done", "error", "skipped"))
-                self.task_progress_var.set(f"{done}/{total}")
-                self.task_progress_bar["maximum"] = max(total, 1)
+                self._recount_task_header()
         elif skipped:
             self._update_status(f"跳过 {skipped} 个不支持的文件类型")
 
@@ -1244,12 +1414,7 @@ class BatchOCRGUI:
                     item["row"].destroy()
                     del self._task_items[name]
                     self._task_order.remove(name)
-            total = len(self._task_order)
-            done = sum(1 for v in self._task_items.values()
-                       if v["status"] in ("done", "error", "skipped"))
-            self.task_progress_var.set(f"{done}/{total}")
-            self.task_progress_bar["maximum"] = max(total, 1)
-            self.task_progress_bar["value"] = done
+            self._recount_task_header()
         self._update_status("已清空导入列表")
 
     def _remove_file(self, norm_path):
@@ -1257,9 +1422,9 @@ class BatchOCRGUI:
         current = self.input_var.get().strip()
         if not current:
             return
-        paths = [p.strip() for p in current.split(";") if p.strip()]
+        paths = [p.strip() for p in current.split("|") if p.strip()]
         paths = [p for p in paths if os.path.normpath(p) != norm_path]
-        self.input_var.set(";".join(paths))
+        self.input_var.set("|".join(paths))
         self._refresh_file_list()
         count = len(paths)
         if hasattr(self, "drop_hint"):
@@ -1306,7 +1471,7 @@ class BatchOCRGUI:
     def start(self):
         # ── 运行中：加入队列 ──
         if self.running:
-            paths = [p.strip() for p in self.input_var.get().split(";") if p.strip()]
+            paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
             added = 0
             for p in paths:
                 name = os.path.basename(p)
@@ -1324,17 +1489,17 @@ class BatchOCRGUI:
                                   bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
                 rm_btn.pack(side="right")
                 rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
+                progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
+                                        fg=T.MUTED, font=self._font(8))
+                progress_lbl.pack(side="right", padx=(0, 6))
                 self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                           "status": "pending", "row": row,
-                                          "rm_btn": rm_btn, "path": p}
+                                          "rm_btn": rm_btn, "path": p,
+                                          "progress": progress_lbl}
                 self._task_order.append(name)
                 added += 1
             if added:
-                total = len(self._task_order)
-                done = sum(1 for v in self._task_items.values()
-                           if v["status"] in ("done", "error", "skipped"))
-                self.task_progress_var.set(f"{done}/{total}")
-                self.task_progress_bar["maximum"] = max(total, 1)
+                self._recount_task_header()
                 self._update_status(f"已加入队列 {added} 个文件")
             return
 
@@ -1435,6 +1600,10 @@ class BatchOCRGUI:
         except Exception:
             pass
 
+        # 子进程崩溃后 GUI 视图可能滞后于 db（书已 done/error 仍显示 pending）：
+        # 先对齐任务清单，否则 _finish 自动续跑会把它们整批重跑（实测 512/514/515）
+        self._sync_task_items_with_db()
+
         # 检查队列中是否还有 pending 文件 → 自动续跑
         # 只续跑「运行中加入队列」的文件（不在本批次 _batch_paths 中的），
         # 批次内文件已发给子进程，即使 GUI 状态仍为 pending 也不重复处理。
@@ -1443,7 +1612,7 @@ class BatchOCRGUI:
                    if v["status"] == "pending"
                    and os.path.normpath(v["path"]) not in batch]
         if pending and "停止" not in msg:
-            self.input_var.set(";".join(pending))
+            self.input_var.set("|".join(pending))
             self._auto_continue = True
             self._update_status(f"{msg} · 队列剩余 {len(pending)} 个，自动继续...")
             self.root.after(500, self.start)
@@ -1454,6 +1623,11 @@ class BatchOCRGUI:
         if hasattr(self, "_file_list_frame"):
             self._file_list_frame.pack(fill="x", pady=(6, 0))
         self._update_status(msg)
+        # 干净完成（退出码 0 且无续跑）：自动清空导入栏 + 弹结算页。
+        # 停止/异常退出/取消走其它 msg，不进这里；自动续跑在 pending 分支提前 return。
+        if msg == "处理完成":
+            self._autoclear_import_list()
+            self.root.after(100, self._show_completion_summary)
 
     def _update_status(self, msg): self.status_var.set(msg)
 
@@ -1482,7 +1656,7 @@ class BatchOCRGUI:
         self._task_order = []
         self._stop_spinner()
 
-        paths = [p.strip() for p in self.input_var.get().split(";") if p.strip()]
+        paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
         for p in paths:
             name = os.path.basename(p)
             row = tk.Frame(self._task_list_inner, bg=T.SURFACE)
@@ -1497,15 +1671,16 @@ class BatchOCRGUI:
                               bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
             rm_btn.pack(side="right")
             rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
+            progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
+                                    fg=T.MUTED, font=self._font(8))
+            progress_lbl.pack(side="right", padx=(0, 6))
             self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                       "status": "pending", "row": row,
-                                      "rm_btn": rm_btn, "path": p}
+                                      "rm_btn": rm_btn, "path": p,
+                                      "progress": progress_lbl}
             self._task_order.append(name)
 
-        total = len(self._task_order)
-        self.task_progress_var.set(f"0/{total}")
-        self.task_progress_bar["maximum"] = max(total, 1)
-        self.task_progress_bar["value"] = 0
+        self._recount_task_header()
 
     def _remove_task_item(self, filename):
         """从队列中移除一个尚未处理的文件（仅限运行中加入的，批次内文件不可删）。"""
@@ -1517,20 +1692,14 @@ class BatchOCRGUI:
         batch = getattr(self, "_batch_paths", set())
         if self.running and os.path.normpath(path) in batch:
             return
-        current = [p.strip() for p in self.input_var.get().split(";") if p.strip()]
+        current = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
         current = [p for p in current if os.path.normpath(p) != os.path.normpath(path)]
-        self.input_var.set(";".join(current))
+        self.input_var.set("|".join(current))
         # 从 UI 移除
         item["row"].destroy()
         del self._task_items[filename]
         self._task_order.remove(filename)
-        # 刷新进度
-        total = len(self._task_order)
-        done = sum(1 for v in self._task_items.values()
-                   if v["status"] in ("done", "error", "skipped"))
-        self.task_progress_var.set(f"{done}/{total}")
-        self.task_progress_bar["maximum"] = max(total, 1)
-        self.task_progress_bar["value"] = done
+        self._recount_task_header()
         self._refresh_file_list()
 
     def _update_task_status(self, filename, status):
@@ -1549,11 +1718,53 @@ class BatchOCRGUI:
         if status == "running":
             self._start_spinner(filename)
 
-        done = sum(1 for v in self._task_items.values()
-                   if v["status"] in ("done", "error", "skipped"))
-        total = len(self._task_order)
-        self.task_progress_var.set(f"{done}/{total}")
-        self.task_progress_bar["value"] = done
+        self._recount_task_header()
+
+    def _update_task_progress(self, filename, pages):
+        """更新单行的页级进度文字（如 120/320）。"""
+        item = self._task_items.get(filename)
+        if not item:
+            return
+        prog = item.get("progress")
+        if prog is not None:
+            prog.config(text=pages or "")
+
+    def _sync_task_items_with_db(self):
+        """任务清单与 db 对齐：pending 项若在库里已 done/error，同步为对应状态。
+
+        子进程中途崩溃时 GUI 收不到完成事件，视图停在 pending；
+        不校正会被 _finish 的自动续跑整批重跑已 done 的书（实测 512/514/515）。
+        只读连接（mode=ro）不碰 WAL 写锁，模式同 _pending_recognition_summary。
+        """
+        try:
+            import sqlite3
+            db_path = os.path.join(self.output_var.get(), "batch_ocr.db")
+            if not os.path.isfile(db_path):
+                return
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                for name, v in list(self._task_items.items()):
+                    if v["status"] != "pending":
+                        continue
+                    row = con.execute(
+                        "SELECT status FROM files WHERE path=?", (v["path"],)
+                    ).fetchone()
+                    if row and row[0] in ("done", "error"):
+                        self._update_task_status(name, row[0])
+            finally:
+                con.close()
+        except Exception:
+            pass  # 读不了库就保持原状，不阻断主流程
+
+    def _recount_task_header(self):
+        """按行状态重算头部计数：已完成 · 失败 · 跳过 · 剩余。"""
+        done, err, skip, remain = task_breakdown(
+            v["status"] for v in self._task_items.values())
+        total = len(self._task_items)
+        self.task_progress_var.set(
+            f"已完成 {done} · 失败 {err} · 跳过 {skip} · 剩余 {remain}")
+        self.task_progress_bar["maximum"] = max(total, 1)
+        self.task_progress_bar["value"] = done + err + skip
 
     def _start_spinner(self, filename):
         """为当前运行文件启动旋转动画。"""
@@ -1632,7 +1843,7 @@ class BatchOCRGUI:
                 # 耗时预估按当前所选引擎档
                 card_id = self.slot_vars["ocr"].get().strip()
                 per_page = 2.0
-                for k, v in (("vlm", 4.0), ("glm", 2.0), ("paddle", 3.0), ("rapid", 1.0)):
+                for k, v in (("glm", 2.0), ("paddle", 3.0), ("rapid", 1.0)):
                     if k in card_id:
                         per_page = v
                         break
@@ -1662,6 +1873,8 @@ class BatchOCRGUI:
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
                           "degraded": 0, "calls": 0, "cache_hits": 0}
+        if self._notifier is not None:
+            self._notifier.reset_batch()
 
         self._append_log(f"环节：{' → '.join(stages)}\n", "info")
         self._append_log(f"命令：{' '.join(cmd)}\n\n", "info")
@@ -1676,7 +1889,7 @@ class BatchOCRGUI:
             # 记录本批次实际发给子进程的文件（用于 _finish 续跑判断和 × 删除限制）
             self._batch_paths = {
                 os.path.normpath(p.strip())
-                for p in self.input_var.get().split(";") if p.strip()
+                for p in self.input_var.get().split("|") if p.strip()
             }
 
             import queue
@@ -1730,10 +1943,11 @@ class BatchOCRGUI:
             self._v2_batch_summary()
             if code == 0:
                 self._append_log("\n✅ 处理完成！\n", "success")
+                self._batch_done_notify()
                 self.root.after(0, lambda: self._finish("处理完成"))
-                self.root.after(100, self._show_completion_summary)
             else:
                 self._append_log(f"\n❌ 进程退出码：{code}\n", "error")
+                self._batch_error_notify(code)
                 self.root.after(0, lambda: self._finish(f"异常退出(code={code})"))
         except Exception as e:
             if getattr(self, "_stop_requested", False):
@@ -1792,6 +2006,13 @@ class BatchOCRGUI:
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "error"))
             elif stage == "跳过":
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "skipped"))
+
+        # 每行页级进度（预检/文本识别事件自带 file + pages="x/y"，多文件并发各行独立）
+        if fname and self._task_items:
+            pages = data.get("pages", "")
+            if pages and stage in ("预检", "文本识别"):
+                self.root.after(0, lambda f=fname, p=pages:
+                                self._update_task_progress(f, p))
 
         stage = data.get("stage", "")
         mapping = {"文本识别": "recognize", "文档生成": "output"}
@@ -1899,18 +2120,31 @@ class BatchOCRGUI:
                     f"{ev.get('chapters')} 章 · ⚠️ 需人工复核\n", "error")
                 for r in ev.get("review_reasons") or []:
                     self._append_log(f"     └ {r}\n", "warning")
+                # 需人工复核 = 必须用户处理 → 桌面通知（同类 10 秒限流）
+                reason = (ev.get("review_reasons") or [""])[0] or \
+                    f"守恒 {ratio_s} · {ev.get('structure_mode')}"
+                self._notify("book_review", f"{base} 需人工复核",
+                             reason[:120])
         elif name == "llm_degraded":
             st["degraded"] += 1
-            reason = _ERROR_TYPE_HUMAN.get(ev.get("error_type"),
-                                           ev.get("error_type") or "未知原因")
+            etype = ev.get("error_type")
+            reason = _ERROR_TYPE_HUMAN.get(etype, etype) or "未知原因"
             self._append_log(
                 f"  ⚠ 结构恢复降级：{reason} → 改用 {ev.get('mode', '兜底切章')}\n",
                 "warning")
+            # 只有「必须人工处理」的错误才通知；网络/限流等自动兜底不打扰
+            if etype in ("missing_api_key", "auth_error", "quota_error"):
+                self._notify("must_act", "需要你处理",
+                             f"结构分析引擎：{reason}，已改用兜底切章。"
+                             "处理后重新生成即可恢复。")
         elif name == "recognition_incomplete":
             base = os.path.basename(str(ev.get("file", "")))
             self._append_log(
                 f"  ⚠ 识别未完整：{base}（待识别 {ev.get('pending_pages', 0)} 页 / "
                 f"失败 {ev.get('error_pages', 0)} 页，将以 ⚠ 块标注）\n", "warning")
+            self._notify("book_review", f"{base} 识别未完整",
+                         f"待识别 {ev.get('pending_pages', 0)} 页 / "
+                         f"失败 {ev.get('error_pages', 0)} 页，需决定是否补跑")
 
     def _v2_batch_summary(self):
         """F4：批次结束汇总一行。"""
@@ -1921,6 +2155,32 @@ class BatchOCRGUI:
             f"\n📊 批次汇总：结构恢复 {st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
             f"降级 {st['degraded']} 本 · ✅ 可交付 {st['pass']} 本 · "
             f"⚠️ 需复核 {st['review']} 本\n", "info")
+
+    def _batch_done_notify(self):
+        """批次完成通知：每批 1 条，含可交付/需复核/失败计数与耗时。"""
+        st = getattr(self, "_v2_stats", None)
+        if st and st["books"]:
+            parts = [f"✅ 可交付 {st['pass']} 本", f"⚠️ 需复核 {st['review']} 本"]
+        else:
+            done = sum(1 for v in self._task_items.values()
+                       if v["status"] == "done")
+            err = sum(1 for v in self._task_items.values()
+                      if v["status"] == "error")
+            parts = [f"完成 {done} 本"]
+            if err:
+                parts.append(f"失败 {err} 本")
+        if self.start_time:
+            m, s = divmod(int(time.time() - self.start_time), 60)
+            parts.append(f"耗时 {m:02d}:{s:02d}")
+        self._notify("batch_done", "批次完成", " · ".join(parts))
+
+    def _batch_error_notify(self, code):
+        """批次异常退出通知（退出码 2 = 主引擎不可用，其余看日志）。"""
+        if code == 2:
+            msg = "主引擎不可用（检查 API Key / 模型配置），本批次未开始处理"
+        else:
+            msg = f"进程异常退出（退出码 {code}），请打开窗口查看日志"
+        self._notify("batch_failed", "批次异常", msg)
 
     def _ask_main_thread(self, title, message, kind="yesnocancel", timeout=300):
         """工作线程里同步弹窗：主线程执行 messagebox，Event 等结果。"""
@@ -1953,7 +2213,7 @@ class BatchOCRGUI:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
             try:
                 prefixes = tuple(os.path.normpath(p.strip())
-                                 for p in self.input_var.get().split(";") if p.strip())
+                                 for p in self.input_var.get().split("|") if p.strip())
                 rows = con.execute(
                     "select f.path, f.filename, f.total_pages, "
                     "sum(case when p.ocr_status='pending' then 1 else 0 end) pending, "
@@ -1985,21 +2245,120 @@ class BatchOCRGUI:
             if messagebox.askyesno("完成", "处理完成！是否打开输出目录？"):
                 os.startfile(out)
 
+    def _autoclear_import_list(self):
+        """整批干净完成时自动清空导入栏；有失败/跳过文件则保留便于重跑。"""
+        statuses = [v["status"] for v in self._task_items.values()]
+        _, err, skip, _ = task_breakdown(statuses)
+        if not should_autoclear_import(err, skip):
+            self._update_status(f"处理完成 · {err + skip} 个文件未成功，导入列表已保留")
+            return
+        self.input_var.set("")
+        self._refresh_file_list()
+        if hasattr(self, "drop_hint"):
+            self.drop_hint.configure(text="拖入文件到此处，或点击选择")
+        self._update_status("处理完成 · 导入列表已自动清空")
+
+    def _retry_paths(self, paths):
+        """把指定文件重新放入导入列表并启动处理（结算页重试/重处理共用）。
+
+        paths 取自已结束批次的任务清单（_task_items），与 input_var 无关——
+        导入栏可能在整批完成后已被自动清空。
+        """
+        if self.running or not paths:
+            return
+        seen, uniq = set(), []
+        for p in paths:
+            n = os.path.normpath(p)
+            if n in seen:
+                continue
+            seen.add(n)
+            uniq.append(p)
+        self.input_var.set("|".join(uniq))
+        self._update_status(f"重新处理 {len(uniq)} 个文件...")
+        self.start()
+
     def _show_completion_summary(self):
-        """F5：完成弹窗——批次摘要 + 红绿灯区分 + 需复核原因入口。"""
+        """F5：整批完成结算页——摘要 + 重新处理 / 一键重试未成功 / 打开输出目录。
+
+        仅在整批真正完成时弹出（_finish 干净完成分支触发）；窗口收进托盘时不打扰。
+        """
+        if getattr(self, "_trayed", False):
+            # 窗口已收进托盘：批次完成通知已发（_batch_done_notify），不弹窗打扰
+            return
         st = getattr(self, "_v2_stats", None)
-        lines = ["✅ 处理完成！"]
+
+        # 未成功（失败+跳过）行：重试入口。路径取自任务清单而非 input_var。
+        failed = [n for n in self._task_order
+                  if self._task_items[n]["status"] in ("error", "skipped")]
+        all_paths = [self._task_items[n]["path"] for n in self._task_order]
+
+        w = tk.Toplevel(self.root)
+        w.title("批次完成")
+        w.configure(bg=T.SURFACE)
+        w.resizable(False, False)
+        w.transient(self.root)
+        w.grab_set()
+        w.protocol("WM_DELETE_WINDOW", w.destroy)
+        try:
+            w.iconbitmap(WINDOW_ICON_FILE)
+        except Exception:
+            pass
+
+        pad = 16
+        tk.Label(w, text="✅ 处理完成！", bg=T.SURFACE, fg=T.INK,
+                 font=self._font(13, bold=True)).pack(anchor="w", padx=pad, pady=(14, 4))
         if st and st["books"]:
-            lines.append("")
-            lines.append(f"结构恢复：{st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
-                         f"降级 {st['degraded']} 本")
-            lines.append(f"交付判定：🟢 可交付 {st['pass']} 本 · 🟡 需人工复核 {st['review']} 本")
+            tk.Label(w, text=(f"结构恢复：{st['calls']} 次调用 · "
+                              f"命中缓存 {st['cache_hits']} 本 · 降级 {st['degraded']} 本"),
+                     bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9),
+                     anchor="w", justify="left").pack(anchor="w", padx=pad)
+            tk.Label(w, text=(f"交付判定：🟢 可交付 {st['pass']} 本 · "
+                              f"🟡 需人工复核 {st['review']} 本"),
+                     bg=T.SURFACE, fg="#2e7d32" if not st["review"] else "#9a6700",
+                     font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(2, 0))
             if st["review"]:
-                lines.append("（需复核的书与原因见日志中的黄色/红色行）")
-        messagebox.showinfo("批次完成", "\n".join(lines))
+                tk.Label(w, text="（需复核的书与原因见日志中的黄色/红色行）",
+                         bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                         anchor="w").pack(anchor="w", padx=pad)
+
+        if failed:
+            err_n = sum(1 for n in failed if self._task_items[n]["status"] == "error")
+            skip_n = len(failed) - err_n
+            tk.Frame(w, bg=T.LINE, height=1).pack(fill="x", padx=pad, pady=(10, 8))
+            tk.Label(w, text=f"✗ 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
+                     bg=T.SURFACE, fg=T.DANGER, font=self._font(10, bold=True),
+                     anchor="w").pack(anchor="w", padx=pad)
+            for n in failed[:6]:
+                tk.Label(w, text=f"  · {n[:46]}", bg=T.SURFACE, fg=T.INK_SOFT,
+                         font=self._font(8), anchor="w").pack(anchor="w", padx=pad)
+            if len(failed) > 6:
+                tk.Label(w, text=f"  …共 {len(failed)} 本", bg=T.SURFACE, fg=T.MUTED,
+                         font=self._font(8), anchor="w").pack(anchor="w", padx=pad)
+
+        btns = tk.Frame(w, bg=T.SURFACE)
+        btns.pack(fill="x", padx=pad, pady=(12, 14))
+        if all_paths:
+            self._btn(btns, "重新处理",
+                      lambda: self._close_and_retry(w, all_paths), "accent").pack(side="left")
+        if failed:
+            self._btn(btns, f"重试未成功 {len(failed)} 本",
+                      lambda: self._close_and_retry(
+                          w, [self._task_items[n]["path"] for n in failed]),
+                      "danger").pack(side="left", padx=(6, 0))
         out = self.output_var.get()
-        if os.path.isdir(out) and messagebox.askyesno("完成", "是否打开输出目录？"):
-            os.startfile(out)
+        if os.path.isdir(out):
+            self._btn(btns, "打开输出目录", lambda: os.startfile(out), "ghost").pack(side="right")
+        self._btn(btns, "关闭", w.destroy, "ghost").pack(side="right", padx=(0, 6))
+
+        # 居中于主窗口
+        w.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - w.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - w.winfo_reqheight()) // 3
+        w.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def _close_and_retry(self, w, paths):
+        w.destroy()
+        self._retry_paths(paths)
 
     def _append_log(self, text, tag=None):
         def do():
@@ -2730,6 +3089,12 @@ class BatchOCRGUI:
                  "provider": "本地引擎", "type": "visual",
                  "is_local": True, "builtin": True,
                  "extra": {"output_format": "md"}},
+                {"id": "mineru-ocr", "name": "MinerU Cloud（文档级 / vlm）",
+                 "provider": "MinerU 云", "type": "visual",
+                 "model_id": "vlm", "base_url": "https://mineru.net",
+                 "api_key": "", "builtin": False,
+                 "extra": {"model_version": "vlm", "chunk_pages": 190,
+                           "qpm": 30, "max_concurrent": 2, "task_timeout": 1200}},
             ],
             "text_cards": []
         }
@@ -2759,6 +3124,10 @@ class BatchOCRGUI:
         defaults = self._default_cards()
         existing = {card.get("id"): card for card in cards["visual_cards"]}
         for default_card in defaults["visual_cards"]:
+            # 非内置默认卡（如 MinerU Cloud，builtin=false）：缺失不补、不强制存活，
+            # 用户可像自定义卡一样删除/自由编辑
+            if not default_card.get("builtin", True):
+                continue
             current = existing.get(default_card["id"])
             if current is None:
                 cards["visual_cards"].append(default_card)
@@ -2830,19 +3199,12 @@ class BatchOCRGUI:
             if not found and value:
                 env_lines.append(f"{key}={value}")
 
+        # GLM 卡 Key 空值跳过（Key 只存 .env，防 git 泄露时不能反向清空）
         glm_card = self._find_card("glm-ocr", "visual")
-        if glm_card:
+        if glm_card and glm_card.get("api_key"):
             _set_env("GLM_API_KEY", glm_card.get("api_key", ""))
 
-        # F2：VLM 卡与结构恢复层同步写 .env（此前只写 GLM_API_KEY）。
-        # 空 值跳过：卡片 Key 留空（Key 只存 .env，防 git 泄露）时不能反向清空
-        vlm_card = next((c for c in self.cards.get("visual_cards", [])
-                         if c.get("subtype") == "vlm" or c.get("id") == "vlm-ocr"), None)
-        if vlm_card:
-            if vlm_card.get("api_key"):
-                _set_env("VLM_API_KEY", vlm_card.get("api_key", ""))
-            _set_env("VLM_BASE_URL", vlm_card.get("base_url", ""))
-            _set_env("VLM_MODEL", vlm_card.get("model_id", ""))
+        # 结构恢复层同步写 .env（空值跳过：Key 只存 .env，防 git 泄露时不能反向清空）
         layers = ((self.cards.get("struct_cards") or {}).get("layers")) or []
         if layers:
             l0 = layers[0]
@@ -2850,6 +3212,12 @@ class BatchOCRGUI:
                 _set_env("STRUCT_LLM_API_KEY", l0.get("api_key", ""))
             _set_env("STRUCT_LLM_BASE_URL", l0.get("base_url", ""))
             _set_env("STRUCT_LLM_MODEL", l0.get("model", ""))
+
+        # MinerU 云卡：Key 只在卡片填了才写 .env（空值跳过，Key 只存 .env 防 git 泄露）
+        mineru_card = next((c for c in self.cards.get("visual_cards", [])
+                            if c.get("id") == "mineru-ocr"), None)
+        if mineru_card and mineru_card.get("api_key"):
+            _set_env("MINERU_API_KEY", mineru_card.get("api_key", ""))
 
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(env_lines) + "\n")
@@ -2864,10 +3232,46 @@ class BatchOCRGUI:
     def _all_visual_ids(self):
         return [c["id"] for c in self.cards.get("visual_cards", [])]
 
+    # 卡片 id → .env 变量名（Key 只存 .env，卡片 api_key 留空时凭此判定"已配置"）
+    _ENV_KEY_FOR_CARD = {
+        "glm-ocr": "GLM_API_KEY",
+        "mineru-ocr": "MINERU_API_KEY",
+    }
+
+    def _env_value(self, name):
+        """从 .env 读取单个变量的值；文件缺失/读取失败返回空串。"""
+        try:
+            env_path = os.path.join(os.path.dirname(__file__), ".env")
+            if not os.path.exists(env_path):
+                return ""
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        if k.strip() == name:
+                            return v.strip().strip('"').strip("'")
+        except Exception:
+            pass
+        return ""
+
+    def _card_env_key(self, card):
+        """卡片在 .env 中对应的 API Key（无映射则为空串）。"""
+        env_name = self._ENV_KEY_FOR_CARD.get(card.get("id"))
+        return self._env_value(env_name) if env_name else ""
+
+    def _card_has_key(self, card):
+        """卡片是否已配置 Key：本地引擎恒有；卡片 api_key 或 .env 中命中即算已配置。"""
+        if card.get("is_local"):
+            return True
+        if card.get("api_key"):
+            return True
+        return bool(self._card_env_key(card))
+
     def _usable_ids(self, pool_type):
         key = "visual_cards" if pool_type == "visual" else "text_cards"
         return [c["id"] for c in self.cards.get(key, [])
-                if c.get("is_local") or c.get("api_key")]
+                if self._card_has_key(c)]
 
     def _card_display_name(self, card):
         name = card.get("name", card.get("id", "?"))
@@ -3129,7 +3533,7 @@ class BatchOCRGUI:
 
                 current_id = self.slot_vars[slot_key].get()
                 current_card = self._find_card(current_id, pool_type)
-                if current_card and not current_card.get("is_local") and not current_card.get("api_key"):
+                if current_card and not self._card_has_key(current_card):
                     fallback = usable[0] if usable else ""
                     if fallback and fallback != current_id:
                         self.slot_vars[slot_key].set(fallback)
@@ -3152,11 +3556,17 @@ class BatchOCRGUI:
 
     def _render_pool(self, parent, pool_key, active_ids, is_visual):
         cards = self.cards.get(pool_key, [])
+
+        tk.Label(
+            parent, text="● 已填 Key　　○ 未填 Key　　◆ 本地引擎（免 Key）",
+            font=self._font(8), bg=T.SURFACE, fg=T.MUTED, anchor="w",
+        ).pack(fill="x", pady=(0, 2), padx=2)
+
         for card in cards:
             card_id = card["id"]
             is_active = card_id in active_ids
             is_local = card.get("is_local", False)
-            has_key = bool(card.get("api_key")) or is_local
+            has_key = self._card_has_key(card)
 
             if is_active:
                 bg, fg_active, border = T.ACTIVE, T.INK, T.ACCENT
@@ -3177,6 +3587,18 @@ class BatchOCRGUI:
 
             name_row = tk.Frame(card_frame, bg=bg)
             name_row.pack(fill="x")
+
+            if is_local:
+                status_text, status_color = "本地引擎 · 免 Key", T.SUCCESS
+            elif has_key:
+                status_text, status_color = "已填 API Key", T.SUCCESS
+            else:
+                status_text, status_color = "⚠ 未填 API Key", T.WARN
+            tk.Label(
+                name_row, text=status_text, font=self._font(8, bold=True),
+                bg=bg, fg=status_color, anchor="e",
+            ).pack(side="right")
+
             slot_tags = []
             if card_id == self.slot_vars["ocr"].get():
                 slot_tags.append("[OCR]")
@@ -3289,7 +3711,6 @@ class BatchOCRGUI:
         row += 1
 
         extra = card.get("extra", {})
-        is_vlm = is_visual and not is_local and card.get("subtype") == "vlm"
         if is_visual and not is_local:
             qpm_var = tk.StringVar(value=str(extra.get("qpm", 60)))
             tk.Label(w, text="QPM限速：", font=("Microsoft YaHei", 9)).grid(row=row, column=0, padx=8, pady=3, sticky="e")
@@ -3297,32 +3718,6 @@ class BatchOCRGUI:
             conc_var = tk.StringVar(value=str(extra.get("max_concurrent", 2)))
             tk.Label(w, text="最大并发：", font=("Microsoft YaHei", 9)).grid(row=row, column=2, padx=8, pady=3, sticky="e")
             tk.Entry(w, textvariable=conc_var, width=8).grid(row=row, column=3, padx=8, pady=3, sticky="w")
-            row += 1
-
-        vlm_vars = {}
-        if is_vlm:
-            # F2：vlm 卡专属参数（空值=内置默认：t0/8192/high/2000/85）
-            w.geometry("520x600")
-            pairs = [("温度", "temperature", "0"), ("最大tokens", "max_tokens", "8192"),
-                     ("detail", "detail", "high"), ("图片长边px", "max_image_edge", "2000")]
-            for i, (label, key, default) in enumerate(pairs):
-                r, c = row + i // 2, (i % 2) * 2
-                vlm_vars[key] = tk.StringVar(value=str(extra.get(key, default)))
-                tk.Label(w, text=f"{label}：", font=("Microsoft YaHei", 9)).grid(
-                    row=r, column=c, padx=8, pady=3, sticky="e")
-                tk.Entry(w, textvariable=vlm_vars[key], width=12).grid(
-                    row=r, column=c + 1, padx=8, pady=3, sticky="w")
-            row += 2
-            vlm_vars["jpeg_quality"] = tk.StringVar(value=str(extra.get("jpeg_quality", 85)))
-            tk.Label(w, text="JPEG质量：", font=("Microsoft YaHei", 9)).grid(
-                row=row, column=0, padx=8, pady=3, sticky="e")
-            tk.Entry(w, textvariable=vlm_vars["jpeg_quality"], width=12).grid(
-                row=row, column=1, padx=8, pady=3, sticky="w")
-            vlm_vars["prompt"] = tk.StringVar(value=extra.get("prompt") or "")
-            tk.Label(w, text="提示词(空=内置)：", font=("Microsoft YaHei", 9)).grid(
-                row=row, column=2, padx=8, pady=3, sticky="e")
-            tk.Entry(w, textvariable=vlm_vars["prompt"], width=24).grid(
-                row=row, column=3, padx=8, pady=3, sticky="w")
             row += 1
 
         def _apply_fields(target):
@@ -3338,15 +3733,6 @@ class BatchOCRGUI:
                     except ValueError: pass
                     try: new_extra["max_concurrent"] = int(conc_var.get())
                     except ValueError: pass
-                if is_vlm:
-                    try: new_extra["temperature"] = float(vlm_vars["temperature"].get())
-                    except ValueError: pass
-                    for k in ("max_tokens", "max_image_edge", "jpeg_quality"):
-                        try: new_extra[k] = int(vlm_vars[k].get())
-                        except ValueError: pass
-                    new_extra["detail"] = vlm_vars["detail"].get().strip() or "high"
-                    p = vlm_vars["prompt"].get().strip()
-                    if p: new_extra["prompt"] = p
                 target["extra"] = new_extra
 
         def _save():
@@ -3590,9 +3976,9 @@ class BatchOCRGUI:
             messagebox.showinfo("测试结果", f"✅ {card['name']}\n本地引擎，无需网络连接", parent=dialog)
             return
 
-        api_key = api_key_override or card.get("api_key", "")
+        api_key = api_key_override or card.get("api_key", "") or self._card_env_key(card)
         if not api_key:
-            msg = f"⚠️ {card['name']}\nAPI Key 未填写，跳过测试"
+            msg = f"⚠️ {card['name']}\nAPI Key 未填写（卡片与 .env 均无），跳过测试"
             if dialog:
                 messagebox.showwarning("提示", msg, parent=dialog)
             else:
@@ -3603,91 +3989,16 @@ class BatchOCRGUI:
         base_url = card.get("base_url", "")
         model_id = card.get("model_id", "")
 
-        if is_visual:
-            subtype = card.get("subtype", "")
-            if subtype == "vlm":
-                self._update_status(f"正在测试 {card['name']}（VLM 视觉 OCR）...")
-                self._test_vlm_card(card, api_key, base_url, model_id, dialog)
-            else:
-                self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
-                self._test_visual_card(card, api_key, base_url, model_id, dialog)
+        if card.get("id") == "mineru-ocr":
+            # MinerU 走 /api/v4 批量上传契约，不是 OpenAI 风格 layout_parsing
+            self._update_status(f"正在测试 {card['name']}（MinerU 上传接口）...")
+            self._test_mineru_card(card, api_key, base_url, dialog)
+        elif is_visual:
+            self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
+            self._test_visual_card(card, api_key, base_url, model_id, dialog)
         else:
             self._update_status(f"正在测试 {card['name']} ...")
             self._test_text_card(card, api_key, base_url, model_id, dialog)
-
-    def _test_vlm_card(self, card, api_key, base_url, model_id, dialog):
-        """F2：VLM 卡连接测试——PIL 画一张含「测」字的图，断言返回含该字。
-
-        （_test_visual_card 硬编码 layout_parsing 端点，vlm 卡走 chat.completions，
-        不修的话测试必坏——计划 F2 明确要求）
-        """
-        def _run():
-            import base64 as _b64
-            import io
-            import requests as _req
-            try:
-                from PIL import Image, ImageDraw, ImageFont
-            except ImportError:
-                self.root.after(0, lambda: self._show_test_result(
-                    False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
-                return
-            img = Image.new("RGB", (64, 128), (255, 255, 255))
-            draw = ImageDraw.Draw(img)
-            font = None
-            for fp in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf",
-                       r"C:\Windows\Fonts\simsun.ttc"):
-                try:
-                    font = ImageFont.truetype(fp, 48)
-                    break
-                except Exception:
-                    continue
-            if font is not None:
-                draw.text((8, 40), "测", fill=(0, 0, 0), font=font)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85)
-            img_b64 = _b64.b64encode(buf.getvalue()).decode("ascii")
-            prompt = ((card.get("extra") or {}).get("prompt")
-                      or "把图片里的文字原样输出，不要任何解释。")
-            endpoint = (base_url or "").rstrip("/")
-            if not endpoint.endswith("/chat/completions"):
-                endpoint += "/chat/completions"
-            lines = [f"🔍 {card['name']} 连接测试（VLM chat.completions）", "",
-                     f"   端点: {endpoint}", f"   模型: {model_id}"]
-            try:
-                resp = _req.post(endpoint, json={
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": [
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:image/jpeg;base64,{img_b64}",
-                                       "detail": "high"}},
-                        {"type": "text", "text": prompt}]}],
-                    "temperature": 0, "max_tokens": 64,
-                }, headers={"Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json"},
-                    timeout=(10, 60), proxies={"http": None, "https": None})
-                if resp.status_code == 200:
-                    data = resp.json() if resp.text else {}
-                    content = ""
-                    ch = (data.get("choices") or [])
-                    if ch:
-                        content = (ch[0].get("message") or {}).get("content") or ""
-                    ok = "测" in content
-                    lines.append("")
-                    lines.append("✅ 连接成功，视觉识别正常（读出「测」字）" if ok
-                                 else "⚠️ 连接成功但未读出测试字，请确认模型支持图片输入")
-                    lines.append(f"   返回: {content[:60]}")
-                    self.root.after(0, lambda: self._show_test_result(
-                        ok, card['name'], "\n".join(lines), dialog))
-                else:
-                    lines += ["", f"❌ HTTP {resp.status_code}", f"   {resp.text[:200]}"]
-                    self.root.after(0, lambda: self._show_test_result(
-                        False, card['name'], "\n".join(lines), dialog))
-            except Exception as e:
-                lines += ["", f"❌ 连接失败: {str(e)[:200]}"]
-                self.root.after(0, lambda: self._show_test_result(
-                    False, card['name'], "\n".join(lines), dialog))
-
-        threading.Thread(target=_run, daemon=True).start()
 
     def _test_text_card(self, card, api_key, base_url, model_id, dialog):
         def _run():
@@ -3789,6 +4100,53 @@ class BatchOCRGUI:
 
         threading.Thread(target=_run, daemon=True).start()
 
+    def _test_mineru_card(self, card, api_key, base_url, dialog):
+        """MinerU 云连接测试：POST /api/v4/file-urls/batch 探测 Key 有效性。
+
+        （MinerU 是文档级引擎，没有 OpenAI 风格的 layout_parsing 接口；
+        传空文件列表即可区分「Key 无效/401」与「端点可达/422 等校验拒绝」。）
+        """
+        def _run():
+            import requests as _req
+
+            endpoint = (base_url or "https://mineru.net").rstrip("/") + "/api/v4/file-urls/batch"
+            lines = [f"🔍 {card['name']} 连接测试（MinerU 批量上传接口）", ""]
+            lines.append(f"   端点: {endpoint}")
+            try:
+                resp = _req.post(
+                    endpoint,
+                    json={"files": [],
+                          "model_version": (card.get("extra") or {}).get("model_version", "vlm")},
+                    headers={"Authorization": f"Bearer {api_key}",
+                             "Content-Type": "application/json"},
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+                code = resp.status_code
+                if code in (401, 403):
+                    lines.append(f"❌ 鉴权失败（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → API Key 无效或权限不足")
+                    ok = False
+                elif code in (200, 400, 404, 422):
+                    # 空文件列表被拒属正常，端点可达 + 非鉴权错误 = Key 有效
+                    lines.append(f"✅ Key 有效，端点可达（HTTP {code}，空文件列表被拒属正常）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                else:
+                    lines.append(f"❌ HTTP {code}")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+            except Exception as e:
+                lines.append(f"❌ 网络异常: {e}")
+                lines.append("   → 检查代理/VPN/网络")
+                ok = False
+
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
     def _show_test_result(self, ok, name, detail, dialog=None):
         if ok:
             msg = f"✅ {name}\n{detail}"
@@ -3807,26 +4165,23 @@ class BatchOCRGUI:
             messagebox.showinfo("提示", "未找到 .env 文件")
             return
 
-        env = {}
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    env[k.strip()] = v.strip().strip('"').strip("'")
-
-        glm_key = env.get("GLM_API_KEY", "")
-
-        for card in self.cards.get("visual_cards", []):
-            if card["id"] == "glm-ocr" and glm_key:
-                card["api_key"] = glm_key
-
-        self._save_cards()
+        # Key 只存 .env：只校验/提示，不写回卡片（写回会把 key 存进 git 跟踪的
+        # model_cards.json，造成泄露；状态判定已由 _card_has_key 直接读 .env）
+        missing = [card.get("name", card.get("id", "?"))
+                   for card in self.cards.get("visual_cards", [])
+                   if not card.get("is_local") and not self._card_has_key(card)]
         self._render_card_pools()
-        self._update_status("已从 .env 重新加载")
+        if missing:
+            self._update_status("已从 .env 重新加载；仍缺 Key：" + "、".join(missing))
+        else:
+            self._update_status("已从 .env 重新加载")
 
 
 if __name__ == "__main__":
+    # 单实例：已有进程在跑则唤起它的主窗口并退出，不另开新进程
+    if not is_first_instance():
+        signal_show_window()
+        sys.exit(0)
     if HAS_DND:
         root = TkinterDnD.Tk()
     else:

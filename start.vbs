@@ -1,8 +1,9 @@
 ' ═══════════════════════════════════════════════════════════════
 '   BatchOCR - windowless launcher
 '   Double-click this file to start the GUI with no cmd/PowerShell window.
-'   On GUI close, all child processes (OCR main / PaddleOCR worker / MinerU)
-'   are cleaned up by gui.py's _on_window_close.
+'   Closing the window hides it to the system tray (background keeps running);
+'   on real exit (tray menu 退出), gui.py's _quit_app kills the whole child
+'   process tree (OCR main / PaddleOCR worker / MinerU).
 ' ═══════════════════════════════════════════════════════════════
 Option Explicit
 

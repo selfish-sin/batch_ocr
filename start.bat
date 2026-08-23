@@ -9,6 +9,6 @@ if /i "%~1"=="--cli" (
 )
 
 REM ── GUI 模式（默认）：通过 wscript 启动 start.vbs，全程无黑窗口 ──
-REM     vbs 用 pythonw.exe（无控制台）启动 GUI，同步等待 GUI 退出后结束
+REM     start "" 让本 cmd 立即退出（不再等待 wscript），黑窗一闪即没
 REM     推荐：直接双击 start.vbs 启动，连本 cmd 的短暂闪现都没有
-wscript "%~dp0start.vbs"
+start "" wscript "%~dp0start.vbs"

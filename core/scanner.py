@@ -24,11 +24,11 @@ def scan_directory(input_path: str, extensions: set = None,
     支持：
       - 单个文件: /path/to/file.pdf
       - 文件夹: /path/to/dir (递归扫描)
-      - 多个路径: path1;path2;path3 (分号分隔)
-      - 混合: /dir;file1.pdf;file2.pdf
+      - 多个路径: path1|path2|path3 (竖线分隔)
+      - 混合: /dir|file1.pdf|file2.pdf
 
     Args:
-        input_path: 输入路径（支持分号分隔的多个路径）
+        input_path: 输入路径（支持竖线分隔的多个路径）
         extensions: 允许的文件扩展名集合（默认用SUPPORTED_EXTENSIONS）
         min_size: 最小文件大小(KB)
         max_size: 最大文件大小(KB)
@@ -39,10 +39,10 @@ def scan_directory(input_path: str, extensions: set = None,
     if extensions is None:
         extensions = SUPPORTED_EXTENSIONS
 
-    # 分号分隔：多路径模式。
-    # 注意：有些文件名本身含";"（如"主编; Wolfgang"），不能盲目拆分。
+    # 竖线分隔：多路径模式。用 "|" 而不是 ";" —— Windows 文件名禁止 "|"，
+    # 但允许 ";"（书名里"作者;作者"很常见），用 ";" 会把含分号的文件名切碎。
     # 策略：先检查完整路径是否存在，如果存在就当单文件处理；否则才拆分。
-    if ";" in input_path:
+    if "|" in input_path:
         # 先试完整路径
         if Path(input_path).exists():
             input_path = Path(input_path).resolve()
@@ -55,14 +55,14 @@ def scan_directory(input_path: str, extensions: set = None,
         else:
             # 完整路径不存在，尝试拆分
             all_files = []
-            for part in input_path.split(";"):
+            for part in input_path.split("|"):
                 part = part.strip()
                 if part and Path(part).exists():
                     all_files.extend(scan_directory(part, extensions, min_size, max_size))
             if all_files:
                 return all_files
             # 拆分后也没有，报完整路径不存在
-            raise FileNotFoundError(f"输入路径不存在（含分号，已尝试整路径和拆分）: {input_path[:120]}...")
+            raise FileNotFoundError(f"输入路径不存在（含分隔符 |，已尝试整路径和拆分）: {input_path[:120]}...")
 
     input_path = Path(input_path).resolve()
 

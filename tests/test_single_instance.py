@@ -1,0 +1,50 @@
+"""单实例锁：命名互斥体判重 + 命名事件唤起（win32；非 win32 恒放行）。
+
+测试用唯一名称，避免与真实运行的 GUI（默认名互斥体）互相干扰。
+"""
+import sys
+
+import pytest
+
+import core.single_instance as si
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32",
+                                reason="Windows 命名内核对象专用")
+
+
+def _unique(prefix):
+    return rf"Local\BatchOCR_Test_{prefix}_{id(object())}"
+
+
+class TestMutex:
+    def test_first_instance_wins(self):
+        name = _unique("M")
+        assert si.is_first_instance(name=name) is True
+
+    def test_second_instance_detected(self):
+        name = _unique("M")
+        assert si.is_first_instance(name=name) is True
+        # 同一进程二次获取同名互斥体 = 已有实例在运行（GetLastError 183）
+        assert si.is_first_instance(name=name) is False
+
+    def test_non_win32_always_first(self):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(si.sys, "platform", "linux")
+            assert si.is_first_instance(name=_unique("M")) is True
+
+
+class TestShowEvent:
+    def test_signal_then_wait(self):
+        name = _unique("E")
+        ev = si.create_show_event(name=name)
+        assert ev
+        try:
+            assert si.wait_show_event(ev) is False   # 未置位
+            si.signal_show_window(name=name)
+            assert si.wait_show_event(ev) is True    # 置位（自动复位）
+            assert si.wait_show_event(ev) is False   # 消费后已复位
+        finally:
+            si._k32().CloseHandle(ev)
+
+    def test_wait_without_handle(self):
+        assert si.wait_show_event(None) is False

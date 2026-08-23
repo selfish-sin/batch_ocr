@@ -1,0 +1,85 @@
+"""单实例锁：重复启动时唤起已有进程的主窗口，不另开新进程。
+
+机制（Windows 命名内核对象）：
+- 命名互斥体 CreateMutexW 判重：GetLastError == ERROR_ALREADY_EXISTS 说明
+  首个实例还在跑；首个实例必须持有互斥体句柄直到进程退出（句柄随进程
+  结束自动释放）。
+- 命名事件 CreateEventW（自动复位）唤起：后启动的实例 SetEvent 通知，
+  首个实例在 GUI 主循环里非阻塞轮询（root.after，300ms）收到后调用
+  _show_window() 恢复并聚焦主窗口，本进程随即退出。
+
+非 win32 平台全部放行（返回 True / 空操作），不影响跨平台测试。
+"""
+
+import ctypes
+import sys
+
+_MUTEX_NAME = r"Local\BatchOCR_SingleInstance"
+_EVENT_NAME = r"Local\BatchOCR_ShowWindowEvent"
+
+ERROR_ALREADY_EXISTS = 183
+WAIT_OBJECT_0 = 0
+
+_kernel32 = None
+_held_mutex = None  # 首个实例持有的互斥体句柄（模块级，存活到进程退出）
+
+
+def _k32():
+    global _kernel32
+    if _kernel32 is None:
+        _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                           ctypes.c_wchar_p]
+        _kernel32.CreateMutexW.restype = ctypes.c_void_p
+        _kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool,
+                                           ctypes.c_bool, ctypes.c_wchar_p]
+        _kernel32.CreateEventW.restype = ctypes.c_void_p
+        _kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+        _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        _kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        _kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    return _kernel32
+
+
+def is_first_instance(name=None):
+    """创建命名互斥体。True=本进程是首个实例；False=已有实例在运行。
+
+    name 仅测试用；正式路径用模块默认名。
+    """
+    global _held_mutex
+    if sys.platform != "win32":
+        return True
+    k32 = _k32()
+    handle = k32.CreateMutexW(None, False, name or _MUTEX_NAME)
+    if not handle:
+        return True  # 创建失败（权限等）时放行，避免误伤
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return False
+    _held_mutex = handle  # 持有句柄，进程存活期间互斥体不释放
+    return True
+
+
+def signal_show_window(name=None):
+    """通知已运行的实例显示主窗口（后启动的实例调用后应立即退出）。"""
+    if sys.platform != "win32":
+        return
+    k32 = _k32()
+    event = k32.CreateEventW(None, False, False, name or _EVENT_NAME)
+    if event:
+        k32.SetEvent(event)
+        k32.CloseHandle(event)
+
+
+def create_show_event(name=None):
+    """首个实例创建命名事件并返回句柄，供 GUI 主循环轮询。"""
+    if sys.platform != "win32":
+        return None
+    return _k32().CreateEventW(None, False, False, name or _EVENT_NAME)
+
+
+def wait_show_event(handle):
+    """非阻塞轮询事件：已置位返回 True（自动复位事件消费后复位）。"""
+    if not handle:
+        return False
+    return _k32().WaitForSingleObject(handle, 0) == WAIT_OBJECT_0

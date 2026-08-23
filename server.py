@@ -148,8 +148,13 @@ def _run_job(job_id: str, body: JobCreate) -> None:
     try:
         cfg = _load_config()
         cards = _load_model_cards()
-        ocr_eng_cfg = cfg.get("ocr", {}).get("engines", {})
-        ocr, _ = _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=body.engine)
+        ocr_cfg = cfg.get("ocr", {}) or {}
+        ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
+        ocr, _ = _create_ocr_router(
+            ocr_eng_cfg, cards, requested_card_id=body.engine,
+            circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
+            document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
+        )
 
         input_path = Path(body.input_path)
         if input_path.is_dir():
