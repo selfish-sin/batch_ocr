@@ -1,0 +1,358 @@
+"""run_recognize 文档级 OCR 分支测试（FakeEngine，不碰真实 OCR/MinerU）。"""
+
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+import main
+from core.database import Database
+from core.ocr_router import OCREngineRouter
+
+
+class FakeDocEngine:
+    """文档级引擎替身：ocr_document 返回预置结果，逐页 ocr_image 兜底。"""
+
+    available = True
+    document_level = True
+    requires_single_worker = False
+    engine_id = "fake-doc"
+
+    def __init__(self, doc_result, page_text="p2-fallback"):
+        self.doc_result = doc_result
+        self.page_text = page_text
+        self.ocr_document_calls = []
+        self.ocr_image_calls = 0
+        self._usage_log = []
+
+    def ocr_document(self, filepath, page_nums):
+        self.ocr_document_calls.append((filepath, list(page_nums)))
+        return dict(self.doc_result)
+
+    def ocr_image(self, image):
+        self.ocr_image_calls += 1
+        return {"text": self.page_text, "md_raw": self.page_text,
+                "confidence": 0.9, "words": [], "engine": "fake-doc"}
+
+    def take_usage(self):
+        items = self._usage_log
+        self._usage_log = []
+        return items
+
+
+def _make_router(engine):
+    return OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                           primary_engine_id="mineru", fallback_engines=[])
+
+
+def _img():
+    return np.zeros((100, 100, 3), dtype=np.uint8)
+
+
+class DocumentOcrBranchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def _run_recognize(self, engine):
+        pdf = os.path.join(self.tmp, "book.pdf")
+        # 真实文件不需要存在：get_file_type 只认扩展名，页数/分类/渲染全 mock
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=3), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2, 3}, "scanned_or_image_pdf", 0.0, {})), \
+             patch("main.pdf_to_images",
+                   return_value=iter([(1, _img()), (2, _img()), (3, _img())])), \
+             patch("main._is_blank_page", return_value=False), \
+             patch("main.is_low_quality_image", return_value=False):
+            fid, _all_text, stats = main.run_recognize(
+                self.db, _make_router(engine), pdf, self.tmp, max_retries=0)
+        return fid, stats
+
+    def test_doc_pages_written_empty_page_falls_to_per_page(self):
+        engine = FakeDocEngine({
+            "ok": True,
+            "pages": {1: "md1", 3: "md3"},   # 页 2 空 → 留给逐页兜底
+            "errors": {},
+            "engine": "mineru",
+        })
+        fid, stats = self._run_recognize(engine)
+
+        self.assertEqual(engine.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        self.assertEqual(engine.ocr_image_calls, 1, "空页应走逐页兜底")
+
+        p1 = self.db.get_page(fid, 1)
+        p2 = self.db.get_page(fid, 2)
+        p3 = self.db.get_page(fid, 3)
+        self.assertEqual(p1["ocr_engine"], "mineru")
+        self.assertEqual(p1["ocr_md_text"], "md1")
+        self.assertEqual(p3["ocr_engine"], "mineru")
+        self.assertEqual(p3["ocr_md_text"], "md3")
+        self.assertEqual(p2["ocr_engine"], "fake-doc")
+        self.assertEqual(p2["ocr_text"], "p2-fallback")
+        self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
+        self.assertEqual(stats["errors"], [])
+
+    def test_doc_total_failure_all_pages_via_per_page(self):
+        engine = FakeDocEngine({
+            "ok": False,
+            "pages": {},
+            "errors": {1: "network_error: x", 2: "network_error: x", 3: "network_error: x"},
+            "engine": "mineru",
+        })
+        fid, stats = self._run_recognize(engine)
+
+        self.assertEqual(engine.ocr_image_calls, 3, "全失败应全部走逐页兜底")
+        for pn in (1, 2, 3):
+            p = self.db.get_page(fid, pn)
+            self.assertEqual(p["ocr_status"], "done")
+            self.assertEqual(p["ocr_engine"], "fake-doc")
+        self.assertEqual(stats["errors"], [])
+
+    def test_doc_branch_skipped_without_document_level(self):
+        engine = FakeDocEngine({
+            "ok": True,
+            "pages": {1: "md1", 2: "md2", 3: "md3"},
+            "errors": {},
+            "engine": "mineru",
+        })
+        engine.document_level = False
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="fake-doc", fallback_engines=[])
+        pdf = os.path.join(self.tmp, "book.pdf")
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=3), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2, 3}, "scanned_or_image_pdf", 0.0, {})), \
+             patch("main.pdf_to_images",
+                   return_value=iter([(1, _img()), (2, _img()), (3, _img())])), \
+             patch("main._is_blank_page", return_value=False), \
+             patch("main.is_low_quality_image", return_value=False):
+            fid, _all_text, stats = main.run_recognize(
+                self.db, router, pdf, self.tmp, max_retries=0)
+
+        self.assertEqual(engine.ocr_document_calls, [], "非文档级引擎不应走文档分支")
+        self.assertEqual(engine.ocr_image_calls, 3)
+
+    def test_flush_usage_carries_page_num(self):
+        """文档级引擎整文档记一条 usage：page_num 透传（NULL），extra.batch_pages 保留。"""
+        class FakeOcr:
+            def take_usage(self):
+                return [{"engine": "mineru", "model": "vlm", "stage": "recognize",
+                         "elapsed_sec": 1.0, "status": "ok", "page_num": None,
+                         "extra": {"batch_pages": 3}}]
+
+        self.db.start_run("test-run-id")
+        main._CURRENT_RUN_ID = "test-run-id"
+        n = main._flush_ocr_usage(self.db, FakeOcr(), fid=1)
+        self.assertEqual(n, 1)
+        row = self.db.conn.execute(
+            "SELECT * FROM usage_calls ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertIsNone(row["page_num"])
+        self.assertIn("batch_pages", row["extra"])
+
+
+class FailingEngine:
+    """逐页总是失败的引擎（模拟 GLM 挂了）。"""
+
+    available = True
+    document_level = False
+    engine_id = "glm"
+
+    def __init__(self):
+        self.ocr_image_calls = 0
+        self._usage_log = []
+
+    def ocr_image(self, image):
+        self.ocr_image_calls += 1
+        return {"text": "", "error": "glm down", "error_type": "network_error",
+                "confidence": 0, "words": [], "engine": "glm"}
+
+    def take_usage(self):
+        items = self._usage_log
+        self._usage_log = []
+        return items
+
+
+def _run_recognize_with(db, router, tmp):
+    pdf = os.path.join(tmp, "book.pdf")
+    with patch("main.get_file_type", return_value="pdf"), \
+         patch("main.get_pdf_page_count", return_value=3), \
+         patch("main._classify_pdf_pages",
+               return_value=({}, {1, 2, 3}, "scanned_or_image_pdf", 0.0, {})), \
+         patch("main.pdf_to_images",
+               return_value=iter([(1, _img()), (2, _img()), (3, _img())])), \
+         patch("main._is_blank_page", return_value=False), \
+         patch("main.is_low_quality_image", return_value=False):
+        fid, _all_text, stats = main.run_recognize(db, router, pdf, tmp, max_retries=0)
+    return fid, stats
+
+
+class FakePageEngine:
+    """逐页引擎替身（模拟 paddle/rapid 兜底）。"""
+
+    available = True
+
+    def __init__(self, text="paddle-rescue", engine="paddleocr"):
+        self.text = text
+        self.engine = engine
+        self.calls = 0
+
+    def ocr_image(self, image):
+        self.calls += 1
+        return {"text": self.text, "md_raw": self.text, "confidence": 0.9,
+                "words": [], "engine": self.engine}
+
+
+class DocumentFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def test_document_fallback_rescues_error_pages(self):
+        """主引擎逐页全失败 → 页 error → 文档级兜底救援 → done(engine=mineru)。"""
+        failing = FailingEngine()
+        doc_fb = FakeDocEngine({
+            "ok": True,
+            "pages": {1: "r1", 2: "r2", 3: "r3"},
+            "errors": {},
+            "engine": "mineru",
+        })
+        router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb)
+        fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        self.assertGreater(failing.ocr_image_calls, 0, "主引擎应先被逐页调用")
+        self.assertEqual(doc_fb.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        for pn in (1, 2, 3):
+            p = self.db.get_page(fid, pn)
+            self.assertEqual(p["ocr_status"], "done")
+            self.assertEqual(p["ocr_engine"], "mineru")
+        self.assertEqual(stats["errors"], [], "救援后不应有 error 页")
+
+    def test_document_fallback_engages_before_loop_when_breaker_open(self):
+        """熔断开（主引擎不可用）→ 前置钩子：整本直接走文档级，主引擎 0 次调用。"""
+        failing = FailingEngine()
+        doc_fb = FakeDocEngine({
+            "ok": True,
+            "pages": {1: "r1", 2: "r2", 3: "r3"},
+            "errors": {},
+            "engine": "mineru",
+        })
+        router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb)
+        router._cb_fail_count = 5
+        router._cb_open_until = time.monotonic() + 100  # 熔断打开
+
+        with patch("main.time.sleep"):  # 冷却等待不真睡（熔断恢复 100s 是测试值）
+            fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        self.assertEqual(failing.ocr_image_calls, 0, "熔断时整本走文档级，主引擎不应被逐页调用")
+        self.assertEqual(doc_fb.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        for pn in (1, 2, 3):
+            p = self.db.get_page(fid, pn)
+            self.assertEqual(p["ocr_status"], "done")
+            self.assertEqual(p["ocr_engine"], "mineru")
+        self.assertEqual(stats["errors"], [])
+
+    def test_document_rescue_then_local_fallback_chain(self):
+        """GLM 漏页 → MinerU 补漏（先）→ MinerU 仍漏的页 → paddle/rapid 逐页补（后）。"""
+        failing = FailingEngine()
+        doc_fb = FakeDocEngine({
+            "ok": True,
+            "pages": {1: "r1"},   # MinerU 只救出页 1，页 2/3 仍漏
+            "errors": {},
+            "engine": "mineru",
+        })
+        paddle = FakePageEngine(text="paddle-rescue", engine="paddleocr")
+        router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
+                                 primary_engine_id="glm",
+                                 fallback_engines=[("paddleocr", paddle)],
+                                 document_fallback=doc_fb)
+        fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        self.assertEqual(doc_fb.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        self.assertEqual(paddle.calls, 2, "MinerU 漏的 2 页应走 paddle 补漏")
+        p1 = self.db.get_page(fid, 1)
+        p2 = self.db.get_page(fid, 2)
+        p3 = self.db.get_page(fid, 3)
+        self.assertEqual(p1["ocr_engine"], "mineru")
+        self.assertEqual(p2["ocr_engine"], "paddleocr")
+        self.assertEqual(p3["ocr_engine"], "paddleocr")
+        self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
+        self.assertEqual(stats["errors"], [], "两层补漏后不应有 error 页")
+
+    def test_primary_cooldown_waits_then_recovers_without_mineru(self):
+        """GLM 429 冷却中：轮询等恢复继续用 GLM，不整本走 MinerU（省额度）。"""
+        class CooldownEngine(FailingEngine):
+            def __init__(self):
+                super().__init__()
+                self.cooldown_until = time.time() + 0.2
+
+            @property
+            def available(self):
+                return time.time() >= self.cooldown_until
+
+            def ocr_image(self, image):
+                self.ocr_image_calls += 1
+                if not self.available:
+                    return {"text": "", "error": "cooldown", "error_type": "cooldown",
+                            "confidence": 0, "words": [], "engine": "glm"}
+                return {"text": f"recovered-{self.ocr_image_calls}", "md_raw": "",
+                        "confidence": 0.9, "words": [], "engine": "glm"}
+
+        engine = CooldownEngine()
+        doc_fb = FakeDocEngine({"ok": True, "pages": {}, "errors": {}, "engine": "mineru"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb)
+        with patch("main._RECOVERY_POLL_INTERVAL", 0.05):
+            fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        self.assertEqual(doc_fb.ocr_document_calls, [], "冷却恢复后不应整本走 MinerU")
+        for pn in (1, 2, 3):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "glm")
+        self.assertEqual(stats["errors"], [])
+
+    def test_primary_recovery_exceeds_wait_cap_goes_mineru(self):
+        """预计恢复超过等待上限 → 不等待，整本直接走文档级兜底（白等不如早切）。"""
+        class SlowEngine(FailingEngine):
+            def __init__(self):
+                super().__init__()
+                self.cooldown_until = time.time() + 600  # 恢复要 10 分钟
+
+            @property
+            def available(self):
+                return time.time() >= self.cooldown_until
+
+            def ocr_image(self, image):
+                self.ocr_image_calls += 1
+                return {"text": "", "error": "cooldown", "error_type": "cooldown",
+                        "confidence": 0, "words": [], "engine": "glm"}
+
+        engine = SlowEngine()
+        doc_fb = FakeDocEngine({"ok": True,
+                                "pages": {1: "r1", 2: "r2", 3: "r3"},
+                                "errors": {}, "engine": "mineru"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb,
+                                 document_fallback_wait_seconds=60)  # 上限 60s < 恢复 600s
+        with patch("main.time.sleep"):
+            fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        self.assertEqual(doc_fb.ocr_document_calls,
+                         [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])],
+                         "超上限不等待直接整本切 MinerU")
+        for pn in (1, 2, 3):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "mineru")
+        self.assertEqual(stats["errors"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

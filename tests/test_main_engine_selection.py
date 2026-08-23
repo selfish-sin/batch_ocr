@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,11 @@ class StubEngine:
         self.kwargs = kwargs
         self.available = True
         self.init_error = None
+
+
+class StubDocEngine(StubEngine):
+    document_level = True
+    requires_single_worker = True
 
 
 class MainEngineSelectionTests(unittest.TestCase):
@@ -98,6 +104,185 @@ class MainEngineSelectionTests(unittest.TestCase):
         self.assertIn("primary=glm", summary)
         self.assertIn("rapid_fallback=ready", summary)
         self.assertNotIn("must-not-appear", summary)
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.MinerUCloudEngine", StubDocEngine)
+    def test_mineru_cloud_card_selects_mineru_primary(self):
+        """mineru-ocr 卡（有 key）→ 主引擎 mineru + document_level，且不进 fallback。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": True},
+        }
+        card = {"id": "mineru-ocr", "model_id": "vlm",
+                "api_key": "sk-test", "extra": {"model_version": "vlm", "chunk_pages": 190}}
+        router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router.primary_engine_id, "mineru")
+        self.assertTrue(router.document_level)
+        self.assertTrue(router.requires_single_worker)
+        self.assertNotIn("mineru", [eid for eid, _ in router._fallbacks])
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.MinerUCloudEngine", StubEngine)
+    def test_mineru_cloud_without_key_falls_back_to_paddle(self):
+        """mineru-ocr 卡无 key（卡留空且环境变量空）→ 主引擎落 paddle，不报错。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": False},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": True},
+        }
+        card = {"id": "mineru-ocr", "model_id": "vlm", "api_key": "", "extra": {}}
+        with patch.dict(os.environ, {"MINERU_API_KEY": ""}, clear=False):
+            router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router.primary_engine_id, "paddleocr")
+        self.assertFalse(router.document_level)
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.MinerUCloudEngine", StubEngine)
+    def test_mineru_fallback_config_sets_document_fallback(self):
+        """mineru.fallback=true + glm 主引擎 + 有 key → router.document_fallback 挂上。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": True, "fallback": True},
+        }
+        card = {"id": "glm-ocr", "model_id": "glm-ocr", "api_key": "sk-glm", "extra": {}}
+        with patch.dict(os.environ, {"MINERU_API_KEY": "sk-mineru"}, clear=False):
+            router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router.primary_engine_id, "glm")
+        self.assertIsNotNone(router.document_fallback, "fallback=true 时应挂上文档级兜底")
+        self.assertNotIn("mineru", [eid for eid, _ in router._fallbacks])
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_mineru_as_primary_has_no_document_fallback(self):
+        """mineru 为主引擎时 document_fallback 为 None（不自我兜底）。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": True, "fallback": True},
+        }
+        card = {"id": "mineru-ocr", "model_id": "vlm",
+                "api_key": "sk-mineru", "extra": {}}
+        with patch.dict(os.environ, {"MINERU_API_KEY": "sk-mineru"}, clear=False):
+            router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router.primary_engine_id, "mineru")
+        self.assertIsNone(router.document_fallback)
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.MinerUCloudEngine", StubEngine)
+    def test_mineru_fallback_defaults_to_true(self):
+        """mineru.fallback 缺省为 true：主引擎失败页先 MinerU 补漏（有 key 时）。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": True},   # 无 fallback 键 → 默认 true
+        }
+        card = {"id": "glm-ocr", "model_id": "glm-ocr", "api_key": "sk-glm", "extra": {}}
+        with patch.dict(os.environ, {"MINERU_API_KEY": "sk-mineru"}, clear=False):
+            router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertIsNotNone(router.document_fallback, "缺省 fallback=true 应挂文档级兜底")
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_fallback_order_config_is_honored(self):
+        """fallback_order 配置决定逐页链顺序；主引擎自身不进链。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": False},
+            "fallback_order": ["paddleocr", "glm-ocr", "rapid-ocr"],
+        }
+        cards = {
+            "slots": {"ocr": "rapid-ocr"},
+            "visual_cards": [
+                {"id": "rapid-ocr", "is_local": True, "extra": {}},
+                {"id": "glm-ocr", "name": "GLM-OCR", "model_id": "glm-ocr",
+                 "api_key": "sk-glm", "extra": {}},
+            ],
+        }
+        router, _meta = main._create_ocr_router(config, cards)
+        ids = [eid for eid, _ in router._fallbacks]
+        self.assertEqual(ids, ["paddleocr", "glm"], "自定义顺序：paddle 先于 glm")
+
+        # 缺省 fallback_order → 默认链（主引擎 rapid 不在链内）
+        del config["fallback_order"]
+        router, _meta = main._create_ocr_router(config, cards)
+        ids = [eid for eid, _ in router._fallbacks]
+        self.assertEqual(ids, ["glm", "paddleocr"], "默认顺序：glm 先于 paddle")
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_fallback_order_unknown_id_skipped_and_bad_type_falls_back(self):
+        """未知 id 静默跳过；fallback_order 非列表时回退默认链。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": True},
+            "paddleocr": {"enabled": True},
+            "mineru": {"enabled": False},
+            "fallback_order": ["missing-card", "glm-ocr", "paddleocr", "rapid-ocr"],
+        }
+        cards = {
+            "slots": {"ocr": "rapid-ocr"},
+            "visual_cards": [
+                {"id": "rapid-ocr", "is_local": True, "extra": {}},
+                {"id": "glm-ocr", "name": "GLM-OCR", "model_id": "glm-ocr",
+                 "api_key": "sk-glm", "extra": {}},
+            ],
+        }
+        router, _meta = main._create_ocr_router(config, cards)
+        ids = [eid for eid, _ in router._fallbacks]
+        self.assertEqual(ids, ["glm", "paddleocr"], "未知 id missing-card 被跳过")
+
+        config["fallback_order"] = "glm-ocr,paddleocr"
+        router, _meta = main._create_ocr_router(config, cards)
+        ids = [eid for eid, _ in router._fallbacks]
+        self.assertEqual(ids, ["glm", "paddleocr"], "非法 fallback_order 回退默认链")
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_circuit_breaker_config_flows_into_router(self):
+        """config ocr.circuit_breaker 参数流入 router；缺省用默认 5/30s。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": False},
+            "paddleocr": {"enabled": False},
+            "mineru": {"enabled": False},
+        }
+        card = {"id": "rapid-ocr", "is_local": True, "extra": {}}
+        router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router._cb_threshold, 5)
+        self.assertEqual(router._cb_cooldown_sec, 30.0)
+
+        router, _meta = main._create_ocr_router(
+            config, self.cards(card),
+            circuit_breaker_cfg={"failure_threshold": 2, "cooldown_seconds": 7.5,
+                                 "max_cooldown_seconds": 40},
+            document_fallback_wait_seconds=90,
+        )
+        self.assertEqual(router._cb_threshold, 2)
+        self.assertEqual(router._cb_cooldown_sec, 7.5)
+        self.assertEqual(router._cb_cooldown_cap, 40)
+        self.assertEqual(router.document_fallback_wait_seconds, 90)
+
 
 
 if __name__ == "__main__":

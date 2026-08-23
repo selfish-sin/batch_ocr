@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from core.ocr_router import OCREngineRouter
@@ -62,12 +63,12 @@ class OCREngineRouterTests(unittest.TestCase):
             rapid_engine=rapid,
             primary_engine=primary,
             primary_engine_id="glm",
-            fallback_engines=[("paddleocr-vl", paddle)],
+            fallback_engines=[("paddleocr", paddle)],
         )
 
         result = router.ocr_image(object())
 
-        self.assertEqual(result["engine"], "paddleocr-vl")
+        self.assertEqual(result["engine"], "paddleocr")
         self.assertEqual(paddle.calls, 1)
         self.assertEqual(rapid.calls, 0)
 
@@ -76,7 +77,7 @@ class OCREngineRouterTests(unittest.TestCase):
         paddle.requires_single_worker = True
         router = OCREngineRouter(
             primary_engine=paddle,
-            primary_engine_id="paddleocr-vl",
+            primary_engine_id="paddleocr",
         )
         self.assertTrue(router.requires_single_worker)
 
@@ -88,7 +89,7 @@ class OCREngineRouterTests(unittest.TestCase):
         router = OCREngineRouter(
             primary_engine=primary,
             primary_engine_id="glm",
-            fallback_engines=[("paddleocr-vl", paddle)],
+            fallback_engines=[("paddleocr", paddle)],
         )
         self.assertFalse(router.requires_single_worker)
 
@@ -169,6 +170,238 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertFalse(router._cb_half_open)
         # primary 只被调了 3 次（2 次触发 + 1 次试探），不是 5 次
         self.assertEqual(primary.calls, 3)
+
+    def test_circuit_breaker_defaults(self):
+        router = OCREngineRouter(
+            rapid_engine=None, primary_engine=FakeEngine({"text": "x"}), primary_engine_id="x"
+        )
+        self.assertEqual(router._cb_threshold, 5)
+        self.assertEqual(router._cb_cooldown_sec, 30.0)
+
+    def test_empty_response_does_not_trip_circuit_breaker(self):
+        """内容软拒绝（返回200但正文空）不是引擎故障，不应触发熔断。
+
+        2026-08-24 修复：sensitive_content 早已排除，empty_response（软拒绝）
+        仍会计入熔断，敏感书一页接一页被拒会瞬间打满熔断来回抖动。
+        """
+        import threading
+        primary = FakeEngine({"text": "", "error": "empty", "error_type": "empty_response"})
+        rapid = FakeEngine({"text": "fallback", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid, primary_engine=primary, primary_engine_id="glm"
+        )
+        router._cb_threshold = 2
+
+        for _ in range(5):
+            router.ocr_image(object())
+
+        self.assertEqual(router._cb_fail_count, 0)
+        self.assertEqual(router._cb_open_until, 0.0)
+        self.assertEqual(primary.calls, 5)
+
+    def test_take_usage_includes_document_fallback(self):
+        """文档级兜底（MinerU 云）用量必须随 take_usage 落库。
+
+        2026-08-24 修复账本漏洞：08-18 接入后 document_fallback 从未进
+        take_usage，云端 MinerU 用量从未写进 usage_calls。
+        """
+        import threading
+        primary = FakeEngine({"text": "ok", "confidence": 0.9})
+        doc = FakeEngine({"text": ""}, usage=[{
+            "engine": "mineru", "model": "vlm", "stage": "recognize",
+            "elapsed_sec": 1.0, "status": "ok", "page_num": None,
+            "extra": {"batch_pages": 27}, "_thread_id": threading.get_ident(),
+        }])
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="glm",
+            document_fallback=doc,
+        )
+        router.set_usage_context(42)
+
+        usage = router.take_usage()
+
+        mineru_items = [item for item in usage if item["engine"] == "mineru"]
+        self.assertEqual(len(mineru_items), 1)
+        self.assertEqual(mineru_items[0]["extra"]["batch_pages"], 27)
+        # 用量上下文（file_id）要能附着到 document_fallback 条目上
+        self.assertEqual(mineru_items[0].get("file_id"), 42)
+
+    def test_circuit_breaker_params_configurable(self):
+        """构造器 cb_failure_threshold/cb_cooldown_sec 生效（可覆盖默认 5/30s）。"""
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        rapid = FakeEngine({"text": "fallback", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid, primary_engine=primary, primary_engine_id="glm",
+            cb_failure_threshold=3, cb_cooldown_sec=0.05,
+        )
+        self.assertEqual(router._cb_threshold, 3)
+        self.assertEqual(router._cb_cooldown_sec, 0.05)
+
+        # 3 次连续失败（默认 5 次）即触发熔断
+        router.ocr_image(object())
+        router.ocr_image(object())
+        self.assertEqual(router._cb_open_until, 0.0)
+        router.ocr_image(object())
+        self.assertGreater(router._cb_open_until, 0)
+
+    def test_circuit_breaker_cooldown_backs_off_and_resets(self):
+        """反复熔断冷却翻倍（30→60→120…）；试探成功完全重置（含打开次数）。"""
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        rapid = FakeEngine({"text": "fallback", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid, primary_engine=primary, primary_engine_id="glm",
+            cb_failure_threshold=2, cb_cooldown_sec=0.2,
+        )
+        # 第一次熔断：冷却 0.2s
+        router.ocr_image(object())
+        router.ocr_image(object())
+        self.assertEqual(router._cb_open_count, 1)
+        self.assertAlmostEqual(router._cb_open_until - time.monotonic(), 0.2, delta=0.1)
+
+        # 冷却结束 → 半开试探失败 → 重新熔断：冷却翻倍 0.4s
+        time.sleep(0.25)
+        router.ocr_image(object())
+        self.assertEqual(router._cb_open_count, 2)
+        self.assertAlmostEqual(router._cb_open_until - time.monotonic(), 0.4, delta=0.1)
+
+        # 再冷却 → 试探成功 → 完全重置（fail_count / open_count 归零）
+        time.sleep(0.45)
+        primary.result = {"text": "recovered", "confidence": 0.9}
+        result = router.ocr_image(object())
+        self.assertEqual(result["text"], "recovered")
+        self.assertEqual(router._cb_open_count, 0)
+        self.assertEqual(router._cb_fail_count, 0)
+        self.assertFalse(router._cb_half_open)
+
+    def test_circuit_breaker_cooldown_caps(self):
+        """熔断冷却翻倍封顶 _cb_cooldown_cap（默认 300s）。"""
+        router = OCREngineRouter(
+            rapid_engine=None, primary_engine=FakeEngine({"text": "x"}),
+            primary_engine_id="x", cb_cooldown_sec=2.0, cb_cooldown_cap=5.0,
+        )
+        router._cb_open_count = 1
+        self.assertEqual(router._cb_next_cooldown(), 2.0)
+        router._cb_open_count = 2
+        self.assertEqual(router._cb_next_cooldown(), 4.0)
+        router._cb_open_count = 3
+        self.assertEqual(router._cb_next_cooldown(), 5.0, "超过 cap 封顶")
+
+    def test_breaker_open_with_document_fallback_returns_marker(self):
+        """熔断开 + 配了 document_fallback：跳过本地 fallback，返回救援标记。"""
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid", "confidence": 0.7})
+        doc_fb = FakeEngine({"text": "n/a"})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+            document_fallback=doc_fb,
+        )
+        router._cb_fail_count = 5
+        router._cb_open_until = time.monotonic() + 100
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["error_type"], "document_fallback_needed")
+        self.assertEqual(primary.calls, 0)
+        self.assertEqual(paddle.calls, 0, "有文档级兜底时熔断不应再试 paddle")
+        self.assertEqual(rapid.calls, 0)
+
+    def test_breaker_open_without_document_fallback_falls_back(self):
+        """熔断开但没有文档级兜底：维持现状，走本地 fallback。"""
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
+        router = OCREngineRouter(
+            rapid_engine=None,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+        router._cb_fail_count = 5
+        router._cb_open_until = time.monotonic() + 100
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["engine"], "paddleocr")
+        self.assertEqual(paddle.calls, 1)
+
+    def test_primary_ok_reflects_availability_and_breaker(self):
+        ok = FakeEngine({"text": "x"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=ok, primary_engine_id="x")
+        self.assertTrue(router.primary_ok)
+
+        router._cb_open_until = time.monotonic() + 100
+        self.assertFalse(router.primary_ok, "熔断开时 primary_ok=False")
+
+        router._cb_open_until = 0.0
+        self.assertTrue(router.primary_ok)
+
+        ok.available = False
+        self.assertFalse(router.primary_ok, "引擎不可用时 primary_ok=False")
+
+    def test_primary_recovery_seconds(self):
+        """主引擎恢复等待秒数：熔断/引擎冷却分别折算，0 = 无需等待。"""
+        router = OCREngineRouter(
+            rapid_engine=None, primary_engine=FakeEngine({"text": "x"}), primary_engine_id="x"
+        )
+        self.assertEqual(router.primary_recovery_seconds, 0.0)
+
+        router._cb_open_until = time.monotonic() + 10
+        self.assertAlmostEqual(router.primary_recovery_seconds, 10.0, delta=1.0)
+
+        router._cb_open_until = 0.0
+        router.primary.cooldown_until = time.time() + 7
+        self.assertAlmostEqual(router.primary_recovery_seconds, 7.0, delta=1.0)
+
+        # 熔断与冷却并存 → 取较长者
+        router.primary.cooldown_until = time.time() + 7
+        router._cb_open_until = time.monotonic() + 12
+        self.assertAlmostEqual(router.primary_recovery_seconds, 12.0, delta=1.0)
+
+    def test_primary_failure_with_document_fallback_defers_to_rescue(self):
+        """主引擎单页失败（非熔断）+ 配了文档级兜底：不试 paddle/rapid，返回补漏标记。
+
+        GLM 断页漏页时应先交 MinerU 文档级补漏，而不是直接掉到 paddle/rapid。
+        """
+        primary = FakeEngine({"text": "", "error": "glm empty", "error_type": "empty_result"})
+        paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid", "confidence": 0.7})
+        doc_fb = FakeEngine({"text": "n/a"})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+            document_fallback=doc_fb,
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["error_type"], "document_fallback_needed")
+        self.assertIn("primary_failed", result["error"])
+        self.assertEqual(primary.calls, 1)
+        self.assertEqual(paddle.calls, 0, "GLM 失败页应先交文档级补漏，不直接掉 paddle")
+        self.assertEqual(rapid.calls, 0)
+
+    def test_ocr_fallback_only_skips_primary(self):
+        """ocr_fallback_only：只用本地链（paddle→rapid），不碰主引擎。"""
+        primary = FakeEngine({"text": "glm ok", "confidence": 0.9})
+        paddle = FakeEngine({"text": "", "error": "paddle down", "error_type": "internal_error"})
+        rapid = FakeEngine({"text": "rapid rescue", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        result = router.ocr_fallback_only(object())
+
+        self.assertEqual(primary.calls, 0, "fallback-only 不应调主引擎")
+        self.assertEqual(result["text"], "rapid rescue")
+        self.assertEqual(result["fallback_from"], "paddleocr", "链内 fallback_from 语义不变")
 
 
 if __name__ == "__main__":

@@ -43,14 +43,20 @@ from core.pdf_utils import (get_pdf_page_count, pdf_to_images, image_to_array,
 from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
-from core.vlm_ocr_adapter import VLMOcrEngine
+from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.utils import setup_logging, ensure_dir, Timer
 
 logger = logging.getLogger(__name__)
 
 # ─── 状态输出 ──────────────────────────────────────────────
 def _status(**kw):
-    print(f"[STATUS] {_json.dumps(kw, ensure_ascii=False)}", flush=True)
+    try:
+        print(f"[STATUS] {_json.dumps(kw, ensure_ascii=False)}", flush=True)
+    except OSError:
+        # GUI 子进程 stdout 管道断开（GUI 进程已退出/管道破裂）：
+        # 08-23 实测 18 本书因这里抛 [Errno 22] 被 _safe_do 误标 error，
+        # 书本身已处理完。状态上报失败不影响识别，吞掉继续。
+        pass
 
 
 # v2 六阶段的 GUI 显示名（F4 契约）
@@ -102,6 +108,7 @@ def _flush_ocr_usage(db, ocr, fid=None):
             "model": m.get("model"),
             "stage": m.get("stage", "recognize"),
             "elapsed_sec": m.get("elapsed_sec", 0.0),
+            "page_num": m.get("page_num"),  # 文档级引擎整文档记一条，page_num=None
             "prompt_tokens": m.get("prompt_tokens"),
             "completion_tokens": m.get("completion_tokens"),
             "total_tokens": m.get("total_tokens"),
@@ -136,6 +143,14 @@ def _thread_local_ocr_router(base):
         primary_engine=primary,
         primary_engine_id=base.primary_engine_id,
         fallback_engines=fallbacks,
+        # 与主 router 保持一致（线程镜像只换 Rapid 实例，熔断/等待参数不重设默认值）
+        cb_failure_threshold=base._cb_threshold,
+        cb_cooldown_sec=base._cb_cooldown_sec,
+        cb_cooldown_cap=base._cb_cooldown_cap,
+        # 文档级兜底（MinerU）必须随镜像携带：漏传则多 worker 下逐页链丢
+        # 掉 MinerU 前置补漏，直接退化成 paddle→rapid（GLM/Rapid 默认 2 worker）
+        document_fallback=base.document_fallback,
+        document_fallback_wait_seconds=base.document_fallback_wait_seconds,
     )
     # 与主 router 共享用量记账存储，由主 router 统一 take_usage()
     clone._fallback_usage = base._fallback_usage
@@ -274,6 +289,178 @@ def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
     return text_by_page, ocr_pages, reason, text_ratio, text_fallback
 
 
+def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
+                        render_dpi, total_pages, filename):
+    """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
+
+    engine: 文档级引擎（MinerUCloudEngine，须有 ocr_document()）。
+    空 md 页不写（留给逐页兜底做 blank 0.98 终判/降级 OCR）。返回已写入页码集合。
+    """
+    if engine is None or not getattr(engine, "ocr_document", None):
+        logger.warning("document_level 引擎缺少 ocr_document()，跳过文档级 OCR")
+        return set()
+    res = engine.ocr_document(filepath, sorted(pnums))
+    pages = res.get("pages") or {}
+    errors = res.get("errors") or {}
+    written: set = set()
+    for pn in sorted(pnums):
+        md = (pages.get(pn) or "").strip()
+        if not md:
+            continue  # 空页/失败页留给逐页兜底
+        db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
+                           confidence=0.95, engine="mineru", words=[], error_msg=None)
+        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True, "engine": "mineru"}
+        db.increment_processed(fid)
+        written.add(pn)
+    if errors:
+        logger.warning("MinerU 部分页失败: %s", {k: str(v)[:80] for k, v in errors.items()})
+    if written:
+        db.add_log(fid, "INFO", f"MinerU 文档级 OCR: 成功 {len(written)} 页，失败 {len(errors)} 页")
+        _status(file=filename, pages=f"{len(written)}/{total_pages}", stage="文本识别",
+                engine="mineru", dpi=render_dpi)
+    return written
+
+
+def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
+                          render_dpi, total_pages, filename, used_engine):
+    """整本走文档级引擎：成功页直接落库，剩余页退回逐页处理。
+
+    返回 (剩余 pnums, 生效引擎名)。主引擎为文档级（2.5）与文档级兜底（2.6）共用。
+    """
+    doc_written = _document_ocr_pages(
+        db, engine, fid, filepath, pnums, results_by_page,
+        render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+    )
+    if doc_written:
+        used_engine = "mineru"
+        # 已写页从逐页兜底集合剔除，避免重复 OCR
+        pnums = pnums - doc_written
+    return pnums, used_engine
+
+
+def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
+                                   render_dpi, total_pages, filename, used_engine):
+    """逐页失败后，用文档级兜底引擎整批救援 error_pages。
+
+    返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
+    """
+    if not error_pages or getattr(ocr, "document_fallback", None) is None \
+            or not getattr(ocr.document_fallback, "available", False):
+        return error_pages, used_engine
+    rescue_pages = sorted(set(error_pages))
+    logger.warning("主引擎失败，文档级兜底救援 %d 页: %s", len(rescue_pages), rescue_pages)
+    rescued = _document_ocr_pages(
+        db, ocr.document_fallback, fid, filepath, rescue_pages, results_by_page,
+        render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+    )
+    if rescued:
+        used_engine = "mineru"
+        error_pages = [p for p in error_pages if p not in rescued]
+    return error_pages, used_engine
+
+
+def _fallback_rescue_pages(db, ocr, fid, error_pages, results_by_page,
+                           failed_images, used_engine):
+    """文档级补漏后仍失败的页，用本地 fallback 链（paddle→rapid）逐页最后救援。
+
+    只在配了 document_fallback 时调用（此时主引擎失败页未试过 per-page 链，
+    循环后的 MinerU 补漏先接管；仍漏的页这里补最后一层）。
+    返回 (剩余 error_pages, 生效引擎名)。
+    """
+    if not error_pages or not hasattr(ocr, "ocr_fallback_only"):
+        return error_pages, used_engine
+    remaining = set(error_pages)
+    for pn in sorted(remaining):
+        img = failed_images.get(pn)
+        if img is None:
+            continue  # 渲染失败页（pdf_render_failed）无图可补
+        try:
+            res = ocr.ocr_fallback_only(img)
+        except Exception as exc:
+            logger.error("fallback 补漏异常: page=%d error=%s", pn, exc)
+            continue
+        if res.get("text") and not res.get("error"):
+            eng = res.get("engine", "rapid")
+            db.update_page_ocr(fid, pn, "done", text=res["text"],
+                               md_text=res.get("md_raw", ""),
+                               confidence=res.get("confidence", 0),
+                               engine=eng, words=res.get("words", []), error_msg=None)
+            results_by_page[pn] = {"page_num": pn, "text": res["text"], "ok": True,
+                                   "engine": eng}
+            db.increment_processed(fid)
+            used_engine = eng
+            logger.info("fallback 补漏成功: page=%d engine=%s", pn, eng)
+            remaining.discard(pn)
+        else:
+            logger.warning("fallback 补漏失败: page=%d engine=%s error=%s",
+                           pn, res.get("engine"),
+                           (res.get("error") or "empty_ocr_text")[:120])
+    return sorted(remaining), used_engine
+
+
+_RECOVERY_POLL_INTERVAL = 2.0  # 主引擎恢复等待的轮询间隔（秒）
+
+
+def _wait_for_primary_recovery(ocr, max_wait=None) -> bool:
+    """主引擎冷却/熔断恢复中：轮询等待恢复，返回是否经历了等待。
+
+    每 _RECOVERY_POLL_INTERVAL 秒查一次 primary_ok，恢复即提前返回（不干等满）。
+    预计恢复时长超过 max_wait → 不等待直接返回 False（白等不如早切，省书时间；
+    config ocr.document_fallback_wait_seconds 可调，默认 120s）。
+    """
+    if max_wait is None:
+        max_wait = float(getattr(ocr, "document_fallback_wait_seconds", 120.0) or 120.0)
+    wait = float(getattr(ocr, "primary_recovery_seconds", 0.0) or 0.0)
+    if wait <= 0:
+        return False
+    if wait > max_wait:
+        logger.warning(
+            "主引擎 %s 恢复需 %.0fs，超过等待上限 %.0fs，不等待直接走文档级兜底",
+            ocr.primary_engine_id, wait, max_wait)
+        return False
+    logger.warning("主引擎 %s 冷却/熔断恢复中，轮询等待最多 %.0fs（避免整本烧 MinerU 额度）",
+                   ocr.primary_engine_id, max_wait)
+    waited = 0.0
+    while waited < wait:
+        time.sleep(_RECOVERY_POLL_INTERVAL)
+        waited += _RECOVERY_POLL_INTERVAL
+        if ocr.primary_ok:
+            logger.info("主引擎 %s 已恢复，提前继续（等待 %.0fs）", ocr.primary_engine_id, waited)
+            return True
+    return True
+
+
+def _retry_pages_with_primary(db, ocr, fid, error_pages, results_by_page,
+                              failed_images, used_engine):
+    """主引擎冷却/熔断恢复后，把失败页先用主引擎重试一遍（省 MinerU 额度）。
+
+    返回 (剩余 error_pages, 生效引擎名)。只处理有缓存图片的页。
+    """
+    remaining = set(error_pages)
+    for pn in sorted(remaining):
+        img = failed_images.get(pn)
+        if img is None:
+            continue
+        try:
+            res = ocr.ocr_image(img)
+        except Exception as exc:
+            logger.error("主引擎恢复重试异常: page=%d error=%s", pn, exc)
+            continue
+        if res.get("text") and not res.get("error"):
+            eng = res.get("engine") or ocr.primary_engine_id or "rapid"
+            db.update_page_ocr(fid, pn, "done", text=res["text"],
+                               md_text=res.get("md_raw", ""),
+                               confidence=res.get("confidence", 0),
+                               engine=eng, words=res.get("words", []), error_msg=None)
+            results_by_page[pn] = {"page_num": pn, "text": res["text"], "ok": True,
+                                   "engine": eng}
+            db.increment_processed(fid)
+            used_engine = eng
+            logger.info("主引擎恢复后重试成功: page=%d engine=%s", pn, eng)
+            remaining.discard(pn)
+    return sorted(remaining), used_engine
+
+
 def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, force_ocr=False,
                   ocr_workers=1, denoise=True, max_inflight=0):
     """文本识别 — 扫描件走OCR，可复制件直接抽取文本层；force_ocr=True 时强制走硬识别。返回 (file_id, pages_text, stats_dict)"""
@@ -316,6 +503,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     used_engine = getattr(ocr, "primary_engine_id", "rapid")
     # 统一按页收集，最后再按页序拼 all_text（避免缓存页/OCR页顺序错乱）
     results_by_page = {}
+    failed_images: dict[int, Any] = {}  # 失败页原图缓存（文档级补漏后 paddle/rapid 最后救援用）
     skip_flag = {"skip": False}
 
     try:
@@ -413,6 +601,30 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             # 不在 pending 却是 error 的极端情况，仍加入重试
                             pnums.add(pn)
 
+                # ── 2.5) 文档级引擎（MinerU 云）：整文档解析，成功页直接落库 ──
+                if pnums and getattr(ocr, "document_level", False) and ocr.primary_available:
+                    pnums, used_engine = _apply_document_pages(
+                        db, ocr.primary, fid, filepath, pnums, results_by_page,
+                        render_dpi=render_dpi, total_pages=total_pages,
+                        filename=filename, used_engine=used_engine,
+                    )
+                # ── 2.6) 文档级兜底（配置 mineru.fallback）：主引擎不健康时整本先走 MinerU ──
+                elif pnums and getattr(ocr, "document_fallback", None) is not None \
+                        and getattr(ocr.document_fallback, "available", False) \
+                        and not ocr.primary_ok:
+                    # 冷却/熔断通常是 30s 级：先等主引擎恢复，避免整本烧 MinerU 额度
+                    _wait_for_primary_recovery(ocr)
+                    if ocr.primary_ok:
+                        logger.info("主引擎 %s 已恢复，不整本切 MinerU", ocr.primary_engine_id)
+                    else:
+                        logger.warning("主引擎 %s 不可用/已熔断，整本改走文档级兜底 %s",
+                                       ocr.primary_engine_id, "mineru")
+                        pnums, used_engine = _apply_document_pages(
+                            db, ocr.document_fallback, fid, filepath, pnums, results_by_page,
+                            render_dpi=render_dpi, total_pages=total_pages,
+                            filename=filename, used_engine=used_engine,
+                        )
+
                 rendered_pages = set()
                 ocr_lock = threading.Lock()
                 completed_ocr = 0
@@ -452,6 +664,19 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     for att in range(max_retries + 1):
                         try:
                             res = worker_ocr.ocr_image(im)
+                            if res.get("error_type") == "document_fallback_needed":
+                                if "circuit_breaker" in (res.get("error") or ""):
+                                    # 熔断中且有文档级兜底：重试无意义，直接失败等整本救援
+                                    le = res.get("error") or "document_fallback_needed"
+                                    break
+                                # 主引擎单页失败（非熔断，GLM 断页漏页）：保留重试，
+                                # 重试穷尽后由文档级兜底补漏（MinerU → 剩余页 paddle/rapid）
+                                le = res.get("error") or "document_fallback_needed"
+                                if att < max_retries:
+                                    with ocr_lock:
+                                        db.increment_page_retry(fid, pn)
+                                    time.sleep(0.5)
+                                continue
                             if res.get("text"):
                                 eng = res.get("engine", "rapid")
                                 fb = _fb(fid, pn, res, eng, db,
@@ -483,6 +708,10 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             "confidence": 1.0, "words": [], "engine": "blank_inferred",
                             "error_msg": None, "ok": True,
                         }
+                    # 缓存失败页原图：文档级补漏（MinerU）后仍漏的页，
+                    # 用它走 paddle/rapid 最后救援，避免重渲染整本 PDF
+                    with ocr_lock:
+                        failed_images[pn] = img
                     return {"page_num": pn, "ok": False, "error_msg": le or "ocr_failed"}
 
                 max_inflight = max(1, max_inflight) if max_inflight > 0 else max(1, ocr_workers * 2)
@@ -490,7 +719,10 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 page_t0 = {}  # future -> 提交时间
                 with ThreadPoolExecutor(max_workers=ocr_workers) as ocr_pool:
                     futs = {}
-                    page_iter = pdf_to_images(filepath, dpi=render_dpi)
+                    page_iter = (
+                        pdf_to_images(filepath, dpi=render_dpi) if pnums
+                        else iter(())  # 文档级引擎已覆盖/全缓存：零渲染开销
+                    )
                     exhausted = False
                     while True:
                         if not exhausted and len(futs) < max_inflight:
@@ -607,6 +839,27 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             })
                             db.increment_processed(fid)
 
+            # ── 2.7) 文档级兜底救援：主引擎熔断/失败后逐页失败的页，整批走 MinerU ──
+            if error_pages and getattr(ocr, "document_fallback", None) is not None:
+                # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省 MinerU 额度）
+                if _wait_for_primary_recovery(ocr):
+                    error_pages, used_engine = _retry_pages_with_primary(
+                        db, ocr, fid, error_pages, results_by_page, failed_images,
+                        used_engine=used_engine,
+                    )
+                error_pages, used_engine = _rescue_with_document_fallback(
+                    db, ocr, fid, filepath, error_pages, results_by_page,
+                    render_dpi=render_dpi, total_pages=total_pages,
+                    filename=filename, used_engine=used_engine,
+                )
+
+            # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──
+            if getattr(ocr, "document_fallback", None) is not None:
+                error_pages, used_engine = _fallback_rescue_pages(
+                    db, ocr, fid, error_pages, results_by_page, failed_images,
+                    used_engine=used_engine,
+                )
+
             # 按页序拼装 all_text
             for pn in range(1, total_pages + 1):
                 r = results_by_page.get(pn)
@@ -645,6 +898,13 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     else im
                 )
                 res = ocr.ocr_image(im); eng = res.get("engine", "rapid"); used_engine = eng
+                if not (res.get("text") and not res.get("error")) \
+                        and res.get("error_type") == "document_fallback_needed" \
+                        and hasattr(ocr, "ocr_fallback_only"):
+                    # 单张图片没有文档级补漏（MinerU 只吃整本 PDF）：
+                    # 主引擎失败后直接落本地链 paddle/rapid，不把页标死
+                    res = ocr.ocr_fallback_only(im)
+                    eng = res.get("engine", "rapid"); used_engine = eng
                 if res.get("text"):
                     fb = _fb(fid, 1, res, eng, db, fb_pages, sfb_pages, nfb_pages, page_errs)
                     db.update_page_ocr(fid, 1, "done", text=res["text"],
@@ -889,19 +1149,41 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
             _status(file=Path(fp).name, stage="完成", batch=batch_idx)
         return {"file": fp, **fr}
 
+    def _safe_do(fp):
+        """跑一本书并隔离未捕获异常，保证批量循环不因一本书中断。
+
+        run_recognize/run_output 各自有 try 包裹正文，但它们摸 DB 的前置段
+        （add_file/update_file_status/...）在 try 之前，WAL 锁竞争等会抛出。
+        串行循环原先无保护，一本抛错即中断，后续书既不执行也不入库——
+        凭空消失。此处兜底：尽力补一条 error 行，让失败可见而非丢失。
+        """
+        batch_idx = f"{files.index(fp)+1}/{len(files)}"
+        try:
+            return do(fp)
+        except Exception as e:
+            logger.exception("Book aborted (uncaught), isolating from batch: %s", fp)
+            try:
+                fr = db.add_file(fp)  # 幂等（INSERT OR IGNORE）
+                if fr and fr.get("id"):
+                    db.update_file_status(fr["id"], "error", error_msg=f"uncaught: {e}")
+                    db.add_log(fr["id"], "ERROR", f"批量隔离：未捕获异常 {e}")
+            except Exception:
+                logger.exception("Also failed to record book failure in DB: %s", fp)
+            _status(file=Path(fp).name, stage="失败", batch=batch_idx)
+            return {"file": fp, "error": f"uncaught: {e}"}
+
     if workers <= 1:
         with tqdm(total=total_pages, desc="处理进度", unit="页") as pbar:
             for fp in files:
-                results.append(do(fp))
+                results.append(_safe_do(fp))
                 pbar.update(file_page_counts.get(fp, 1))
     else:
         with tqdm(total=total_pages, desc="处理进度", unit="页") as pbar:
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = {ex.submit(do, fp): fp for fp in files}
+                futs = {ex.submit(_safe_do, fp): fp for fp in files}
                 for fut in as_completed(futs):
-                    try: results.append(fut.result())
-                    except Exception as e: results.append({"file": futs[fut], "error": str(e)})
                     fp = futs[fut]
+                    results.append(fut.result())  # _safe_do 已吞所有异常
                     pbar.update(file_page_counts.get(fp, 1))
     return results
 
@@ -932,8 +1214,12 @@ def _load_config():
                 "rapid": {"enabled": True, "confidence_threshold": 0.0},
                 "glm":   {"enabled": True},
                 "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
-                # MinerU 已退役（2GB 显存约束下不可用）
+                "mineru": {"enabled": True, "fallback": True},  # 云端文档级（需 MINERU_API_KEY；主引擎失败页先 MinerU 补漏再 paddle/rapid）
+                "fallback_order": ["glm-ocr", "paddleocr", "rapid-ocr"],
             },
+            "circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 30,
+                                "max_cooldown_seconds": 300},
+            "document_fallback_wait_seconds": 120,
             "preprocess": {"denoise": True},
         },
         "batch": {
@@ -1033,6 +1319,17 @@ def _resolve_ocr_card(cards, requested_card_id=None):
             "builtin": True,
             "extra": {},
         }
+    if card is None and card_id == "mineru-ocr":
+        card = {
+            "id": "mineru-ocr",
+            "name": "MinerU Cloud（文档级 / vlm）",
+            "provider": "MinerU 云",
+            "type": "visual",
+            "builtin": True,
+            "model_id": "vlm",
+            "extra": {"model_version": "vlm", "chunk_pages": 190, "qpm": 30,
+                      "max_concurrent": 2, "task_timeout": 1200},
+        }
     if card is None:
         available = ", ".join(
             str(item.get("id"))
@@ -1106,15 +1403,22 @@ def _warmup_local_engines(ocr) -> None:
             print(f"   [!] 预热异常 {eid}: {exc}", flush=True)
 
 
-def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
+# 逐页 fallback 链默认顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
+# 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
+_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "paddleocr", "rapid-ocr"]
+
+
+def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
+                       document_fallback_wait_seconds=None):
     """Create the selected OCR primary with a full fallback chain.
 
     档位：
-      高 = GLM（云端）
+      高 = GLM（云端）/ MinerU（云端文档级，可选卡 mineru-ocr）
       中 = 经典 PaddleOCR（默认本地，非 VL）
       低 = RapidOCR 兜底
-    PaddleOCR-VL / MinerU 已退役。
-    Fallback 顺序：GLM → PaddleOCR → Rapid
+    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役。
+    Fallback 顺序：GLM → PaddleOCR → Rapid（文档级引擎不进 fallback），
+    顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
     card_id = card["id"]
@@ -1122,12 +1426,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
     rapid_cfg = (ocr_eng_cfg.get("rapid", {}) or {})
     glm_cfg = (ocr_eng_cfg.get("glm", {}) or {})
     paddle_cfg = (ocr_eng_cfg.get("paddleocr", {}) or {})
-    # 兼容旧 key
-    if not paddle_cfg and (ocr_eng_cfg.get("paddleocr_vl") or {}):
-        paddle_cfg = ocr_eng_cfg.get("paddleocr_vl") or {}
+    mineru_cfg = (ocr_eng_cfg.get("mineru", {}) or {})
     rapid_enabled = rapid_cfg.get("enabled", True)
     glm_enabled = glm_cfg.get("enabled", True)
     paddle_enabled = paddle_cfg.get("enabled", True)
+    mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
+    mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
 
     # --- Build all engines by card id ---
     engine_map: dict[str, tuple[str, Any]] = {}  # id -> (engine_id, engine_obj)
@@ -1166,37 +1470,30 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
         else:
             logger.info("GLM-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
 
-    # VLM-OCR（云端视觉档，T7）：OpenAI-compatible 视觉模型当识别引擎
-    vlm_cfg = (ocr_eng_cfg.get("vlm", {}) or {})
-    vlm_enabled = vlm_cfg.get("enabled", True)
-    if vlm_enabled:
-        vlm_card = next(
-            (c for c in (cards or {}).get("visual_cards", [])
-             if c.get("subtype") == "vlm" or c.get("id") == "vlm-ocr"),
+    # MinerU 云（文档级）：整 PDF 上传解析，按页回填 markdown（T11）
+    mineru_engine = None
+    if mineru_enabled:
+        mineru_card = next(
+            (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "mineru-ocr"),
             None,
         ) or {}
-        vlm_key = (vlm_card.get("api_key") or "").strip() or os.getenv("VLM_API_KEY") or ""
-        vlm_base = (vlm_card.get("base_url") or "").strip() or os.getenv("VLM_BASE_URL") or ""
-        vlm_model = (vlm_card.get("model_id") or "").strip() or os.getenv("VLM_MODEL") or ""
-        if vlm_key and vlm_base and vlm_model:
+        mineru_key = (mineru_card.get("api_key") or "").strip() or os.getenv("MINERU_API_KEY") or ""
+        if mineru_key:
             try:
-                vlm_extra = vlm_card.get("extra") or {}
-                vlm_engine = VLMOcrEngine(
-                    api_key=vlm_key, base_url=vlm_base, model=vlm_model,
-                    prompt=vlm_extra.get("prompt") or None,
-                    temperature=vlm_extra.get("temperature", 0.0),
-                    max_tokens=vlm_extra.get("max_tokens", 8192),
-                    detail=vlm_extra.get("detail", "high"),
-                    qpm=vlm_extra.get("qpm", 30),
-                    max_concurrent=vlm_extra.get("max_concurrent", 2),
-                    max_image_edge=vlm_extra.get("max_image_edge", 2000),
-                    jpeg_quality=vlm_extra.get("jpeg_quality", 85),
+                mineru_extra = mineru_card.get("extra") or {}
+                mineru_engine = MinerUCloudEngine(
+                    api_key=mineru_key,
+                    model_version=mineru_extra.get("model_version", "vlm"),
+                    chunk_pages=mineru_extra.get("chunk_pages", 190),
+                    qpm=mineru_extra.get("qpm", 30),
+                    max_concurrent=mineru_extra.get("max_concurrent", 2),
+                    task_timeout=mineru_extra.get("task_timeout", 1200),
                 )
-                engine_map["vlm-ocr"] = ("vlm-ocr", vlm_engine)
+                engine_map["mineru-ocr"] = ("mineru", mineru_engine)
             except Exception as exc:
-                logger.error("VLM OCR engine construction failed: %s", exc, exc_info=True)
+                logger.error("MinerU OCR engine construction failed: %s", exc, exc_info=True)
         else:
-            logger.info("VLM-OCR 未配置（key/base_url/model 不全），跳过（无 key 不报错）")
+            logger.info("MinerU-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
 
     # 经典 PaddleOCR（中档默认）
     paddle_engine = None
@@ -1239,8 +1536,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
         primary = rapid
         primary_id = "rapid"
 
-    # --- Fallback: VLM → GLM → PaddleOCR → Rapid ---
-    fallback_order = ["vlm-ocr", "glm-ocr", "paddleocr", "rapid-ocr"]
+    # --- Fallback: VLM → GLM → PaddleOCR → Rapid（顺序可配） ---
+    fallback_order = ocr_eng_cfg.get("fallback_order") or _DEFAULT_FALLBACK_ORDER
+    if not isinstance(fallback_order, (list, tuple)):
+        logger.warning(
+            "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
+        fallback_order = _DEFAULT_FALLBACK_ORDER
     fallback_engines: list[tuple[str, Any]] = []
     seen_ids: set[str] = set()
     for fid in fallback_order:
@@ -1251,6 +1552,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
             continue
         eid, engine = engine_map[fid]
         if eid in seen_ids or engine is None:
+            continue
+        if getattr(engine, "document_level", False):
+            logger.info("Fallback 跳过文档级引擎 %s（只能当主引擎）", eid)
             continue
         seen_ids.add(eid)
         is_available = getattr(engine, "available", True)
@@ -1265,6 +1569,20 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None):
         primary_engine=primary,
         primary_engine_id=primary_id,
         fallback_engines=fallback_engines,
+        # 文档级兜底：mineru.fallback=true 且 mineru 非主引擎时，熔断后整本改走 MinerU
+        document_fallback=(
+            mineru_engine if (mineru_fallback and mineru_engine is not None
+                              and mineru_engine is not primary) else None
+        ),
+        # 熔断参数（config ocr.circuit_breaker，默认 5 次 / 30s，退避封顶 300s）
+        cb_failure_threshold=int(
+            (circuit_breaker_cfg or {}).get("failure_threshold", 5) or 5),
+        cb_cooldown_sec=float(
+            (circuit_breaker_cfg or {}).get("cooldown_seconds", 30.0) or 30.0),
+        cb_cooldown_cap=float(
+            (circuit_breaker_cfg or {}).get("max_cooldown_seconds", 300.0) or 300.0),
+        # 主引擎冷却/熔断时先等恢复的上限（config ocr.document_fallback_wait_seconds）
+        document_fallback_wait_seconds=float(document_fallback_wait_seconds or 120.0),
     ), {
         "card": card,
         "config_source": config_source,
@@ -1473,10 +1791,13 @@ def main():
     print(f"\n[*] 初始化引擎...")
     db = Database(os.path.join(args.output, "batch_ocr.db"))
     cards = _load_model_cards()
-    ocr_eng_cfg = (cfg.get("ocr", {}) or {}).get("engines", {}) or {}
+    ocr_cfg = cfg.get("ocr", {}) or {}
+    ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
     try:
         ocr, engine_meta = _create_ocr_router(
-            ocr_eng_cfg, cards, requested_card_id=args.ocr_card
+            ocr_eng_cfg, cards, requested_card_id=args.ocr_card,
+            circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
+            document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
         )
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)

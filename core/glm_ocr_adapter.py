@@ -80,6 +80,14 @@ class GLMOCREngine:
             return False
         return True
 
+    @property
+    def cooldown_until(self) -> float:
+        """429 冷却恢复时间点（time.time 基准）；0 = 未冷却。
+
+        OCREngineRouter.primary_recovery_seconds 据此等 GLM 恢复，避免整本烧 MinerU 额度。
+        """
+        return self._cooldown_until
+
     def _record_429(self):
         with self._429_lock:
             self._429_count += 1

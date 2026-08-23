@@ -1,0 +1,435 @@
+"""
+MinerU 云 API 客户端（文档级 OCR：整 PDF 上传 → 云端解析 → 按页 markdown）。
+
+官方契约（https://mineru.net/api/v4，Bearer token）：
+  1. POST /api/v4/file-urls/batch   JSON {"files":[{"name","data_id"}],"model_version":...}
+     → data.batch_id + data.file_urls[]（预签名 PUT 链接，24h 有效）
+  2. PUT <file_url> 原始字节（无须 Content-Type），系统自动提交解析任务
+  3. GET /api/v4/extract-results/batch/{batch_id} 轮询
+     → data.extract_result[]，state ∈ pending/running/done/failed/converting
+  4. 下载 full_zip_url 的 ZIP；按页切分用 content_list_v2.json（顶层按页分组）
+     或 *_content_list.json（扁平、每块带 0 基 page_idx + text/text_level）
+
+限制：单文件 ≤200MB、≤200 页/文件、每账号每天 1000 页高优先级（超出降优先级）。
+本模块只做 HTTP + 解析，不持有用量记账（由 mineru_cloud_adapter 负责）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+import zipfile
+from io import BytesIO
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+from core.generation.providers import build_retry_session, classify_llm_error
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BASE_URL = "https://mineru.net"
+DEFAULT_CHUNK_PAGES = 190  # API 单文件 ≤200 页，留余量
+TASK_TIMEOUT_SEC = 1200    # 单块任务轮询上限（vlm 大块可能较慢）
+
+
+class MinerUApiError(Exception):
+    """MinerU 云 API 错误。error_type 沿用项目约定（network_error/auth_error/...）。"""
+
+    def __init__(self, message: str, error_type: str = "unknown",
+                 error_code: str = None):
+        super().__init__(message)
+        self.error_type = error_type
+        self.error_code = error_code
+
+
+def _status_error_type(status_code: int) -> str:
+    return classify_llm_error(status_code, "", code_prefix="mineru")["error_type"]
+
+
+def _to_int(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_block(b: dict) -> bool:
+    return bool(b.get("type"))
+
+
+# 页眉/页脚/页码：与 OCR 提示词一致（忽略），MinerU 自己的 full.md 也丢弃它们
+_FURNITURE_TYPES = {"header", "page_header", "page_footer", "page_number"}
+
+
+def _walk_text(node) -> str:
+    """从任意 content 嵌套结构里递归提取文本（v2 的 content.paragraph_content[...] 等）。"""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(_walk_text(x) for x in node)
+    if isinstance(node, dict):
+        if isinstance(node.get("text"), str):
+            return node["text"]
+        if "content" in node:
+            return _walk_text(node["content"])
+        for key in ("paragraph_content", "list_content", "table_content",
+                    "page_header_content", "page_footer_content", "page_number_content"):
+            if key in node:
+                return _walk_text(node[key])
+        parts = [t for t in (_walk_text(v) for v in node.values()) if t]
+        return "".join(parts)
+    return ""
+
+
+def _render_block(b: dict) -> str:
+    """把 content_list 块渲染成 markdown 片段（与 MinerU full.md 的生成口径近似）。"""
+    btype = b.get("type") or ""
+    if btype in _FURNITURE_TYPES:
+        return ""
+    if btype == "paragraph":
+        return _walk_text(b).strip()
+    if btype == "table":
+        body = b.get("table_body")
+        return body.strip() if isinstance(body, str) else _walk_text(b).strip()
+    if btype == "equation":
+        eq = _walk_text(b).strip()
+        return f"$${eq}$$" if eq else ""
+    if btype == "code":
+        code = _walk_text(b).strip()
+        return f"```\n{code}\n```" if code else ""
+    if btype == "image":
+        # 图片无法进 md 文本，保留说明文字占位
+        return (b.get("image_caption") or "").strip()
+    if btype == "list":
+        items = b.get("list_items") or []
+        if items:
+            return "\n".join(f"- {_walk_text(i)}" for i in items if _walk_text(i))
+        return _walk_text(b).strip()
+    return _walk_text(b).strip()
+
+
+def _extract_blocks(container) -> List[dict]:
+    """把 content_list（v2 按页分组 / v1 扁平）统一成带 page_idx 的扁平块列表。
+
+    真实结构：
+      v2 = [[块...], [块...], ...] 每页一个列表，页序即 page_idx（0 基）；
+      v1 = [{type, text, page_idx}, ...] 扁平；
+      兼容 dict 形 {页码: [块...]} 与页容器 [{page_idx, blocks}]。
+    """
+    blocks: List[dict] = []
+    if isinstance(container, dict):
+        for k, v in container.items():
+            idx = _to_int(k)
+            items = v if isinstance(v, list) else ([v] if v else [])
+            for it in items:
+                if isinstance(it, dict):
+                    it = dict(it)
+                    it.setdefault("page_idx", idx)
+                    blocks.append(it)
+    elif isinstance(container, list):
+        if container and isinstance(container[0], list):
+            # v2：每页一个块列表
+            for page_idx, page_blocks in enumerate(container):
+                for it in page_blocks:
+                    if isinstance(it, dict):
+                        it = dict(it)
+                        it.setdefault("page_idx", page_idx)
+                        blocks.append(it)
+        else:
+            # v1 扁平：块自带 page_idx；页容器（带 blocks/content）则捞子块
+            for it in container:
+                if not isinstance(it, dict):
+                    continue
+                if _is_block(it):
+                    blocks.append(dict(it))
+                else:
+                    for sub in (it.get("blocks") or it.get("content") or []):
+                        if isinstance(sub, dict):
+                            sub = dict(sub)
+                            sub.setdefault("page_idx", it.get("page_idx"))
+                            blocks.append(sub)
+    return blocks
+
+
+def _parse_zip(zip_bytes: bytes) -> Dict[int, str]:
+    """从结果 ZIP 提取 {0 基 page_idx: markdown}。多级防御，未知结构抛错。"""
+    with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        names = [n.lower() for n in zf.namelist()]
+        chosen = None
+        for n in zf.namelist():
+            low = n.lower()
+            if low.endswith(".json") and "content_list_v2" in low:
+                chosen = n
+                break
+        if chosen is None:
+            for n in zf.namelist():
+                low = n.lower()
+                if low.endswith(".json") and "content_list" in low:
+                    chosen = n
+                    break
+        if chosen is None:
+            raise MinerUApiError(
+                f"结果 ZIP 缺少 content_list 文件（有: {names[:8]}）", "invalid_response")
+        try:
+            data = json.loads(zf.read(chosen))
+        except Exception as e:
+            raise MinerUApiError(f"content_list JSON 解析失败: {e}", "invalid_response")
+    pages: Dict[int, List[dict]] = {}
+    for blk in _extract_blocks(data):
+        idx = _to_int(blk.get("page_idx")) or 0
+        pages.setdefault(idx, []).append(blk)
+    return {idx: _blocks_to_md(blks) for idx, blks in sorted(pages.items())}
+
+
+# MinerU API 免费档偶发把水印横幅（"...... MinerU · API ......"）注入正文
+_WATERMARK_RE = re.compile(r"^[.\s·]*MinerU\s*·\s*API[.\s·]*$", re.IGNORECASE)
+
+
+def _blocks_to_md(blocks: List[dict]) -> str:
+    parts = []
+    for b in blocks:
+        md = _render_block(b)
+        if md:
+            parts.append(md)
+    joined = "\n\n".join(parts).strip()
+    lines = [ln for ln in joined.splitlines() if not _WATERMARK_RE.match(ln.strip())]
+    return "\n".join(lines).strip()
+
+
+def _build_chunk_pdf(pdf_path: str, page_nums: List[int]) -> str:
+    """用 fitz 只导出需 OCR 的页为临时 PDF（文本层页不传，省云端额度）。"""
+    import fitz
+    sel = [p - 1 for p in page_nums]  # 1 基 → fitz 0 基
+    doc = fitz.open(pdf_path)
+    fd, tmp_path = tempfile.mkstemp(suffix=".pdf", prefix="mineru_chunk_")
+    os.close(fd)
+    try:
+        os.remove(tmp_path)  # 让 fitz 自建（save 到已存在空文件可能被拒）
+    except OSError:
+        pass
+    try:
+        doc.select(sel)
+        try:
+            doc.save(tmp_path, garbage=3, deflate=True, overwrite=True)
+        except TypeError:
+            doc.save(tmp_path, garbage=3, deflate=True)
+    finally:
+        doc.close()
+    return tmp_path
+
+
+def _safe_remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _chunk_ranges(page_nums: List[int], chunk_size: int):
+    for i in range(0, len(page_nums), chunk_size):
+        yield page_nums[i:i + chunk_size]
+
+
+# 云端把任务标 failed，但报错本身提示"稍后重试"的措辞 → 瞬时故障，重试即可。
+# 实测（2026-08-23/24）云端抖动时返回 "parsing failed, please try again later"，
+# 当时代码把 task_failed 一律视为不可重试，整个块被弃、退化成 paddle 逐页慢爬。
+_TRANSIENT_FAILURE_MARKERS = (
+    "try again later", "try later", "please retry", "temporar",
+    "transient", "internal error", "busy",
+)
+
+
+def _is_transient_task_failure(e: MinerUApiError) -> bool:
+    msg = str(e).lower()
+    return any(m in msg for m in _TRANSIENT_FAILURE_MARKERS)
+
+
+class MinerUClient:
+    """MinerU 云 API 客户端。线程安全由外层（engine 单 worker）保证。"""
+
+    def __init__(self, api_key: str = "", base_url: str = DEFAULT_BASE_URL,
+                 model_version: str = "vlm", chunk_pages: int = DEFAULT_CHUNK_PAGES,
+                 poll_interval: float = 2.0, poll_max_interval: float = 10.0,
+                 task_timeout: float = TASK_TIMEOUT_SEC,
+                 request_timeout: Tuple[float, float] = (10, 60)):
+        self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
+        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.model_version = model_version or "vlm"
+        self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
+        self.poll_interval = poll_interval
+        self.poll_max_interval = poll_max_interval
+        self.task_timeout = task_timeout
+        self.request_timeout = request_timeout
+        self._session = build_retry_session()
+
+    @property
+    def available(self) -> bool:
+        return bool(self.api_key)
+
+    # ---------- 主入口 ----------
+
+    def parse_pdf(self, pdf_path: str, page_nums: List[int]) -> Tuple[Dict[int, str], Dict[int, str]]:
+        """整 PDF 文档级 OCR。
+
+        page_nums: 需要 OCR 的 1 基页码列表（文本层页不要传，省额度）。
+        返回 (pages: {原页码: md}, errors: {原页码: 错误信息})。
+        单块失败记录进 errors 不中断，调用方对失败页逐页兜底。
+        """
+        if not self.available:
+            raise MinerUApiError("MinerU API key 未配置", "missing_api_key")
+        if not page_nums:
+            return {}, {}
+        pages: Dict[int, str] = {}
+        errors: Dict[int, str] = {}
+        for chunk in _chunk_ranges(sorted(page_nums), self.chunk_pages):
+            try:
+                got = self._extract_chunk(pdf_path, chunk)
+                pages.update(got)
+            except MinerUApiError as e:
+                logger.warning("MinerU 块失败 %s: %s", chunk, e)
+                for pn in chunk:
+                    errors[pn] = f"{e.error_type}: {e}"
+            except Exception as e:
+                logger.exception("MinerU 块异常 %s", chunk)
+                for pn in chunk:
+                    errors[pn] = f"unknown: {e}"
+        return pages, errors
+
+    # ---------- 单块流程 ----------
+
+    def _extract_chunk(self, pdf_path: str, chunk: List[int]) -> Dict[int, str]:
+        tmp_path = _build_chunk_pdf(pdf_path, chunk)
+        try:
+            name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
+            data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
+            last_err = None
+            for attempt in range(3):
+                try:
+                    batch_id, upload_url = self._request_upload_urls(name, data_id)
+                    self._upload_file(upload_url, tmp_path)
+                    result = self._poll_batch(batch_id)
+                    zip_bytes = self._download_zip(result["full_zip_url"])
+                    md_by_idx = _parse_zip(zip_bytes)
+                    # 0 基页 idx（块内顺序）→ 原页码
+                    return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
+                except MinerUApiError as e:
+                    last_err = e
+                    if e.error_type in ("auth_error", "missing_api_key",
+                                        "bad_request", "invalid_response"):
+                        raise  # 永久性错误，重试无意义
+                    if e.error_type == "task_failed" and not _is_transient_task_failure(e):
+                        raise  # 云端确定性失败（如文件损坏），重试无意义
+                    # 瞬时故障（云端抖动/"try again later"/429/5xx…）：
+                    # 带退避重试（2s/4s/6s），别一次就把整块丢给逐页兜底
+                    time.sleep(2 * (attempt + 1))
+            raise last_err
+        finally:
+            _safe_remove(tmp_path)
+
+    def _request_upload_urls(self, name: str, data_id: str) -> Tuple[str, str]:
+        url = f"{self.base_url}/api/v4/file-urls/batch"
+        headers = {"Authorization": f"Bearer {self.api_key}",
+                   "Content-Type": "application/json"}
+        payload = {"files": [{"name": name, "data_id": data_id}],
+                   "model_version": self.model_version}
+        try:
+            resp = self._session.post(url, json=payload, headers=headers,
+                                      timeout=self.request_timeout,
+                                      proxies={"http": None, "https": None})
+        except Exception as e:
+            raise MinerUApiError(
+                str(e), classify_llm_error(exception=e, has_api_key=self.available,
+                                           code_prefix="mineru")["error_type"])
+        if resp.status_code >= 300:
+            err = classify_llm_error(resp.status_code, resp.text,
+                                     has_api_key=self.available, code_prefix="mineru")
+            raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        d = data.get("data") or {}
+        batch_id = d.get("batch_id")
+        urls = d.get("file_urls") or []
+        if not batch_id or not urls:
+            raise MinerUApiError(f"响应缺少 batch_id/file_urls: {resp.text[:200]}",
+                                 "invalid_response")
+        return batch_id, urls[0]
+
+    def _upload_file(self, upload_url: str, path: str):
+        with open(path, "rb") as f:
+            data = f.read()
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self._session.put(upload_url, data=data, timeout=(30, 600),
+                                         proxies={"http": None, "https": None})
+                if resp.status_code < 300:
+                    return
+                last_err = MinerUApiError(
+                    f"上传失败 HTTP {resp.status_code}: {resp.text[:200]}",
+                    _status_error_type(resp.status_code))
+            except Exception as e:
+                last_err = MinerUApiError(
+                    str(e), classify_llm_error(exception=e, code_prefix="mineru")["error_type"])
+            time.sleep(2 * (attempt + 1))
+        raise last_err
+
+    def _poll_batch(self, batch_id: str) -> Dict:
+        url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        t0 = time.time()
+        interval = self.poll_interval
+        while time.time() - t0 < self.task_timeout:
+            try:
+                resp = self._session.get(url, headers=headers, timeout=self.request_timeout,
+                                         proxies={"http": None, "https": None})
+            except Exception as e:
+                raise MinerUApiError(
+                    str(e), classify_llm_error(exception=e, code_prefix="mineru")["error_type"])
+            if resp.status_code == 429 or resp.status_code >= 500:
+                time.sleep(interval)
+                interval = min(interval * 1.5, self.poll_max_interval)
+                continue
+            if resp.status_code >= 300:
+                err = classify_llm_error(resp.status_code, resp.text, code_prefix="mineru")
+                raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+            results = (data.get("data") or {}).get("extract_result") or []
+            r = results[0] if results else {}
+            state = (r.get("state") or "").lower()
+            if state == "done":
+                full_url = r.get("full_zip_url")
+                if not full_url:
+                    raise MinerUApiError("任务完成但缺少 full_zip_url", "invalid_response")
+                return {"full_zip_url": full_url}
+            if state == "failed":
+                raise MinerUApiError(f"MinerU 任务失败: {r.get('err_msg') or 'unknown'}",
+                                     "task_failed")
+            time.sleep(interval)
+            interval = min(interval * 1.5, self.poll_max_interval)
+        raise MinerUApiError(f"MinerU 任务轮询超时（{int(self.task_timeout)}s）", "timeout")
+
+    def _download_zip(self, url: str) -> bytes:
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self._session.get(url, timeout=(10, 300),
+                                         proxies={"http": None, "https": None})
+                if resp.status_code < 300 and resp.content:
+                    return resp.content
+                last_err = MinerUApiError(
+                    f"下载失败 HTTP {resp.status_code}", _status_error_type(resp.status_code))
+            except Exception as e:
+                last_err = MinerUApiError(
+                    str(e), classify_llm_error(exception=e, code_prefix="mineru")["error_type"])
+            time.sleep(2 * (attempt + 1))
+        raise last_err

@@ -1,0 +1,225 @@
+"""MinerU 云客户端单元测试（不碰真实 API，全部本地/mock）。"""
+
+import io
+import json
+import os
+import unittest
+import zipfile
+from unittest.mock import MagicMock, patch
+
+from core.mineru_api import (MinerUApiError, MinerUClient,
+                             _build_chunk_pdf, _chunk_ranges, _parse_zip)
+
+API_KEY = "sk-test"
+
+
+def _make_zip(payload: dict, name="content_list_v2.json") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(name, json.dumps(payload))
+    return buf.getvalue()
+
+
+class ParseZipTests(unittest.TestCase):
+    def test_content_list_v2_real_format_list_of_lists(self):
+        """真实 v2 结构：每页一个块列表，内容嵌在 content.paragraph_content[]。"""
+        zip_bytes = _make_zip([
+            [
+                {"type": "paragraph",
+                 "content": {"paragraph_content": [{"type": "text", "content": "Chapter One: Smoke Test"}]},
+                 "bbox": [0, 0, 1, 1]},
+                {"type": "page_header",
+                 "content": {"page_header_content": [{"type": "text", "content": "running header"}]},
+                 "bbox": [0, 0, 1, 1]},
+            ],
+            [
+                {"type": "paragraph",
+                 "content": {"paragraph_content": [{"type": "text", "content": "Body text of page two."}]},
+                 "bbox": [0, 0, 1, 1]},
+            ],
+        ])
+        pages = _parse_zip(zip_bytes)
+        self.assertEqual(pages[0], "Chapter One: Smoke Test")  # page_header 丢弃
+        self.assertEqual(pages[1], "Body text of page two.")
+
+    def test_content_list_v2_grouped_by_page_dict(self):
+        zip_bytes = _make_zip({
+            "0": [{"type": "text", "text": "正文第一段"}],
+            "1": [
+                {"type": "text", "text": "第一章"},
+                {"type": "table", "table_body": "<table><tr><td>a</td></tr></table>"},
+            ],
+        })
+        pages = _parse_zip(zip_bytes)
+        self.assertEqual(pages[0], "正文第一段")
+        self.assertEqual(pages[1], "第一章\n\n<table><tr><td>a</td></tr></table>")
+
+    def test_content_list_v1_flat_with_page_idx_and_furniture_dropped(self):
+        zip_bytes = _make_zip([
+            {"type": "text", "page_idx": 0, "text": "a"},
+            {"type": "text", "page_idx": 0, "text": "b"},
+            {"type": "header", "page_idx": 0, "text": "running header"},
+            {"type": "page_number", "page_idx": 1, "text": "1"},
+            {"type": "text", "page_idx": 2, "text": "c"},
+        ], name="content_list.json")
+        pages = _parse_zip(zip_bytes)
+        self.assertEqual(pages[0], "a\n\nb")  # header 是页眉，丢弃
+        self.assertEqual(pages[2], "c")
+        self.assertEqual(pages.get(1, ""), "")  # 页 1 只有页码 → 空页
+
+    def test_v2_list_of_page_containers(self):
+        zip_bytes = _make_zip([
+            {"page_idx": 0, "blocks": [{"type": "text", "text": "x"}]},
+            {"page_idx": 1, "blocks": [{"type": "list", "list_items": ["i1", "i2"]}]},
+        ], name="content_list_v2.json")
+        pages = _parse_zip(zip_bytes)
+        self.assertEqual(pages[0], "x")
+        self.assertEqual(pages[1], "- i1\n- i2")
+
+    def test_missing_content_list_raises(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("full.md", "no page markers here")
+        with self.assertRaises(MinerUApiError):
+            _parse_zip(buf.getvalue())
+
+
+class ChunkTests(unittest.TestCase):
+    def test_chunk_ranges(self):
+        self.assertEqual(list(_chunk_ranges([1, 2, 3, 4, 5], 2)), [[1, 2], [3, 4], [5]])
+
+
+class BuildChunkPdfTests(unittest.TestCase):
+    def test_selects_only_needed_pages(self):
+        import fitz
+        import os
+        import tempfile
+        src = tempfile.mktemp(suffix=".pdf")
+        doc = fitz.open()
+        for i in range(3):
+            page = doc.new_page()
+            page.insert_text((72, 72), f"page {i+1}")
+        doc.save(src)
+        doc.close()
+        try:
+            tmp = _build_chunk_pdf(src, [1, 3])
+            try:
+                out = fitz.open(tmp)
+                self.assertEqual(out.page_count, 2)
+                self.assertIn("page 1", out[0].get_text())
+                self.assertIn("page 3", out[1].get_text())
+                out.close()
+            finally:
+                os.remove(tmp)
+        finally:
+            os.remove(src)
+
+
+class ClientRequestFlowTests(unittest.TestCase):
+    def _client(self):
+        c = MinerUClient(api_key=API_KEY)
+        c._session = MagicMock()
+        return c
+
+    def test_upload_urls_bad_status_raises_classified(self):
+        c = self._client()
+        c._session.post.return_value = MagicMock(status_code=401, text="unauthorized")
+        with self.assertRaises(MinerUApiError) as ctx:
+            c._request_upload_urls("demo.pdf", "abc")
+        self.assertEqual(ctx.exception.error_type, "auth_error")
+
+    def test_upload_urls_success(self):
+        c = self._client()
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"data": {"batch_id": "b1", "file_urls": ["https://up/1"]}}
+        c._session.post.return_value = resp
+        batch_id, url = c._request_upload_urls("demo.pdf", "abc")
+        self.assertEqual(batch_id, "b1")
+        self.assertEqual(url, "https://up/1")
+        payload = c._session.post.call_args.kwargs["json"]
+        self.assertEqual(payload["files"][0]["name"], "demo.pdf")
+        self.assertEqual(payload["model_version"], "vlm")
+
+    def test_poll_batch_done(self):
+        c = self._client()
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "data": {"extract_result": [
+                {"file_name": "x.pdf", "state": "done", "full_zip_url": "https://zip/1"}]}
+        }
+        c._session.get.return_value = resp
+        result = c._poll_batch("b1")
+        self.assertEqual(result["full_zip_url"], "https://zip/1")
+
+    def test_poll_batch_failed(self):
+        c = self._client()
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "data": {"extract_result": [{"state": "failed", "err_msg": "boom"}]}
+        }
+        c._session.get.return_value = resp
+        with self.assertRaises(MinerUApiError) as ctx:
+            c._poll_batch("b1")
+        self.assertEqual(ctx.exception.error_type, "task_failed")
+
+    def test_extract_chunk_retries_transient_task_failed(self):
+        """云端瞬时故障（报错含 'try again later'）应带退避重试，不一次丢弃整块。
+
+        2026-08-23/24 实测：云端抖动返回 "parsing failed, please try again later"，
+        当时代码把它当不可重试，27 页整块被弃、退化成 paddle 逐页慢爬。
+        """
+        c = self._client()
+        c._session.post.return_value = MagicMock(status_code=200, json=lambda: {
+            "data": {"batch_id": "b1", "file_urls": ["https://up/1"]}})
+        c._upload_file = MagicMock()
+        c._download_zip = MagicMock(return_value=b"zip")
+        with patch("core.mineru_api._parse_zip", return_value={0: "md0", 1: "md1"}), \
+             patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep"):
+            c._poll_batch = MagicMock(side_effect=[
+                MinerUApiError("parsing failed, please try again later", "task_failed"),
+                {"full_zip_url": "https://zip/1"},
+            ])
+            out = c._extract_chunk("book.pdf", [5, 6])
+        self.assertEqual(out, {5: "md0", 6: "md1"})
+        self.assertEqual(c._poll_batch.call_count, 2)
+
+    def test_extract_chunk_permanent_task_failed_no_retry(self):
+        """云端确定性失败（无 'try again later' 措辞）不重试，直接抛。"""
+        c = self._client()
+        c._session.post.return_value = MagicMock(status_code=200, json=lambda: {
+            "data": {"batch_id": "b1", "file_urls": ["https://up/1"]}})
+        c._upload_file = MagicMock()
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep"):
+            c._poll_batch = MagicMock(
+                side_effect=MinerUApiError("invalid pdf file", "task_failed"))
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk("book.pdf", [5])
+        self.assertEqual(ctx.exception.error_type, "task_failed")
+        self.assertEqual(c._poll_batch.call_count, 1)
+
+    def test_parse_pdf_chunk_failure_aggregates_errors(self):
+        c = MinerUClient(api_key=API_KEY, chunk_pages=2)  # [1,2] / [3] 两块
+        with patch.object(c, "_extract_chunk", side_effect=[
+            {1: "md1", 2: "md2"},                      # 块1 成功
+            MinerUApiError("network", "network_error"),  # 块2 失败
+        ]):
+            pages, errors = c.parse_pdf("book.pdf", [1, 2, 3])
+        self.assertEqual(pages, {1: "md1", 2: "md2"})
+        self.assertIn(3, errors)
+        self.assertIn("network_error", errors[3])
+
+    def test_no_api_key_raises(self):
+        # 显式清空环境变量：同进程其他测试可能 import main 触发 load_env 注入真实 key
+        with patch.dict(os.environ, {"MINERU_API_KEY": ""}, clear=False):
+            c = MinerUClient(api_key="")
+            with self.assertRaises(MinerUApiError) as ctx:
+                c.parse_pdf("book.pdf", [1])
+            self.assertEqual(ctx.exception.error_type, "missing_api_key")
+
+
+if __name__ == "__main__":
+    unittest.main()

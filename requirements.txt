@@ -38,3 +38,6 @@ uvicorn>=0.23.0
 
 # Windows拖拽支持
 tkinterdnd2>=0.4.0
+
+# 系统托盘图标（关窗收托盘 / 桌面通知依赖；纯 ctypes 后端，Pillow 已有）
+pystray>=0.19.5

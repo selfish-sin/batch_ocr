@@ -11,10 +11,22 @@ ocr:
       confidence_threshold: 0.0
     glm:
       enabled: true                  # 云端高档（可选）
-    vlm:
-      enabled: true                  # 云端视觉 OCR 档（无 key 时构造自动跳过）
-    # paddleocr_vl 已退役，请用 paddleocr
-    # MinerU 已退役（2GB 显存约束下 hybrid 不可用、pipeline 不稳）
+    mineru:
+      enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
+      fallback: true                 # 主引擎（如 GLM）失败/漏页 → 先 MinerU 补漏，MinerU 仍漏的页再 paddle/rapid
+    # 逐页 fallback 链顺序（卡片 id；文档级引擎 mineru-ocr 只能当主引擎，不进此链）
+    fallback_order: ["glm-ocr", "paddleocr", "rapid-ocr"]
+
+  # 熔断器：主引擎连续失败 failure_threshold 次后直接走 fallback；
+  # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
+  circuit_breaker:
+    failure_threshold: 5
+    cooldown_seconds: 30
+    max_cooldown_seconds: 300
+
+  # 主引擎冷却/熔断时，整本切 MinerU 前先轮询等待恢复的上限（秒）；
+  # 恢复即提前继续；预计超时不等待直接走文档级兜底
+  document_fallback_wait_seconds: 120
 
   preprocess:
     denoise: true
@@ -30,6 +42,18 @@ batch:
 error_handling:
   page_max_retries: 2
   report_failed_pages: true
+
+# ── GUI 行为（系统托盘与桌面通知）────────────────────────────
+gui:
+  tray:
+    enabled: true               # 系统托盘图标（关窗收托盘、桌面通知都依赖它）
+    close_to_tray: true         # 点关闭 → 收进托盘，后台继续；真正退出用托盘菜单「退出」
+  notifications:
+    enabled: true
+    min_interval_seconds: 10    # 同类通知最短间隔，防刷屏
+    # 通知口径：只通知「必须人工处理」的事件 —— 批次完成 / 单本需复核 /
+    # 识别未完整 / API Key 缺失、鉴权失败、额度不足 / 批次异常退出。
+    # 自动兜底处理（引擎降级、逐页失败、限流冷却、熔断）不打扰，只在日志区呈现。
 
 log:
   level: "INFO"

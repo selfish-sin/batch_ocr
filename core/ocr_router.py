@@ -22,6 +22,11 @@ class OCREngineRouter:
         primary_engine: Any = None,
         primary_engine_id: Optional[str] = None,
         fallback_engines: Optional[list[tuple[str, Any]]] = None,
+        document_fallback: Any = None,
+        cb_failure_threshold: int = 5,
+        cb_cooldown_sec: float = 30.0,
+        cb_cooldown_cap: float = 300.0,
+        document_fallback_wait_seconds: float = 120.0,
     ) -> None:
         # The first two positional arguments preserve the existing public contract.
         self.rapid = rapid_engine
@@ -37,6 +42,9 @@ class OCREngineRouter:
         self.primary_engine_id = primary_engine_id or self._infer_engine_id(primary_engine)
         if self.primary_engine_id == "glm" and self.glm is None:
             self.glm = primary_engine
+        # 文档级兜底引擎（如 MinerU 云）：熔断时不走本地 fallback，交 run_recognize
+        # 做整本文档级救援。只当主引擎用，不能进 per-page fallback 链。
+        self.document_fallback = document_fallback
 
         self._fallbacks: list[tuple[str, Any]] = []
         seen: set[int] = set()
@@ -53,9 +61,16 @@ class OCREngineRouter:
         self._usage_contexts: dict[int, Any] = {}
 
         # ── 熔断器：主引擎连续失败后暂停，直接走 fallback ──
+        # 阈值/冷却可配（config ocr.circuit_breaker，由 _create_ocr_router 透传）；
+        # 反复熔断冷却指数退避（30→60→120→…封顶 cap），成功一次归零，
+        # 避免「30s 不够」式反复熔断空转。
         self._cb_fail_count = 0
-        self._cb_threshold = 5          # 连续失败 N 次触发（原 3，调高减少误熔断）
-        self._cb_cooldown_sec = 30.0    # 熔断冷却期（原 60s，缩短恢复时间）
+        self._cb_threshold = cb_failure_threshold
+        self._cb_cooldown_sec = cb_cooldown_sec
+        self._cb_cooldown_cap = cb_cooldown_cap
+        self._cb_open_count = 0      # 熔断器累计打开次数（成功试探后归零）
+        # 主引擎冷却/熔断时，run_recognize 等待恢复的上限（超过直接走文档级兜底）
+        self.document_fallback_wait_seconds = document_fallback_wait_seconds
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
         self._cb_lock = threading.Lock()
@@ -69,7 +84,7 @@ class OCREngineRouter:
             return "rapid"
         if "glm" in name:
             return "glm"
-        # 经典 PaddleOCR（中层）；旧 VL 类名也落到 paddleocr
+        # 经典 PaddleOCR（中层）
         if "paddle" in name:
             return "paddleocr"
         return str(getattr(engine, "engine_id", "unknown"))
@@ -87,6 +102,36 @@ class OCREngineRouter:
         return self.primary is not None and getattr(self.primary, "available", True)
 
     @property
+    def primary_ok(self) -> bool:
+        """主引擎当前是否健康可用（available 且熔断器未开）。
+
+        document_fallback 前置钩子据此决定是否整本改走文档级 OCR。
+        """
+        if not self.primary_available:
+            return False
+        with self._cb_lock:
+            return not (self._cb_open_until > 0 and time.monotonic() < self._cb_open_until)
+
+    @property
+    def primary_recovery_seconds(self) -> float:
+        """主引擎预计还需等待秒数（0 = 已恢复或无恢复计划）。
+
+        熔断冷却（monotonic 基准）与引擎自身 429 冷却（time 基准）分别折算剩余秒。
+        run_recognize 据此「先等主引擎恢复，再决定是否整本走 MinerU」——省文档级额度。
+        """
+        cb = self._cb_open_until - time.monotonic()
+        eng = self.primary
+        cd = (getattr(eng, "cooldown_until", 0.0) or 0.0) - time.time()
+        return max(0.0, cb, cd)
+
+    def _cb_next_cooldown(self) -> float:
+        """下一次熔断冷却时长：基础冷却随打开次数翻倍（30→60→120…），封顶 cap。"""
+        return min(
+            self._cb_cooldown_sec * (2 ** max(0, self._cb_open_count - 1)),
+            self._cb_cooldown_cap,
+        )
+
+    @property
     def has_available_engine(self) -> bool:
         return self.primary_available or any(
             getattr(engine, "available", True) for _, engine in self._fallbacks
@@ -102,15 +147,20 @@ class OCREngineRouter:
         """
         return bool(getattr(self.primary, "requires_single_worker", False))
 
+    @property
+    def document_level(self) -> bool:
+        """主引擎是否为文档级（整文档进、按页出），run_recognize 据此走文档分支。"""
+        return bool(getattr(self.primary, "document_level", False))
+
     def get_recommended_dpi(self, total_pages: int) -> int:
         """Return the render DPI preferred by the selected primary engine."""
         if self.primary_engine_id == "glm":
             return 100
-        if self.primary_engine_id in ("paddleocr", "paddleocr-vl"):
+        if self.primary_engine_id == "paddleocr":
             # 中层：150 兼顾 CPU 速度与清晰度
             return 150
-        if self.primary_engine_id in ("vlm", "vlm-ocr"):
-            # 云端视觉 OCR：150 够用（模型端还会压到长边 ≤2000px）
+        if self.primary_engine_id == "mineru":
+            # 文档级引擎不渲染；兜底到逐页引擎时 150 也够
             return 150
         if self.primary_engine_id == "rapid":
             return 150 if total_pages > 200 else 200
@@ -120,6 +170,10 @@ class OCREngineRouter:
         """Return engine usage with file contexts attached."""
         items: list[dict[str, Any]] = []
         engines = [self.primary] + [engine for _, engine in self._fallbacks]
+        if self.document_fallback is not None:
+            # 文档级兜底（MinerU 云）用量也要落库，否则账本有洞：
+            # 08-18 接入后云端 MinerU 用量从未写进 usage_calls，想核对配额查无数据
+            engines.append(self.document_fallback)
         seen: set[int] = set()
         for engine in engines:
             if engine is None or id(engine) in seen:
@@ -267,31 +321,67 @@ class OCREngineRouter:
                             primary_id, self._cb_fail_count)
                     self._cb_fail_count = 0
                     self._cb_half_open = False
+                    self._cb_open_count = 0
                 return primary_result
 
-            # 主引擎失败 → 更新熔断计数（敏感内容拦截不计入熔断）
+            # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
             error_type = primary_result.get("error_type", "")
             with self._cb_lock:
-                if error_type == "sensitive_content":
-                    # 敏感内容是页面内容问题，不是引擎故障，不触发熔断
+                if error_type in ("sensitive_content", "empty_response"):
+                    # 内容拒绝（敏感拦截/返回200但正文空）是页面内容问题，
+                    # 不是引擎故障，不触发熔断——否则敏感书一页接一页被拒
+                    # 会瞬间打满熔断，误判引擎挂了来回抖动（实测 30 次熔断/197 次探针）
                     pass
                 elif self._cb_half_open:
-                    # 半开状态下试探失败 → 立即重新熔断，不再给多次机会
+                    # 半开状态下试探失败 → 立即重新熔断，冷却翻倍（指数退避）
                     self._cb_half_open = False
                     self._cb_fail_count = self._cb_threshold
-                    self._cb_open_until = time.monotonic() + self._cb_cooldown_sec
+                    self._cb_open_count += 1
+                    self._cb_open_until = time.monotonic() + self._cb_next_cooldown()
                     logger.warning(
-                        "OCR 熔断重新触发(半开试探失败): engine=%s 暂停%.0fs",
-                        primary_id, self._cb_cooldown_sec)
+                        "OCR 熔断重新触发(半开试探失败): engine=%s 暂停%.0fs（第%d次熔断）",
+                        primary_id, self._cb_next_cooldown(), self._cb_open_count)
                 else:
                     self._cb_fail_count += 1
                     if self._cb_fail_count >= self._cb_threshold:
-                        self._cb_open_until = time.monotonic() + self._cb_cooldown_sec
+                        self._cb_open_count += 1
+                        self._cb_open_until = time.monotonic() + self._cb_next_cooldown()
                         logger.warning(
-                            "OCR 熔断触发: engine=%s 连续失败%d次，暂停%.0fs 直接走fallback",
-                            primary_id, self._cb_fail_count, self._cb_cooldown_sec)
+                            "OCR 熔断触发: engine=%s 连续失败%d次，暂停%.0fs 直接走fallback（第%d次熔断）",
+                            primary_id, self._cb_fail_count, self._cb_next_cooldown(),
+                            self._cb_open_count)
+
+            # ── 配了文档级兜底（MinerU 云）：主引擎失败页不试 per-page 链 ──
+            # 主引擎（GLM）断页/漏页时优先交给文档级补漏（MinerU 整本处理失败页），
+            # MinerU 仍漏的页再由 run_recognize 用 ocr_fallback_only 走 paddle→rapid，
+            # 而不是 GLM 一失败就直接掉到 paddle/rapid。
+            if self.document_fallback is not None:
+                return {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": (
+                        f"primary_failed ({error_type or 'empty_response'}): "
+                        f"{(primary_result.get('error') or 'empty_ocr_text')[:120]}"
+                    ),
+                    "error_type": "document_fallback_needed",
+                    "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
+                }
         else:
             # 熔断中，构造一个跳过结果
+            if self.document_fallback is not None:
+                # 有文档级兜底：不试本地 fallback（避免 paddle 慢爬），
+                # 返回标记交给 run_recognize 的整本文档级救援
+                return {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": f"circuit_breaker_open (连续失败{self._cb_fail_count}次), defer to document fallback",
+                    "error_type": "document_fallback_needed",
+                    "elapsed_sec": 0.0,
+                }
             primary_result = {
                 "text": "",
                 "confidence": 0,
@@ -350,4 +440,53 @@ class OCREngineRouter:
             )
             last_result = fallback_result
             failed_engine = fallback_id
+        return last_result
+
+    def ocr_fallback_only(self, image: Any) -> dict[str, Any]:
+        """只用本地 fallback 链识别，跳过主引擎与熔断状态。
+
+        文档级兜底（MinerU 整本补漏）后仍失败的页，最后落 paddle→rapid。
+        正常逐页路径不会走这里（主引擎失败页已由 ocr_image 交文档级补漏）。
+        """
+        last_result: Optional[dict[str, Any]] = None
+        failed_engine = self.primary_engine_id or "primary"
+        for fallback_id, fallback_engine in self._fallbacks:
+            if not getattr(fallback_engine, "available", True):
+                continue
+            error = (last_result or {}).get("error") or "document_rescue_empty"
+            error_type = (last_result or {}).get("error_type") or "empty_response"
+            logger.info("OCR fallback-only: to=%s（文档级补漏后剩余页）", fallback_id)
+            fallback_started = time.monotonic()
+            fallback_result = self._call_engine(fallback_engine, fallback_id, image)
+            elapsed = float(
+                fallback_result.get("elapsed_sec") or (time.monotonic() - fallback_started)
+            )
+            fallback_result["elapsed_sec"] = elapsed
+            fallback_result["fallback_from"] = failed_engine
+            fallback_result["fallback_reason"] = error
+            fallback_result["fallback_error_type"] = error_type
+            if fallback_id == "rapid":
+                self._record_fallback_usage(
+                    "rapid", fallback_result, elapsed,
+                    fallback_from=failed_engine, fallback_error_type=error_type,
+                )
+            if fallback_result.get("text") and not fallback_result.get("error"):
+                return fallback_result
+            logger.warning(
+                "OCR fallback-only 失败: engine=%s error_type=%s error=%s",
+                fallback_id,
+                fallback_result.get("error_type") or "empty_response",
+                (fallback_result.get("error") or "empty_ocr_text")[:120],
+            )
+            last_result = fallback_result
+            failed_engine = fallback_id
+        if last_result is None:
+            return {
+                "text": "",
+                "confidence": 0,
+                "words": [],
+                "engine": "none",
+                "error": "No available fallback engines",
+                "error_type": "missing_dependency",
+            }
         return last_result

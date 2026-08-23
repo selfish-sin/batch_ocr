@@ -49,23 +49,17 @@
       }
     },
     {
-      "id": "vlm-ocr",
-      "name": "VLM OCR（豆包/GPT/MiMo/OpenCode）",
-      "provider": "自定义",
+      "id": "mineru-ocr",
+      "name": "MinerU Cloud（文档级 / vlm）",
+      "provider": "MinerU 云",
       "type": "visual",
-      "subtype": "vlm",
-      "model_id": "",
-      "base_url": "",
+      "model_id": "vlm",
+      "base_url": "https://mineru.net",
       "api_key": "",
+      "builtin": false,
       "extra": {
-        "prompt": null,
-        "temperature": 0,
-        "max_tokens": 8192,
         "qpm": 30,
-        "max_concurrent": 2,
-        "detail": "high",
-        "max_image_edge": 2000,
-        "jpeg_quality": 85
+        "max_concurrent": 2
       }
     }
   ],
@@ -113,6 +107,13 @@
         "qpm": 12,
         "max_concurrent": 1,
         "api_key_env": "OPENCODE_API_KEY"
+      },
+      {
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "api_key": "",
+        "model": "glm-4.5-air",
+        "enabled": true,
+        "name": "智谱"
       }
     ]
   }
