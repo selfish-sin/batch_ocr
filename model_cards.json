@@ -87,28 +87,6 @@
         "max_concurrent": 2
       },
       {
-        "base_url": "https://opencode.ai/zen/v1",
-        "api_key": "",
-        "model": "nemotron-3.5-lightning-free",
-        "enabled": true,
-        "name": "nemotron-lightning (free)",
-        "reasoning_effort": "none",
-        "qpm": 12,
-        "max_concurrent": 1,
-        "api_key_env": "OPENCODE_API_KEY"
-      },
-      {
-        "base_url": "https://opencode.ai/zen/v1",
-        "api_key": "",
-        "model": "hy3-free",
-        "enabled": true,
-        "name": "hy3 (free)",
-        "reasoning_effort": "none",
-        "qpm": 12,
-        "max_concurrent": 1,
-        "api_key_env": "OPENCODE_API_KEY"
-      },
-      {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "api_key": "",
         "model": "glm-4.5-air",

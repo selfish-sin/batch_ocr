@@ -1,21 +1,5 @@
 [
   {
-    "time": "2026-08-18 20:34:14",
-    "input": "C:\\Users\\21886\\Downloads\\法国文化史  卷3  启蒙与自由  十八世纪和十九世纪  第3版 -- 让·皮埃尔·里乌,让·弗朗索瓦·西里内利著;朱静,许光华译, 让-皮埃尔 里乌, 让-弗朗索瓦 西里内利主编 -- 2012, 2012 -- 上海_华东师范大学出版社 -- isbn13 9787561799130 -- f9f0bb798f05e746f5f544b5eb56f90e -- Anna’s Archive.pdf|C:\\Users\\21886\\Downloads\\法国文化史  卷1  中世纪  第3版 -- (法)里乌,(法)西里内利主编;杨剑译 -- 2012_10, 2012 -- 上海：华东师范大学出版社 -- isbn13 9787561799130 -- 42192ba842e176c22096c0e8d7bfc357 -- Anna’s Archive.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-18 20:51:42",
-    "input": "C:\\Users\\21886\\Downloads\\政治学概论(第2版) (复旦博学·政治学系列) -- Unknown -- 2008 -- 復旦大学出版社 -- ab628ed920ab34e4fac5b217f3fd31e0 -- Anna’s Archive.pdf|C:\\Users\\21886\\Downloads\\历史政治学_中国政治学的范式革命(历史政治学与中国政治学自主知识体系论丛) -- 杨光斌 -- 2023 -- 中国人民大学出版社 -- 73f79414cf20efa4de6d9647c3db1fd3 -- Anna’s Archive.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
     "time": "2026-08-19 00:07:35",
     "input": "C:\\Users\\21886\\Downloads\\领导权与社会主义的策略 走向激进民主政治 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
     "output": "D:\\projects\\batch_ocr\\output",
@@ -154,6 +138,22 @@
   {
     "time": "2026-08-24 01:08:07",
     "input": "C:\\Users\\21886\\Downloads\\卢森堡文选 (（德）罗莎·卢森堡著, (德)罗莎·卢森堡著 , 李宗禹编, 卢森堡, 李宗禹) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-24 22:06:00",
+    "input": "D:\\迅雷下载\\人卫第十版教材全56本(目前50本)\\21. 内科学（第10版）.pdf|D:\\BaiduNetdiskDownload\\人卫中医十四五规划教材\\中医外科学 第4版.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-24 23:02:32",
+    "input": "D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\内科学.pdf|D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\中医外科学.pdf|D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\温病学.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
