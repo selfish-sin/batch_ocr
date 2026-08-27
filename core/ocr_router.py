@@ -476,6 +476,9 @@ class OCREngineRouter:
                         f"{(primary_result.get('error') or 'empty_ocr_text')[:120]}"
                     ),
                     "error_type": "document_fallback_needed",
+                    # 原始错误类型透传：主引擎永久性错误（key 缺失/鉴权/额度）
+                    # 由调用方识别后立即断出，不做无意义的逐页重试
+                    "primary_error_type": error_type or None,
                     "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
                 }
         else:

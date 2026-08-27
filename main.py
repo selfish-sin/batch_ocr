@@ -408,6 +408,10 @@ def _fallback_rescue_pages(db, ocr, fid, error_pages, results_by_page,
 
 _RECOVERY_POLL_INTERVAL = 2.0  # 主引擎恢复等待的轮询间隔（秒）
 
+# 永久性错误类型：重试无意义（配置/账号问题，不会自愈），逐页重试只会白烧
+# 云端调用（quota_error 时一本书每页 3 次必败调用）。命中即断出交给兜底链。
+_PERMANENT_ERROR_TYPES = frozenset({"missing_api_key", "auth_error", "quota_error"})
+
 
 def _wait_for_primary_recovery(ocr, max_wait=None) -> bool:
     """主引擎冷却/熔断恢复中：轮询等待恢复，返回是否经历了等待。
@@ -677,6 +681,14 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     # 熔断中且有文档级兜底：重试无意义，直接失败等整本救援
                                     le = res.get("error") or "document_fallback_needed"
                                     break
+                                # 永久性错误（key 缺失/鉴权失败/额度耗尽）：重试必败，
+                                # 立即断出交文档级补漏，省下每页 max_retries 次云端调用
+                                if res.get("primary_error_type") in _PERMANENT_ERROR_TYPES:
+                                    logger.warning(
+                                        "页%d 主引擎永久错误(%s)，跳过重试交兜底",
+                                        pn, res.get("primary_error_type"))
+                                    le = res.get("error") or "document_fallback_needed"
+                                    break
                                 # 主引擎单页失败（非熔断，GLM 断页漏页）：保留重试，
                                 # 重试穷尽后由文档级兜底补漏（MinerU → 剩余页 paddle/rapid）
                                 le = res.get("error") or "document_fallback_needed"
@@ -697,6 +709,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     "engine": eng, "error_msg": fb, "ok": True,
                                 }
                             le = res.get("error") or "empty_ocr_text"
+                            # 无文档级兜底时主引擎裸返回永久错误：同样不重试
+                            if res.get("error_type") in _PERMANENT_ERROR_TYPES:
+                                break
                             if att < max_retries:
                                 with ocr_lock:
                                     db.increment_page_retry(fid, pn)

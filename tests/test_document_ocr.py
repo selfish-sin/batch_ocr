@@ -377,5 +377,95 @@ class DocumentFallbackTests(unittest.TestCase):
         self.assertEqual(stats["errors"], [])
 
 
+class QuotaErrorEngine(FailingEngine):
+    """额度耗尽的主引擎：每次调用都返回 quota_error。"""
+
+    def ocr_image(self, image):
+        self.ocr_image_calls += 1
+        return {"text": "", "error": "quota exceeded", "error_type": "quota_error",
+                "confidence": 0, "words": [], "engine": "glm"}
+
+
+class PermanentErrorNoRetryTests(unittest.TestCase):
+    """永久错误（key 缺失/鉴权/额度）重试必败：每页只调一次，立即断出交兜底。
+
+    2026-08-27 修复：之前 document_fallback_needed 标记会吃满 max_retries，
+    额度耗尽时一本书每页先烧 3 次必败 GLM 调用才交给 MinerU。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def _run(self, router, max_retries):
+        pdf = os.path.join(self.tmp, "book.pdf")
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=3), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2, 3}, "scanned_or_image_pdf", 0.0, {})), \
+             patch("main.pdf_to_images",
+                   return_value=iter([(1, _img()), (2, _img()), (3, _img())])), \
+             patch("main._is_blank_page", return_value=False), \
+             patch("main.is_low_quality_image", return_value=False), \
+             patch("main.time.sleep"):
+            fid, _all_text, stats = main.run_recognize(
+                self.db, router, pdf, self.tmp, max_retries=max_retries)
+        return fid, stats
+
+    def test_quota_error_wrapped_by_document_fallback_no_retry(self):
+        """有文档级兜底：quota_error 包成 document_fallback_needed → 每页 1 次调用。"""
+        engine = QuotaErrorEngine()
+        doc_fb = FakeDocEngine({"ok": True,
+                                "pages": {1: "r1", 2: "r2", 3: "r3"},
+                                "errors": {}, "engine": "mineru"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb)
+
+        # max_retries=3：修复前这里会是 3 页 × 4 次 = 12 次调用
+        fid, stats = self._run(router, max_retries=3)
+
+        self.assertEqual(engine.ocr_image_calls, 3, "永久错误应每页只调 1 次")
+        self.assertEqual(doc_fb.ocr_document_calls,
+                         [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])],
+                         "全部失败页应整批交文档级兜底")
+        for pn in (1, 2, 3):
+            p = self.db.get_page(fid, pn)
+            self.assertEqual(p["ocr_status"], "done")
+            self.assertEqual(p["ocr_engine"], "mineru")
+        self.assertEqual(stats["errors"], [])
+
+    def test_quota_error_raw_no_retry_without_document_fallback(self):
+        """无文档级兜底：裸 quota_error 同样立即断出，页保留 error 可见。"""
+        engine = QuotaErrorEngine()
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="glm", fallback_engines=[])
+
+        fid, stats = self._run(router, max_retries=5)
+
+        self.assertEqual(engine.ocr_image_calls, 3, "裸永久错误也应每页只调 1 次")
+        for pn in (1, 2, 3):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_status"], "error")
+
+    def test_transient_error_still_retries(self):
+        """非永久错误（网络抖动）保留原有重试行为：每页重试满 max_retries+1 次。
+
+        熔断阈值临时调高排除干扰——真实场景里网络型连续失败会在默认阈值
+        （5 次）处被熔断器接管整本切文档级兜底，那是另一层保护。
+        """
+        engine = FailingEngine()  # network_error
+        doc_fb = FakeDocEngine({"ok": True,
+                                "pages": {1: "r1", 2: "r2", 3: "r3"},
+                                "errors": {}, "engine": "mineru"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=doc_fb,
+                                 cb_failure_threshold=99)
+
+        self._run(router, max_retries=2)
+
+        self.assertEqual(engine.ocr_image_calls, 9, "瞬时错误应每页重试满 3 次")
+
+
 if __name__ == "__main__":
     unittest.main()
