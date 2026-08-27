@@ -87,6 +87,7 @@ db 页记录
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
+| `AGENT_WORKFLOW.md` | AI Agent 通用工作流规范（项目固化权威副本，AGENTS.md 顶部有摘要接线）——判定任务 S/M/L 分级、五阶段流程、COMMIT-DISCIPLINE、push 门禁时读 |
 
 ## 配置
 

@@ -20,6 +20,21 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 
 <!-- TRELLIS:END -->
 
+## AI Agent 工作流（强制，所有 Agent 通用）
+
+**权威规范**：项目根目录 `AGENT_WORKFLOW.md`（全量副本，任何 Agent 会话开始时必读；不依赖任何外部文件）。Trellis 的 `.trellis/workflow.md` 是托管文件，与本规范并用：任务工件（prd/design/implement）按两者较严者执行。
+
+启动协议（摘要，全文见 `AGENT_WORKFLOW.md` §0-§1）：
+
+1. **会话启动**（改项目的任务）：读 AGENTS.md → CONTEXT.md → `git status`（未提交改动先收尾或标 [WIP-FAIL]）→ `git log --oneline -10` + `task.py current`（进度只信仓库）→ 按需读 .trellis/spec/ 相关章节 → codegraph status（stale 则 sync）。
+2. **风险分级路由**：
+   - **S 级**（明确根因的小 bug / 文案 / 配置 / 单点迭代）→ 不建 task 不写 prd，直接 定位→改→定向验证→commit。
+   - **M0/M1/M2/L**：升级信号任一命中（public API、schema、跨模块、安全边界、不可回滚）至少升 M；Open(需求确认)→Design(按级裁剪)→Build→Verify→Archive。M0 可口头确认需求。
+   - **等级变动必须问用户**，agent 不得自行升降级。
+3. **提交纪律 COMMIT-DISCIPLINE**：一个逻辑单元 = 一个 commit，当场提交不许攒批；失败也要留 [WIP-FAIL] 标记 commit，绝不静默半完成；commit 格式 `<type>(<scope>): <desc>`。
+4. **硬门禁**：编码前 `codegraph explore` 防重复实现；禁止静默吞错（except: return []）；verify 过了才算 DONE；**push 必须用户显式批准**。
+5. **归档回写**：Archive 时同步 CONTEXT.md（M/L 强制）+ spec 增量收敛；同根因失败 2 次换策略，禁第 3 次盲重试。
+
 # batch_ocr — 项目指引（供 AI 助手，块外内容 trellis 不会覆盖）
 
 - **项目知识**：改动前先读 `CONTEXT.md`（架构 / 数据流 / 坑点表 / CLI 参考，精确到函数行号）。它是本项目的唯一权威说明。
