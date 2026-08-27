@@ -543,6 +543,10 @@ class Database:
         示警更安全。坏/缺 batch_pages 的行按 0 计：json_valid 先挡住畸形
         extra（新版 SQLite 的 json_extract 遇坏 JSON 会抛错而非返回 NULL），
         合法 JSON 缺键时 json_extract 返回 NULL，SUM 自动跳过。
+
+        占位符恒绑定 1 个参数（day=None 时绑 NULL 让 COALESCE 落到本地今天）：
+        _exec 的 params=None 分支是「不绑参数」，SQL 带 ? 时 0 绑定会抛
+        ProgrammingError——08-27 实测三处无参调用全部因此失败（坑点 25）。
         """
         row = self._exec(
             "SELECT COALESCE(SUM("
@@ -552,7 +556,7 @@ class Database:
             "FROM usage_calls "
             "WHERE engine='mineru' "
             "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",
-            (day,) if day else None,
+            (day,),
         ).fetchone()
         return int(row["pages"] or 0) if row else 0
 

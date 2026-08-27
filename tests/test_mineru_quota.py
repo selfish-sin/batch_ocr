@@ -7,6 +7,7 @@ MinerU 一条 usage = 一个文档块，页数藏在 extra.batch_pages——不�
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from core.database import Database
 
@@ -59,6 +60,21 @@ class MineruDailyPagesTests(unittest.TestCase):
 
     def test_no_rows_returns_zero(self):
         self.assertEqual(self.db.get_mineru_daily_pages("2030-01-01"), 0)
+
+    def test_no_arg_defaults_to_today(self):
+        """无参调用（生产路径：GUI 用量页 + CLI 开始前/完成汇总）聚合本地今天。
+
+        回归：08-27 前无参分支把 params 传成 None（0 绑定），SQL 带 ? 时
+        抛 ProgrammingError 被上层 except 吞掉——三处真实调用全部失败。
+        created_at 生产格式是 UTC，这里同口径插入。
+        """
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        _insert_call(self.db, "mineru", '{"batch_pages": 50}', now)
+        _insert_call(self.db, "mineru", '{"batch_pages": 999}',
+                     "2026-01-01 09:00:00")  # 往日不计
+
+        pages = self.db.get_mineru_daily_pages()  # 不带参数，走默认分支
+        self.assertEqual(pages, 50)
 
 
 class MineruQuotaTextTests(unittest.TestCase):
