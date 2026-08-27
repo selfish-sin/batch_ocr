@@ -113,6 +113,24 @@ _ERROR_TYPE_HUMAN = {
     "cooldown": "限流冷却中",
 }
 
+# 复核原因 → 处理建议（结算页直接呈现，用户无需再翻文件/日志）
+_REVIEW_ADVICE = (
+    ("LLM 结构恢复失败", "重新生成试试；仍失败建议人工核对章标题"),
+    ("质检门放行", "章节结构存疑，建议人工核对目录后重新生成"),
+    ("字数守恒", "部分页未被正文纳入，建议核对缺页/空白页"),
+    ("epubcheck", "EPUB 未过校验，可改用 MD/TXT 格式"),
+    ("识别未完成页", "有识别失败页，建议重跑该书或核对缺页"),
+    ("识别未完成", "有识别失败页，建议重跑该书或核对缺页"),
+)
+
+
+def _review_advice(reason: str) -> str:
+    """复核原因 → 一句话处理建议；无匹配返回空串（不显示箭头）。"""
+    for key, adv in _REVIEW_ADVICE:
+        if key in reason:
+            return adv
+    return ""
+
 # ── 任务清单状态纯函数（_recount_task_header / 结算页共用，可离线单测）─────
 def task_breakdown(statuses):
     """按行状态统计任务清单，返回 (已完成, 失败, 跳过, 剩余待处理)。
@@ -1943,6 +1961,8 @@ class BatchOCRGUI:
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
                           "degraded": 0, "calls": 0, "cache_hits": 0}
+        # 本批「需人工复核」书目明细（结算页直接呈现，不用翻日志）
+        self._review_books = []
         if self._notifier is not None:
             self._notifier.reset_batch()
 
@@ -2190,6 +2210,14 @@ class BatchOCRGUI:
                     f"{ev.get('chapters')} 章 · ⚠️ 需人工复核\n", "error")
                 for r in ev.get("review_reasons") or []:
                     self._append_log(f"     └ {r}\n", "warning")
+                self._review_books = getattr(self, "_review_books", None) or []
+                self._review_books.append({
+                    "file": base,
+                    "mode": ev.get("structure_mode"),
+                    "ratio": ratio_s,
+                    "chapters": ev.get("chapters"),
+                    "reasons": ev.get("review_reasons") or [],
+                })
                 # 需人工复核 = 必须用户处理 → 桌面通知（同类 10 秒限流）
                 reason = (ev.get("review_reasons") or [""])[0] or \
                     f"守恒 {ratio_s} · {ev.get('structure_mode')}"
@@ -2401,9 +2429,29 @@ class BatchOCRGUI:
                      bg=T.SURFACE, fg="#2e7d32" if not st["review"] else "#9a6700",
                      font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(2, 0))
             if st["review"]:
-                tk.Label(w, text="（需复核的书与原因见日志中的黄色/红色行）",
-                         bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                         anchor="w").pack(anchor="w", padx=pad)
+                tk.Label(w, text=f"📕 需人工复核 {st['review']} 本，原因与处理建议如下：",
+                         bg=T.SURFACE, fg=T.WARN, font=self._font(9, bold=True),
+                         anchor="w").pack(anchor="w", padx=pad, pady=(4, 0))
+                rb_all = getattr(self, "_review_books", None) or []
+                for i, rb in enumerate(rb_all[:5]):
+                    head = (f"{rb['file'][:44]}  · {rb['mode']} · "
+                            f"守恒 {rb['ratio']} · {rb['chapters']} 章")
+                    tk.Label(w, text=head, bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+                             anchor="w", justify="left",
+                             wraplength=470).pack(anchor="w", padx=pad, pady=(2, 0))
+                    for r in rb["reasons"]:
+                        line = f"    · {r}"
+                        adv = _review_advice(r)
+                        if adv:
+                            line += f"  → {adv}"
+                        tk.Label(w, text=line, bg=T.SURFACE,
+                                 fg=T.INK_SOFT, font=self._font(8), anchor="w",
+                                 justify="left", wraplength=470).pack(anchor="w", padx=pad)
+                extra = len(rb_all) - 5
+                if extra > 0:
+                    tk.Label(w, text=f"    …另有 {extra} 本，见日志黄色/红色行",
+                             bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                             anchor="w").pack(anchor="w", padx=pad)
 
         if failed:
             err_n = sum(1 for n in failed if self._task_items[n]["status"] == "error")
