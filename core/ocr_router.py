@@ -27,7 +27,8 @@ def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
     只抓「一眼假」的烂文本：替换符/非法控制符、单字符刷屏、大面积冷僻符号；
     传入 image 时额外查「截断/漏识别」——页面文字密度明显偏高但输出字符极少。
     阈值刻意放宽——公式/表格/竖排等合法页面不能误伤，误伤 = 白烧一页 MinerU
-    补漏额度。调用方（router）只对 GLM 主引擎结果启用（见 ocr_image）。
+    补漏额度。调用方（router）对全部引擎启用纯文本分支；只有 GLM 主引擎额外
+    传 image 启用截断检测（见 ocr_image._gate_text_quality）。
     """
     if not text:
         return True, ""
@@ -137,8 +138,9 @@ class OCREngineRouter:
         self._cb_open_count = 0      # 熔断器累计打开次数（成功试探后归零）
         # 主引擎冷却/熔断时，run_recognize 等待恢复的上限（超过直接走文档级兜底）
         self.document_fallback_wait_seconds = document_fallback_wait_seconds
-        # OCR 质量门：GLM 主引擎返回文本但明显乱码 → 视同识别失败走兜底。
-        # 只对 GLM 生效（成功 confidence 写死 0.95 无质量信号，乱字页需兜底拦下）。
+        # OCR 质量门：引擎返回文本但明显乱码 → 视同识别失败走兜底。
+        # 纯文本分支全引擎生效（主/兜底各层都拦）；带图截断检测只对 GLM
+        # （其成功 confidence 写死 0.95 无质量信号，乱字页需在这里拦下）。
         self.quality_gate_enabled = quality_gate_enabled
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
@@ -275,6 +277,19 @@ class OCREngineRouter:
             item.setdefault("_thread_id", threading.get_ident())
             self._fallback_usage.append(item)
 
+    def _gate_text_quality(self, engine_id: str, text: str, image: Any) -> Optional[str]:
+        """OCR 质量门：文本明显乱码 → 返回原因；合格/开关关闭/空文本 → None。
+
+        纯文本分支全引擎启用（替换符/非法控制符/单字符刷屏/冷僻符号占比，
+        不需要图）；截断检测（带图对比页面暗密度）只对 GLM 生效——GLM 成功
+        confidence 写死 0.95 没有真实质量信号；其余引擎有词级 confidence 且
+        短输出常合法（章题页等），误伤代价是白烧一页补漏额度。
+        """
+        if not self.quality_gate_enabled or not text:
+            return None
+        ok, reason = assess_ocr_quality(text, image if engine_id == "glm" else None)
+        return None if ok else reason
+
     @staticmethod
     def _call_engine(engine: Any, engine_id: str, image: Any) -> dict[str, Any]:
         try:
@@ -378,44 +393,46 @@ class OCREngineRouter:
             primary_started = time.monotonic()
             primary_result = self._call_engine(self.primary, primary_id, image)
             primary_result.setdefault("elapsed_sec", time.monotonic() - primary_started)
+
+            # 质量门：文本在但明显乱码 → 视同识别失败走兜底（MinerU 文档级补漏 /
+            # paddle→rapid 逐页链）。全引擎启用纯文本分支；截断检测（带图）只对
+            # GLM（成功 confidence 写死 0.95 无真实质量信号）。
+            if primary_result.get("text") and not primary_result.get("error"):
+                gate_reason = self._gate_text_quality(
+                    primary_id, primary_result.get("text") or "", image)
+                if gate_reason is not None:
+                    logger.warning(
+                        "OCR 质量门触发: engine=%s reason=%s 视同失败走兜底",
+                        primary_id, gate_reason)
+                    primary_result = {
+                        "text": "",
+                        "confidence": 0,
+                        "words": [],
+                        "engine": primary_id,
+                        "error": f"low_quality_ocr: {gate_reason}",
+                        "error_type": "low_quality",
+                        "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
+                    }
+
             if primary_id == "rapid":
+                # rapid 主引擎直通：成功/失败（含质量门拦截）记账后直接返回，
+                # 无熔断、不进本地 fallback 链（历史行为）
                 self._record_fallback_usage(
                     "rapid", primary_result, float(primary_result.get("elapsed_sec") or 0.0)
                 )
                 return primary_result
 
             if primary_result.get("text") and not primary_result.get("error"):
-                # 质量门（只对 GLM 主引擎）：文本在但明显乱码 → 视同识别失败走兜底
-                # （MinerU 文档级补漏 / paddle→rapid 逐页链）。GLM 成功 confidence
-                # 写死 0.95 无真实质量信号，乱字页只能在这里拦，否则一路流进生成管线。
-                gate_reason = None
-                if self.quality_gate_enabled and primary_id == "glm":
-                    _ok, _reason = assess_ocr_quality(primary_result.get("text") or "", image)
-                    if not _ok:
-                        gate_reason = _reason
-                if gate_reason is None:
-                    # 主引擎成功 → 重置熔断计数
-                    with self._cb_lock:
-                        if self._cb_fail_count > 0 or self._cb_half_open:
-                            logger.info(
-                                "OCR 熔断恢复: engine=%s 试探成功，完全重置 (之前连续失败%d次)",
-                                primary_id, self._cb_fail_count)
-                        self._cb_fail_count = 0
-                        self._cb_half_open = False
-                        self._cb_open_count = 0
-                    return primary_result
-                logger.warning(
-                    "OCR 质量门触发: engine=%s reason=%s 视同失败走兜底",
-                    primary_id, gate_reason)
-                primary_result = {
-                    "text": "",
-                    "confidence": 0,
-                    "words": [],
-                    "engine": primary_id,
-                    "error": f"low_quality_ocr: {gate_reason}",
-                    "error_type": "low_quality",
-                    "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
-                }
+                # 主引擎成功 → 重置熔断计数
+                with self._cb_lock:
+                    if self._cb_fail_count > 0 or self._cb_half_open:
+                        logger.info(
+                            "OCR 熔断恢复: engine=%s 试探成功，完全重置 (之前连续失败%d次)",
+                            primary_id, self._cb_fail_count)
+                    self._cb_fail_count = 0
+                    self._cb_half_open = False
+                    self._cb_open_count = 0
+                return primary_result
 
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
             error_type = primary_result.get("error_type", "")
@@ -522,7 +539,24 @@ class OCREngineRouter:
                     fallback_error_type=error_type,
                 )
             if fallback_result.get("text") and not fallback_result.get("error"):
-                return fallback_result
+                fb_gate = self._gate_text_quality(fallback_id, fallback_result["text"], image)
+                if fb_gate is None:
+                    return fallback_result
+                logger.warning(
+                    "OCR 质量门拦截兜底结果: engine=%s reason=%s 继续下一层",
+                    fallback_id, fb_gate)
+                fallback_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": fallback_id,
+                    "error": f"low_quality_ocr: {fb_gate}",
+                    "error_type": "low_quality",
+                    "elapsed_sec": fallback_result.get("elapsed_sec"),
+                    "fallback_from": failed_engine,
+                    "fallback_reason": error,
+                    "fallback_error_type": error_type,
+                }
             # fallback 也失败了，记录错误详情
             fb_error = fallback_result.get("error") or "empty_ocr_text"
             logger.warning(
@@ -564,7 +598,24 @@ class OCREngineRouter:
                     fallback_from=failed_engine, fallback_error_type=error_type,
                 )
             if fallback_result.get("text") and not fallback_result.get("error"):
-                return fallback_result
+                fb_gate = self._gate_text_quality(fallback_id, fallback_result["text"], None)
+                if fb_gate is None:
+                    return fallback_result
+                logger.warning(
+                    "OCR 质量门拦截补漏结果: engine=%s reason=%s 继续下一层",
+                    fallback_id, fb_gate)
+                fallback_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": fallback_id,
+                    "error": f"low_quality_ocr: {fb_gate}",
+                    "error_type": "low_quality",
+                    "elapsed_sec": fallback_result.get("elapsed_sec"),
+                    "fallback_from": failed_engine,
+                    "fallback_reason": error,
+                    "fallback_error_type": error_type,
+                }
             logger.warning(
                 "OCR fallback-only 失败: engine=%s error_type=%s error=%s",
                 fallback_id,

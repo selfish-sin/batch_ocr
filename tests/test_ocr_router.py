@@ -532,13 +532,104 @@ class OCREngineRouterTests(unittest.TestCase):
 
         self.assertEqual(result["text"], text)
 
-    def test_quality_gate_only_applies_to_glm(self):
-        """质量门只拦 GLM 主引擎；paddle 主引擎输出不过门。"""
-        text = "\ufffd\ufffd 内容"
+    def test_quality_gate_covers_non_glm_primary(self):
+        """2026-08-27 推广：paddle 主引擎输出同样过纯文本质量门，乱码掉兜底链。"""
+        text = "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd"
+        paddle = FakeEngine({"text": text, "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid ok", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid, primary_engine=paddle, primary_engine_id="paddleocr"
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["engine"], "rapid")
+        self.assertEqual(result["fallback_from"], "paddleocr")
+        self.assertEqual(result["fallback_error_type"], "low_quality")
+        self.assertEqual(paddle.calls, 1)
+
+    def test_quality_gate_intercepts_garbage_fallback_result(self):
+        """兜底层返回乱码（如 GLM 挂掉后 paddle 救援也乱）：拦下继续下一层。"""
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        paddle = FakeEngine({"text": "嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯", "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid 输出了正常的中文正文内容可以过关", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["engine"], "rapid")
+        self.assertEqual(result["fallback_from"], "paddleocr")
+        self.assertEqual(paddle.calls, 1)
+        self.assertEqual(rapid.calls, 1)
+
+    def test_quality_gate_all_layers_garbage_returns_low_quality(self):
+        """整链都乱码：最后一层也被拦 → 返回 low_quality 失败页（留给救援链）。"""
+        garbage = "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd"
+        primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
+        paddle = FakeEngine({"text": garbage, "confidence": 0.9})
+        rapid = FakeEngine({"text": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["error_type"], "low_quality")
+        self.assertIn("low_quality_ocr", result["error"])
+        self.assertEqual(result["engine"], "rapid", "最后被拦的层是 rapid")
+
+    def test_quality_gate_rapid_primary_direct_return(self):
+        """rapid 主引擎直通语义不变：乱码被门转败后仍直接返回（无熔断/无链内兜底）。"""
+        rapid = FakeEngine({"text": "\ufffd" * 10, "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid, primary_engine=rapid, primary_engine_id="rapid"
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(rapid.calls, 1)
+        self.assertEqual(result["error_type"], "low_quality")
+        self.assertNotIn("fallback_from", result)
+        usage = router.take_usage()
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0]["status"], "error")
+
+    def test_fallback_only_gate_intercepts_garbage(self):
+        """ocr_fallback_only（文档级补漏后的最后救援）同样过质量门。"""
+        primary = FakeEngine({"text": "glm ok", "confidence": 0.9})
+        paddle = FakeEngine({"text": "。。。\n。。。\n。。。", "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid 干净内容足够长能通过门槛检查通过", "confidence": 0.7})
+        router = OCREngineRouter(
+            rapid_engine=rapid,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        result = router.ocr_fallback_only(object())
+
+        self.assertEqual(result["engine"], "rapid")
+        self.assertEqual(result["fallback_from"], "paddleocr")
+
+    def test_truncation_detection_stays_glm_only(self):
+        """带图截断检测只对 GLM 生效：paddle 主引擎短文本+正文密度图不判截断。"""
+        import numpy as np
+
+        img = np.full((600, 400), 255, dtype=np.uint8)
+        img[100:190, 40:360] = 0  # 正文页典型暗密度
+        text = "这是开头一行。"  # <12 内容字符：GLM 会被判 truncated_page
         paddle = FakeEngine({"text": text, "confidence": 0.9})
         router = OCREngineRouter(primary_engine=paddle, primary_engine_id="paddleocr")
 
-        result = router.ocr_image(object())
+        result = router.ocr_image(img)
 
         self.assertEqual(result["text"], text)
 
