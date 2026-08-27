@@ -37,7 +37,7 @@ from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
 from core.glm_ocr_adapter import GLMOCREngine
 from core.paddleocr_adapter import PaddleOCREngine
-from core.ocr_router import OCREngineRouter
+from core.ocr_router import OCREngineRouter, assess_ocr_quality
 from core.pdf_utils import (get_pdf_page_count, pdf_to_images, image_to_array,
                              extract_pdf_text_pages)
 from core.preprocessor import preprocess_image, is_low_quality_image
@@ -308,6 +308,13 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         md = (pages.get(pn) or "").strip()
         if not md:
             continue  # 空页/失败页留给逐页兜底
+        # 质量门（坑点23 同款保守判据，纯文本分支——MinerU 无页面图可判截断）：
+        # 补漏救出的多是难点页，坏页以 0.95 置信度混进生成管线比失败更糟；
+        # 不合格页不落库，留给逐页兜底链（paddle→rapid）重试
+        ok, reason = assess_ocr_quality(md)
+        if not ok:
+            logger.warning("MinerU 页 %d 文本质检不过(%s)，留给逐页兜底", pn, reason)
+            continue
         db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
                            confidence=0.95, engine="mineru", words=[], error_msg=None)
         results_by_page[pn] = {"page_num": pn, "text": md, "ok": True, "engine": "mineru"}

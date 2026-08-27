@@ -96,6 +96,29 @@ class DocumentOcrBranchTests(unittest.TestCase):
         self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
         self.assertEqual(stats["errors"], [])
 
+    def test_doc_garbage_page_fails_quality_gate_falls_to_per_page(self):
+        """MinerU 回填页明显乱码 → 文本质检不过不落库，留给逐页兜底（坑点23 同判据）。"""
+        engine = FakeDocEngine({
+            "ok": True,
+            "pages": {
+                1: "第一章 绪论，这是正常的回填内容足够长。",
+                2: "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd",  # 乱码
+                3: "第三章 正常内容。",
+            },
+            "errors": {},
+            "engine": "mineru",
+        })
+        fid, stats = self._run_recognize(engine)
+
+        p1 = self.db.get_page(fid, 1)
+        p2 = self.db.get_page(fid, 2)
+        p3 = self.db.get_page(fid, 3)
+        self.assertEqual(p1["ocr_engine"], "mineru", "正常页照常落库")
+        self.assertEqual(p3["ocr_engine"], "mineru")
+        self.assertEqual(p2["ocr_engine"], "fake-doc", "乱码页应留给逐页兜底")
+        self.assertEqual(p2["ocr_text"], "p2-fallback")
+        self.assertEqual(stats["errors"], [])
+
     def test_doc_total_failure_all_pages_via_per_page(self):
         engine = FakeDocEngine({
             "ok": False,
