@@ -97,6 +97,30 @@ class TestCascade(unittest.TestCase):
         result = c.chat_json(self.SYS, self.USR, max_retries=1)
         self.assertEqual(result, {"from": "L2"})
 
+    def test_prefer_layer_starts_at_requested_index(self):
+        """prefer_layer：从指定下标开始轮转，起始层拿到首发。
+
+        质检门失败重试靠它换强层先上（2026-08-27）；默认 0 保持旧序。
+        """
+        s = FakeSession([ok_resp('{"from": "m3"}')])
+        c = LLMCascade([layer(1), layer(2), layer(3)], session=s,
+                       sleep=lambda *_: None)
+        result = c.chat_json(self.SYS, self.USR, prefer_layer=2)
+        self.assertEqual(result, {"from": "m3"})
+        self.assertIn("layer3.test", s.calls[0]["url"], "首发应是第 3 层")
+
+    def test_prefer_layer_wraps_full_cycle(self):
+        """prefer_layer 全层都失败：按 [起点…末尾, 0…起点) 一圈走完再返回错误。"""
+        s = FakeSession([FakeResp(400, text="no") for _ in range(4)])
+        c = LLMCascade([layer(1), layer(2), layer(3)], session=s,
+                       sleep=lambda *_: None)
+        result = c.chat_json(self.SYS, self.USR, prefer_layer=1, max_retries=0)
+        self.assertIn("error_type", result)
+        urls = s.calls
+        self.assertIn("layer2.test", urls[0]["url"])
+        self.assertIn("layer3.test", urls[1]["url"])
+        self.assertIn("layer1.test", urls[2]["url"], "超过末尾要绕回第 1 层")
+
     def test_json_fence_stripped(self):
         """markdown 围栏包裹的 JSON 能解析。"""
         s = FakeSession([ok_resp('```json\n{"chapters": 3}\n```')])

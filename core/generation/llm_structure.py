@@ -211,10 +211,13 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
     for attempt in range(max_retries + 1):
         # retry_feedback 首轮就带 JSON 提示：LLM 输出非法 JSON 时 providers
         # 会在同一调用里立即重问一次（比等质检门重试更快拿到可解析输出）
+        # prefer_layer 随轮次递增：上一轮的起始层没过质检门，本轮换下一层
+        # 先上——弱模型反复产出不合格 outline 时强层才有出场机会
         result = cascade.chat_json(
             system, user,
             retry_feedback=feedback or "上一次输出不是合法 JSON。请检查是否被截断，"
-                                        "只输出严格、完整、闭合的 JSON 本身")
+                                        "只输出严格、完整、闭合的 JSON 本身",
+            prefer_layer=attempt)
         usage = cascade.take_usage()
         if "error_type" in result:
             # 层失败：不重试质检（网络/配置问题，重试无意义），交 pipeline 降级

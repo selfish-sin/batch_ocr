@@ -169,13 +169,22 @@ class LLMCascade:
 
     def chat_json(self, system: str, user: str, *,
                   max_retries: int = 1,
-                  retry_feedback: str | None = None) -> dict:
+                  retry_feedback: str | None = None,
+                  prefer_layer: int = 0) -> dict:
         """请求一个严格 JSON 对象。成功返回解析后的 dict；
         全层失败返回 {"error_type": ..., "error": ..., "layer": ...}，绝不抛异常。
+
+        prefer_layer：起始层下标（按 %层数 轮转）。质检门失败重试时上层传入
+        递增的轮次号——弱模型反复产出过不了门的 outline 时，让下一层先上，
+        否则强层在有限轮次内永远轮不到（2026-08-27）。层间仍逐层降级兜底。
         """
         last_err = {"error_type": "no_layer", "error": "未配置任何可用的 LLM 层", "layer": None}
-        for idx, layer in enumerate(self.layers):
-            result = self._chat_layer(idx, layer, system, user,
+        order = list(range(len(self.layers)))
+        if order:
+            shift = prefer_layer % len(order)
+            order = order[shift:] + order[:shift]
+        for idx in order:
+            result = self._chat_layer(idx, self.layers[idx], system, user,
                                       max_retries=max_retries, retry_feedback=retry_feedback)
             if "error_type" not in result:
                 return result

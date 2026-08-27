@@ -27,7 +27,7 @@ def body_only():
 
 
 class FakeCascade:
-    """按序返回预设结果；记录每次 chat_json 的 user 消息。"""
+    """按序返回预设结果；记录每次 chat_json 的 user 消息与起始层。"""
 
     def __init__(self, results):
         self.results = list(results)
@@ -35,8 +35,10 @@ class FakeCascade:
         self.usage = [{"layer": "L1", "model": "m", "attempt": 1, "ok": True,
                        "error_type": None}]
 
-    def chat_json(self, system, user, *, max_retries=1, retry_feedback=None):
-        self.calls.append({"system": system, "user": user, "feedback": retry_feedback})
+    def chat_json(self, system, user, *, max_retries=1, retry_feedback=None,
+                  prefer_layer=0):
+        self.calls.append({"system": system, "user": user, "feedback": retry_feedback,
+                           "prefer_layer": prefer_layer})
         return self.results.pop(0)
 
     def take_usage(self):
@@ -131,6 +133,25 @@ class TestRecoverStructure(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertEqual(r["error"], "quality_gate_exhausted")
         self.assertEqual(len(c.calls), 3)  # 首次 + 最多 2 次重试
+
+    def test_gate_retry_rotates_prefer_layer(self):
+        """质检门失败重试轮换起始层：第 k 轮从第 k 层先上。
+
+        弱模型（层 1）反复产出过不了门的 outline 时，强层在有限轮次内
+        才有出场机会——2026-08-27 前每轮都从层 1 重来。
+        """
+        always_bad = {"book_title": "测试书", "toc_pages": [1], "outline": [
+            {"title": "不存在的章乙", "level": 2, "page_hint": None},
+        ]}
+        c = FakeCascade([always_bad, always_bad, always_bad])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertEqual([call["prefer_layer"] for call in c.calls], [0, 1, 2])
+
+    def test_first_round_still_starts_layer_zero(self):
+        """首轮必须从层 1 开始（对既有行为零改动）。"""
+        c = FakeCascade([GOOD_OUTLINE])
+        recover_structure("测试书", collect_evidence(pages()), pages(), c)
+        self.assertEqual(c.calls[0]["prefer_layer"], 0)
 
     def test_gate_forced_allow(self):
         """LLM 坚持无章节（证据矛盾）→ 放行 no_chapters 不阻断（质检门误杀防护）。"""

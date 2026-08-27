@@ -48,7 +48,8 @@ class FakeCascade:
         self.calls = 0
         self.layers = [1]
 
-    def chat_json(self, system, user, *, max_retries=1, retry_feedback=None):
+    def chat_json(self, system, user, *, max_retries=1, retry_feedback=None,
+                  prefer_layer=0):
         self.calls += 1
         return self.results.pop(0)
 
