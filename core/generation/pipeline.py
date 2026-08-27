@@ -20,6 +20,7 @@ from core.generation.llm_structure import extract_glm_headings, recover_structur
 from core.generation.polish import (
     compute_cache_key,
     load_outline_cache,
+    outline_cache_usable,
     polish_page_blocks,
     save_outline_cache,
 )
@@ -151,6 +152,7 @@ def generate(output_dir: str, filename: str, pages: list,
     # ── ④ llm_structure（含缓存）──
     t0 = time.time()
     book_title = filename
+    ran_llm = False          # 本轮是否真的调过 LLM（决定要不要写缓存）
     structure = {
         "outline": [], "mode": None, "toc_pages": [],
         "loose_toc_pages": list(evidence["toc_pages"]),
@@ -162,6 +164,9 @@ def generate(output_dir: str, filename: str, pages: list,
         pass
     else:
         cached = load_outline_cache(options.cache_dir, cache_key)
+        if not outline_cache_usable(cached):
+            # 过期/不可信的降级条目当 miss：给恢复后的 LLM 重试机会
+            cached = None
         if cached:
             structure.update({
                 "outline": cached.get("outline") or [],
@@ -169,6 +174,8 @@ def generate(output_dir: str, filename: str, pages: list,
                 "toc_pages": cached.get("toc_pages") or [],
                 "front_matter_end_hint": cached.get("front_matter_end_hint"),
                 "back_matter_start_hint": cached.get("back_matter_start_hint"),
+                "gate_forced": bool(cached.get("gate_forced")),
+                "_restored_degradation": cached.get("degradation"),
                 "cache_hit": True,
             })
             # llm_calls 只记「本次运行」的调用——缓存命中 = 本次零调用（C2 口径）
@@ -179,6 +186,7 @@ def generate(output_dir: str, filename: str, pages: list,
                 # 未配置结构层：降级，不假装成品
                 structure["llm_calls"] = []
             else:
+                ran_llm = True
                 rec_struct = recover_structure(book_title, evidence, blocks, cascade)
                 structure.update({
                     "llm_calls": rec_struct.get("llm_calls") or [],
@@ -192,18 +200,9 @@ def generate(output_dir: str, filename: str, pages: list,
                         "front_matter_end_hint": rec_struct.get("front_matter_end_hint"),
                         "back_matter_start_hint": rec_struct.get("back_matter_start_hint"),
                     })
-                    save_outline_cache(options.cache_dir, cache_key, {
-                        "book": book_title, "content_hash": cache_key,
-                        "outline": structure["outline"],
-                        "structure_mode": structure["mode"],
-                        "toc_pages": structure["toc_pages"],
-                        "front_matter_end_hint": structure["front_matter_end_hint"],
-                        "back_matter_start_hint": structure["back_matter_start_hint"],
-                        "llm_stats": structure["llm_calls"],
-                        "created_at": report["generated_at"],
-                    })
                 else:
-                    # 层失败/质检用尽 → 降级（GLM 标题或整本一章）
+                    # 层失败/质检用尽 → 降级（GLM 标题或整本一章），
+                    # 具体模式在下方结构模式判定处定，随后与成功路径一起写缓存
                     _emit(progress_cb, {"type": "event", "event": "llm_degraded",
                                         "file": report["file"],
                                         "error_type": rec_struct.get("error"),
@@ -225,9 +224,31 @@ def generate(output_dir: str, filename: str, pages: list,
             mode, degradation = "single_chapter", "single_chapter"
     elif mode == "no_chapters" and structure.get("gate_forced"):
         degradation = "gate_forced_no_chapters"
+    # 缓存还原的降级口径（glm_headings/single_chapter）保持原判，不因命中而丢失
+    if degradation is None and structure.get("_restored_degradation"):
+        degradation = structure["_restored_degradation"]
     report["structure_mode"] = mode
     report["degradation"] = degradation
     report["llm_calls"] = list(structure.get("llm_calls") or [])
+
+    # 本轮真的跑过 LLM 才写缓存（命中/未配层不写）。降级结果也缓存——内容没变
+    # 就不必每次重输出都烧 3 轮×N 层调用；degraded 条目受 outline_cache_usable
+    # 的 TTL 约束，LLM 服务恢复后自动失效重试
+    if ran_llm:
+        save_outline_cache(options.cache_dir, cache_key, {
+            "book": book_title, "content_hash": cache_key,
+            "outline": structure["outline"],
+            "structure_mode": mode,
+            "toc_pages": structure["toc_pages"],
+            "front_matter_end_hint": structure["front_matter_end_hint"],
+            "back_matter_start_hint": structure["back_matter_start_hint"],
+            "gate_forced": bool(structure.get("gate_forced")),
+            "degradation": degradation,
+            "degraded": bool(degradation),
+            "llm_stats": structure["llm_calls"],
+            "created_at": report["generated_at"],
+            "saved_epoch": time.time(),
+        })
 
     # ── ⑤ assemble ──
     t0 = time.time()

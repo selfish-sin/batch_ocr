@@ -12,7 +12,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
+
+# 降级结果缓存的保留时长：LLM 瞬时故障（网络/额度/配错 key）导致的
+# glm_headings/single_chapter 兜底不该被永久记住——当天重输出复用它省 LLM，
+# 超时（服务多半已恢复）当 miss 重新尝试结构恢复。正常结果不过期。
+DEGRADED_CACHE_TTL_SEC = 6 * 3600
 
 
 def polish_page_blocks(page_blocks: list[dict]) -> list[dict]:
@@ -70,6 +76,25 @@ def load_outline_cache(cache_dir, key: str) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def outline_cache_usable(data, now=None) -> bool:
+    """缓存条目是否可直接复用。
+
+    正常结果永久有效；降级条目（degraded=true）只在 TTL 内有效——内容没变
+    就不必每次重输出都烧 LLM（2026-08-27），但故障恢复后要给重试机会。
+    缺时间戳的降级条目不可信（旧格式/被手改），当 miss 重跑。
+    """
+    if not isinstance(data, dict):
+        return False
+    if not data.get("degraded"):
+        return True
+    saved = data.get("saved_epoch")
+    try:
+        age = (now if now is not None else time.time()) - float(saved)
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age <= DEGRADED_CACHE_TTL_SEC
 
 
 def save_outline_cache(cache_dir, key: str, data: dict) -> None:
