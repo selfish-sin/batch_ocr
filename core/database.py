@@ -534,6 +534,28 @@ class Database:
             by_engine.append(d)
         return {"run": dict(run), "by_engine": by_engine}
 
+    def get_mineru_daily_pages(self, day=None):
+        """某自然日（默认今天，本地时区）MinerU 消耗的总页数。
+
+        MinerU 一条 usage = 一个文档块，页数藏在 extra.batch_pages（page_num
+        为 NULL），免费额度按账号 1000 页/天计——不聚合并查不出「今天还剩
+        多少」。不区分 ok/error：失败任务同样可能已消耗上传页数，按已用上限
+        示警更安全。坏/缺 batch_pages 的行按 0 计：json_valid 先挡住畸形
+        extra（新版 SQLite 的 json_extract 遇坏 JSON 会抛错而非返回 NULL），
+        合法 JSON 缺键时 json_extract 返回 NULL，SUM 自动跳过。
+        """
+        row = self._exec(
+            "SELECT COALESCE(SUM("
+            "  CASE WHEN json_valid(extra)"
+            "       THEN CAST(json_extract(extra,'$.batch_pages') AS INTEGER)"
+            "       ELSE 0 END), 0) AS pages "
+            "FROM usage_calls "
+            "WHERE engine='mineru' "
+            "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",
+            (day,) if day else None,
+        ).fetchone()
+        return int(row["pages"] or 0) if row else 0
+
     # ===== 日志 =====
 
     def add_log(self, file_id, level, message):

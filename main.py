@@ -1670,7 +1670,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     by_engine = summary["by_engine"]
     calls_all = db.get_run_calls(run_id)
 
-    engine_order = ["glm", "paddleocr", "rapid"]
+    engine_order = ["glm", "paddleocr", "rapid", "mineru"]
     by_engine_sorted = sorted(by_engine, key=lambda x: engine_order.index(x["engine"]) if x["engine"] in engine_order else 99)
     err_by_engine = {}
     for c in calls_all:
@@ -1690,6 +1690,15 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         token_note = "" if e["total"] is not None else "  (API 未提供 token)"
         print(f"  [{eng:>9}]  {calls:>4} 次调用  耗时 {_fmt_seconds(elapsed):>8}"
               f"  prompt {pt} / completion {ct} / total {tt}{token_note}{err_str}")
+    # MinerU 页数额度单独示出：一条 usage = 一个文档块，token 列对它无意义，
+    # 真正要回答的是「免费 1000 页/天还剩多少」
+    mineru_pages = None
+    try:
+        mineru_pages = db.get_mineru_daily_pages()
+    except Exception as e:
+        logger.warning("MinerU 当日页数聚合失败: %s", e)
+    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_pages is not None:
+        print(f"  [今日 MinerU] 已用 {mineru_pages} / 1000 页（免费额度，按自然日重置）")
     if elapsed_str:
         print(f"  本次总计耗时: {elapsed_str}")
     print(f"  状态: {run.get('status', '?')}")
@@ -1723,6 +1732,8 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         md_lines.append(f"| {eng} | {calls} | {ok} | {err} | {_fmt_seconds(e['total_elapsed'])} | "
                         f"{_fmt_int(e['prompt'])} | {_fmt_int(e['completion'])} | "
                         f"{_fmt_int(e['total'])} | {token_src} |")
+    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_pages is not None:
+        md_lines.append(f"- 今日 MinerU 页数: {mineru_pages} / 1000（免费额度，按自然日重置）")
     md_lines.append("")
 
     errs = [c for c in calls_all if c.get("status") == "error"]

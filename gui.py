@@ -143,6 +143,25 @@ def should_autoclear_import(error_cnt, skipped_cnt):
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
+def mineru_quota_text(pages_today, daily_cap=1000):
+    """今日 MinerU 已用页数 → 额度文案。
+
+    返回 (text, level)，level∈{ok, warn(≥80%), full(≥100%)}。
+    MinerU 免费额度 1000 页/天（账号级、按自然日重置），是「整本切不切
+    MinerU」的决策依据，必须在用量页一眼可见。
+    """
+    try:
+        n = max(0, int(pages_today or 0))
+    except Exception:
+        n = 0
+    text = f"今日 MinerU：{n:,} / {daily_cap:,} 页"
+    if daily_cap and n >= daily_cap:
+        return text + "（额度已用完，走本地引擎）", "full"
+    if daily_cap and n >= daily_cap * 0.8:
+        return text + "（余额偏少）", "warn"
+    return text, "ok"
+
+
 class Theme:
     # 对比度刻意压低：灰墨 + 浅暖灰，避免硬黑/硬白
     BG = "#F0EDE8"
@@ -2925,6 +2944,13 @@ class BatchOCRGUI:
         tk.Label(
             btn_row, textvariable=self.usage_status_var, bg=T.BG, fg=T.MUTED, font=self._font(9),
         ).pack(side="left", padx=10)
+        # 当日 MinerU 页数额度（免费 1000 页/天）——整本切不切 MinerU 的决策依据
+        self.mineru_quota_var = tk.StringVar(value="")
+        self.mineru_quota_label = tk.Label(
+            btn_row, textvariable=self.mineru_quota_var,
+            bg=T.BG, fg=T.MUTED, font=self._font(9, bold=True),
+        )
+        self.mineru_quota_label.pack(side="right")
 
         det_frame = tk.LabelFrame(tab, text="  本次各引擎用量明细  ", padx=12, pady=10,
                                  bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
@@ -3021,7 +3047,18 @@ class BatchOCRGUI:
             self.usage_tree.insert("", "end", iid=rid, values=(
                 rid, started, elapsed, files, pages, status, engines_str))
         self.usage_status_var.set(f"共 {len(runs)} 次运行")
+        try:
+            self._update_mineru_quota(db)
+        except Exception as e:
+            self.usage_status_var.set(f"共 {len(runs)} 次运行；MinerU 额度读取失败: {e}")
         db.close()
+
+    def _update_mineru_quota(self, db):
+        """刷新用量页右上角的当日 MinerU 页数额度提示。"""
+        text, level = mineru_quota_text(db.get_mineru_daily_pages())
+        color = {"ok": T.MUTED, "warn": T.WARN, "full": T.DANGER}.get(level, T.MUTED)
+        self.mineru_quota_var.set(text)
+        self.mineru_quota_label.configure(fg=color)
 
     def _on_usage_run_select(self, event=None):
         sel = self.usage_tree.selection()
