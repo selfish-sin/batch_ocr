@@ -2480,8 +2480,9 @@ class BatchOCRGUI:
             self._append_log(f"  {line.rstrip()}\n", "error")
             return
 
-        # 资源消耗报告
-        if "资源消耗" in line or "次调用" in line or "总计耗时" in line:
+        # 资源消耗报告（含当日 MinerU 额度行：开始前 [额度] + 完成后汇总）
+        if ("资源消耗" in line or "次调用" in line or "总计耗时" in line
+                or "今日 MinerU" in line):
             self._append_log(f"  {line.rstrip()}\n", "progress")
             return
 

@@ -1138,6 +1138,16 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         file_page_counts[f] = max(1, count)
         total_pages += file_page_counts[f]
 
+    # 任务开始前报当日 MinerU 页数额度（用户决策 2026-08-27：不做专属 UI，
+    # 写日志即可——开始前此行、完成后看资源消耗汇总里的同款行）。
+    # 免费额度 1000 页/天，是「整本切不切 MinerU」的决策依据。
+    try:
+        mineru_used = db.get_mineru_daily_pages()
+        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / 1000 页"
+              f"（免费额度，按自然日重置）", flush=True)
+    except Exception as e:
+        logger.warning("读取当日 MinerU 页数失败: %s", e)
+
     def do(fp):
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
         worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
