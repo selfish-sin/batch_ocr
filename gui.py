@@ -4270,9 +4270,44 @@ if __name__ == "__main__":
     if not is_first_instance():
         signal_show_window()
         sys.exit(0)
-    if HAS_DND:
-        root = TkinterDnD.Tk()
-    else:
-        root = tk.Tk()
+    # 崩溃留痕：GUI 常由 pythonw 启动，stdout/stderr 无处可去——C 层硬崩与
+    # Tk 回调 Python 异常全部无声消失，闪退查无现场（2026-08-27 排查
+    # 「容易闪退」时确认无任何痕迹）。三类都追加落 output/logs/gui_crash.log：
+    #   faulthandler          → 段错误/access violation 自动 dump 全线程栈
+    #   sys/threading.excepthook → 非主线程未捕获异常（默认也只进 stderr）
+    #   root.report_callback_exception → Tk 回调异常（Tkinter 默认只打 stderr）
+    try:
+        _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "output", "logs")
+        os.makedirs(_log_dir, exist_ok=True)
+        import faulthandler
+        import traceback as _tb
+        _crash_log = open(os.path.join(_log_dir, "gui_crash.log"),
+                          "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(_crash_log)
+
+        def _write_exc(prefix, et, ev, tb):
+            _crash_log.write(
+                f"\n==== {prefix} {time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
+            _tb.print_exception(et, ev, tb, file=_crash_log)
+
+        # 注意签名差异：sys.excepthook 按三位置参数调用，
+        # threading.excepthook 按单个 ExcInfoArgs 调用，Tk 回调按三元组
+        sys.excepthook = lambda et, ev, tb: _write_exc("sys", et, ev, tb)
+        threading.excepthook = lambda a: _write_exc(
+            "thread", a.exc_type, a.exc_value, a.exc_traceback)
+
+        if HAS_DND:
+            root = TkinterDnD.Tk()
+        else:
+            root = tk.Tk()
+        root.report_callback_exception = (
+            lambda et, ev, tb: _write_exc("tk-callback", et, ev, tb))
+    except Exception:
+        # 留痕失败不拦启动（如日志目录不可写），回退默认行为
+        if HAS_DND:
+            root = TkinterDnD.Tk()
+        else:
+            root = tk.Tk()
     BatchOCRGUI(root)
     root.mainloop()
