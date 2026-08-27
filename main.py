@@ -743,7 +743,10 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 with ThreadPoolExecutor(max_workers=ocr_workers) as ocr_pool:
                     futs = {}
                     page_iter = (
-                        pdf_to_images(filepath, dpi=render_dpi) if pnums
+                        # 只渲染要 OCR 的页：文本层页/缓存命中页在 fitz 层直接跳过，
+                        # 不再「先渲染完 150 DPI 再丢弃」（混合 PDF 的白渲染大头）
+                        pdf_to_images(filepath, dpi=render_dpi,
+                                      only_pages=set(pnums)) if pnums
                         else iter(())  # 文档级引擎已覆盖/全缓存：零渲染开销
                     )
                     exhausted = False
@@ -755,9 +758,6 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 exhausted = True
                                 continue
                             rendered_pages.add(pn)
-                            if pn not in pnums:
-                                # 不渲染 OCR 的页（文本层页或已缓存）——释放图像，不提交
-                                continue
                             fut = ocr_pool.submit(_ocr_worker, pn, img)
                             futs[fut] = pn
                             page_t0[fut] = time.time()

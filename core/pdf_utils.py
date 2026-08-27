@@ -99,7 +99,8 @@ def analyze_pdf_text_layer(pdf_path: str, sample_pages: int = 10, min_chars: int
     }
 
 
-def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndarray], None, None]:
+def pdf_to_images(pdf_path: str, dpi: int = 300,
+                  only_pages=None) -> Generator[Tuple[int, np.ndarray], None, None]:
     """
     逐页将PDF转为图片（numpy数组）- 生成器模式，一次只在内存中保留一页。
     单页渲染失败时会记录警告并跳过该页，不会导致整个PDF处理中断。
@@ -107,6 +108,10 @@ def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndar
     Args:
         pdf_path: PDF文件路径
         dpi: 渲染DPI，默认300
+        only_pages: 只渲染这些页码（1-based 集合）；None=全部页。
+            混合 PDF 的文本层页 / 缓存命中的页根本不需要图——过滤必须发生在
+            渲染之前，否则 400 个文本层页也要各白渲染一张 150 DPI 位图
+            （主线程串行拉取时它就是整条 OCR 流水线的吞吐上限）。
 
     Yields:
         (page_num, image_array) - 页码从1开始，图片为RGB numpy数组
@@ -118,6 +123,9 @@ def pdf_to_images(pdf_path: str, dpi: int = 300) -> Generator[Tuple[int, np.ndar
 
     with fitz.open(pdf_path) as doc:
         for page_idx in range(doc.page_count):
+            pn = page_idx + 1
+            if only_pages is not None and pn not in only_pages:
+                continue
             try:
                 page = doc[page_idx]
 
