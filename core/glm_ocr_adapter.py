@@ -397,9 +397,11 @@ class GLMOCREngine:
         if pil_img.mode in ("RGBA", "LA", "P"):
             pil_img = pil_img.convert("RGB")
 
+        # JPEG格式更小更快；q90 对锐利文字边缘有可见压缩伪影（小字场景掉精度），
+        # q95 体积仅涨 ~30% 但边缘伪影明显减轻，对识别是净收益
         buf = BytesIO()
         if pil_img.mode == "RGB":
-            pil_img.save(buf, format="JPEG", quality=90)
+            pil_img.save(buf, format="JPEG", quality=95)
         else:
             pil_img.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("utf-8")

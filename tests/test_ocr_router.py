@@ -111,7 +111,7 @@ class OCREngineRouterTests(unittest.TestCase):
         engine = FakeEngine({"text": "ok"})
         self.assertEqual(
             OCREngineRouter(primary_engine=engine, primary_engine_id="glm").get_recommended_dpi(1),
-            100,
+            150,
         )
         rapid_router = OCREngineRouter(primary_engine=engine, primary_engine_id="rapid")
         self.assertEqual(rapid_router.get_recommended_dpi(1), 200)
@@ -402,6 +402,162 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertEqual(primary.calls, 0, "fallback-only 不应调主引擎")
         self.assertEqual(result["text"], "rapid rescue")
         self.assertEqual(result["fallback_from"], "paddleocr", "链内 fallback_from 语义不变")
+
+    # ── OCR 质量门（2026-08-26 新增：GLM 乱码文本视同识别失败走兜底）──
+
+    def test_assess_ocr_quality_unit(self):
+        """质量检测启发式：合法页（中文/公式/表格/竖排符号）放行，乱码页拦截。"""
+        from core.ocr_router import assess_ocr_quality
+
+        for good in [
+            "第一章 绪论\n中医基础理论是研究人体生理、病理的学科。",
+            "（一）辨病辨证\n1. 表证：恶寒、发热、脉浮。\n2. 里证：但热不寒。",
+            "x₁ + x₂ = 10\ny = αx + β（公式页）",
+            "| 项目 | 数值 |\n| 甲 | 12 |\n| 乙 | 34 |",
+            "《黄帝内经》素问·上古天真论",
+        ]:
+            ok, reason = assess_ocr_quality(good)
+            self.assertTrue(ok, f"误伤合法页: {good!r} -> {reason}")
+
+        for bad in [
+            "\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "\x00\x01\x02 控制符内容",
+            "。。。。。\n。。。。。\n。。。。。",
+            "ⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫⅫ",
+        ]:
+            ok, reason = assess_ocr_quality(bad)
+            self.assertFalse(ok, f"未拦截乱码: {bad!r} -> {reason}")
+
+        # 太短的页不判（章题页/插图页合法）
+        ok, reason = assess_ocr_quality("目录")
+        self.assertTrue(ok, f"短页被误伤: {reason}")
+
+    def test_assess_ocr_quality_truncation_detection(self):
+        """截断/漏识别检测（带图像）：正文密度的页只输出十几个字符 → 判漏识别。"""
+        import numpy as np
+        from core.ocr_router import assess_ocr_quality
+
+        def _page(dark_ratio):
+            img = np.full((600, 400), 255, dtype=np.uint8)  # 白底
+            dark_rows = int(round(dark_ratio * 600))
+            img[100:100 + dark_rows, 40:360] = 0  # 顶部一块横条模拟正文区
+            return img
+
+        dense = _page(0.15)   # 正文页典型密度
+        sparse = _page(0.02)  # 章题/扉页
+        image_page = _page(0.55)  # 整页插图/照片
+
+        # 正文密度 + 输出极少 → 截断
+        ok, reason = assess_ocr_quality("这是开头一行。", image=dense)
+        self.assertFalse(ok, f"漏识别页未拦截: {reason}")
+        self.assertIn("truncated_page", reason)
+
+        # 稀疏页 + 输出少 → 合法（章题页）
+        ok, reason = assess_ocr_quality("第三章", image=sparse)
+        self.assertTrue(ok, f"稀疏页被误伤: {reason}")
+
+        # 插图页（暗密度超区间上限）+ 输出只有图注 → 合法
+        ok, reason = assess_ocr_quality("图1-1 经络循行示意图", image=image_page)
+        self.assertTrue(ok, f"插图页被误伤: {reason}")
+
+        # 正文密度 + 输出正常 → 合法
+        ok, reason = assess_ocr_quality(
+            "第一章 绪论\n中医基础理论是研究人体生理、病理的学科，内容较为系统。", image=dense
+        )
+        self.assertTrue(ok, f"正常页被误伤: {reason}")
+
+        # 不传图像 → 截断检测不生效（纯文本路径不受影响）
+        ok, reason = assess_ocr_quality("这是开头一行。")
+        self.assertTrue(ok, f"无图像时不应判截断: {reason}")
+
+        # 非图像对象（如 object()）不崩
+        ok, reason = assess_ocr_quality("这是开头一行。", image=object())
+        self.assertTrue(ok, f"非图像对象不应误伤: {reason}")
+
+    def test_quality_gate_rejects_garbage_then_document_fallback(self):
+        """GLM 返回乱码文本（无报错）→ 有文档级兜底时交 MinerU 补漏，不直接掉 paddle。"""
+        primary = FakeEngine({"text": "嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯", "confidence": 0.95})
+        paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
+        doc_fb = FakeEngine({"text": "n/a"})
+        router = OCREngineRouter(
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+            document_fallback=doc_fb,
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["error_type"], "document_fallback_needed")
+        self.assertIn("low_quality", result["error"])
+        self.assertEqual(paddle.calls, 0, "乱码页应先交文档级补漏")
+
+    def test_quality_gate_rejects_garbage_then_local_fallback(self):
+        """无文档级兜底：乱码 GLM 页掉 paddle→rapid 逐页链。"""
+        primary = FakeEngine({"text": "。。。。。\n。。。。。\n。。。。。", "confidence": 0.95})
+        paddle = FakeEngine({"text": "paddle ok", "confidence": 0.9})
+        router = OCREngineRouter(
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["engine"], "paddleocr")
+        self.assertEqual(result["fallback_error_type"], "low_quality")
+        self.assertEqual(primary.calls, 1)
+
+    def test_quality_gate_passes_normal_text(self):
+        """正常中文页不被质量门拦截。"""
+        text = "第一章 绪论\n这是正常的中文正文内容，用于验证质量门不会误伤。"
+        primary = FakeEngine({"text": text, "confidence": 0.95})
+        router = OCREngineRouter(primary_engine=primary, primary_engine_id="glm")
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["text"], text)
+        self.assertEqual(primary.calls, 1)
+
+    def test_quality_gate_disabled(self):
+        """quality_gate_enabled=False：乱码文本原样返回，不触发兜底。"""
+        text = "\ufffd\ufffd\ufffd 乱码文本"
+        primary = FakeEngine({"text": text, "confidence": 0.95})
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="glm", quality_gate_enabled=False
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["text"], text)
+
+    def test_quality_gate_only_applies_to_glm(self):
+        """质量门只拦 GLM 主引擎；paddle 主引擎输出不过门。"""
+        text = "\ufffd\ufffd 内容"
+        paddle = FakeEngine({"text": text, "confidence": 0.9})
+        router = OCREngineRouter(primary_engine=paddle, primary_engine_id="paddleocr")
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["text"], text)
+
+    def test_low_quality_counts_toward_circuit_breaker(self):
+        """连续乱码页视同引擎质量故障计入熔断：阈值到达后跳过主引擎。"""
+        primary = FakeEngine({"text": "乱" * 40, "confidence": 0.95})
+        router = OCREngineRouter(primary_engine=primary, primary_engine_id="glm")
+        router._cb_threshold = 2
+
+        router.ocr_image(object())  # fail 1
+        router.ocr_image(object())  # fail 2 → 熔断
+        self.assertEqual(router._cb_fail_count, 2)
+        self.assertGreater(router._cb_open_until, 0)
+
+        # 熔断开 → 不再调主引擎，直接返回失败（无文档级兜底时走 fallback 链）
+        primary.result = {"text": "第3次 内容", "confidence": 0.95}
+        result = router.ocr_image(object())
+        self.assertEqual(primary.calls, 2, "熔断开后不应再调主引擎")
+        self.assertEqual(result["error_type"], "circuit_breaker")
 
 
 if __name__ == "__main__":

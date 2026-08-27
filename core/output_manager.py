@@ -79,3 +79,20 @@ def save_markdown_output(output_dir: str, filename: str, pages: list) -> str:
     result = generate(output_dir, filename, pages, GenerateOptions(epub=False))
     out_path.write_text(result.get("md") or "", encoding="utf-8")
     return str(out_path)
+
+
+def save_txt_output(output_dir: str, filename: str, pages: list) -> str:
+    """生成纯文本输出（v2 管线：与 md 共享同一份结构切章，只去 markdown 语法）。
+
+    - 无书签 TOC / 锚点（render_txt 直出，不经过 render_markdown）
+    - 识别失败页以「⚠️ 识别失败」普通文本行保留
+    """
+    from core.generation.pipeline import GenerateOptions, generate
+
+    out_dir = Path(output_dir) / "txt"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{filename}.txt"
+
+    result = generate(output_dir, filename, pages, GenerateOptions(epub=False))
+    out_path.write_text(result.get("txt") or "", encoding="utf-8")
+    return str(out_path)

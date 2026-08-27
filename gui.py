@@ -20,12 +20,13 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 # 输出能力（用于"从缓存重输出"功能）——只引入输出相关模块，不拉 OCR/openai
 try:
     from core.database import Database
-    from core.output_manager import save_markdown_output
+    from core.output_manager import save_markdown_output, save_txt_output
     HAS_OUTPUT_LIBS = True
 except Exception as _e:  # 缺依赖也不影响主流程
     HAS_OUTPUT_LIBS = False
     Database = None
     save_markdown_output = None
+    save_txt_output = None
 
 # EPUB 依赖 markdown 库，缺失时仅禁用 epub，不影响 md
 try:
@@ -235,6 +236,7 @@ class BatchOCRGUI:
         self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
         self.out_md_var = tk.BooleanVar(value=True)
         self.out_epub_var = tk.BooleanVar(value=True)
+        self.out_txt_var = tk.BooleanVar(value=True)
 
         self.running = False
         self.process = None
@@ -792,6 +794,11 @@ class BatchOCRGUI:
             font=self._font(9),
         ).pack(side="left", padx=(12, 0))
         tk.Checkbutton(
+            row, text="TXT", variable=self.out_txt_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9),
+        ).pack(side="left", padx=(12, 0))
+        tk.Checkbutton(
             row, text="忽略缓存", variable=self.force_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
@@ -1014,12 +1021,14 @@ class BatchOCRGUI:
         if not stages:
             return "python main.py --input <输入> --output <输出> [请至少选择一个环节]"
 
-        # 输出格式：按勾选动态构建（md / epub 可单选或同选）
+        # 输出格式：按勾选动态构建（md / epub / txt 可单选或同选）
         formats = []
         if self.out_md_var.get():
             formats.append("md")
         if self.out_epub_var.get():
             formats.append("epub")
+        if self.out_txt_var.get():
+            formats.append("txt")
         # full 模式下至少保一种格式，避免无输出
         if mode_is_full and not formats:
             formats = ["md"]
@@ -1434,7 +1443,7 @@ class BatchOCRGUI:
 
     def _setup_traces(self):
         for var in [self.force_var, self.force_ocr_var, self.out_md_var, self.out_epub_var,
-                     self.recognize_var, self.output_var_stage]:
+                     self.out_txt_var, self.recognize_var, self.output_var_stage]:
             var.trace_add("write", self._update_cmd_preview)
         self.mode_var.trace_add("write", self._update_cmd_preview)
         self.input_var.trace_add("write", self._update_cmd_preview)
@@ -1813,6 +1822,8 @@ class BatchOCRGUI:
             formats.append("md")
         if self.out_epub_var.get():
             formats.append("epub")
+        if self.out_txt_var.get():
+            formats.append("txt")
         # 文档生成环节下至少保一种格式，避免无输出
         if "output" in stages and not formats:
             formats = ["md"]
@@ -2280,11 +2291,16 @@ class BatchOCRGUI:
     def _show_completion_summary(self):
         """F5：整批完成结算页——摘要 + 重新处理 / 一键重试未成功 / 打开输出目录。
 
-        仅在整批真正完成时弹出（_finish 干净完成分支触发）；窗口收进托盘时不打扰。
+        仅在整批真正完成时弹出（_finish 干净完成分支触发）；主窗口不可见
+        （收托盘 withdrawn / 最小化 iconic）时先恢复再弹，确保结果能在桌面看到。
         """
-        if getattr(self, "_trayed", False):
-            # 窗口已收进托盘：批次完成通知已发（_batch_done_notify），不弹窗打扰
-            return
+        if getattr(self, "_trayed", False) or self.root.state() in ("iconic", "withdrawn"):
+            # 主窗口最小化/收托盘时直接弹结算页会把整个应用卡死：结算页是
+            # transient(主窗口)+grab_set 的模态窗，主窗口隐藏时它也不被显示，
+            # 但输入已被 grab 锁住——用户点任务栏图标怎么点都不显示（实测）。
+            # 先按托盘菜单「显示主窗口」同路径恢复（_restore_window 重置 _trayed），
+            # 让主窗口回到 normal 再弹，弹出位置才会按可见窗口居中并正常置顶。
+            self._restore_window()
         st = getattr(self, "_v2_stats", None)
 
         # 未成功（失败+跳过）行：重试入口。路径取自任务清单而非 input_var。
@@ -2355,6 +2371,22 @@ class BatchOCRGUI:
         x = self.root.winfo_rootx() + (self.root.winfo_width() - w.winfo_reqwidth()) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - w.winfo_reqheight()) // 3
         w.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+        # 弹到前台：主窗口最小化/位于其它窗口后面时，Toplevel 未必显示在最上层，
+        # 结算页很可能被挡住——lift + 短时 topmost 保证用户看到完成结果。
+        w.lift()
+        w.focus_force()
+        try:
+            w.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        def _clear_topmost():
+            try:
+                w.attributes("-topmost", False)
+            except Exception:
+                pass
+        w.after(400, _clear_topmost)
 
     def _close_and_retry(self, w, paths):
         w.destroy()
@@ -2634,6 +2666,9 @@ class BatchOCRGUI:
                 md_path = os.path.join(out_dir, "markdown", f"{r.get('filename', '')}.md")
                 if os.path.exists(md_path):
                     existing.append("md")
+                txt_path = os.path.join(out_dir, "txt", f"{r.get('filename', '')}.txt")
+                if os.path.exists(txt_path):
+                    existing.append("txt")
                 self.cache_tree.insert("", "end", iid=str(r["id"]), values=(
                     r.get("filename", "")[:60],
                     r.get("processed_pages", 0) or r.get("total_pages", 0),
@@ -2663,6 +2698,8 @@ class BatchOCRGUI:
             formats.add("md")
         if self.ro_epub_var.get():
             formats.add("epub")
+        if self.ro_txt_var.get():
+            formats.add("txt")
         if not formats:
             formats.add("md")
             self.ro_md_var.set(True)
@@ -2738,6 +2775,13 @@ class BatchOCRGUI:
             elif "epub" in formats and not HAS_EPUB_LIB:
                 self._append_log(f"[重输出] {stem} epub 跳过：缺少 markdown 依赖\n", "error")
 
+            if "txt" in formats:
+                try:
+                    save_txt_output(out_dir, stem, dps)
+                    generated.append("txt")
+                except Exception as e:
+                    self._append_log(f"[重输出] {stem} txt 失败: {e}\n", "error")
+
             db.mark_stage(fid, "output", "done")
             db.add_log(fid, "INFO", f"从缓存重输出: {', '.join(generated) if generated else '无'}")
             return (len(generated) > 0), f"生成 {', '.join(generated) if generated else '无'}"
@@ -2812,6 +2856,12 @@ class BatchOCRGUI:
         self.ro_epub_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             fmt_row, text="EPUB", variable=self.ro_epub_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9),
+        ).pack(side="left", padx=(12, 0))
+        self.ro_txt_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            fmt_row, text="TXT", variable=self.ro_txt_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         ).pack(side="left", padx=(12, 0))

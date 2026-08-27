@@ -24,7 +24,7 @@ from core.generation.polish import (
     save_outline_cache,
 )
 from core.generation.providers import LLMCascade, load_struct_layers
-from core.generation.render import pack_epub, render_markdown
+from core.generation.render import pack_epub, render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
 
 
@@ -92,7 +92,7 @@ def generate(output_dir: str, filename: str, pages: list,
              progress_cb=None) -> dict:
     """唯一入口。pages: db 页面记录（含 ocr_status/ocr_md_text/...）。
 
-    返回 {"md": str|None, "epub": str|None, "report": dict}。
+    返回 {"md": str|None, "txt": str|None, "epub": str|None, "report": dict}。
     """
     t_all = time.time()
     options = options or GenerateOptions()
@@ -252,6 +252,7 @@ def generate(output_dir: str, filename: str, pages: list,
     for ch in assembled["chapters"]:
         ch["md"] = clean_publish_markdown(ch.get("md") or "")
     md_text = render_markdown(assembled["chapters"], book_title)
+    txt_text = render_txt(assembled["chapters"], book_title)
     epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
     if options.epub:
         epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
@@ -300,4 +301,4 @@ def generate(output_dir: str, filename: str, pages: list,
                         "review_reasons": reasons,
                         "report_path": options.save_report_path})
 
-    return {"md": md_text, "epub": epub_path, "report": report}
+    return {"md": md_text, "txt": txt_text, "epub": epub_path, "report": report}

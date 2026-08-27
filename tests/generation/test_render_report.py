@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from core.generation.pipeline import GenerateOptions, generate
-from core.generation.render import pack_epub, render_markdown
-from core.text_utils import clean_publish_markdown
+from core.generation.render import pack_epub, render_markdown, render_txt
+from core.text_utils import clean_publish_markdown, strip_markdown
 
 
 def book_pages():
@@ -83,6 +83,71 @@ class TestRenderMarkdown(unittest.TestCase):
         self.assertEqual(once, twice)
 
 
+class TestStripMarkdown(unittest.TestCase):
+    def test_heading_link_emphasis(self):
+        src = ("## 第一章 绪论\n\n正文含 **加粗**、*斜体*、`代码` 与"
+               "链接[正文](http://x)文字。\n")
+        out = strip_markdown(src)
+        self.assertEqual(out.splitlines()[0], "第一章 绪论")
+        self.assertNotIn("##", out)
+        self.assertNotIn("**", out)
+        self.assertNotIn("http://x", out)
+        self.assertNotIn("`", out)
+        self.assertIn("加粗", out)
+        self.assertIn("斜体", out)
+        self.assertIn("链接正文文字", out.replace("\n", ""))
+
+    def test_image_alt_kept_link_prefix_not_orphaned(self):
+        out = strip_markdown("![封面图](img.png)\n正文。")
+        self.assertIn("封面图", out)
+        self.assertNotIn("![", out)
+        self.assertNotIn("img.png", out)
+
+    def test_blockquote_unwrapped_and_rule_removed(self):
+        out = strip_markdown("> ⚠️ 识别失败（页 5）：中断\n\n正文\n\n---\n\n结尾")
+        self.assertIn("⚠️ 识别失败（页 5）：中断", out)
+        self.assertIn("正文", out)
+        self.assertIn("结尾", out)
+        self.assertNotIn(">", out)
+        self.assertNotIn("---", out)
+
+    def test_code_fence_removed_content_kept(self):
+        out = strip_markdown("```\n内容A\n```\n\n正文")
+        self.assertIn("内容A", out)
+        self.assertNotIn("```", out)
+
+    def test_idempotent(self):
+        src = "## 标题\n**粗** [链接](http://x) `c` > 引用\n"
+        once = strip_markdown(src)
+        self.assertEqual(once, strip_markdown(once))
+
+    def test_empty(self):
+        self.assertEqual(strip_markdown(""), "")
+        self.assertEqual(strip_markdown("   \n  "), "")
+
+
+class TestRenderTxt(unittest.TestCase):
+    def test_txt_no_toc_no_md_syntax(self):
+        txt = render_txt(chapters_fixture(), "测试书")
+        self.assertNotIn("书签", txt)   # 不带文首书签 TOC
+        self.assertNotIn("##", txt)     # 标题还原纯文本
+        self.assertNotIn("<a ", txt)    # 无锚点
+        self.assertIn("第一章 绪论", txt)
+        self.assertIn("绪论正文第一段。", txt)
+        self.assertIn("第二章 方法", txt)
+        self.assertIn("方法正文。", txt)
+
+    def test_txt_empty_book_uses_title(self):
+        txt = render_txt([], "孤本")
+        self.assertEqual(txt.strip(), "孤本")
+
+    def test_txt_error_page_kept(self):
+        ch = [{"title": "正文章", "md": "> ⚠️ 识别失败（页 7）：中断\n\n正文。",
+               "level": 2, "front_matter": False}]
+        txt = render_txt(ch, "测试书")
+        self.assertIn("⚠️ 识别失败（页 7）", txt)
+
+
 class TestPackEpub(unittest.TestCase):
     def test_pack_creates_valid_zip(self):
         with tempfile.TemporaryDirectory() as td:
@@ -121,6 +186,9 @@ class TestPipeline(unittest.TestCase):
             result = generate(td, "测试书", book_pages(), opts, events.append)
             self.assertIsNotNone(result["md"])
             self.assertIsNotNone(result["epub"])
+            self.assertIsNotNone(result["txt"])
+            self.assertIn("绪论正文第一段", result["txt"])
+            self.assertNotIn("书签", result["txt"])
             r = result["report"]
             self.assertIn(r["structure_mode"], ("glm_headings", "single_chapter"))
             self.assertEqual(r["pipeline"], "v2")

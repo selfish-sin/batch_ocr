@@ -151,6 +151,7 @@ def _thread_local_ocr_router(base):
         # 掉 MinerU 前置补漏，直接退化成 paddle→rapid（GLM/Rapid 默认 2 worker）
         document_fallback=base.document_fallback,
         document_fallback_wait_seconds=base.document_fallback_wait_seconds,
+        quality_gate_enabled=base.quality_gate_enabled,
     )
     # 与主 router 共享用量记账存储，由主 router 统一 take_usage()
     clone._fallback_usage = base._fallback_usage
@@ -980,9 +981,9 @@ def _fb(fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe):
 # ═══════════════════════════════════════════════════════════
 def run_output(db, filepath, output_dir, force=False, output_name=None,
                formats=None):
-    """按 formats 生成输出（md / epub）。force=False 且环节已完成时复用已有文件。
+    """按 formats 生成输出（md / epub / txt）。force=False 且环节已完成时复用已有文件。
 
-    formats: None 或 list，默认 ["md"]。可用值 "md" / "epub"。
+    formats: None 或 list，默认 ["md"]。可用值 "md" / "epub" / "txt"。
     """
     formats = list(formats) if formats else ["md"]
     filename = Path(filepath).stem
@@ -992,20 +993,24 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
 
     md_path = Path(output_dir) / "markdown" / f"{out_stem}.md"
     epub_path = Path(output_dir) / "epub" / f"{out_stem}.epub"
+    txt_path = Path(output_dir) / "txt" / f"{out_stem}.txt"
 
     # 缓存命中：所有已选格式文件都在才算跳过
     want_md = "md" in formats
     want_epub = "epub" in formats
+    want_txt = "txt" in formats
     all_cached = (
         db.is_stage_done(fid, "output") and not force
         and (not want_md or md_path.is_file())
         and (not want_epub or epub_path.is_file())
+        and (not want_txt or txt_path.is_file())
     )
     if all_cached:
         db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(formats)}")
         _status(file=filename, stage="文档生成", step="缓存", conf="100%")
         return fid, {"md": str(md_path) if want_md else None,
                      "epub": str(epub_path) if want_epub else None,
+                     "txt": str(txt_path) if want_txt else None,
                      "generated": [], "status": "skipped"}
 
     db.add_log(fid, "INFO", f"文档生成: {filepath} (formats={','.join(formats)})")
@@ -1025,6 +1030,7 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
     generated = []
     md_result = None
     epub_result = None
+    txt_result = None
     failed = []
 
     # v2 生成管线：一次跑六阶段，md/epub 共享同一份切章结果
@@ -1043,6 +1049,12 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
             epub_result = v2["epub"]
             generated.append(epub_result)
             _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
+        if want_txt:
+            txt_path.parent.mkdir(parents=True, exist_ok=True)
+            txt_path.write_text(v2.get("txt") or "", encoding="utf-8")
+            txt_result = str(txt_path)
+            generated.append(txt_result)
+            _status(file=filename, stage="文档生成", step="TXT", conf="100%")
         # 质量摘要进日志（需复核标红由 [EVENT] book_done 承载）
         q = report.get("quality") or {}
         db.add_log(fid, "INFO",
@@ -1059,12 +1071,13 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
     if not generated:
         db.mark_stage(fid, "output", "error")
         db.update_file_status(fid, "error", error_msg=f"run_output: {'; '.join(failed) or '无输出'}")
-        return fid, {"md": None, "epub": None, "generated": [],
+        return fid, {"md": None, "epub": None, "txt": None, "generated": [],
                      "error": "; ".join(failed) or "无输出"}
 
     db.mark_stage(fid, "output", "done")
     db.add_log(fid, "INFO", f"文档生成完成: {', '.join(Path(g).name for g in generated)}")
-    return fid, {"md": md_result, "epub": epub_result, "generated": generated}
+    return fid, {"md": md_result, "epub": epub_result, "txt": txt_result,
+                 "generated": generated}
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1076,7 +1089,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                  denoise=True, max_inflight=0, formats=None):
     """批量执行环节 — 每个文件依次经过指定 stages
 
-    formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "epub"。
+    formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "epub" / "txt"。
     """
     stages = stages or ["recognize", "output"]
     formats = list(formats) if formats else ["md"]
@@ -1220,6 +1233,7 @@ def _load_config():
             "circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 30,
                                 "max_cooldown_seconds": 300},
             "document_fallback_wait_seconds": 120,
+            "quality_gate": {"enabled": True},  # GLM 乱码文本视同识别失败走兜底
             "preprocess": {"denoise": True},
         },
         "batch": {
@@ -1409,7 +1423,7 @@ _DEFAULT_FALLBACK_ORDER = ["glm-ocr", "paddleocr", "rapid-ocr"]
 
 
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
-                       document_fallback_wait_seconds=None):
+                       document_fallback_wait_seconds=None, quality_gate_enabled=None):
     """Create the selected OCR primary with a full fallback chain.
 
     档位：
@@ -1583,6 +1597,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             (circuit_breaker_cfg or {}).get("max_cooldown_seconds", 300.0) or 300.0),
         # 主引擎冷却/熔断时先等恢复的上限（config ocr.document_fallback_wait_seconds）
         document_fallback_wait_seconds=float(document_fallback_wait_seconds or 120.0),
+        # OCR 质量门（config ocr.quality_gate.enabled，默认开）：GLM 乱码页视同失败走兜底
+        quality_gate_enabled=bool(quality_gate_enabled) if quality_gate_enabled is not None else True,
     ), {
         "card": card,
         "config_source": config_source,
@@ -1720,6 +1736,16 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     return report_path
 
 
+def _parse_formats(s: str) -> list[str]:
+    """校验 --formats：md/epub/txt 的任意顺序子集，返回 list。"""
+    parts = [x.strip() for x in s.split(",") if x.strip()]
+    bad = [x for x in parts if x not in ("md", "epub", "txt")]
+    if bad:
+        raise argparse.ArgumentTypeError(
+            f"未知输出格式: {', '.join(bad)}（可用 md/epub/txt）")
+    return parts or ["md"]
+
+
 # ═══════════════════════════════════════════════════════════
 #  命令行入口
 # ═══════════════════════════════════════════════════════════
@@ -1733,8 +1759,8 @@ def main():
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
-    p.add_argument("--formats", default="md", choices=["md", "epub", "md,epub", "epub,md"],
-                   help="输出格式: md / epub / md,epub（默认 md）")
+    p.add_argument("--formats", default="md", type=_parse_formats,
+                   help="输出格式: md/epub/txt 任意组合，逗号分隔（默认 md）")
     p.add_argument("--stages", default="recognize,output",
                    help="环节: recognize,output")
     p.add_argument("--repair-blank", action="store_true",
@@ -1798,6 +1824,7 @@ def main():
             ocr_eng_cfg, cards, requested_card_id=args.ocr_card,
             circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
             document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
+            quality_gate_enabled=bool((ocr_cfg.get("quality_gate", {}) or {}).get("enabled", True)),
         )
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)
@@ -1858,7 +1885,7 @@ def main():
     _CURRENT_RUN_ID = uuid.uuid4().hex[:12]
     db.start_run(_CURRENT_RUN_ID,
                  cli_args={"input": args.input, "output": args.output,
-                           "formats": [f.strip() for f in args.formats.split(",") if f.strip()],
+                           "formats": args.formats,
                            "workers": args.workers, "force": args.force},
                  stages=stages, file_count=len(files))
     print(f"    本次运行 ID: {_CURRENT_RUN_ID}")
@@ -1886,12 +1913,10 @@ def main():
     else:
         effective_max_inflight = int((cfg.get("batch", {}) or {}).get("max_inflight", 0) or 0)
 
-    # 解析输出格式：args.formats 形如 "md,epub"
-    out_formats = [f.strip() for f in args.formats.split(",") if f.strip()]
-    if not out_formats:
-        out_formats = ["md"]
+    # 解析输出格式：_parse_formats 已校验并返回 list
+    out_formats = args.formats or ["md"]
 
-    fmt_labels = {"md": "Markdown", "epub": "EPUB"}
+    fmt_labels = {"md": "Markdown", "epub": "EPUB", "txt": "TXT"}
     print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
     print(f"    目录: {os.path.abspath(args.output)}/")
     print(f"    环节: {' → '.join(stages)}")
@@ -1944,7 +1969,7 @@ def main():
             print(f"    ⏭ {fn}: 已跳过（之前已完成）")
             continue
         shown = False
-        for key, label in [("md", "Markdown"), ("epub", "EPUB")]:
+        for key, label in [("md", "Markdown"), ("epub", "EPUB"), ("txt", "TXT")]:
             p = out.get(key) if isinstance(out, dict) else None
             if p:
                 size_str = ""

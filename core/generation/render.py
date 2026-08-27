@@ -23,7 +23,11 @@ from core.epub_generator import (
     _extract_sections,
     EpubOptions,
 )
-from core.text_utils import clean_publish_markdown, inject_heading_anchors_and_toc
+from core.text_utils import (
+    clean_publish_markdown,
+    inject_heading_anchors_and_toc,
+    strip_markdown,
+)
 
 
 def render_markdown(chapters: list[dict], book_title: str = "") -> str:
@@ -49,6 +53,26 @@ def render_markdown(chapters: list[dict], book_title: str = "") -> str:
         full = f"## {book_title or '正文'}\n\n"
     md_out, _ = inject_heading_anchors_and_toc(full)
     return md_out
+
+
+def render_txt(chapters: list[dict], book_title: str = "") -> str:
+    """章 → 纯文本：标题行 + 正文（去 markdown 语法），章间空行。
+
+    与 render_markdown 不同：不注入锚点/文首书签 TOC（TXT 无导航需求），
+    正文用 strip_markdown 去语法；识别失败页的「⚠️ 识别失败」引用块转成
+    普通文本行保留（对读者诚实标注）。输入章 md 须已过 clean_publish_markdown。
+    """
+    parts: list[str] = []
+    for ch in chapters:
+        body = strip_markdown(ch.get("md") or "").strip()
+        title = (ch.get("title") or book_title or "正文").strip()
+        block = f"{title}\n\n{body}" if body else title
+        if block.strip():
+            parts.append(block.strip())
+    full = "\n\n".join(parts)
+    if not full.strip():
+        full = book_title or "正文"
+    return full.strip() + "\n" if full.strip() else ""
 
 
 def pack_epub(chapters: list[dict], filename: str, output_dir: str,

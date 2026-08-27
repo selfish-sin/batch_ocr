@@ -784,6 +784,39 @@ def clean_publish_markdown(md: str) -> str:
     return s.strip() + "\n" if s.strip() else ""
 
 
+# ── TXT 输出专用：纯文本去语法 ──
+_TXT_IMG_RE = re.compile(r"!\[([^\]]*)\]\([^)\n]*\)")                     # ![alt](目标) → alt
+_TXT_HTML_TAG_RE = re.compile(r"<[^>\n]{1,80}>")                          # <a id=…></a> 等行内标签
+_TXT_CODE_FENCE_RE = re.compile(r"^```[^\n]*$", re.M)                     # 代码围栏行
+
+
+def strip_markdown(md: str) -> str:
+    """出版级 markdown → 纯文本（TXT 输出专用）。
+
+    与 clean_publish_markdown 分工不同：这里只去 markdown 语法、不动正文——
+    标题还原成纯文本行、链接/图片/行内样式去语法留文字、引用块去掉 >、
+    分隔线与代码围栏整行去掉；列表与表格原样保留（纯文本仍可读）。
+    输入约定是 clean_publish_markdown 产物（T6 唯一出出口），因此不处理
+    元数据/点引线/LaTeX 残片等脏源。幂等。
+    """
+    if not md or not md.strip():
+        return ""
+    s = md
+    # 图片先于链接：![alt](url) 里的 [alt](url) 会被链接规则剥掉 ! 前缀
+    s = _TXT_IMG_RE.sub(lambda m: m.group(1) or "", s)
+    s = _MD_LINK_RE.sub(lambda m: m.group(1), s)
+    s = _TXT_HTML_TAG_RE.sub("", s)
+    s = _TXT_CODE_FENCE_RE.sub("", s)
+    s = re.sub(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$", "", s)          # 分隔线
+    s = re.sub(r"(?m)^#{1,6}\s+(.+?)\s*$", r"\1", s)                        # ATX 标题
+    s = re.sub(r"(?m)^[ \t]*>+\s?", "", s)                                  # 引用块（含识别失败⚠块）
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)                                  # **加粗**
+    s = re.sub(r"(?<!\*)\*([^*\n]{1,80})\*(?!\*)", r"\1", s)                # *斜体*（不碰 ** ）
+    s = re.sub(r"`([^`\n]{1,120})`", r"\1", s)                              # `行内代码`
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip() + "\n" if s.strip() else ""
+
+
 def _merge_cross_page_paragraphs(page_blocks: list[dict]) -> list[dict]:
     """合并跨页断句：上页末段与下页首段若属同段则连起来。
 

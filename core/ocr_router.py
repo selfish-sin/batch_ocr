@@ -3,12 +3,77 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Optional
 
 
 logger = logging.getLogger(__name__)
+
+# 质量门白名单（宽口径）：ASCII 可打印 / Latin 扩展 / 希腊·西里尔 / 通用标点·数学·
+# 制表符·几何符号 / CJK 标点·假名·注音 / CJK 扩展 A·基本区 / 谚文 / CJK 兼容 / 全角。
+# 覆盖率低于阈值 → 该页文本冷僻符号过多，判乱码。
+_KNOWN_OCR_CHARS = re.compile(
+    r"[\u0020-\u007e\u00a0-\u024f\u0370-\u04ff\u2000-\u26ff\u3000-\u30ff"
+    r"\u3100-\u312f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+    r"\uff00-\uffef]"
+)
+
+
+def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
+    """保守的 OCR 文本质量检测：明显乱码 → (False, 原因)，正常 → (True, "")。
+
+    只抓「一眼假」的烂文本：替换符/非法控制符、单字符刷屏、大面积冷僻符号；
+    传入 image 时额外查「截断/漏识别」——页面文字密度明显偏高但输出字符极少。
+    阈值刻意放宽——公式/表格/竖排等合法页面不能误伤，误伤 = 白烧一页 MinerU
+    补漏额度。调用方（router）只对 GLM 主引擎结果启用（见 ocr_image）。
+    """
+    if not text:
+        return True, ""
+    if "\ufffd" in text:
+        return False, "replacement_char"
+    bad_ctrl = [c for c in text if ord(c) < 32 and c not in "\n\t\r"]
+    if bad_ctrl:
+        return False, "control_char"
+    body = "".join(text.split())  # 只看内容字符，空白不计
+    if len(body) < 6:
+        return True, ""  # 太短的页不判（章题页/插图页/扉页合法）
+    top_char = max(set(body), key=body.count)
+    if body.count(top_char) / len(body) > 0.6:
+        return False, f"repeated_char:{top_char!r}"
+    unknown = len(_KNOWN_OCR_CHARS.sub("", body))
+    if unknown / len(body) > 0.15:
+        return False, f"unknown_chars:{unknown}"
+    if image is not None:
+        # 截断/漏识别：页面文字密度中等偏高（正文页典型区间）却只输出十几个字符。
+        # 区间刻意收窄——暗密度 <0.08 是真稀疏页（章题/扉页），>0.40 多为整页
+        # 插图/照片（GLM 只给图注也合法），都不判。
+        ratio = _estimate_dark_ratio(image)
+        if 0.08 <= ratio <= 0.40 and len(body) < 12:
+            return False, f"truncated_page:dark={ratio:.2f}"
+    return True, ""
+
+
+def _estimate_dark_ratio(image: Any) -> float:
+    """粗估页面暗像素占比（0~1），用于截断检测的文字密度信号。
+
+    正文页典型值约 0.08~0.40；整页插图/照片通常更高。数值只做区间判据，
+    不追求精确——误伤代价（白烧补漏额度）高于漏判代价。
+    """
+    try:
+        import numpy as np
+        if hasattr(image, "convert"):  # PIL Image
+            arr = np.asarray(image.convert("L"))
+        else:
+            arr = np.asarray(image)
+            if arr.ndim == 3:
+                arr = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]).astype(np.uint8)
+        if arr.ndim < 2 or arr.size == 0:
+            return 0.0
+        return float(np.count_nonzero(arr < 128)) / float(arr.size)
+    except Exception:
+        return 0.0
 
 
 class OCREngineRouter:
@@ -27,6 +92,7 @@ class OCREngineRouter:
         cb_cooldown_sec: float = 30.0,
         cb_cooldown_cap: float = 300.0,
         document_fallback_wait_seconds: float = 120.0,
+        quality_gate_enabled: bool = True,
     ) -> None:
         # The first two positional arguments preserve the existing public contract.
         self.rapid = rapid_engine
@@ -71,6 +137,9 @@ class OCREngineRouter:
         self._cb_open_count = 0      # 熔断器累计打开次数（成功试探后归零）
         # 主引擎冷却/熔断时，run_recognize 等待恢复的上限（超过直接走文档级兜底）
         self.document_fallback_wait_seconds = document_fallback_wait_seconds
+        # OCR 质量门：GLM 主引擎返回文本但明显乱码 → 视同识别失败走兜底。
+        # 只对 GLM 生效（成功 confidence 写死 0.95 无质量信号，乱字页需兜底拦下）。
+        self.quality_gate_enabled = quality_gate_enabled
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
         self._cb_lock = threading.Lock()
@@ -155,7 +224,10 @@ class OCREngineRouter:
     def get_recommended_dpi(self, total_pages: int) -> int:
         """Return the render DPI preferred by the selected primary engine."""
         if self.primary_engine_id == "glm":
-            return 100
+            # 100 DPI 对中文小字（小五/六号，字高仅 10~14px）偏低，错字率上升；
+            # 150 DPI 下 A4 ≈ 1240×1754，仍低于 GLM-OCR 原生分辨率上限（~2048），
+            # 是清晰度与 token 成本（约 2.25×100 DPI）的平衡点。
+            return 150
         if self.primary_engine_id == "paddleocr":
             # 中层：150 兼顾 CPU 速度与清晰度
             return 150
@@ -313,16 +385,37 @@ class OCREngineRouter:
                 return primary_result
 
             if primary_result.get("text") and not primary_result.get("error"):
-                # 主引擎成功 → 重置熔断计数
-                with self._cb_lock:
-                    if self._cb_fail_count > 0 or self._cb_half_open:
-                        logger.info(
-                            "OCR 熔断恢复: engine=%s 试探成功，完全重置 (之前连续失败%d次)",
-                            primary_id, self._cb_fail_count)
-                    self._cb_fail_count = 0
-                    self._cb_half_open = False
-                    self._cb_open_count = 0
-                return primary_result
+                # 质量门（只对 GLM 主引擎）：文本在但明显乱码 → 视同识别失败走兜底
+                # （MinerU 文档级补漏 / paddle→rapid 逐页链）。GLM 成功 confidence
+                # 写死 0.95 无真实质量信号，乱字页只能在这里拦，否则一路流进生成管线。
+                gate_reason = None
+                if self.quality_gate_enabled and primary_id == "glm":
+                    _ok, _reason = assess_ocr_quality(primary_result.get("text") or "", image)
+                    if not _ok:
+                        gate_reason = _reason
+                if gate_reason is None:
+                    # 主引擎成功 → 重置熔断计数
+                    with self._cb_lock:
+                        if self._cb_fail_count > 0 or self._cb_half_open:
+                            logger.info(
+                                "OCR 熔断恢复: engine=%s 试探成功，完全重置 (之前连续失败%d次)",
+                                primary_id, self._cb_fail_count)
+                        self._cb_fail_count = 0
+                        self._cb_half_open = False
+                        self._cb_open_count = 0
+                    return primary_result
+                logger.warning(
+                    "OCR 质量门触发: engine=%s reason=%s 视同失败走兜底",
+                    primary_id, gate_reason)
+                primary_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": f"low_quality_ocr: {gate_reason}",
+                    "error_type": "low_quality",
+                    "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
+                }
 
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
             error_type = primary_result.get("error_type", "")

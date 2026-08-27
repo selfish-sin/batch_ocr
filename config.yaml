@@ -28,6 +28,11 @@ ocr:
   # 恢复即提前继续；预计超时不等待直接走文档级兜底
   document_fallback_wait_seconds: 120
 
+  # OCR 质量门：GLM 主引擎返回文本但明显乱码（替换符/控制符/单字符刷屏/
+  # 冷僻符号>15%）→ 视同识别失败，走 MinerU 文档级补漏（无 MinerU 则 paddle→rapid）
+  quality_gate:
+    enabled: true
+
   preprocess:
     denoise: true
 
