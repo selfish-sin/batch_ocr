@@ -162,6 +162,37 @@ def mineru_quota_text(pages_today, daily_cap=1000):
     return text, "ok"
 
 
+# ─── 模态劫持自愈（坑点 21 家族兜底）───────────────────────
+def release_stuck_grab(root):
+    """解除「模态劫持」：持 grab 的窗口随主窗一起不可见时，输入被永久锁死。
+
+    坑点 21 同族（2026-08-27 用户实测补充）：批次失败结算页弹出 → 主窗又被
+    最小化 → transient 窗口随之隐藏但 grab 仍在 —— 任务栏点不亮、托盘唤不
+    醒，外观上就是闪退。凡是发现「存在 grab 且持有者不可见或主窗隐藏」，
+    一律松开 grab 让系统回到可交互态；返回是否发生了释放。
+
+    不动主窗自身的显示状态（收托盘时用户刻意后台，是否拉起由调用方定夺）。
+    """
+    try:
+        holder = root.grab_current()
+    except Exception:
+        return False
+    if holder is None or str(holder) == ".":
+        return False
+    try:
+        hidden = (not holder.winfo_viewable()) or \
+                 root.state() in ("iconic", "withdrawn")
+    except Exception:
+        return False
+    if not hidden:
+        return False
+    try:
+        holder.grab_release()
+    except Exception:
+        pass
+    return True
+
+
 class Theme:
     # 对比度刻意压低：灰墨 + 浅暖灰，避免硬黑/硬白
     BG = "#F0EDE8"
@@ -306,6 +337,15 @@ class BatchOCRGUI:
             self._poll_show_event()
 
         self._update_status("就绪")
+        # 模态劫持自愈兜底：任何窗口的 grab 撞上主窗隐藏/最小化都能被解开
+        self.root.after(2000, self._unstick_modal_grab)
+
+    def _unstick_modal_grab(self):
+        try:
+            release_stuck_grab(self.root)
+        except Exception:
+            pass
+        self.root.after(2000, self._unstick_modal_grab)
 
     def _poll_show_event(self):
         """单实例唤起事件轮询（300ms）：收到信号即恢复并聚焦主窗口。"""
@@ -2219,6 +2259,12 @@ class BatchOCRGUI:
 
         def _show():
             try:
+                # 原生 message 挂在主窗上，主窗最小化/收托盘时会跟着不可见，
+                # 却仍在等用户应答——先恢复可见再问（坑点 21 同族，2026-08-27）。
+                # 否则工作线程被 Event 静默等满超时，运行被无提示取消。
+                if self.root.state() in ("iconic", "withdrawn") or \
+                        getattr(self, "_trayed", False):
+                    self._restore_window()
                 if kind == "yesnocancel":
                     result["v"] = messagebox.askyesnocancel(title, message)
                 else:
@@ -2315,8 +2361,8 @@ class BatchOCRGUI:
         """
         if getattr(self, "_trayed", False) or self.root.state() in ("iconic", "withdrawn"):
             # 主窗口最小化/收托盘时直接弹结算页会把整个应用卡死：结算页是
-            # transient(主窗口)+grab_set 的模态窗，主窗口隐藏时它也不被显示，
-            # 但输入已被 grab 锁住——用户点任务栏图标怎么点都不显示（实测）。
+            # transient(主窗口) 的模态窗，主窗口隐藏时它也不被显示，但输入已
+            # 被 grab 锁住——用户点任务栏图标怎么点都不显示（实测）。
             # 先按托盘菜单「显示主窗口」同路径恢复（_restore_window 重置 _trayed），
             # 让主窗口回到 normal 再弹，弹出位置才会按可见窗口居中并正常置顶。
             self._restore_window()
@@ -2332,7 +2378,10 @@ class BatchOCRGUI:
         w.configure(bg=T.SURFACE)
         w.resizable(False, False)
         w.transient(self.root)
-        w.grab_set()
+        # 不 grab_set：结算页是「完成提示」不是必须应答的对话——弹窗后用户若
+        # 再最小化主窗，transient 窗口随之隐藏而 grab 仍持有，输入被永久劫持
+        # （任务栏点不亮、托盘唤不醒，外观=闪退；2026-08-27 用户实测确认）。
+        # release_stuck_grab 看门狗兜底其余 grab 弹窗，但这里从源头不设 grab。
         w.protocol("WM_DELETE_WINDOW", w.destroy)
         try:
             w.iconbitmap(WINDOW_ICON_FILE)
