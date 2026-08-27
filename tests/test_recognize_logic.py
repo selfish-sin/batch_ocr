@@ -132,5 +132,77 @@ class OutputAndCacheTests(unittest.TestCase):
             db.close()
 
 
+class BlankRescueTests(unittest.TestCase):
+    """坑点 26：渲染全白但 PDF 文本层有字的页（不可见文字层标题页）
+    不再按空白吞掉——用文本层兜底落库，保住章节锚点。真空白页照旧跳过。"""
+
+    class _FakePrimary:
+        available = True
+        document_level = False
+        engine_id = "glm"
+        requires_single_worker = False
+
+        def __init__(self):
+            self._usage = []
+
+        def ocr_image(self, img):
+            return {"text": "fake-ocr", "md_raw": "", "confidence": 0.9,
+                    "words": [], "engine": "glm"}
+
+        def set_usage_context(self, *a, **k):
+            pass
+
+        def take_usage(self):
+            r = self._usage
+            self._usage = []
+            return r
+
+    def _run_recognize(self):
+        import main
+        from core.ocr_router import OCREngineRouter
+        import numpy as np
+
+        tmp = tempfile.mkdtemp()
+        db = Database(os.path.join(tmp, "t.db"))
+        white = np.ones((80, 60, 3), dtype=np.uint8) * 255
+        router = OCREngineRouter(rapid_engine=None, primary_engine=self._FakePrimary(),
+                                 primary_engine_id="glm", fallback_engines=[])
+        pdf = os.path.join(tmp, "book.pdf")
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=2), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2}, "scanned_or_image_pdf", 0.0,
+                                 {2: "爱的建构"})), \
+             patch("main.pdf_to_images",
+                   return_value=iter([(1, white), (2, white)])), \
+             patch("main._is_blank_page", return_value=True), \
+             patch("main.is_low_quality_image", return_value=False):
+            main.run_recognize(db, router, pdf, tmp, max_retries=0)
+        return db, tmp
+
+    def test_blank_render_with_text_layer_rescued(self):
+        db, tmp = self._run_recognize()
+        try:
+            f = db.get_file_by_path(os.path.join(tmp, "book.pdf"))
+            p2 = db.get_page(f["id"], 2)
+            self.assertEqual(p2["ocr_status"], "done")
+            self.assertEqual(p2["ocr_engine"], "pdf_text_fallback")
+            self.assertIn("爱的建构", p2["ocr_text"] or "")
+        finally:
+            db.close()
+
+    def test_true_blank_still_skipped(self):
+        """文本层无内容的真白页行为不变（坑点 13 blank 判定不被破坏）。"""
+        db, tmp = self._run_recognize()
+        try:
+            f = db.get_file_by_path(os.path.join(tmp, "book.pdf"))
+            p1 = db.get_page(f["id"], 1)
+            self.assertEqual(p1["ocr_status"], "done")
+            self.assertEqual(p1["ocr_engine"], "blank_skip")
+            self.assertEqual((p1["ocr_text"] or "").strip(), "")
+        finally:
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -658,6 +658,19 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
 
                 def _ocr_worker(pn, img):
                     if _is_blank_page(img):
+                        # 渲染全白不一定没字：混合 PDF 里「整页只有一个章标题」的页
+                        # （z-library 常见不可见文字层）get_text 有字但渲染白——按空白吞掉
+                        # 会丢章节锚 → 质检门 matched=0 → 整本降级 single_chapter 需复核
+                        # （坑点 26）。文本层有字时用 OCR 失败链同口径（pdf_text_fallback）兜底。
+                        fb_text = text_fallback.get(pn, "")
+                        if len(fb_text.strip()) >= 2:
+                            logger.info("空白渲染页文本层兜底: page=%d", pn)
+                            return {
+                                "page_num": pn, "text": fb_text, "md_raw": "",
+                                "confidence": 0.5, "words": [],
+                                "engine": "pdf_text_fallback",
+                                "error_msg": "blank_render, fallback=pdf_text", "ok": True,
+                            }
                         logger.info("空白页跳过: page=%d", pn)
                         return {
                             "page_num": pn, "text": "", "md_raw": "",
@@ -723,8 +736,18 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     db.increment_page_retry(fid, pn)
                                 time.sleep(1)
                     # 重试穷尽且无文本：放宽阈值 0.98 复判空白页（T8 补漏）。
-                    # 历史 28 页「全链空」实为漏判空白页——近全白占比 ≥98% 即按空白收尾
+                    # 历史 28 页「全链空」实为漏判空白页——近全白占比 ≥98% 即按空白收尾。
+                    # 但「全链空」也可能是不可见文字层标题页：文本层有字先兜底（坑点 26）。
                     if _is_blank_page(img, threshold=0.98):
+                        fb_text = text_fallback.get(pn, "")
+                        if len(fb_text.strip()) >= 2:
+                            logger.info("重试穷尽空白复判被文本层兜底: page=%d", pn)
+                            return {
+                                "page_num": pn, "text": fb_text, "md_raw": "",
+                                "confidence": 0.5, "words": [],
+                                "engine": "pdf_text_fallback",
+                                "error_msg": "blank_inferred, fallback=pdf_text", "ok": True,
+                            }
                         logger.info("重试穷尽后复判为空白页: page=%d", pn)
                         return {
                             "page_num": pn, "text": "", "md_raw": "",
