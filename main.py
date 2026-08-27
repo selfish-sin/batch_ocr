@@ -758,6 +758,12 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 exhausted = True
                                 continue
                             rendered_pages.add(pn)
+                            if pn not in pnums:
+                                # 双保险：即便迭代器产出了计划外的页（文档级已覆盖/
+                                # 文本层/缓存命中页），也不许重复 OCR 覆盖已落库结果。
+                                # 正常 pdf_to_images(only_pages=…) 在源头已过滤，
+                                # 这里挡的是非标准来源（如测试注入的全量迭代器）
+                                continue
                             fut = ocr_pool.submit(_ocr_worker, pn, img)
                             futs[fut] = pn
                             page_t0[fut] = time.time()
