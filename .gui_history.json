@@ -1,53 +1,5 @@
 [
   {
-    "time": "2026-08-19 00:07:35",
-    "input": "C:\\Users\\21886\\Downloads\\领导权与社会主义的策略 走向激进民主政治 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-19 01:20:57",
-    "input": "C:\\Users\\21886\\Downloads\\西方马克思主义哲学的历史逻辑 (张一兵，胡大平著, 张一兵, 1956-, 張一兵, 1956-) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-19 02:47:17",
-    "input": "C:\\Users\\21886\\Downloads\\当代国外马克思主义哲学思潮 西方马克思主义的科学主义思潮、法兰克福学派和英国“新左派” 中 (张一兵主编, 張一兵, (1956- ), 主編, Zhang Yi Bing etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\国外马克思主义研究报告 2009 (复旦大学国外马克思主义与国外思潮研究国家创新基地编著, 俞吾金主编 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第一卷，20世纪上半叶三大马克思主义哲学思潮的先后形成与相互角逐 (陈学明主编, 陈学明主编, 陈学明) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第二卷，20世纪下半叶三大马克思主义哲学思潮的部分“合流”与马克思主义哲学发展多元化格局的形成 (陈学明主编,... (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第三卷，20世纪下半叶“西方马克思主义”内部两种倾向的对立与新派别的涌现 (陈学明主编, 陈学明主编, 陈学明) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\20世纪西方马克思主义哲学历程第四卷20世纪末21世纪初马克思主义哲学研究的全面复兴与各种马克思主义哲学流派的新发展 (陈学明主编, 陈学明主编,... (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\当代国外马克思主义哲学思潮 西方马克思主义的早期发展和人本主义思潮 上 (张一兵主编, 張一兵, (1956- ), 主編, Zhang Yi Bing etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\国外马克思主义研究报告2013 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\西方马克思主义哲学的历史逻辑 (张一兵，胡大平著, 张一兵, 1956-, 張一兵, 1956-) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-19 12:13:34",
-    "input": "C:\\Users\\21886\\Downloads\\数学分析教程 下 (常庚哲，史济怀编, 常庚哲, 史济怀编, 常庚哲, 史济怀, 常庚哲, 史濟懷) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\数学分析教程 上 (常庚哲，史济怀编, 常庚哲, 史济怀编, 常庚哲, 史济怀, 常庚哲, 史濟懷) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-19 18:08:49",
-    "input": "C:\\Users\\21886\\Downloads\\欲望与解放德勒兹、加塔利《反俄狄浦斯》导读 (王琦,陈琛) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\德勒兹与当代性：西方后结构主义思潮研究 麦永雄著 广西师范大学出版社 2007_11964266 ( etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "custom",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
-    "time": "2026-08-20 14:43:46",
-    "input": "C:\\Users\\21886\\Documents\\xwechat_files\\wxid_tt969qxiwtlf22_9d78\\msg\\file\\2026-08\\《温病学》复习重点_0_1787196636900.pdf|C:\\Users\\21886\\Documents\\xwechat_files\\wxid_tt969qxiwtlf22_9d78\\msg\\file\\2026-08\\温病学_0_1787207163294.pdf",
-    "output": "D:\\projects\\batch_ocr\\output",
-    "mode": "full",
-    "pages": 0,
-    "status": "完成"
-  },
-  {
     "time": "2026-08-20 16:59:29",
     "input": "C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\人民的春天_阿拉伯革命的未来_萨米尔阿明_嵇飞译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\世界一体化的挑战_萨米尔阿明_任友谅等译_全球化译丛_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\自由主义病毒_欧洲中心论批判_萨米尔阿明_王麟进译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\资本主义的危机_萨米尔阿明_彭姝祎_贾瑞坤译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\不平等的发展_论外围资本主义的社会形态_萨米尔阿明_高铦译_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\多极世界与第五国际_萨米尔阿明_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\抵抗的全球化_上下册合订_刘健芝_萨米尔阿明_人民文学出版社2008_扫描版.pdf|C:\\Users\\21886\\Documents\\Loomy Workspace\\萨米尔阿明文献整理\\无法识别_扫描版PDF\\社会水泥_阿多诺_马尔库塞_本杰明论大众文化_陈学明编_扫描版.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
@@ -154,6 +106,54 @@
   {
     "time": "2026-08-24 23:02:32",
     "input": "D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\内科学.pdf|D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\中医外科学.pdf|D:\\BaiduNetdiskDownload\\中医十四五规划教材\\全51本中医十四五教材\\温病学.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-26 02:52:44",
+    "input": "C:\\Users\\21886\\Downloads\\汉译世界学术名著丛书A0904 [德]胡塞尔-欧洲科学的危机与超越论的现象学（王炳文译，商务印书馆2001）.pdf|C:\\Users\\21886\\Downloads\\亚文化之后：对于当代青年文化的批判研究.pdf|C:\\Users\\21886\\Downloads\\[法]梅洛-庞蒂 - 辩证法的历险.pdf|C:\\Users\\21886\\Downloads\\后现代转向与哲学思维方式变革——兼论马克思哲学与后现代性理论话语-宋伟.pdf|C:\\Users\\21886\\Downloads\\行为的结构 -梅洛庞蒂.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-26 15:30:39",
+    "input": "C:\\Users\\21886\\Downloads\\控制论革命者：阿连德时代智利的技术与政治.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-27 00:29:20",
+    "input": "C:\\Users\\21886\\Downloads\\启蒙理性及现代性_马克思的批判性重构_刘同舫.pdf|C:\\Users\\21886\\Downloads\\黑格尔辩证法在《启蒙辩证法》中的三重运用-张严.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "custom",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-27 10:47:30",
+    "input": "C:\\Users\\21886\\Downloads\\untitled.pdf|C:\\Users\\21886\\Downloads\\国际经济环境的变化与日本经济 (（日本）内阁府经济社会综合研究所 策划·主编) (Z-Library).pdf|C:\\Users\\21886\\Downloads\\泡沫通缩时期的日本经济与经济政策 6 劳动力市场与收入分配 (日本内阁府经济社会综合研究所) (Z-Library).pdf|C:\\Users\\21886\\Downloads\\雅克·拉康研讨班 研讨班七：精神分析的伦理学 ([法]雅克·拉康 著, [法]雅克-阿兰·米勒 编, 卢毅 译) (z-library.sk, 1lib.sk, z-lib.sk).pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-27 11:05:46",
+    "input": "C:\\Users\\21886\\Downloads\\untitled.pdf",
+    "output": "D:\\projects\\batch_ocr\\output",
+    "mode": "full",
+    "pages": 0,
+    "status": "完成"
+  },
+  {
+    "time": "2026-08-27 15:18:01",
+    "input": "C:\\Users\\21886\\Downloads\\共产主义假设(修订版).pdf|C:\\Users\\21886\\Downloads\\裙带资本主义：韩国与菲律宾的腐败与发展 ([美]康灿雄 (David C.Kang)； 李巍等译) (Z-Library).pdf|C:\\Users\\21886\\Downloads\\哲学宣言.pdf|C:\\Users\\21886\\Downloads\\福柯：关键概念 ([美]狄安娜·泰勒) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\哲学是革命的武器 阿尔都塞意识形态理论研究.pdf|C:\\Users\\21886\\Downloads\\美元危机 成因、后果及对策 (（美）邓肯（Duncan，R.）著；王靖国等译 etc.) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\当下的哲学.pdf|C:\\Users\\21886\\Downloads\\美国历史上的社会运动和政府改革 (张友伦, 李剑鸣) (Z-Library).pdf|C:\\Users\\21886\\Downloads\\身体、空间与科学——梅洛-庞蒂的空间现象学研究 (凤凰文库·纯粹哲学系列) (刘胜利) (z-library.sk, 1lib.sk, z-lib.sk).pdf|C:\\Users\\21886\\Downloads\\胡塞尔词典-莫兰,科恩,著-李幼蒸,译.pdf|C:\\Users\\21886\\Downloads\\词语的肉身 书写的政治.pdf",
     "output": "D:\\projects\\batch_ocr\\output",
     "mode": "full",
     "pages": 0,
