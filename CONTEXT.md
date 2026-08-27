@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-08-27（质量门纯文本分支推广全引擎 + MinerU 页质检 + 永久错误不重试 + MinerU 日额度可见，坑点 23）
+> 最近核对：2026-08-27（两批优化：OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24）
 
 ## 一分钟速览
 
@@ -45,7 +45,7 @@ db 页记录
 
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
 - **兜底链（永远出书）**：LLM 全败 → GLM 页标题切章 → 整本一章；识别未完成页 → 「⚠️ 识别失败（页 N）」引用块 + 事件 `recognition_incomplete`。
-- **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。
+- **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。**降级结果也缓存**（2026-08-27）：条目带 degraded/degradation/gate_forced 字段，`polish.DEGRADED_CACHE_TTL_SEC`(6h) 内复用零 LLM、过期当 miss 给恢复后的 LLM 重试，正常条目永久有效（`outline_cache_usable` 单点判定；tests/generation/test_degraded_cache.py 锁三态）。
 - **report dict** 不默认落盘，质量信息走前端日志（GUI `[EVENT]` 协议 + 标红）；CLI `--save-report` 可选落盘。
 
 ### 确定性质检门（core/generation/llm_structure.py quality_gate）
@@ -53,7 +53,7 @@ db 页记录
 - no_chapters 合法性核查：LLM 判无章节但证据含目录页/结构词≥3 → 判定矛盾，强制重试（堵漏洞）。
 - 命中率：outline 每条 title 须 norm 命中实际页行（排除目录页）；<60% 不合格，带反馈重问。
 - 单调性：level≤2 page_hint 须单调不减；Sanity：章数 ∈[1,120]，总条目 ≤300。
-- 重试 ≤2 仍不过 → 降级 + 报告记 degradation + 标「需人工复核」。
+- 起始层逐轮轮转（2026-08-27：`chat_json(prefer_layer=attempt)`，第 k 轮从 cascade 第 k 层先上——弱模型反复产出不合格 outline 时强层才有出场机会；providers 全败按一圈绕回）。重试 ≤2 仍不过 → 降级 + 报告记 degradation + 标「需人工复核」。
 
 ### 切章与守恒（core/generation/assemble.py）
 
@@ -95,7 +95,7 @@ db 页记录
   - L1 glm-5.2（SenseNova `https://token.sensenova.cn/v1`）；L2 deepseek-v4-flash（SenseNova，推理模型必须 `reasoning_effort:"none"`，否则 token 全烧在思考里、正文恒空）；L3/L4 OpenCode free 兜底（`api_key_env: OPENCODE_API_KEY` 按层取 Key，Go 端点是 `/zen/go/v1`）。
   - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
-- **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测仅 GLM；坑点 23，可关）。GUI 用量页显示「今日 MinerU：N / 1000 页」额度（`Database.get_mineru_daily_pages` 聚合 extra.batch_pages，CLI 汇总同口径）。
+- **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测仅 GLM；坑点 23，可关）。MinerU 日额度两处可见：GUI 用量页右上角「今日 MinerU：N / 1000 页」（`Database.get_mineru_daily_pages` 聚合 extra.batch_pages，CLI 汇总同口径）+ 运行日志里 run_workflow 开始时的 `[额度]` 行与完成后的资源消耗汇总行（用户口径：写日志即可，不做更多专属 UI）。
 - **GUI 行为**（`config.yaml` 的 `gui:` 段，gui.py `_load_gui_config` 读取，缺字段用内置默认）：`tray.{enabled, close_to_tray}`（默认开）——关窗=收进托盘后台继续，真正退出走托盘菜单「退出」；`notifications.{enabled, min_interval_seconds}`（默认开，同类 10s 限流）——通知口径见坑点 18。
 - 向后兼容：缺字段不崩（C10 有测试）。
 
@@ -140,6 +140,7 @@ python gui.py
 | 21 | 结算页/导入栏完成态 | 「批次完成」结算页（`_show_completion_summary`）**只在整批真正完成时弹**：触发点从 `_run_process` 每段子进程退出移到 `_finish` 干净完成分支（msg=="处理完成"），自动续跑不再中途弹；窗口此前不可见（收托盘 `_trayed` / 最小化 `iconic`）时先 `_restore_window` 恢复主窗口再弹（2026-08-24 改：原收托盘不弹窗，用户看不到结果；最小化时直接弹 transient+grab 模态窗会锁死输入，任务栏点图标唤不醒窗口，均实测）；弹窗加 lift+短时 topmost 保证前台可见；重试/重处理**路径取自任务清单 `_task_items`**（不是 input_var——导入栏可能已自动清空），`_retry_paths` 去重后写 input_var 再 `start()` 复用当前 GUI 设置；一键重试 = error+skipped（失败+跳过），`should_autoclear_import` 仅在两者皆 0 才自动清空导入栏（有失败保留便于重跑）；头部计数 `task_breakdown` 分 已完成/失败/跳过/剩余，不再把失败混算进"完成"（tests/test_task_list_state.py 锁） |
 | 22 | 08-24 事故链四件套 | ① **MinerU `task_failed` 不再一刀切不可重试**（`mineru_api._extract_chunk`）：报错含 "try again later"/"temporar"/"please retry" 等瞬时措辞 → 带退避重试（2s/4s/6s 最多 3 次），否则仍直接抛——否则云端抖一下 27 页整块被弃、退化成 paddle 逐页慢爬（08-23/24 实测）；② **`take_usage` 必须收集 `document_fallback`**（`ocr_router.take_usage` engines 加一项）——08-18 接入后 MinerU 云端用量从未落 usage_calls，想核对配额查无数据；③ **熔断只计真实基础设施错误**：`sensitive_content` 与 `empty_response`（返回200但正文空的软拒绝）不计入，内容拒绝≠引擎故障，否则敏感书一页接一页被拒瞬间打满熔断来回抖（30 次熔断/197 次探针）；④ **`add_file` INSERT 后 SELECT 落空要重试取回**、仍取不回上抛带诊断的 RuntimeError（不再返回 None 让 main.py:464 `fr["id"]` 崩整批——08-20 只修 INSERT 重试没修 SELECT 校验，08-24 复发 5 次）；GUI `_finish` 自动续跑前先 `_sync_task_items_with_db()` 对齐 db 状态（跳过已 done/error），否则子进程崩溃后视图滞后会把已 done 的书整批重跑（实测 512/514/515 processed>total）。另：`_status()` print 对子进程 stdout 管道写失败会抛 Errno 22，把已处理完的书误标 error（16 本一批，非 OCR 问题） |
 | 23 | GLM 精度双缺口（低 DPI + 无质量门） | GLM 成功 confidence 写死 0.95 无真实质量信号，乱字页不报错 → 之前一路流进生成管线；且 GLM 主引擎页渲染仅 100 DPI（中文小五/六号字高 10~14px，错字率偏高）。对策：① DPI 100→150（A4≈1240×1754，低于 GLM 原生 ~2048 上限，token 约 2.25×，`get_recommended_dpi`）；② router 加 `assess_ocr_quality` 保守乱码检测（替换符/非法控制符/单内容字符占比>60%/超宽白名单冷僻符号>15%；<6 内容字符不判，防误伤章题/插图页），GLM 命中 → error_type `low_quality` 视同失败 → 走 MinerU 补漏/逐页链；③ **截断/漏识别检测**：`assess_ocr_quality(text, image)` 带图判定——页面暗像素密度 ∈[0.08,0.40]（正文页典型区间）但输出内容字符 <12 → `truncated_page`（GLM 常见失败是只识别出页首一小段，输出合法中文过得了字符门）；暗密度 <0.08（真稀疏页）或 >0.40（整页插图/照片）都不判；④ GLM 送图 JPEG q90→q95（锐利文字边缘压缩伪影明显减轻，体积约 +30%）；`low_quality` **计入熔断**（连续乱码=引擎质量问题，整本转文档级兜底；sensitive/empty 仍不计）；`config ocr.quality_gate.enabled` 可关（2026-08-26 上线时仅 GLM 生效）（tests/test_ocr_router.py 锁）。**2026-08-27 推广**：纯文本分支对全部引擎生效——paddle/rapid 主引擎、兜底各层（含 ocr_fallback_only 最后救援）都拦，rapid 主引擎直通语义保留（被拦转败记账 error 直接返回）；带图截断检测仍仅 GLM；MinerU 文档级回填页跑同款文本质检不过不落库（tests/test_ocr_router.py + test_document_ocr.py 回归锁）。同日：永久错误（missing_api_key/auth_error/quota_error）不再吃满 max_retries 白烧调用，router 补漏标记透传 `primary_error_type`，worker 立即断出（PermanentErrorNoRetryTests 锁：wrapped 12→3 次调用） |
+| 24 | 页池双重过滤，两道都不能删 | run_recognize 的页有两道防线：① `pdf_to_images(only_pages=set(pnums))` 在 fitz 层**渲染前**跳过文本层页/缓存命中页——混合 PDF 不再白渲染几百张 150 DPI 位图（主线程串行拉取时渲染就是吞吐上限）；② 主循环「pn∉pnums 则跳过」是双保险——非标准页源（如测试注入的全量迭代器）绕过源头过滤后，会重复 OCR 并**覆盖文档级分支已落库的页**。2026-08-27 实施 ① 时把 ② 当死分支误删，全量测试当场抓到（mineru 页被 fake-doc 覆盖），be8e62c 恢复。删任一道都会回归（tests/test_pdf_utils.py + tests/test_document_ocr.py 锁） |
 
 ## 硬交付线（T5）
 
