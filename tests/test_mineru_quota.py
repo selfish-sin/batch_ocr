@@ -96,5 +96,31 @@ class MineruQuotaTextTests(unittest.TestCase):
         self.assertEqual(level, "ok")
 
 
+class MineruQuotaRemainingTextTests(unittest.TestCase):
+    """remaining=True 剩余视角（结算页/批次完成面板），阈值口径与已用视角一致。"""
+
+    def test_levels(self):
+        self.assertEqual(
+            mineru_quota_text(0, remaining=True),
+            ("MinerU 今日剩余：1,000 / 1,000 页", "ok"))
+        self.assertEqual(
+            mineru_quota_text(200, remaining=True),
+            ("MinerU 今日剩余：800 / 1,000 页", "ok"))
+        self.assertEqual(
+            mineru_quota_text(800, remaining=True),
+            ("MinerU 今日剩余：200 / 1,000 页（余额偏少）", "warn"))
+        self.assertEqual(
+            mineru_quota_text(1000, remaining=True),
+            ("MinerU 今日剩余：0 / 1,000 页（额度已用完，走本地引擎）", "full"))
+        self.assertEqual(
+            mineru_quota_text(1234, remaining=True),
+            ("MinerU 今日剩余：0 / 1,000 页（额度已用完，走本地引擎）", "full"))
+
+    def test_bad_input_tolerated(self):
+        text, level = mineru_quota_text(None, remaining=True)
+        self.assertIn("1,000 / 1,000", text)
+        self.assertEqual(level, "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

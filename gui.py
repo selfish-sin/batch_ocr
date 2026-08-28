@@ -131,6 +131,40 @@ def _review_advice(reason: str) -> str:
             return adv
     return ""
 
+
+def format_review_lines(review_books, limit=5):
+    """需复核书目 → 展示行列表（结算页与批次完成面板共用，含处理建议箭头）。"""
+    books = review_books or []
+    lines = []
+    for rb in books[:limit]:
+        lines.append(
+            f"{rb.get('file', '')[:44]} · {rb.get('mode')} · "
+            f"守恒 {rb.get('ratio')} · {rb.get('chapters')} 章")
+        for r in rb.get("reasons") or []:
+            adv = _review_advice(r)
+            lines.append(f"    · {r}" + (f"  → {adv}" if adv else ""))
+    extra = len(books) - limit
+    if extra > 0:
+        lines.append(f"    …另有 {extra} 本，见日志黄色/红色行")
+    return lines
+
+
+def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=None):
+    """整批完成时的结算快照——结算弹窗与「完成记录」入口共用同一份数据。
+
+    任务清单随下一批 start() 重建（_init_task_items 清空 _task_items），
+    弹窗若直接引用 live 状态，重开完成记录时失败清单/重试路径会被新批次
+    冲掉，必须浅拷贝定格。task_statuses 为 [(文件名, 状态)]（按清单顺序）。
+    """
+    return {
+        "time": when or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stats": dict(stats) if stats else None,
+        "review_books": [dict(rb) for rb in (review_books or [])],
+        "failed": [(name, status) for name, status in task_statuses
+                   if status in ("error", "skipped")],
+        "paths": dict(task_paths),
+    }
+
 # ── 任务清单状态纯函数（_recount_task_header / 结算页共用，可离线单测）─────
 def task_breakdown(statuses):
     """按行状态统计任务清单，返回 (已完成, 失败, 跳过, 剩余待处理)。
@@ -161,10 +195,12 @@ def should_autoclear_import(error_cnt, skipped_cnt):
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
-def mineru_quota_text(pages_today, daily_cap=1000):
-    """今日 MinerU 已用页数 → 额度文案。
+def mineru_quota_text(pages_today, daily_cap=1000, remaining=False):
+    """MinerU 当日额度文案。
 
     返回 (text, level)，level∈{ok, warn(≥80%), full(≥100%)}。
+    remaining=True 用「剩余」视角（结算页/批次完成面板），默认「已用」
+    视角（用量页）；两种视角阈值口径一致，单点在本函数。
     MinerU 免费额度 1000 页/天（账号级、按自然日重置），是「整本切不切
     MinerU」的决策依据，必须在用量页一眼可见。
     """
@@ -172,7 +208,10 @@ def mineru_quota_text(pages_today, daily_cap=1000):
         n = max(0, int(pages_today or 0))
     except Exception:
         n = 0
-    text = f"今日 MinerU：{n:,} / {daily_cap:,} 页"
+    if remaining:
+        text = f"MinerU 今日剩余：{max(0, daily_cap - n):,} / {daily_cap:,} 页"
+    else:
+        text = f"今日 MinerU：{n:,} / {daily_cap:,} 页"
     if daily_cap and n >= daily_cap:
         return text + "（额度已用完，走本地引擎）", "full"
     if daily_cap and n >= daily_cap * 0.8:
@@ -265,6 +304,9 @@ class Theme:
 
 T = Theme
 
+# MinerU 额度文案 level → 颜色（用量页 / 结算页 / 批次完成面板共用一个映射）
+MINERU_QUOTA_COLORS = {"ok": T.MUTED, "warn": T.WARN, "full": T.DANGER}
+
 
 class BatchOCRGUI:
 
@@ -308,7 +350,8 @@ class BatchOCRGUI:
 
         self.running = False
         self.process = None
-        self.cmd_preview_var = tk.StringVar(value="")
+        self._last_settlement = None   # 上批结算快照（settlement_snapshot），「完成记录」入口用
+        self._quota_line = None        # (text, level) MinerU 剩余额度行缓存，start/finish/弹窗时刷新
         self.start_time = None
         self.history = self._load_history()
         self.cards = self._load_cards()
@@ -841,7 +884,7 @@ class BatchOCRGUI:
         self.custom_stage_frame = tk.Frame(body, bg=T.SURFACE)
         self.cb_force_ocr = tk.Checkbutton(
             self.custom_stage_frame, text="强制 OCR（跳过可复制文本）",
-            variable=self.force_ocr_var, command=self._update_cmd_preview,
+            variable=self.force_ocr_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
@@ -852,7 +895,6 @@ class BatchOCRGUI:
         )
         self.cb_output = tk.Checkbutton(
             self.custom_stage_frame, text="文档生成", variable=self.output_var_stage,
-            command=self._update_cmd_preview,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
@@ -931,41 +973,36 @@ class BatchOCRGUI:
         self.btn_skip = self._btn(br, "跳过当前", self.skip_current, "ghost")
         self.btn_skip.configure(state="disabled")
         self.btn_skip.pack(side="left", padx=3)
+        # 完成记录入口：结算页是自动弹窗，常被用户随手关掉/被别的窗口挡住——
+        # 这里随时可重开上批结算内容（数据来自 settlement_snapshot 定格快照）。
+        self.btn_record = self._btn(br, "完成记录", self._reopen_last_settlement, "ghost")
+        self.btn_record.configure(state="disabled")
+        self.btn_record.pack(side="left", padx=(12, 0))
 
-        # 命令预览 + 任务清单（左右 50/50 分栏）
-        body = self._section(m, "命令预览")
+        # 批次完成效果：用户清单（左） + 完成结果（右） 50/50 分栏，一览全图
+        body = self._section(m, "批次完成效果")
         split = tk.Frame(body, bg=T.SURFACE)
         split.pack(fill="both", expand=True)
         split.columnconfigure(0, weight=1, uniform="half")
         split.columnconfigure(1, weight=1, uniform="half")
         split.rowconfigure(0, weight=1)
 
-        # 左栏：命令文本
+        # 左栏：用户清单（原任务清单）
         left = tk.Frame(split, bg=T.SURFACE)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self.cmd_preview_label = tk.Label(
-            left, textvariable=self.cmd_preview_var, anchor="nw",
-            bg=T.SURFACE, fg=T.MUTED, font=self._font(8, mono=True),
-            justify="left",
-        )
-        self.cmd_preview_label.pack(fill="both", expand=True)
 
-        # 右栏：任务清单
-        right = tk.Frame(split, bg=T.SURFACE)
-        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-
-        tk.Label(right, text="任务清单", bg=T.SURFACE, fg=T.INK_SOFT,
+        tk.Label(left, text="用户清单", bg=T.SURFACE, fg=T.INK_SOFT,
                  font=self._font(8, bold=True)).pack(anchor="w")
         self.task_progress_var = tk.StringVar(value="")
-        tk.Label(right, textvariable=self.task_progress_var, bg=T.SURFACE,
+        tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
                  fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
         self.task_progress_bar = ttk.Progressbar(
-            right, mode="determinate",
+            left, mode="determinate",
             style="Horizontal.TProgressbar")
         self.task_progress_bar.pack(fill="x", pady=(0, 4))
 
         # 可滚动文件列表
-        tl_wrap = tk.Frame(right, bg=T.SURFACE, highlightthickness=1,
+        tl_wrap = tk.Frame(left, bg=T.SURFACE, highlightthickness=1,
                            highlightbackground=T.LINE, bd=0)
         tl_wrap.pack(fill="both", expand=True)
         self.task_canvas = tk.Canvas(tl_wrap, bg=T.SURFACE, highlightthickness=0)
@@ -987,6 +1024,49 @@ class BatchOCRGUI:
         self._task_order = []   # 文件名顺序
         self._spinner_id = None
         self._spinner_frame = 0
+
+        # 右栏：批次完成结果（计数 / 交付判定 / 需复核明细 / 未成功 / MinerU 剩余额度）
+        right = tk.Frame(split, bg=T.SURFACE)
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        tk.Label(right, text="批次完成结果", bg=T.SURFACE, fg=T.INK_SOFT,
+                 font=self._font(8, bold=True)).pack(anchor="w")
+        self.result_status_var = tk.StringVar(value="尚未开始")
+        tk.Label(right, textvariable=self.result_status_var, bg=T.SURFACE,
+                 fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 2))
+        self.result_counts_var = tk.StringVar(value="")
+        tk.Label(right, textvariable=self.result_counts_var, bg=T.SURFACE,
+                 fg=T.INK_SOFT, font=self._font(8)).pack(anchor="w")
+        self.result_delivery_var = tk.StringVar(value="")
+        self.result_delivery_label = tk.Label(
+            right, textvariable=self.result_delivery_var, bg=T.SURFACE,
+            fg=T.INK_SOFT, font=self._font(8), justify="left",
+            anchor="nw", wraplength=340)
+        self.result_delivery_label.pack(anchor="w", fill="x", pady=(3, 0))
+        self.result_quota_var = tk.StringVar(value="")
+        self.result_quota_label = tk.Label(
+            right, textvariable=self.result_quota_var, bg=T.SURFACE,
+            fg=T.MUTED, font=self._font(8), anchor="w")
+        self.result_quota_label.pack(anchor="w", pady=(2, 0))
+        self.result_review_var = tk.StringVar(value="")
+        self.result_review_label = tk.Label(
+            right, textvariable=self.result_review_var, bg=T.SURFACE,
+            fg=T.WARN, font=self._font(8), justify="left",
+            anchor="nw", wraplength=340)
+        self.result_review_label.pack(anchor="w", fill="x", pady=(3, 0))
+        self.result_failed_var = tk.StringVar(value="")
+        self.result_failed_label = tk.Label(
+            right, textvariable=self.result_failed_var, bg=T.SURFACE,
+            fg=T.DANGER, font=self._font(8), justify="left",
+            anchor="nw", wraplength=340)
+        self.result_failed_label.pack(anchor="w", fill="x", pady=(3, 0))
+
+        # 多行文本换行宽度跟随栏宽（窄窗口不截断）
+        def _sync_wraplength(event, labels=(self.result_delivery_label,
+                                            self.result_review_label,
+                                            self.result_failed_label)):
+            for lb in labels:
+                lb.configure(wraplength=max(220, event.width - 12))
+        right.bind("<Configure>", _sync_wraplength)
 
         # 进度
         body = self._section(m, "进度")
@@ -1071,6 +1151,9 @@ class BatchOCRGUI:
 
         self._bind_log_wheel()
         self._on_mode_change()
+        # 初始状态：MinerU 剩余额度读一次 + 结果面板首刷
+        self._refresh_quota_line()
+        self._refresh_result_panel()
 
     def _on_mode_change(self):
         if self.mode_var.get() == "full":
@@ -1082,62 +1165,6 @@ class BatchOCRGUI:
             self.cb_recognize.pack(side="left", padx=(0, 12))
             self.cb_output.pack(side="left", padx=(0, 12))
             self.lbl_flow.config(text="自定义：勾选要执行的环节")
-        self._update_cmd_preview()
-
-    def _build_cmd(self):
-        main_py = os.path.join(os.path.dirname(__file__), "main.py")
-        mode_is_full = (self.mode_var.get() == "full")
-
-        if mode_is_full:
-            stages = ["recognize", "output"]
-        else:
-            stages = []
-            if self.recognize_var.get(): stages.append("recognize")
-            if self.output_var_stage.get(): stages.append("output")
-
-        if not stages:
-            return "python main.py --input <输入> --output <输出> [请至少选择一个环节]"
-
-        # 输出格式：按勾选动态构建（md / epub / txt 可单选或同选）
-        formats = []
-        if self.out_md_var.get():
-            formats.append("md")
-        if self.out_epub_var.get():
-            formats.append("epub")
-        if self.out_txt_var.get():
-            formats.append("txt")
-        # full 模式下至少保一种格式，避免无输出
-        if mode_is_full and not formats:
-            formats = ["md"]
-
-        out_warn = ""
-        if not mode_is_full and formats and "output" not in stages:
-            out_warn = '  ← 缺少[文档生成]环节，输出不会生成'
-        # force-ocr 单独即可绕过 recognize 缓存并强制硬识别，无需再勾 force
-
-        cmd_parts = [
-            sys.executable, os.path.basename(main_py),
-            "--input", f'"{self.input_var.get() or "<未选择>"}"',
-            "--output", f'"{self.output_var.get()}"',
-            "--workers", str(self.workers_var.get()),
-            "--stages", ",".join(stages) if stages else "(无)",
-            "--ocr-workers", str(self.ocr_workers_var.get()),
-            "--max-inflight", str(self.max_inflight_var.get()),
-        ]
-        if formats:
-            cmd_parts.extend(["--formats", ",".join(formats)])
-        if self.force_var.get():
-            cmd_parts.append("--force")
-        if self.force_ocr_var.get():
-            cmd_parts.append("--force-ocr")
-
-        return " ".join(cmd_parts) + out_warn
-
-    def _update_cmd_preview(self, *_args):
-        try:
-            self.cmd_preview_var.set(self._build_cmd())
-        except Exception:
-            pass
 
     # ═══════════════════════════════════════════════════════
     #  拖拽导入栏
@@ -1519,15 +1546,7 @@ class BatchOCRGUI:
                 else "拖入文件到此处，或点击选择")
 
     def _setup_traces(self):
-        for var in [self.force_var, self.force_ocr_var, self.out_md_var, self.out_epub_var,
-                     self.out_txt_var, self.recognize_var, self.output_var_stage]:
-            var.trace_add("write", self._update_cmd_preview)
-        self.mode_var.trace_add("write", self._update_cmd_preview)
-        self.input_var.trace_add("write", self._update_cmd_preview)
-        self.output_var.trace_add("write", self._update_cmd_preview)
-        self.workers_var.trace_add("write", self._update_cmd_preview)
-        self.ocr_workers_var.trace_add("write", self._update_cmd_preview)
-        self.max_inflight_var.trace_add("write", self._update_cmd_preview)
+        pass  # 原 cmd 预览联动已随「命令预览」区移除；如需输入联动刷新在此登记
 
     def choose_files(self):
         paths = filedialog.askopenfilenames(
@@ -1555,6 +1574,7 @@ class BatchOCRGUI:
     # ═══════════════════════════════════════════════════════
 
     def start(self):
+        self._refresh_quota_line()
         # ── 运行中：加入队列 ──
         if self.running:
             paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
@@ -1714,6 +1734,8 @@ class BatchOCRGUI:
         if msg == "处理完成":
             self._autoclear_import_list()
             self.root.after(100, self._show_completion_summary)
+        self._refresh_quota_line()
+        self._refresh_result_panel()
 
     def _update_status(self, msg): self.status_var.set(msg)
 
@@ -1851,6 +1873,7 @@ class BatchOCRGUI:
             f"已完成 {done} · 失败 {err} · 跳过 {skip} · 剩余 {remain}")
         self.task_progress_bar["maximum"] = max(total, 1)
         self.task_progress_bar["value"] = done + err + skip
+        self._refresh_result_panel()
 
     def _start_spinner(self, filename):
         """为当前运行文件启动旋转动画。"""
@@ -2243,6 +2266,8 @@ class BatchOCRGUI:
             self._notify("book_review", f"{base} 识别未完整",
                          f"待识别 {ev.get('pending_pages', 0)} 页 / "
                          f"失败 {ev.get('error_pages', 0)} 页，需决定是否补跑")
+        # 本方法跑在 _run_process 读管道线程：统计/复核明细变更后调度主线程刷面板
+        self.root.after(0, self._refresh_result_panel)
 
     def _v2_batch_summary(self):
         """F4：批次结束汇总一行。"""
@@ -2386,6 +2411,8 @@ class BatchOCRGUI:
 
         仅在整批真正完成时弹出（_finish 干净完成分支触发）；主窗口不可见
         （收托盘 withdrawn / 最小化 iconic）时先恢复再弹，确保结果能在桌面看到。
+        弹窗内容来自 settlement_snapshot 定格快照：「完成记录」按钮随时重开
+        同一份数据，不受下一批任务清单重建（_init_task_list 清空）影响。
         """
         if getattr(self, "_trayed", False) or self.root.state() in ("iconic", "withdrawn"):
             # 主窗口最小化/收托盘时直接弹结算页会把整个应用卡死：结算页是
@@ -2394,12 +2421,33 @@ class BatchOCRGUI:
             # 先按托盘菜单「显示主窗口」同路径恢复（_restore_window 重置 _trayed），
             # 让主窗口回到 normal 再弹，弹出位置才会按可见窗口居中并正常置顶。
             self._restore_window()
-        st = getattr(self, "_v2_stats", None)
 
         # 未成功（失败+跳过）行：重试入口。路径取自任务清单而非 input_var。
-        failed = [n for n in self._task_order
-                  if self._task_items[n]["status"] in ("error", "skipped")]
-        all_paths = [self._task_items[n]["path"] for n in self._task_order]
+        self._last_settlement = settlement_snapshot(
+            [(n, self._task_items[n]["status"]) for n in self._task_order],
+            {n: self._task_items[n]["path"] for n in self._task_order},
+            getattr(self, "_v2_stats", None),
+            getattr(self, "_review_books", None) or [],
+        )
+        if getattr(self, "btn_record", None):
+            self.btn_record.configure(state="normal")
+        self._refresh_quota_line()
+        self._refresh_result_panel()
+        self._open_settlement_window(self._last_settlement)
+
+    def _reopen_last_settlement(self):
+        """「完成记录」按钮：重开上批结算页（快照定格，与新批次互不影响）。"""
+        snap = getattr(self, "_last_settlement", None)
+        if snap:
+            self._open_settlement_window(snap)
+
+    def _open_settlement_window(self, snap):
+        """按快照渲染结算页弹窗（完成时刻与「完成记录」入口共用）。"""
+        st = snap["stats"]
+
+        # 未成功（失败+跳过）行：重试入口。路径取自快照而非 input_var。
+        failed = [n for n, _s in snap["failed"]]
+        all_paths = list(snap["paths"].values())
 
         w = tk.Toplevel(self.root)
         w.title("批次完成")
@@ -2418,7 +2466,9 @@ class BatchOCRGUI:
 
         pad = 16
         tk.Label(w, text="✅ 处理完成！", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(13, bold=True)).pack(anchor="w", padx=pad, pady=(14, 4))
+                 font=self._font(13, bold=True)).pack(anchor="w", padx=pad, pady=(14, 0))
+        tk.Label(w, text=f"完成时间 {snap['time']}", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8), anchor="w").pack(anchor="w", padx=pad, pady=(2, 4))
         if st and st["books"]:
             tk.Label(w, text=(f"结构恢复：{st['calls']} 次调用 · "
                               f"命中缓存 {st['cache_hits']} 本 · 降级 {st['degraded']} 本"),
@@ -2432,29 +2482,24 @@ class BatchOCRGUI:
                 tk.Label(w, text=f"📕 需人工复核 {st['review']} 本，原因与处理建议如下：",
                          bg=T.SURFACE, fg=T.WARN, font=self._font(9, bold=True),
                          anchor="w").pack(anchor="w", padx=pad, pady=(4, 0))
-                rb_all = getattr(self, "_review_books", None) or []
-                for i, rb in enumerate(rb_all[:5]):
-                    head = (f"{rb['file'][:44]}  · {rb['mode']} · "
-                            f"守恒 {rb['ratio']} · {rb['chapters']} 章")
-                    tk.Label(w, text=head, bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+                for line in format_review_lines(snap["review_books"]):
+                    is_head = not line.startswith("    ")
+                    tk.Label(w, text=line, bg=T.SURFACE,
+                             fg=T.INK if is_head else T.INK_SOFT,
+                             font=self._font(9, bold=True) if is_head else self._font(8),
                              anchor="w", justify="left",
-                             wraplength=470).pack(anchor="w", padx=pad, pady=(2, 0))
-                    for r in rb["reasons"]:
-                        line = f"    · {r}"
-                        adv = _review_advice(r)
-                        if adv:
-                            line += f"  → {adv}"
-                        tk.Label(w, text=line, bg=T.SURFACE,
-                                 fg=T.INK_SOFT, font=self._font(8), anchor="w",
-                                 justify="left", wraplength=470).pack(anchor="w", padx=pad)
-                extra = len(rb_all) - 5
-                if extra > 0:
-                    tk.Label(w, text=f"    …另有 {extra} 本，见日志黄色/红色行",
-                             bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                             anchor="w").pack(anchor="w", padx=pad)
+                             wraplength=470).pack(anchor="w", padx=pad,
+                                                  pady=(2, 0) if is_head else (0, 0))
+
+        # MinerU 当日剩余额度（额度敏感用户决定下一批切不切 MinerU 的依据）
+        if getattr(self, "_quota_line", None):
+            q_text, q_level = self._quota_line
+            tk.Label(w, text=q_text, bg=T.SURFACE,
+                     fg=MINERU_QUOTA_COLORS.get(q_level, T.MUTED),
+                     font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(6, 0))
 
         if failed:
-            err_n = sum(1 for n in failed if self._task_items[n]["status"] == "error")
+            err_n = sum(1 for _n, s in snap["failed"] if s == "error")
             skip_n = len(failed) - err_n
             tk.Frame(w, bg=T.LINE, height=1).pack(fill="x", padx=pad, pady=(10, 8))
             tk.Label(w, text=f"✗ 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
@@ -2475,7 +2520,7 @@ class BatchOCRGUI:
         if failed:
             self._btn(btns, f"重试未成功 {len(failed)} 本",
                       lambda: self._close_and_retry(
-                          w, [self._task_items[n]["path"] for n in failed]),
+                          w, [snap["paths"][n] for n in failed]),
                       "danger").pack(side="left", padx=(6, 0))
         out = self.output_var.get()
         if os.path.isdir(out):
@@ -2507,6 +2552,83 @@ class BatchOCRGUI:
     def _close_and_retry(self, w, paths):
         w.destroy()
         self._retry_paths(paths)
+
+    def _refresh_quota_line(self):
+        """读当日 MinerU 已用页数 → 剩余额度行缓存（结算页 / 批次完成面板共用）。
+
+        db 不存在（还没跑过批）置 None 行隐藏；查询异常给出错误文案不静默。
+        主线程调用（start/_finish/弹结算页都是），单条聚合查询开销可忽略。
+        """
+        if Database is None:
+            self._quota_line = None
+            return
+        out = self.output_var.get() or os.path.abspath("output")
+        db_path = os.path.join(out, "batch_ocr.db")
+        if not os.path.isfile(db_path):
+            self._quota_line = None
+            return
+        try:
+            db = Database(db_path)
+            try:
+                self._quota_line = mineru_quota_text(
+                    db.get_mineru_daily_pages(), remaining=True)
+            finally:
+                db.close()
+        except Exception as e:
+            self._quota_line = (f"MinerU 剩余额度读取失败：{e}", "warn")
+
+    def _refresh_result_panel(self):
+        """右栏「批次完成结果」面板：计数/交付判定/复核明细/未成功/剩余额度。
+
+        主线程调用（_recount_task_header 尾部 / _handle_event 经 after 调度）。
+        运行中即实时呈现；上批快照只影响状态行文案，明细永远跟 live 任务
+        清单走——结算页定格历史，这里一览当前批次。
+        """
+        if not hasattr(self, "result_status_var"):
+            return
+        if self.running:
+            self.result_status_var.set("⏳ 处理中…")
+        else:
+            snap = getattr(self, "_last_settlement", None)
+            self.result_status_var.set(
+                f"✅ 上批完成 {snap['time']}" if snap else "尚未开始")
+        done, err, skip, remain = task_breakdown(
+            v["status"] for v in self._task_items.values())
+        self.result_counts_var.set(
+            f"已完成 {done} · 失败 {err} · 跳过 {skip} · 剩余 {remain}")
+        st = getattr(self, "_v2_stats", None)
+        if st and st["books"]:
+            self.result_delivery_var.set(
+                f"🟢 可交付 {st['pass']} 本 · 🟡 需复核 {st['review']} 本\n"
+                f"结构恢复：{st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本"
+                f" · 降级 {st['degraded']} 本")
+            self.result_delivery_label.configure(
+                fg="#2e7d32" if not st["review"] else "#9a6700")
+        else:
+            self.result_delivery_var.set("")
+        review = getattr(self, "_review_books", None) or []
+        self.result_review_var.set(
+            "\n".join(format_review_lines(review)) if review else "")
+        failed = [n for n in self._task_order
+                  if self._task_items[n]["status"] in ("error", "skipped")]
+        if failed:
+            err_n = sum(1 for n in failed
+                        if self._task_items[n]["status"] == "error")
+            lines = [f"✗ 未成功 {len(failed)} 本"
+                     f"（失败 {err_n} · 跳过 {len(failed) - err_n}）"]
+            lines.extend(f"  · {n[:46]}" for n in failed[:6])
+            if len(failed) > 6:
+                lines.append(f"  …共 {len(failed)} 本")
+            self.result_failed_var.set("\n".join(lines))
+        else:
+            self.result_failed_var.set("")
+        q = getattr(self, "_quota_line", None)
+        if q:
+            self.result_quota_var.set(q[0])
+            self.result_quota_label.configure(
+                fg=MINERU_QUOTA_COLORS.get(q[1], T.MUTED))
+        else:
+            self.result_quota_var.set("")
 
     def _append_log(self, text, tag=None):
         def do():
@@ -3154,9 +3276,9 @@ class BatchOCRGUI:
     def _update_mineru_quota(self, db):
         """刷新用量页右上角的当日 MinerU 页数额度提示。"""
         text, level = mineru_quota_text(db.get_mineru_daily_pages())
-        color = {"ok": T.MUTED, "warn": T.WARN, "full": T.DANGER}.get(level, T.MUTED)
         self.mineru_quota_var.set(text)
-        self.mineru_quota_label.configure(fg=color)
+        self.mineru_quota_label.configure(
+            fg=MINERU_QUOTA_COLORS.get(level, T.MUTED))
 
     def _on_usage_run_select(self, event=None):
         sel = self.usage_tree.selection()
