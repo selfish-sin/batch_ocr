@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-08-27（两批优化：OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
+> 最近核对：2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
 
@@ -13,7 +13,7 @@
               -> output/{markdown,epub,txt}/{name}.{md,epub,txt}
 ```
 
-GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出」（强杀全部子进程树）；桌面通知只发必须人工处理的事件（见坑点 18）。批处理干净完成后：导入栏自动清空（有失败/跳过则保留）、弹「批次完成」结算页（重新处理 / 一键重试未成功 / 打开输出目录，见坑点 21）；任务清单每行显示实时页级进度、头部计数按已完成/失败/跳过/剩余分开统计。窗口收托盘期间跑完的批次也会先恢复主窗口再弹结算页（2026-08-24 改，原收托盘不弹窗）。
+GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出」（强杀全部子进程树）；桌面通知只发必须人工处理的事件（见坑点 18）。批处理干净完成后：导入栏自动清空（有失败/跳过则保留）、弹「批次完成」结算页（重新处理 / 一键重试未成功 / 打开输出目录，见坑点 21）；结算内容定格为 `settlement_snapshot` 快照，操作按钮行「完成记录」可随时重开（弹窗被关掉/挡住也不丢）；主界面「批次完成效果」区左=用户清单、右=批次完成结果（计数/交付判定/需复核明细/未成功/MinerU 剩余额度，实时刷新）；用户清单每行显示实时页级进度、头部计数按已完成/失败/跳过/剩余分开统计。窗口收托盘期间跑完的批次也会先恢复主窗口再弹结算页（2026-08-24 改，原收托盘不弹窗）。
 
 ## 引擎档位（v2 现状）
 
@@ -83,7 +83,7 @@ db 页记录
 | `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
 | `core/single_instance.py` | 单实例锁：命名互斥体判重 + 命名事件唤起（重复点桌面图标 → 唤起已有进程，不另开） |
 | `core/ocr_router.py` | 引擎路由/降级（熔断阈值/冷却可配）+ get_recommended_dpi + document_level |
-| `gui.py` | Tkinter 主界面：任务清单/导入栏/结算页（重新处理·一键重试）、批次完成态（改队列交互/结算页/导入栏自动清空时读） |
+| `gui.py` | Tkinter 主界面：用户清单/导入栏/结算页（`settlement_snapshot` 快照渲染 + 「完成记录」入口）、批次完成效果面板（`_refresh_result_panel`）、批次完成态（改队列交互/结算页/导入栏自动清空/完成面板时读） |
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
@@ -95,7 +95,7 @@ db 页记录
   - L1 glm-5.2（SenseNova `https://token.sensenova.cn/v1`）；L2 deepseek-v4-flash（SenseNova，推理模型必须 `reasoning_effort:"none"`，否则 token 全烧在思考里、正文恒空）；L3/L4 OpenCode free 兜底（`api_key_env: OPENCODE_API_KEY` 按层取 Key，Go 端点是 `/zen/go/v1`）。
   - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
-- **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测仅 GLM；坑点 23，可关）。MinerU 日额度两处可见：GUI 用量页右上角「今日 MinerU：N / 1000 页」（`Database.get_mineru_daily_pages` 聚合 extra.batch_pages，CLI 汇总同口径）+ 运行日志里 run_workflow 开始时的 `[额度]` 行与完成后的资源消耗汇总行（用户口径：写日志即可，不做更多专属 UI）。
+- **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测仅 GLM；坑点 23，可关）。MinerU 日额度多处可见：GUI 用量页右上角「今日 MinerU：N / 1000 页」（已用视角；`Database.get_mineru_daily_pages` 聚合 extra.batch_pages，CLI 汇总同口径）+ 结算页/主界面批次完成面板「MinerU 今日剩余：N / 1,000 页」（剩余视角 `mineru_quota_text(remaining=True)`，2026-08-28 加）+ 运行日志里 run_workflow 开始时的 `[额度]` 行与完成后的资源消耗汇总行（用户口径：写日志+结果页展示即可，不做更多专属 UI）。
 - **GUI 行为**（`config.yaml` 的 `gui:` 段，gui.py `_load_gui_config` 读取，缺字段用内置默认）：`tray.{enabled, close_to_tray}`（默认开）——关窗=收进托盘后台继续，真正退出走托盘菜单「退出」；`notifications.{enabled, min_interval_seconds}`（默认开，同类 10s 限流）——通知口径见坑点 18。
 - 向后兼容：缺字段不崩（C10 有测试）。
 
@@ -162,4 +162,5 @@ SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 sche
 - GUI F7 人工走查清单需用户亲手点一遍。
 - GUI 托盘/通知走查需用户亲手点一遍（2026-08-19 上线）：关窗收托盘、托盘菜单恢复/退出、批次完成气泡、收托盘后完成恢复窗口弹结算页（2026-08-24 改，原收托盘后完成不弹窗）。
 - GUI 单实例走查（2026-08-19 上线）：运行中重复点桌面图标 → 只唤起已有窗口不另开进程；托盘状态下点图标 → 窗口恢复。
-- GUI 队列 UX 走查需用户亲手点一遍（2026-08-20 上线）：结算页「重新处理 / 一键重试未成功」、导入栏整批完成后自动清空（有失败/跳过则保留）、任务清单每行实时页级进度、停止/异常退出不弹结算页。
+- GUI 队列 UX 走查需用户亲手点一遍（2026-08-20 上线）：结算页「重新处理 / 一键重试未成功」、导入栏整批完成后自动清空（有失败/跳过则保留）、用户清单每行实时页级进度、停止/异常退出不弹结算页。
+- GUI 批次完成效果改版走查需用户亲手点一遍（2026-08-28 上线）：「完成记录」按钮重开结算页、主界面左右分栏（用户清单 / 结果面板实时刷新）、结算页 MinerU 剩余行；`python scripts/smoke_settlement_panel.py` 可程序化冒烟。
