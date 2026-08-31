@@ -534,7 +534,12 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             else:
                 render_dpi = 150 if total_pages > 300 else (200 if total_pages > 100 else 300)
             if class_ratio > 0.3 and not force_ocr:
-                render_dpi = max(144, int(render_dpi) - 56 if isinstance(render_dpi, (int, float)) else 144)
+                # 混合 PDF 文本页走文本层，OCR 页可降 DPI；但降后不低于 144，
+                # 且基准本身低于 144 时（glm 120）不得反向抬高
+                if isinstance(render_dpi, (int, float)):
+                    render_dpi = max(min(int(render_dpi), 144), int(render_dpi) - 56)
+                else:
+                    render_dpi = 144
 
             _status(file=filename, pages=f"0/{total_pages}", stage="预检",
                     scan=class_reason, text_ratio=class_ratio, dpi=render_dpi)

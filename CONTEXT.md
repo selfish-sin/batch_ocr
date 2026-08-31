@@ -19,7 +19,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 
 | 档位 | 引擎 | 默认 | 说明 |
 |---|---|---|---|
-| 高 | GLM-OCR | 可选 | 云端，需 API Key；页渲染 150 DPI（100→150 提精度，坑点 23） |
+| 高 | GLM-OCR | 可选 | 云端，需 API Key；页渲染 120 DPI（坑点 23 曾 100→150 提精度，2026-08-31 省 token 降回 120，约省 36%） |
 | 高·文档级 | MinerU 云（mineru-ocr 卡） | 可选 | mineru.net v4 API，整 PDF 上传按页回填 md；免费 1000 页/天高优先；卡 key 留空走 `MINERU_API_KEY` |
 | **中** | **PaddleOCR 经典** | **是** | 常驻 worker；非 VL；输出 MD |
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |

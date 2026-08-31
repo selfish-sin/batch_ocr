@@ -226,10 +226,11 @@ class OCREngineRouter:
     def get_recommended_dpi(self, total_pages: int) -> int:
         """Return the render DPI preferred by the selected primary engine."""
         if self.primary_engine_id == "glm":
-            # 100 DPI 对中文小字（小五/六号，字高仅 10~14px）偏低，错字率上升；
-            # 150 DPI 下 A4 ≈ 1240×1754，仍低于 GLM-OCR 原生分辨率上限（~2048），
-            # 是清晰度与 token 成本（约 2.25×100 DPI）的平衡点。
-            return 150
+            # 120 DPI：token 成本与像素数成正比，120≈150 的 64%（省约 36%）；
+            # A4 ≈ 992×1403，仍低于 GLM-OCR 原生分辨率上限（~2048）。
+            # 精度口径：100 DPI 中文小字错字率偏高（坑点 23），120 为省 token 的折中，
+            # 若小字掉精度明显可回 150。
+            return 120
         if self.primary_engine_id == "paddleocr":
             # 中层：150 兼顾 CPU 速度与清晰度
             return 150

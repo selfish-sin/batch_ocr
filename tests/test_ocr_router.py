@@ -111,7 +111,7 @@ class OCREngineRouterTests(unittest.TestCase):
         engine = FakeEngine({"text": "ok"})
         self.assertEqual(
             OCREngineRouter(primary_engine=engine, primary_engine_id="glm").get_recommended_dpi(1),
-            150,
+            120,
         )
         rapid_router = OCREngineRouter(primary_engine=engine, primary_engine_id="rapid")
         self.assertEqual(rapid_router.get_recommended_dpi(1), 200)
