@@ -225,7 +225,8 @@ class MainEngineSelectionTests(unittest.TestCase):
         del config["fallback_order"]
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["glm", "paddleocr"], "默认顺序：glm 先于 paddle")
+        self.assertEqual(ids, ["glm", "hunyuan", "paddleocr"],
+                         "默认顺序：glm → hunyuan → paddle（08-31 接入 hunyuan）")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
@@ -249,12 +250,13 @@ class MainEngineSelectionTests(unittest.TestCase):
         }
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["glm", "paddleocr"], "未知 id missing-card 被跳过")
+        self.assertEqual(ids, ["glm", "paddleocr"],
+                         "未知 id missing-card 被跳过；显式链序不含 hunyuan-ocr 则不进链")
 
         config["fallback_order"] = "glm-ocr,paddleocr"
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["glm", "paddleocr"], "非法 fallback_order 回退默认链")
+        self.assertEqual(ids, ["glm", "hunyuan", "paddleocr"], "非法 fallback_order 回退默认链")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)

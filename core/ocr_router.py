@@ -231,6 +231,10 @@ class OCREngineRouter:
             # 精度口径：100 DPI 中文小字错字率偏高（坑点 23），120 为省 token 的折中，
             # 若小字掉精度明显可回 150。
             return 120
+        if self.primary_engine_id == "hunyuan":
+            # 本地 HyOCR（llama.cpp）：120 DPI 实测满分质量（08-31 可行性报告），
+            # 服务端自动控制视觉 token；更高 DPI 只增提示词长度不减错误
+            return 120
         if self.primary_engine_id == "paddleocr":
             # 中层：150 兼顾 CPU 速度与清晰度
             return 150

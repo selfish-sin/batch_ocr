@@ -1,0 +1,8 @@
+{
+  "id": "08-31-hunyuan-local-engine",
+  "title": "HunyuanOCR-1.5 本地引擎接入兜底链（替代 paddle 顺位）",
+  "created": "2026-08-31",
+  "level": "M1",
+  "status": "in-progress",
+  "depends_on": "docs/hyocr15_feasibility.md（f55ef56 / 00c3b7d 可行性+提速验证）"
+}

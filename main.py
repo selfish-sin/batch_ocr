@@ -44,6 +44,7 @@ from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
+from core.hunyuan_ocr_adapter import HunyuanOCREngine
 from core.utils import setup_logging, ensure_dir, Timer
 
 logger = logging.getLogger(__name__)
@@ -1485,7 +1486,8 @@ def _warmup_local_engines(ocr) -> None:
 
 # 逐页 fallback 链默认顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
 # 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
-_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "paddleocr", "rapid-ocr"]
+# hunyuan-ocr = HunyuanOCR-1.5 本地（llama.cpp），08-31 接入，插在 paddle 之前。
+_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "hunyuan-ocr", "paddleocr", "rapid-ocr"]
 
 
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
@@ -1494,10 +1496,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
 
     档位：
       高 = GLM（云端）/ MinerU（云端文档级，可选卡 mineru-ocr）
-      中 = 经典 PaddleOCR（默认本地，非 VL）
+      本 = HunyuanOCR-1.5（llama.cpp 本地，08-31 接入）
+      中 = 经典 PaddleOCR（本地，非 VL）
       低 = RapidOCR 兜底
     PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役。
-    Fallback 顺序：GLM → PaddleOCR → Rapid（文档级引擎不进 fallback），
+    Fallback 顺序：GLM → HunyuanOCR → PaddleOCR → Rapid（文档级引擎不进 fallback），
     顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
@@ -1512,6 +1515,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     paddle_enabled = paddle_cfg.get("enabled", True)
     mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
     mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
+    hunyuan_cfg = (ocr_eng_cfg.get("hunyuan", {}) or {})
+    hunyuan_enabled = hunyuan_cfg.get("enabled", True)  # 本地 llama.cpp；二进制/权重缺失时 available=False 自动跳过
 
     # --- Build all engines by card id ---
     engine_map: dict[str, tuple[str, Any]] = {}  # id -> (engine_id, engine_obj)
@@ -1574,6 +1579,19 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                 logger.error("MinerU OCR engine construction failed: %s", exc, exc_info=True)
         else:
             logger.info("MinerU-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
+
+    # HunyuanOCR-1.5 本地（llama.cpp 常驻服务，无需 key）：paddle 之前的本地兜底（08-31）
+    hunyuan_engine = None
+    if hunyuan_enabled:
+        try:
+            hunyuan_card = next(
+                (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "hunyuan-ocr"),
+                None,
+            ) or {}
+            hunyuan_engine = HunyuanOCREngine(card=hunyuan_card)
+            engine_map["hunyuan-ocr"] = ("hunyuan", hunyuan_engine)
+        except Exception as exc:
+            logger.error("HunyuanOCR engine construction failed: %s", exc, exc_info=True)
 
     # 经典 PaddleOCR（中档默认）
     paddle_engine = None
@@ -1714,7 +1732,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     by_engine = summary["by_engine"]
     calls_all = db.get_run_calls(run_id)
 
-    engine_order = ["glm", "paddleocr", "rapid", "mineru"]
+    engine_order = ["glm", "hunyuan", "paddleocr", "rapid", "mineru"]
     by_engine_sorted = sorted(by_engine, key=lambda x: engine_order.index(x["engine"]) if x["engine"] in engine_order else 99)
     err_by_engine = {}
     for c in calls_all:

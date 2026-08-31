@@ -49,6 +49,25 @@
       }
     },
     {
+      "id": "hunyuan-ocr",
+      "name": "HunyuanOCR-1.5（本地 / llama.cpp）",
+      "provider": "本地引擎",
+      "type": "visual",
+      "model_id": "HunyuanOCR-1.5-Q8_0",
+      "is_local": true,
+      "builtin": true,
+      "extra": {
+        "server_exe": "D:\\tmp\\hyocr15\\llamacpp\\rt\\llama-server.exe",
+        "model_path": "D:\\tmp\\hyocr15\\llamacpp\\HunyuanOCR-Q8_0.gguf",
+        "mmproj_path": "D:\\tmp\\hyocr15\\llamacpp\\mmproj-HunyuanOCR-Q8_0.gguf",
+        "port": 8123,
+        "auto_start": true,
+        "startup_timeout": 120,
+        "request_timeout": 600,
+        "output_format": "md"
+      }
+    },
+    {
       "id": "mineru-ocr",
       "name": "MinerU Cloud（文档级 / vlm）",
       "provider": "MinerU 云",
