@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
+> 最近核对：2026-09-05（backlog 假成品+prompt 膨胀批次：硬交付线第三门→第四门（识别完整性）/ run_output+GUI 重输出空壳拒写 / evidence 候选行跳过目录页去重——针灸学中药学候选末页 18/21→43）；2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
 
@@ -36,12 +36,12 @@ Fallback（逐页）：`glm-ocr → hunyuan-ocr → paddleocr → rapid-ocr`（�
 db 页记录
  → ① collect     _collect_page_blocks（沿用）+ 完整性预检（pending/error 计数）
  → ② page_polish 逐页选优（ocr_md_text > words重排 > ocr_text）+ 内容 hash（缓存 key）
- → ③ evidence    前40页宽松捞候选（宁滥勿缺，LLM 甄别）
+ → ③ evidence    前40页宽松捞候选（宁滥勿缺，LLM 甄别；目录页候选跳过不与 toc_text 重复）
  → ④ llm_structure 查缓存 output/structure_cache/{hash}.json → miss 则多层 LLM cascade
                    → 严格 JSON → 【确定性质检门】→ 不过门带反馈重试 ≤2 → 仍不过降级
  → ⑤ assemble    锚点切章（校验与切章共用 match_title_in_pages）+ 字数守恒 ≥95%
  → ⑥ render      clean_publish_markdown 唯一出出口 → MD(TOC) + TXT(纯文本) + EPUB3 → epubcheck 0错0警
-                  → 【硬交付线】三绿=pass 成品；不达标标「需复核」
+                  → 【硬交付线】四绿=pass 成品；不达标标「需复核」
 ```
 
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
@@ -148,7 +148,9 @@ python gui.py
 
 ## 硬交付线（T5）
 
-三绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
+四绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据 ④ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
+
+配套防线（假成品）：v2 无章可交（全页空白/被排除，report.chapters 空）时 render 只剩书名标题行——run_output 与 GUI「从缓存重输出」都拒写空壳并标 output error，不落 done。
 
 ## 回归（scripts/regress_v2.py）
 
