@@ -324,6 +324,8 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     if errors:
         logger.warning("MinerU 部分页失败: %s", {k: str(v)[:80] for k, v in errors.items()})
     if written:
+        # 文件日志与 db 同口径：MinerU 成功时静默曾导致「看不到它干活」被误判不可用（09-05）
+        logger.info("MinerU 文档级 OCR: 成功 %d 页，失败 %d 页", len(written), len(errors))
         db.add_log(fid, "INFO", f"MinerU 文档级 OCR: 成功 {len(written)} 页，失败 {len(errors)} 页")
         _status(file=filename, pages=f"{len(written)}/{total_pages}", stage="文本识别",
                 engine="mineru", dpi=render_dpi)
