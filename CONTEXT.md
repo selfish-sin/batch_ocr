@@ -20,12 +20,13 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 | 档位 | 引擎 | 默认 | 说明 |
 |---|---|---|---|
 | 高 | GLM-OCR | 可选 | 云端，需 API Key；页渲染 120 DPI（坑点 23 曾 100→150 提精度，2026-08-31 省 token 降回 120，约省 36%） |
+| 高·本地 | HunyuanOCR-1.5（hunyuan-ocr 卡） | 兜底 | llama.cpp Q8_0（D:\tmp\hyocr15，删前先迁移），免 Key；llama-server 跟随宿主进程退出（零孤儿），批次开始预热（`ocr.engines.hunyuan.preheat` 可关）；GUI 卡片显示服务真实状态（09-05） |
 | 高·文档级 | MinerU 云（mineru-ocr 卡） | 可选 | mineru.net v4 API，整 PDF 上传按页回填 md；免费 1000 页/天高优先；卡 key 留空走 `MINERU_API_KEY` |
 | **中** | **PaddleOCR 经典** | **是** | 常驻 worker；非 VL；输出 MD |
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
 | 退役 | 本地 MinerU / PaddleOCR-VL / VLM-OCR | — | 已删除适配器/worker 文件（git 历史可回溯），卡片与进程管理早前已移除 |
 
-Fallback（逐页）：`glm-ocr → paddleocr → rapid-ocr`（默认，顺序可配 `ocr.engines.fallback_order`；**文档级引擎 MinerU 不进此链**）。配了 `mineru.fallback: true`（默认，需 key）时主引擎（如 GLM）**单页失败/漏页 → 不直接掉 paddle/rapid → 循环后整批交 MinerU 文档级补漏 → 仍漏的页再走 paddle→rapid**（router.ocr_fallback_only，坑点 16）；**任意引擎**返回文本但明显乱码（替换符/控制符/单字符占比>60%/冷僻符号>15%，`assess_ocr_quality` 保守判）→ 视同单页失败——质量门纯文本分支对主/兜底各层全引擎生效（2026-08-27 推广），整链被拦返回 low_quality 失败页，MinerU 回填页质检不过不落库留给逐页兜底（坑点 23）；**永久错误**（missing_api_key/auth_error/quota_error）逐页不重试立即断出交兜底（router 补漏标记透传 primary_error_type）。**MinerU 补漏只吃漏页额度**（fitz doc.select 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度）；主引擎不健康（available=False 或熔断）→ **轮询等恢复**（每 2s 查 `primary_ok`，恢复即提前继续；上限 `ocr.document_fallback_wait_seconds` 默认 120s，**预计恢复超上限则不等待直接切**）→ 仍不可用才整本先走 MinerU。无 MinerU key → 不挂文档级兜底，失败页直接走 per-page 链。熔断参数可配（`ocr.circuit_breaker`：默认 5 次 / 30s 起步，**反复熔断冷却翻倍 30→60→120…封顶 `max_cooldown_seconds` 300s，成功归零**）。
+Fallback（逐页）：`glm-ocr → hunyuan-ocr → paddleocr → rapid-ocr`（默认，08-31 接入 hy；顺序可配 `ocr.engines.fallback_order`，短键名自动归一化（坑点 27）；**文档级引擎 MinerU 不进此链**）。配了 `mineru.fallback: true`（默认，需 key）时主引擎（如 GLM）**单页失败/漏页 → 不直接掉 paddle/rapid → 循环后整批交 MinerU 文档级补漏 → 仍漏的页再走 paddle→rapid**（router.ocr_fallback_only，坑点 16）；**任意引擎**返回文本但明显乱码（替换符/控制符/单字符占比>60%/冷僻符号>15%，`assess_ocr_quality` 保守判）→ 视同单页失败——质量门纯文本分支对主/兜底各层全引擎生效（2026-08-27 推广），整链被拦返回 low_quality 失败页，MinerU 回填页质检不过不落库留给逐页兜底（坑点 23）；**永久错误**（missing_api_key/auth_error/quota_error）逐页不重试立即断出交兜底（router 补漏标记透传 primary_error_type）。**MinerU 补漏只吃漏页额度**（fitz doc.select 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度）；主引擎不健康（available=False 或熔断）→ **轮询等恢复**（每 2s 查 `primary_ok`，恢复即提前继续；上限 `ocr.document_fallback_wait_seconds` 默认 120s，**预计恢复超上限则不等待直接切**）→ 仍不可用才整本先走 MinerU。无 MinerU key → 不挂文档级兜底，失败页直接走 per-page 链。熔断参数可配（`ocr.circuit_breaker`：默认 5 次 / 30s 起步，**反复熔断冷却翻倍 30→60→120…封顶 `max_cooldown_seconds` 300s，成功归零**）。
 
 ## v2 生成管线（core/generation/，T1-T6）
 
