@@ -3929,7 +3929,8 @@ class BatchOCRGUI:
             status_label.pack(side="right")
             if card_id == "hunyuan-ocr":
                 # 本地 llama-server 真实状态：后台探测（health 1.5s 超时），
-                # 不阻塞 UI；批次装配时 main.py 会自动预热，无需手动管理
+                # 不阻塞 UI；可手动「拉起服务」（_launch_hy_server），
+                # 批次装配时 main.py 仍会自动预热
                 self._refresh_hy_status_async(status_label, bg)
 
             slot_tags = []
@@ -3957,6 +3958,13 @@ class BatchOCRGUI:
 
             btn_row = tk.Frame(card_frame, bg=bg)
             btn_row.pack(fill="x", pady=(8, 0))
+            if card_id == "hunyuan-ocr":
+                # 手动拉起本地 llama-server（default-arg 绑定当前卡片的
+                # status_label，防循环变量晚绑定串卡）
+                hy_btn = self._btn(btn_row, "拉起服务", None, "ghost")
+                hy_btn.config(command=lambda b=hy_btn, sl=status_label:
+                              self._launch_hy_server(b, sl))
+                hy_btn.pack(side="left", padx=(0, 4))
             self._btn(btn_row, "编辑", lambda c=card: self._edit_card_dialog(c), "ghost").pack(
                 side="left", padx=(0, 4)
             )
@@ -3985,7 +3993,7 @@ class BatchOCRGUI:
         探测（health 1.5s 超时，adapter 内部 30s 缓存）在 daemon 线程做，
         不阻塞 UI；卡片重渲染后旧 label 已销毁，回 UI 前用 winfo_exists 防护。
         生命周期规则：服务跟随宿主进程退出，不留常驻；批次装配时自动预热
-        （main.py preheat），此处只如实显示，不提供手动启停。
+        （main.py preheat）；手动拉起走卡片「拉起服务」按钮（_launch_hy_server）。
         """
         def _probe():
             try:
@@ -3996,7 +4004,7 @@ class BatchOCRGUI:
                 elif eng.available:
                     text, color = "服务运行中 · 免 Key", T.SUCCESS
                 else:
-                    text, color = "未运行 · 首次使用自动拉起（约12s）", T.MUTED
+                    text, color = "未运行 · 点「拉起服务」或批次开始自动拉起（约12s）", T.MUTED
             except Exception:
                 return
             def _apply():
@@ -4007,6 +4015,63 @@ class BatchOCRGUI:
                     pass
             self.root.after(0, _apply)
         threading.Thread(target=_probe, daemon=True, name="hy-status").start()
+
+    def _hy_engine(self):
+        """GUI 进程内共享的 HunyuanOCREngine 实例（拉起按钮专用）。
+
+        必须常驻复用而非每次新建：_start_lock 串行化并发点击防双拉，
+        _proc 挂在实例上，atexit close() 在 GUI 退出时回收自己拉起的
+        llama-server（与批次子进程同口径——服务跟随宿主进程退出）。
+        """
+        eng = getattr(self, "_hy_engine_obj", None)
+        if eng is None:
+            from core.hunyuan_ocr_adapter import HunyuanOCREngine
+            eng = HunyuanOCREngine()
+            self._hy_engine_obj = eng
+        return eng
+
+    def _launch_hy_server(self, btn, status_label):
+        """手动拉起 HunyuanOCR llama-server（后台线程，冷启动约 12s）。
+
+        单飞防抖：拉起期间禁用按钮，重复点击直接忽略；已在运行的实例
+        （含批次子进程拉起的）经 ensure_server 首步 health 直接复用，
+        不会二次拉起。结果只改当前卡片状态行，不弹窗。
+        """
+        if getattr(self, "_hy_launching", False):
+            return
+        self._hy_launching = True
+        try:
+            btn.config(state="disabled", text="拉起中…")
+            status_label.config(text="拉起中 · 模型加载约 12s", fg=T.WARN)
+        except tk.TclError:
+            self._hy_launching = False
+            return
+
+        def _run():
+            eng = self._hy_engine()
+            ok = eng.ensure_server()
+            missing = not (eng.server_exe.is_file() and eng.model_path.is_file())
+
+            def _apply():
+                self._hy_launching = False
+                try:
+                    if not btn.winfo_exists():
+                        return
+                    btn.config(state="normal", text="拉起服务")
+                    if not status_label.winfo_exists():
+                        return
+                    if ok:
+                        status_label.config(text="服务运行中 · 免 Key", fg=T.SUCCESS)
+                    elif missing:
+                        status_label.config(text="⚠ 本地服务文件缺失", fg=T.WARN)
+                    else:
+                        status_label.config(
+                            text="拉起失败 · 详见 output/logs/hunyuan_server.log", fg=T.WARN)
+                except tk.TclError:
+                    pass
+            self.root.after(0, _apply)
+
+        threading.Thread(target=_run, daemon=True, name="hy-launch").start()
 
     def _edit_slot_card(self, slot_key, pool_type):
         card_id = self.slot_vars[slot_key].get()
