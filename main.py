@@ -1112,6 +1112,10 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
         opts = GenerateOptions(file_path=str(filepath), epub=want_epub)
         v2 = _v2_generate(output_dir, out_stem, dps, opts, _v2_progress_cb(filename))
         report = v2.get("report") or {}
+        # 假成品防线：所有页空白/被排除时 assemble 无章可交，render 兜底只剩
+        # 书名标题行——这种空壳不是成品，写出+标 done = 空 md 假 done
+        if not (report.get("chapters") or []):
+            raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
         if want_md:
             md_path.parent.mkdir(parents=True, exist_ok=True)
             md_path.write_text(v2.get("md") or "", encoding="utf-8")

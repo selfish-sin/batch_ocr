@@ -204,5 +204,29 @@ class BlankRescueTests(unittest.TestCase):
             db.close()
 
 
+class EmptyShellOutputGuardTests(unittest.TestCase):
+    """假成品防线：全空白书 v2 无章可交时 render 兜底只剩书名标题行，
+    run_output 必须拒写空壳并标 error，不得静默标 done。"""
+
+    def test_run_output_rejects_empty_chapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "t.db"))
+            fake = os.path.join(tmp, "a.pdf")
+            Path(fake).write_bytes(b"%PDF-1.4")
+            fid = db.add_file(fake, total_pages=1)["id"]
+            db.add_page(fid, 1)
+            db.update_page_ocr(fid, 1, "done", text="", engine="blank_skip")
+            empty_v2 = {"md": "## a\n\n", "txt": "", "epub": None,
+                        "report": {"structure_mode": "single_chapter",
+                                   "chapters": [], "quality": {"overall": "review"}}}
+            with patch("core.generation.pipeline.generate", return_value=empty_v2):
+                _, res = run_output(db, fake, tmp, force=True, output_name="a")
+            self.assertIn("error", res)
+            self.assertIn("无有效内容", res["error"])
+            self.assertFalse((Path(tmp) / "markdown" / "a.md").exists())
+            self.assertFalse(db.is_stage_done(fid, "output"))
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3012,6 +3012,13 @@ class BatchOCRGUI:
                               GenerateOptions(file_path=str(filepath or ""),
                                               epub=bool(want_epub)))
 
+            # 假成品防线：无章可交时 render 只剩书名标题行——空壳拒绝落盘
+            report = result.get("report") or {}
+            if not (report.get("chapters") or []):
+                db.mark_stage(fid, "output", "error")
+                db.add_log(fid, "ERROR", "从缓存重输出拒绝：识别页无有效内容（全空白/被排除）")
+                return False, "无有效内容（识别页全空白），未写出文件"
+
             generated = []
             if want_md:
                 p = Path(out_dir) / "markdown" / f"{stem}.md"
@@ -3031,9 +3038,13 @@ class BatchOCRGUI:
                     p.write_text(result["txt"], encoding="utf-8")
                     generated.append("txt")
 
+            if not generated:
+                db.mark_stage(fid, "output", "error")
+                db.add_log(fid, "ERROR", "从缓存重输出失败：所有选中格式均未产出")
+                return False, "无格式产出成功"
             db.mark_stage(fid, "output", "done")
-            db.add_log(fid, "INFO", f"从缓存重输出: {', '.join(generated) if generated else '无'}")
-            return (len(generated) > 0), f"生成 {', '.join(generated) if generated else '无'}"
+            db.add_log(fid, "INFO", f"从缓存重输出: {', '.join(generated)}")
+            return True, f"生成 {', '.join(generated)}"
         except Exception as e:
             return False, f"异常: {e}"
 
