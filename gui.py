@@ -3905,10 +3905,15 @@ class BatchOCRGUI:
                 status_text, status_color = "已填 API Key", T.SUCCESS
             else:
                 status_text, status_color = "⚠ 未填 API Key", T.WARN
-            tk.Label(
+            status_label = tk.Label(
                 name_row, text=status_text, font=self._font(8, bold=True),
                 bg=bg, fg=status_color, anchor="e",
-            ).pack(side="right")
+            )
+            status_label.pack(side="right")
+            if card_id == "hunyuan-ocr":
+                # 本地 llama-server 真实状态：后台探测（health 1.5s 超时），
+                # 不阻塞 UI；批次装配时 main.py 会自动预热，无需手动管理
+                self._refresh_hy_status_async(status_label, bg)
 
             slot_tags = []
             if card_id == self.slot_vars["ocr"].get():
@@ -3956,6 +3961,35 @@ class BatchOCRGUI:
         self._btn(parent, "添加模型", lambda v=is_visual: self._add_card(v), "ghost").pack(
             fill="x", pady=8, padx=2
         )
+
+    def _refresh_hy_status_async(self, status_label, bg):
+        """后台探测 HunyuanOCR llama-server 状态并刷新卡片文字。
+
+        探测（health 1.5s 超时，adapter 内部 30s 缓存）在 daemon 线程做，
+        不阻塞 UI；卡片重渲染后旧 label 已销毁，回 UI 前用 winfo_exists 防护。
+        生命周期规则：服务跟随宿主进程退出，不留常驻；批次装配时自动预热
+        （main.py preheat），此处只如实显示，不提供手动启停。
+        """
+        def _probe():
+            try:
+                from core.hunyuan_ocr_adapter import HunyuanOCREngine
+                eng = HunyuanOCREngine()
+                if not (eng.server_exe.is_file() and eng.model_path.is_file()):
+                    text, color = "⚠ 本地服务文件缺失", T.WARN
+                elif eng.available:
+                    text, color = "服务运行中 · 免 Key", T.SUCCESS
+                else:
+                    text, color = "未运行 · 首次使用自动拉起（约12s）", T.MUTED
+            except Exception:
+                return
+            def _apply():
+                try:
+                    if status_label.winfo_exists():
+                        status_label.config(text=text, fg=color)
+                except tk.TclError:
+                    pass
+            self.root.after(0, _apply)
+        threading.Thread(target=_probe, daemon=True, name="hy-status").start()
 
     def _edit_slot_card(self, slot_key, pool_type):
         card_id = self.slot_vars[slot_key].get()
