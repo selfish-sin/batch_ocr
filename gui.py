@@ -250,6 +250,21 @@ def release_stuck_grab(root):
     return True
 
 
+def parse_tkdnd_files(data):
+    """解析 TkDND `<<Drop>>` 事件携带的文件列表为路径列表。
+
+    TkDND 格式：多路径以空格分隔，含空格的路径用 {} 包裹，如
+    `{C:/my dir/a.pdf} C:/b.pdf`。不能把整串当一个路径——资源管理器
+    多选拖入（无空格路径）会解析成单个不存在路径而被整批丢弃。
+    """
+    paths = []
+    for braced, plain in re.findall(r"\{([^{}]*)\}|(\S+)", data or ""):
+        path = (braced or plain).strip()
+        if path:
+            paths.append(path)
+    return paths
+
+
 class Theme:
     # 对比度刻意压低：灰墨 + 浅暖灰，避免硬黑/硬白
     BG = "#F0EDE8"
@@ -1422,22 +1437,11 @@ class BatchOCRGUI:
             pass
 
     def _on_dnd_drop(self, event):
-        data = event.data.strip()
         files = []
-
-        if '{' in data:
-            parts = data.split('}')
-            for part in parts:
-                if '{' in part:
-                    path = part.split('{', 1)[1].strip()
-                    if path:
-                        abs_path = os.path.abspath(path)
-                        if os.path.exists(abs_path):
-                            files.append(abs_path)
-        else:
-            path = data.strip()
-            if path and os.path.exists(path):
-                files.append(os.path.abspath(path))
+        for path in parse_tkdnd_files(event.data):
+            abs_path = os.path.abspath(path)
+            if os.path.exists(abs_path):
+                files.append(abs_path)
 
         if files:
             self._on_drop(files)
