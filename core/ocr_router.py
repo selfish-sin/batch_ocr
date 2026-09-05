@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+from collections import Counter
 from typing import Any, Optional
 
 
@@ -40,8 +41,8 @@ def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
     body = "".join(text.split())  # 只看内容字符，空白不计
     if len(body) < 6:
         return True, ""  # 太短的页不判（章题页/插图页/扉页合法）
-    top_char = max(set(body), key=body.count)
-    if body.count(top_char) / len(body) > 0.6:
+    top_char, top_count = Counter(body).most_common(1)[0]
+    if top_count / len(body) > 0.6:
         return False, f"repeated_char:{top_char!r}"
     unknown = len(_KNOWN_OCR_CHARS.sub("", body))
     if unknown / len(body) > 0.15:
