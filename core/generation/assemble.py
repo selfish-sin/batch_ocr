@@ -300,17 +300,22 @@ def _conservation(page_blocks: list[dict], chapters: list[dict],
 
 
 def delivery_verdict(report: dict) -> str:
-    """硬交付线：三绿 = pass（成品），任一不达标 = review（需人工复核）。
+    """硬交付线：四绿 = pass（成品），任一不达标 = review（需人工复核）。
 
-    三绿：① epubcheck 0错0警；② 守恒 ≥95%；③ structure_mode 有依据
-    （llm / no_chapters / glm_headings；single_chapter 是 LLM 全败兜底 → review）。
+    四绿：① epubcheck 0错0警；② 守恒 ≥95%；③ structure_mode 有依据
+    （llm / no_chapters / glm_headings；single_chapter 是 LLM 全败兜底 → review）；
+    ④ 识别完整（无 pending/error 页——正文里以「⚠️ 识别失败」呈现的页不算成品）。
+    缺 recognition 键按 0 处理（不落库的裸报告不误伤）。
     """
     structure_ok = report.get("structure_mode") in ("llm", "no_chapters", "glm_headings")
     epub_ok = bool((report.get("epubcheck") or {}).get("pass"))
     conserv_ok = bool((report.get("conservation") or {}).get("ok"))
+    rec = report.get("recognition") or {}
+    recognition_ok = not (rec.get("pending_pages") or rec.get("error_pages"))
     quality = report.setdefault("quality", {})
     quality["gates"] = {"epubcheck": epub_ok, "conservation": conserv_ok,
-                        "structure": structure_ok}
-    overall = "pass" if (structure_ok and epub_ok and conserv_ok) else "review"
+                        "structure": structure_ok, "recognition": recognition_ok}
+    overall = "pass" if (structure_ok and epub_ok and conserv_ok
+                         and recognition_ok) else "review"
     quality["overall"] = overall
     return overall

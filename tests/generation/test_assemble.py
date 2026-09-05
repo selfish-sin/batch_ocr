@@ -249,6 +249,32 @@ class TestDeliveryVerdict(unittest.TestCase):
         self.assertEqual(delivery_verdict(self._report(structure_mode="no_chapters")),
                          "pass")
 
+    def test_recognition_pending_review(self):
+        """识别有 pending 页 → 不成品，标 review（假成品防线④）。"""
+        r = self._report(recognition={"pending_pages": 2, "error_pages": 0})
+        self.assertEqual(delivery_verdict(r), "review")
+        self.assertFalse(r["quality"]["gates"]["recognition"])
+
+    def test_recognition_error_review(self):
+        """识别有 error 页（正文以⚠块呈现）→ 不成品。"""
+        r = self._report(recognition={"pending_pages": 0, "error_pages": 1})
+        self.assertEqual(delivery_verdict(r), "review")
+        self.assertFalse(r["quality"]["gates"]["recognition"])
+
+    def test_recognition_complete_pass(self):
+        """识别完整（pending=0 且 error=0）+ 其余三绿 → pass。"""
+        self.assertEqual(
+            delivery_verdict(self._report(recognition={"pending_pages": 0,
+                                                       "error_pages": 0})),
+            "pass")
+
+    def test_recognition_key_absent_treated_complete(self):
+        """裸报告无 recognition 键 → 当 0 处理不误伤（其余三绿仍 pass）。"""
+        r = self._report()
+        r.pop("recognition", None)
+        self.assertEqual(delivery_verdict(r), "pass")
+        self.assertTrue(r["quality"]["gates"]["recognition"])
+
 
 if __name__ == "__main__":
     unittest.main()
