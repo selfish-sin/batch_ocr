@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
+> 最近核对：2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
 
@@ -30,7 +30,7 @@ Fallback（逐页）：`glm-ocr → hunyuan-ocr → paddleocr → rapid-ocr`（�
 
 ## v2 生成管线（core/generation/，T1-T6）
 
-`pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, txt, epub, report}` 是唯一入口（main.py `run_output` / `save_markdown_output` / `save_txt_output` / `save_epub_output` / `save_epub_from_text|file` 全部走它）。
+`pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, txt, epub, report}` 是唯一入口（main.py `run_output` / GUI 缓存重输出 `_reoutput_one` / `save_markdown_output` / `save_txt_output` / `save_epub_output` / `save_epub_from_text|file` 全部走它——重输出多格式选中时**只 generate 一次**，md/txt/epub 从单次结果落盘；2026-09-05 优化，原逐格式各跑一次整管线）。
 
 ```
 db 页记录
@@ -69,7 +69,7 @@ db 页记录
 |---|---|
 | `core/generation/pipeline.py` | 六阶段编排 + GenerateOptions + 报告契约（改输出流程时读） |
 | `core/generation/providers.py` | LLMLayer/LLMCascade 多层 LLM 级联 + load_struct_layers（配结构层/层降级逻辑） |
-| `core/generation/llm_structure.py` | recover_structure + quality_gate + match_title_in_pages（结构恢复/质检门） |
+| `core/generation/llm_structure.py` | recover_structure + quality_gate + match_title_in_pages（结构恢复/质检门）；定位器带 `pb["_norm_lines"]` 行归一化懒缓存——质检门逐条目与切章逐锚点共用同一批页块，每行只归一化一次（2026-09-05） |
 | `core/generation/evidence.py` | 前40页证据收集 + is_toc_page_loose（导入自 text_utils） |
 | `core/generation/assemble.py` | 锚点切章 + 守恒 + delivery_verdict（硬交付线） |
 | `core/generation/polish.py` | 逐页规整 + outline 缓存（compute_cache_key/load/save） |
@@ -78,7 +78,7 @@ db 页记录
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline） |
 | `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
-| `core/mineru_api.py` | MinerU 云客户端：file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块） |
+| `core/mineru_api.py` | MinerU 云客户端：file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块）；多块**并行**上传/轮询（`MinerUClient(max_concurrent)`，adapter 接线默认 2，2026-09-05——大书整本文档级不再串行叠加等待） |
 | `core/mineru_cloud_adapter.py` | MinerUCloudEngine：文档级引擎（document_level），usage 按文档一条（extra.batch_pages） |
 | `core/desktop_notify.py` | 托盘气泡通知（Shell_NotifyIconW NIF_INFO）+ Notifier 限流策略（改通知口径/样式时读） |
 | `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
@@ -132,7 +132,7 @@ python gui.py
 | 12 | 章数 sanity | 质检门 LLM 大纲章数 ∈[1,120]；glm_headings 锚点来自 OCR 实页无幻觉风险，回归判据按页数放宽（680 页辞典 262 词条真实） |
 | 13 | 识别未完成 | blank 0.98 终判 + engine="blank_inferred"；一次性修复函数改写历史 empty_ocr_text 错误页；GUI 批次前弹汇总 |
 | 14 | 批量静默丢书 | `run_recognize/run_output` 前置段（add_file/update_file_status 等）在各自 try 之外，WAL 锁竞争会抛；旧串行循环（PaddleOCR 单 worker 强制 workers=1）无 try/except，一本抛错即中断后续书且不入库→凭空消失（实测 6 本只做 3 本）。`run_workflow._safe_do` 兜底：隔离未捕获异常 + 尽力补 error 行 + 标失败，串行/并发两条路径共用（tests/test_batch_isolation.py 锁） |
-| 15 | MinerU 云文档级 | 契约：`POST /api/v4/file-urls/batch`（JSON 拿预签名 PUT）→ `PUT` 原字节（无 Content-Type）→ 系统自动提交 → 轮询 `extract-results/batch/{batch_id}`；单文件 ≤200 页/200MB（client 按 190 页切块，fitz `doc.select` 只导需 OCR 页省额度）；按页切分用 `*_content_list_v2.json`（**每页一个块列表**，文本嵌 `content.paragraph_content[]`，页序即 0 基 page_idx）或 `*_content_list.json`（扁平带 page_idx）；页眉/页脚/页码块丢弃，API 水印横幅 `...... MinerU · API ......` 过滤（免费档偶发注入）。run_recognize 检测 `document_level` 走 `_document_ocr_pages`，空 md 页留给逐页兜底（blank 0.98 终判），全失败全部页走逐页；无 key 时主引擎落 paddle（tests/test_mineru_api.py + test_document_ocr.py 锁） |
+| 15 | MinerU 云文档级 | 契约：`POST /api/v4/file-urls/batch`（JSON 拿预签名 PUT）→ `PUT` 原字节（无 Content-Type）→ 系统自动提交 → 轮询 `extract-results/batch/{batch_id}`；单文件 ≤200 页/200MB（client 按 190 页切块，fitz `doc.select` 只导需 OCR 页省额度；多块并行，`max_concurrent` 默认 2——2026-09-05）；按页切分用 `*_content_list_v2.json`（**每页一个块列表**，文本嵌 `content.paragraph_content[]`，页序即 0 基 page_idx）或 `*_content_list.json`（扁平带 page_idx）；页眉/页脚/页码块丢弃，API 水印横幅 `...... MinerU · API ......` 过滤（免费档偶发注入）。run_recognize 检测 `document_level` 走 `_document_ocr_pages`，空 md 页留给逐页兜底（blank 0.98 终判），全失败全部页走逐页；无 key 时主引擎落 paddle（tests/test_mineru_api.py + test_document_ocr.py 锁） |
 | 16 | MinerU 文档级兜底 | `config ocr.engines.mineru.fallback`（**默认 true**，需 key）时：主引擎（GLM）**单页失败/漏页** → `ocr_image` 返回 `document_fallback_needed` 标记（不试 paddle/rapid 链，非熔断原因保留逐页重试），循环后 `_rescue_with_document_fallback` 整批走 `_document_ocr_pages` 补漏，仍漏的页 `_fallback_rescue_pages` 用 `ocr_fallback_only`（paddle→rapid）逐页补；**补漏省额度**：fitz `doc.select` 只把漏页抽成临时 PDF 上传（漏 N 页花 N 页额度，`extra.batch_pages` 记实际页数），不是整本；主引擎不健康（`available=False` 或熔断开）→ **轮询等恢复**（每 2s 查 `primary_ok`，`_wait_for_primary_recovery`；上限 `ocr.document_fallback_wait_seconds` 默认 120s，预计恢复超上限不等待直接切），恢复后 2.7 前用主引擎重试失败页（`_retry_pages_with_primary`），仍失败才整本/整批走 MinerU；熔断+document_fallback 时标记原因含 circuit_breaker、`_ocr_worker` 不重试；GLM 与 MinerU 同时挂 → 页 error 可见失败而非静默慢爬（tests/test_document_ocr.py + test_ocr_router.py 锁） |
 | 17 | 多路径分隔符用 `\|` 不用 `;` | Windows 文件名**允许 `;`**（书名「作者;作者」常见，实测卷1/卷3 文件名含分号），GUI 曾用 `;` 连接多路径 + scanner 按 `;` 拆分 → 含分号文件名被切碎报「输入路径不存在」；改用 `\|`（Windows 文件名禁止 `\|`）做分隔（scanner.py + gui.py 全部 join/split，tests/test_scanner.py 锁）；CLI 手输多路径用 `\|` |
 | 18 | 托盘/通知口径 | 关窗=收托盘（`root.withdraw()`，后台继续），真正退出只能走托盘菜单「退出」（`_quit_app`：taskkill 树 + `os._exit`）；气泡 `NIM_MODIFY` 必须用注册时同一 hWnd+uID（pystray 注册 uID=`id(icon)` 截断 32 位，core/tray_icon.py 暴露 hwnd/uid，core/desktop_notify.py 构造 NOTIFYICONDATAW）；通知**只发必须人工处理**的事件（批次完成/需复核 book_done review/识别未完整/llm_degraded 的 missing_api_key·auth_error·quota_error/批次异常退出），自动兜底（network、rate_limited、cooldown、逐页失败）不弹只进日志；`start.bat` 必须 `start "" wscript` 让 cmd 立即退出，否则黑窗挂全程；**任务栏/弹窗图标**用项目 `QQ_...ico`（gui.py `WINDOW_ICON_FILE`：`iconbitmap(path)` 设当前窗口 + `iconbitmap(default=path)` 让弹窗继承；tkinter getter 读不回路径属正常，用 WM_GETICON 验证）（tests/test_desktop_notify.py 锁） |
