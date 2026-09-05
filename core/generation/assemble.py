@@ -112,6 +112,16 @@ def _slice_md(page_blocks: list[dict], start_pi: int, start_li: int,
       早期版本把锚点页整个划给下一章，锚点前的半页内容被静默丢弃
       （K3 温病学守恒 67% 的根因）
     """
+    if not page_blocks:
+        # 09-04 半截 PDF 事故防线②：上游识别产出 0 页时空列表一路滑到这里，
+        # 裸 IndexError（list index out of range）毫无排查价值——抛带语义的错误
+        raise ValueError(
+            "page_blocks 为空：上游识别产出 0 页（检查 recognize 是否假 done / "
+            "PDF 是否残缺）")
+    if start_pi >= len(page_blocks):
+        raise ValueError(
+            f"start_pi={start_pi} 越界（page_blocks 共 {len(page_blocks)} 页）——"
+            "锚点与页块列表不一致")
     if start_pi == end_pi:
         pb = page_blocks[start_pi]
         if pb.get("page_num") in skip_pages or _is_chart_placeholder(pb):
@@ -171,6 +181,11 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
     {chapters, outline_final, conservation, mode, skipped_chapters}
     chapters: [{title, md, level, front_matter, start_page, chars}]
     """
+    if not page_blocks:
+        # 09-04 半截 PDF 事故防线②：0 页进入组装会在切片/守恒处裸抛 IndexError，
+        # 这里直接给可排查的语义错误
+        raise ValueError(
+            "assemble_blocks: page_blocks 为空——上游识别 0 页或结果未落库，拒绝空组装")
     # 锚点跳过页 = 宽松判定 ∪ LLM toc_pages ∪ 连续块补齐（与质检门同口径，
     # 保证「校验命中 = 切章命中」）
     skip_pages = set(expand_toc_page_range(sorted(

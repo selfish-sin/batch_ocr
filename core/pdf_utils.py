@@ -17,9 +17,17 @@ def get_pdf_page_count(pdf_path: str) -> int:
     获取PDF总页数（不加载页面内容到内存）。
 
     只读取PDF元数据，即使几百MB的PDF也能瞬间返回页数。
+
+    残缺 PDF（如下载未完成）PyMuPDF 会走修复模式**静默返 0 页**而不抛
+    FileDataError——0 页在下游意味着「识别零页→假 done→空页 IndexError」
+    整条假成品链（09-04 事故）。合法 PDF 至少 1 页，0 页视同文件损坏，
+    抛 FileDataError 让调用方走 error 口径（防线③）。
     """
     import fitz  # PyMuPDF
     with fitz.open(pdf_path) as doc:
+        if doc.page_count <= 0:
+            raise fitz.FileDataError(
+                f"PDF 页数为 0（文件残缺或损坏？）: {pdf_path}")
         return doc.page_count
 
 

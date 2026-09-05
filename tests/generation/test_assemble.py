@@ -252,3 +252,22 @@ class TestDeliveryVerdict(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptyPageBlocksGuardTests(unittest.TestCase):
+    """防线②（09-04 半截 PDF 事故）：0 页空列表进组装曾裸抛
+    「list index out of range」，必须换成带语义的 ValueError。"""
+
+    def test_assemble_blocks_empty_raises_valueerror(self):
+        with self.assertRaises(ValueError):
+            assemble_blocks([], {"mode": "single_chapter"})
+
+    def test_slice_md_empty_raises_valueerror(self):
+        from core.generation.assemble import _slice_md
+        with self.assertRaises(ValueError):
+            _slice_md([], 0, 0, 0, 0, set())
+
+    def test_slice_md_start_out_of_range_raises_valueerror(self):
+        from core.generation.assemble import _slice_md
+        with self.assertRaises(ValueError):
+            _slice_md(book_a(), 99, 0, 99, 0, set())
