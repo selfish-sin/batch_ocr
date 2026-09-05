@@ -368,6 +368,32 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
     return error_pages, used_engine
 
 
+def _blank_terminal_judge(img, pn, text_fallback):
+    """重试/补漏穷尽后的空白终判（0.98 阈值）：近全白页按空白收尾。
+
+    历史坑点：28 页「全链空」实为漏判空白页；但「全链空」也可能是不可见
+    文字层标题页——文本层有字先兜底（坑点 26）。返回结果 dict 或 None
+    （非空白页，交给后续兜底/标 error）。
+    """
+    if not _is_blank_page(img, threshold=0.98):
+        return None
+    fb_text = (text_fallback or {}).get(pn, "")
+    if len(fb_text.strip()) >= 2:
+        logger.info("空白终判被文本层兜底: page=%d", pn)
+        return {
+            "page_num": pn, "text": fb_text, "md_raw": "",
+            "confidence": 0.5, "words": [],
+            "engine": "pdf_text_fallback",
+            "error_msg": "blank_inferred, fallback=pdf_text", "ok": True,
+        }
+    logger.info("复判为空白页: page=%d", pn)
+    return {
+        "page_num": pn, "text": "", "md_raw": "",
+        "confidence": 1.0, "words": [], "engine": "blank_inferred",
+        "error_msg": None, "ok": True,
+    }
+
+
 def _fallback_rescue_pages(db, ocr, fid, error_pages, results_by_page,
                            failed_images, used_engine):
     """文档级补漏后仍失败的页，用本地 fallback 链（paddle→rapid）逐页最后救援。
@@ -742,24 +768,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     db.increment_page_retry(fid, pn)
                                 time.sleep(1)
                     # 重试穷尽且无文本：放宽阈值 0.98 复判空白页（T8 补漏）。
-                    # 历史 28 页「全链空」实为漏判空白页——近全白占比 ≥98% 即按空白收尾。
-                    # 但「全链空」也可能是不可见文字层标题页：文本层有字先兜底（坑点 26）。
-                    if _is_blank_page(img, threshold=0.98):
-                        fb_text = text_fallback.get(pn, "")
-                        if len(fb_text.strip()) >= 2:
-                            logger.info("重试穷尽空白复判被文本层兜底: page=%d", pn)
-                            return {
-                                "page_num": pn, "text": fb_text, "md_raw": "",
-                                "confidence": 0.5, "words": [],
-                                "engine": "pdf_text_fallback",
-                                "error_msg": "blank_inferred, fallback=pdf_text", "ok": True,
-                            }
-                        logger.info("重试穷尽后复判为空白页: page=%d", pn)
-                        return {
-                            "page_num": pn, "text": "", "md_raw": "",
-                            "confidence": 1.0, "words": [], "engine": "blank_inferred",
-                            "error_msg": None, "ok": True,
-                        }
+                    res = _blank_terminal_judge(img, pn, text_fallback)
+                    if res is not None:
+                        return res
                     # 缓存失败页原图：文档级补漏（MinerU）后仍漏的页，
                     # 用它走 paddle/rapid 最后救援，避免重渲染整本 PDF
                     with ocr_lock:
@@ -917,6 +928,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     db, ocr, fid, error_pages, results_by_page, failed_images,
                     used_engine=used_engine,
                 )
+            # 注：到这里的 error_pages 均已过页级空白终判（_ocr_worker 循环后），
+            # 不再重复复判——救援失败仍标 error 是诚实口径（09-05 针灸学 page370：
+            # 三层全空且非空白，371/372 成功仍整本 error；口径如需 partial 需拍板）。
 
             # 按页序拼装 all_text
             for pn in range(1, total_pages + 1):
