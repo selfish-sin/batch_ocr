@@ -1656,6 +1656,13 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         logger.warning(
             "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
         fallback_order = _DEFAULT_FALLBACK_ORDER
+    # 旧配置/旧默认链里的短键名（glm/mineru/hunyuan/rapid）归一化成 engine_map
+    # 的注册键，避免每次启动刷「Fallback 引擎 mineru 未配置或未构建成功」误导日志
+    fallback_order = [
+        {"glm": "glm-ocr", "mineru": "mineru-ocr",
+         "hunyuan": "hunyuan-ocr", "rapid": "rapid-ocr"}.get(fid, fid)
+        for fid in fallback_order
+    ]
     fallback_engines: list[tuple[str, Any]] = []
     seen_ids: set[str] = set()
     for fid in fallback_order:
