@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
+> 最近核对：2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
 
@@ -143,6 +143,7 @@ python gui.py
 | 24 | 页池双重过滤，两道都不能删 | run_recognize 的页有两道防线：① `pdf_to_images(only_pages=set(pnums))` 在 fitz 层**渲染前**跳过文本层页/缓存命中页——混合 PDF 不再白渲染几百张 150 DPI 位图（主线程串行拉取时渲染就是吞吐上限）；② 主循环「pn∉pnums 则跳过」是双保险——非标准页源（如测试注入的全量迭代器）绕过源头过滤后，会重复 OCR 并**覆盖文档级分支已落库的页**。2026-08-27 实施 ① 时把 ② 当死分支误删，全量测试当场抓到（mineru 页被 fake-doc 覆盖），be8e62c 恢复。删任一道都会回归（tests/test_pdf_utils.py + tests/test_document_ocr.py 锁） |
 | 25 | `_exec(sql, params=None)` 是「0 绑定」，SQL 带 ? 必炸 | `Database._exec` 的 `params=None` 分支走 `execute(sql)`（不带参数），SQL 里留有占位符即抛 ProgrammingError「Incorrect number of bindings supplied」（0 绑定 vs N 占位）；空元组 `()` 同样是 0 绑定，也炸。2026-08-27 `get_mineru_daily_pages` 无参分支传 `(day,) if day else None` → 三处生产调用（GUI 用量页 / run_workflow 开始前 `[额度]` 行 / 完成汇总行）全部抛错被 except 吞成 warning，额度永远查不出；测试全绿是因为只覆盖显式传 day 分支。对策：可选过滤条件恒绑定 1 参（day=None 时绑显式 NULL 让 COALESCE 回落默认值），无参路径必须有用例锁（tests/test_mineru_quota.py::test_no_arg_defaults_to_today）。通用教训：新增带占位符的查询时，params 语义先对齐 _exec（None≠no-op），参数分支全覆盖 |
 | 26 | 纯章节标题页被判空白 → 章节锚全丢 → single_chapter 复核 | z-library 混合 PDF 常见「整页只有一个章标题」（如「爱的建构」「爱与艺术」「结\\n论」，5~7 字符）：文本层 `extract_pdf_text_pages(min_chars=20)` 把它排除在文本层外 → 进 OCR 队列 → 该文字层渲染全白（不可见文字层）→ `_is_blank_page` 通过 → 整页被空白吞（blank_skip/blank_inferred）→ 全书章节标题在正文里匹配 0 次 → 质检门命中率 0/8 → 降级 single_chapter → 标「需人工复核」（2026-08-27 实录 2 本：共产主义假设/爱的多重奏，历史 71 本 0 本）。**对策（2026-08-27 已修）**：`_classify_pdf_pages` 的 text_fallback 本就含所有短文本页（get_text 非空即入表，零额外成本）；`_ocr_worker` 两处 blank 分支（渲染 0.995 直接 skip / 重试穷尽 0.98 复判）落库前先查 text_fallback，`len(strip)≥2` 有字则用 `pdf_text_fallback` 兜底落库（同 OCR 失败链口径，confidence 0.5），保住章节锚；真白页（text_fallback 无此页）照旧 blank（坑点 13 判定不变，tests/test_recognize_logic.py::BlankRescueTests 双用例锁：rescue 与真白各一） |
+| 27 | 09-05 排查误判三连：无日期日志 + MinerU 成功静默 + 读超时内部重试占槽 | batch_ocr.log 纯时分秒跨月追加，08-27 旧事故日志被当成「今天刚发生」，MinerU 被误判不可用（实际当天 3 次调用全成功、救援 234 页）——**根因一是日志无日期**：`setup_logging` datefmt 改 `%Y-%m-%d %H:%M:%S`（core/utils.py）。**根因二是 MinerU 成功时只写 db 不写文件日志**：`_document_ocr_pages` 成功分支补 `logger.info`（与 db.add_log 同文案）。**GLM 雪崩放大器**：读超时 60s 会触发 urllib3 Retry(total=3) 内部重试，一次调用挂 3×60s 占死 max_concurrent=2 的槽位、放大 429 雪崩——`build_retry_session` 改 `read=0`（读超时不内部重试，上层页级重试接管；core/generation/providers.py）。同批：`get_pdf_page_count` 0 页抛 FileDataError（防线③，09-04 半截 PDF 事故收尾，防线①由主 try except 标 error 天然覆盖）+ `assemble_blocks/_slice_md` 空页列表抛带语义 ValueError（防线②，tests/test_pdf_utils.py + tests/generation/test_assemble.py 锁）；`fallback_order` 短键名（glm/mineru/hunyuan/rapid）归一化注册键（绝根「Fallback 引擎 mineru 未配置」误导日志）。**遗留口径待拍板**：少数页真失败（非空白，页级 0.98 终判不接）→ 整本标 error（09-05 针灸学 372 页仅 1 页失败整本 error）；如需「高成功率标 partial/done+审计」是交付语义变更，须用户决策 |
 
 ## 硬交付线（T5）
 
