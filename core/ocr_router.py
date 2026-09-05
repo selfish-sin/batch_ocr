@@ -89,6 +89,7 @@ class OCREngineRouter:
         primary_engine_id: Optional[str] = None,
         fallback_engines: Optional[list[tuple[str, Any]]] = None,
         document_fallback: Any = None,
+        hunyuan_engine: Any = None,
         cb_failure_threshold: int = 5,
         cb_cooldown_sec: float = 30.0,
         cb_cooldown_cap: float = 300.0,
@@ -112,6 +113,9 @@ class OCREngineRouter:
         # 文档级兜底引擎（如 MinerU 云）：熔断时不走本地 fallback，交 run_recognize
         # 做整本文档级救援。只当主引擎用，不能进 per-page fallback 链。
         self.document_fallback = document_fallback
+        # 本地常驻服务引擎（HunyuanOCR llama-server），供 preheat_local_servers 预热；
+        # 线程镜像路由克隆不传此项 → 预热自然只在主路由发生一次
+        self.hunyuan_engine = hunyuan_engine
 
         self._fallbacks: list[tuple[str, Any]] = []
         seen: set[int] = set()
@@ -145,6 +149,32 @@ class OCREngineRouter:
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
         self._cb_lock = threading.Lock()
+
+    def preheat_local_servers(self) -> None:
+        """后台预热本地常驻服务（目前仅 HunyuanOCR llama-server）。
+
+        daemon 线程里 ensure_server()：冷启动 ~12s 与主引擎前几页识别并行，
+        轮到 hy 兜底时 0 等待。服务生命周期=跟随宿主进程（宿主退出服务即退，
+        不留常驻/孤儿）；外部已跑的实例经 health_check 直接复用。
+        无 hunyuan_engine（测试/线程镜像克隆）时是空操作。
+        """
+        eng = self.hunyuan_engine
+        if eng is None:
+            return
+
+        def _run():
+            try:
+                if eng.available:
+                    logger.info("HunyuanOCR llama-server 已在运行，无需预热")
+                    return
+                t0 = time.time()
+                if eng.ensure_server():
+                    logger.info("HunyuanOCR llama-server 预热完成（%.1fs）",
+                                time.time() - t0)
+            except Exception as exc:
+                logger.warning("HunyuanOCR 预热失败（不影响兜底链）: %s", exc)
+
+        threading.Thread(target=_run, daemon=True, name="hy-preheat").start()
 
     @staticmethod
     def _infer_engine_id(engine: Any) -> str:

@@ -172,7 +172,15 @@ class HunyuanOCREngine:
         return self._avail_cached
 
     def ensure_server(self) -> bool:
-        """确保 llama-server 就绪；必要时以子进程拉起并等待健康。"""
+        """确保 llama-server 就绪；必要时以子进程拉起并等待健康。
+
+        生命周期（2026-09-05 实测固化）：服务跟随宿主进程——宿主退出后
+        llama-server 数秒内自行退出，不留常驻/孤儿进程（无需 Job Object）；
+        外部已在跑的实例经 health_check 直接复用，不接管也不重复拉起。
+        批处理子进程在装配 router 时会后台线程预热（main.py，可配
+        ocr.engines.hunyuan.preheat=false 关闭），把 ~12s 冷启动藏进
+        主引擎前几页的识别时间里。
+        """
         if self._health_check():
             return True
         if not self.auto_start:

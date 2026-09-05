@@ -651,5 +651,30 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertEqual(result["error_type"], "circuit_breaker")
 
 
+class PreheatLocalServersTests(unittest.TestCase):
+    """批次开始前后台预热 hy llama-server：空操作/已在运行跳过/未运行拉起。"""
+
+    def test_noop_without_hunyuan_engine(self):
+        router = OCREngineRouter()
+        router.preheat_local_servers()  # 空操作，不抛
+        time.sleep(0.2)
+
+    def test_preheat_skips_when_already_running(self):
+        from unittest.mock import MagicMock
+        eng = MagicMock()
+        eng.available = True
+        OCREngineRouter(hunyuan_engine=eng).preheat_local_servers()
+        time.sleep(0.3)
+        eng.ensure_server.assert_not_called()
+
+    def test_preheat_starts_server_when_down(self):
+        from unittest.mock import MagicMock
+        eng = MagicMock()
+        eng.available = False
+        OCREngineRouter(hunyuan_engine=eng).preheat_local_servers()
+        time.sleep(0.3)
+        eng.ensure_server.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

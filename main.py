@@ -1695,6 +1695,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             mineru_engine if (mineru_fallback and mineru_engine is not None
                               and mineru_engine is not primary) else None
         ),
+        # 本地常驻服务引擎：preheat_local_servers() 批次开始前预热 hy llama-server
+        hunyuan_engine=hunyuan_engine,
         # 熔断参数（config ocr.circuit_breaker，默认 5 次 / 30s，退避封顶 300s）
         cb_failure_threshold=int(
             (circuit_breaker_cfg or {}).get("failure_threshold", 5) or 5),
@@ -1947,6 +1949,11 @@ def main():
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)
         p.error(str(exc))
+
+    # 批次开始前后台预热本地常驻服务（hy llama-server，冷启动 ~12s 藏进
+    # 主引擎前几页识别时间）；可配 ocr.engines.hunyuan.preheat=false 关闭
+    if (ocr_eng_cfg.get("hunyuan", {}) or {}).get("preheat", True):
+        ocr.preheat_local_servers()
 
     rapid = ocr.rapid
     rapid_ok = rapid is not None and getattr(rapid, "available", False)
