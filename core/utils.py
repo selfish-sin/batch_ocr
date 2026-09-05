@@ -10,7 +10,9 @@ from pathlib import Path
 def setup_logging(level="INFO", log_file=None):
     """配置日志"""
     fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-    datefmt = "%H:%M:%S"
+    # 必须带日期：batch_ocr.log 跨月/跨年追加，纯时分秒无法区分「08-27 旧事故」
+    # 与「今天刚发生」，已实际误导过事故排查（09-05 MinerU 被误判不可用）
+    datefmt = "%Y-%m-%d %H:%M:%S"
 
     handlers = [logging.StreamHandler()]
     if log_file:
