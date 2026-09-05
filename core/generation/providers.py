@@ -43,6 +43,11 @@ def build_retry_session() -> "requests.Session":
     session = requests.Session()
     retry_strategy = Retry(
         total=3,
+        connect=2,                  # 连接失败/代理抖动重试
+        read=0,                     # 读超时不重试：layout_parsing 单次可超 60s，
+                                    # read 重试会把一次调用挂成 3×60s 占死并发槽
+                                    # （max_concurrent=2）并放大 429 雪崩（09-05 实测）
+        status=2,
         backoff_factor=2,           # 1s → 2s → 4s
         status_forcelist=[502, 503, 504],
         allowed_methods=["POST"],
