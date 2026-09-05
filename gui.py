@@ -2999,31 +2999,37 @@ class BatchOCRGUI:
             return False, "缓存中无 OCR 完成的页面，无法生成输出"
 
         stem = Path(filepath).stem if filepath else (filename or f"file_{fid}")
-        generated = []
+        want_md, want_epub, want_txt = ("md" in formats, "epub" in formats, "txt" in formats)
+        if want_epub and not HAS_EPUB_LIB:
+            self._append_log(f"[重输出] {stem} epub 跳过：缺少 markdown 依赖\n", "error")
+            want_epub = False
 
+        # v2 管线一次跑六阶段，md/txt/epub 共享同一份结构切章结果——
+        # 逐格式各跑一次 = LLM 结构恢复 ×format 次数（最多 3 轮×N 层/次）
         try:
-            if "md" in formats:
-                try:
-                    save_markdown_output(out_dir, stem, dps)
+            from core.generation.pipeline import GenerateOptions, generate
+            result = generate(out_dir, stem, dps,
+                              GenerateOptions(file_path=str(filepath or ""),
+                                              epub=bool(want_epub)))
+
+            generated = []
+            if want_md:
+                p = Path(out_dir) / "markdown" / f"{stem}.md"
+                if result.get("md"):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(result["md"], encoding="utf-8")
                     generated.append("md")
-                except Exception as e:
-                    self._append_log(f"[重输出] {stem} md 失败: {e}\n", "error")
-
-            if "epub" in formats and HAS_EPUB_LIB:
-                try:
-                    save_epub_output(out_dir, stem, dps)
+            if want_epub:
+                if result.get("epub"):
                     generated.append("epub")
-                except Exception as e:
-                    self._append_log(f"[重输出] {stem} epub 失败: {e}\n", "error")
-            elif "epub" in formats and not HAS_EPUB_LIB:
-                self._append_log(f"[重输出] {stem} epub 跳过：缺少 markdown 依赖\n", "error")
-
-            if "txt" in formats:
-                try:
-                    save_txt_output(out_dir, stem, dps)
+                else:
+                    self._append_log(f"[重输出] {stem} epub 生成失败（见进度日志）\n", "error")
+            if want_txt:
+                p = Path(out_dir) / "txt" / f"{stem}.txt"
+                if result.get("txt"):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(result["txt"], encoding="utf-8")
                     generated.append("txt")
-                except Exception as e:
-                    self._append_log(f"[重输出] {stem} txt 失败: {e}\n", "error")
 
             db.mark_stage(fid, "output", "done")
             db.add_log(fid, "INFO", f"从缓存重输出: {', '.join(generated) if generated else '无'}")
