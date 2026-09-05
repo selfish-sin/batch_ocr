@@ -112,5 +112,36 @@ class TestCollect(unittest.TestCase):
         self.assertIn('"outline"', prompt)
 
 
+class TestTocDedup(unittest.TestCase):
+    """prompt 膨胀防线：目录页整页原文已单独送出，候选行不再重复收录这些页——
+    实测针灸学 53% / 中药学 69% 候选额度被目录行吃掉，400 封顶在第 18/21 页
+    就满，正文标题页反而进不去。"""
+
+    def test_evidence_skips_toc_page_candidates(self):
+        ev = collect_evidence(make_pages())
+        self.assertFalse(any(c.startswith("1 | ") for c in ev["candidates"]))  # 目录页行不再进候选
+        self.assertIn("2 | 第一章 绪论", ev["candidates"])   # 正文页候选保留
+        self.assertIn("【目录页 第1页】", ev["toc_text"])  # 原文段仍在
+
+    def test_struct_hits_still_count_toc_pages(self):
+        """结构词证据口径不变：目录页行照样计入 no_chapters 合法性核查。"""
+        ev = collect_evidence(make_pages())
+        self.assertEqual(ev["meta"]["struct_word_count"], 5)  # p1 两行 + p2/p3/p4 各一行
+
+    def test_candidate_budget_freed_for_body_pages(self):
+        toc = {"page_num": 1, "engine": "pdf_text", "is_error": False,
+               "content": "目 录\n" + "\n".join(
+                   f"第{i}章 目录条目{i} ...... {i}" for i in range(1, 400))}
+        body = [{"page_num": i, "engine": "glm", "is_error": False,
+                 "content": f"第{i}章 正文标题{i}\n正文内容。"}
+                for i in range(2, 40)]
+        ev = collect_evidence([toc] + body)
+        joined = "\n".join(ev["candidates"])
+        self.assertFalse(any(c.startswith("1 | ") for c in ev["candidates"]))
+        # 旧行为：399 条目录行先吃满 400 封顶 → 正文页全军覆没；
+        # 去重后：最后几页正文标题也在候选里
+        self.assertIn("39 | 第39章 正文标题39", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

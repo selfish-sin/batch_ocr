@@ -3,7 +3,8 @@ T3 证据收集
 负责：给结构恢复 LLM 的前 40 页候选材料（宁滥勿缺，LLM 甄别）。
 
 设计约束（.zcode/plans/v2-refactor-final.md T3）：
-- 候选行：短行(≤30字)/MD标题行/含结构词「第X章·节·篇·卷」行，格式 `页码 | 行`，≤400 条
+- 候选行：短行(≤30字)/MD标题行/含结构词「第X章·节·篇·卷」行，格式 `页码 | 行`，
+  ≤400 条；目录页整页原文另段送出，候选行跳过这些页（去重，防 400 条封顶被吃掉）
 - 目录页判定只用两种强特征（点引线≥2、目录头），旧 6 判据其余全删
 - 整段材料 ≤24k 字符
 """
@@ -28,26 +29,36 @@ _STRUCT_WORD_RE = re.compile(r"第\s*[0-9零一二三四五六七八九十百千
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 
 
-def collect_candidate_lines(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES) -> tuple[list[str], int]:
+def collect_candidate_lines(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES,
+                            toc_pages=None) -> tuple[list[str], int]:
     """前 max_pages 页的候选标题行。返回 (行列表, 结构词命中数)。
 
     - 候选规则：短行(≤30字) / MD 标题行 / 含结构词行
     - 每行带 `页码 | ` 前缀，条目数封顶 _MAX_CANDIDATES
+    - toc_pages：目录页原文整页送出的页码——这些页的候选行**跳过**（否则与
+      【目录页原文】重复：实测针灸学 53%/中药学 69% 的候选额度被目录行吃掉，
+      400 条封顶在第 18/21 页就满，正文标题页一条进不去）。结构词计数不受
+      影响——no_chapters 合法性核查的证据口径保持原样
     """
     cands: list[str] = []
     struct_hits = 0
+    skip_toc = set(toc_pages or ())
     for pb in page_blocks[:max_pages]:
         if pb.get("is_error"):
             continue
+        in_toc = pb.get("page_num") in skip_toc
         content = pb.get("content") or ""
         for line in content.splitlines():
             line = line.strip()
             if not line:
                 continue
-            if len(line) <= 30 or _MD_HEADING_RE.match(line) or _STRUCT_WORD_RE.search(line):
+            hit_struct = bool(_STRUCT_WORD_RE.search(line))
+            if hit_struct:
+                struct_hits += 1
+            if in_toc:
+                continue
+            if len(line) <= 30 or _MD_HEADING_RE.match(line) or hit_struct:
                 cands.append(f"{pb.get('page_num')} | {line[:60]}")
-                if _STRUCT_WORD_RE.search(line):
-                    struct_hits += 1
                 if len(cands) >= _MAX_CANDIDATES:
                     return cands, struct_hits
     return cands, struct_hits
@@ -105,9 +116,14 @@ def expand_toc_page_range(toc_pages: list[int], *, max_gap: int = 2,
 
 
 def collect_evidence(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES) -> dict:
-    """三段材料一次收齐。返回 dict（见模块 docstring 与 T3 数据契约）。"""
-    candidates, struct_hits = collect_candidate_lines(page_blocks, max_pages=max_pages)
+    """三段材料一次收齐。返回 dict（见模块 docstring 与 T3 数据契约）。
+
+    先收目录页（整页原文送出），候选行再跳过这些页——去重（见
+    collect_candidate_lines docstring）。
+    """
     toc_pages, toc_text = collect_toc_pages(page_blocks, max_pages=max_pages)
+    candidates, struct_hits = collect_candidate_lines(
+        page_blocks, max_pages=max_pages, toc_pages=toc_pages)
     body_starts = collect_body_starts(page_blocks, max_pages=max_pages)
     # 目录连续块补齐（见 expand_toc_page_range 文档）
     toc_pages = expand_toc_page_range(toc_pages)
