@@ -5,6 +5,7 @@ import unittest
 from core.generation.evidence import collect_evidence
 from core.generation.llm_structure import (
     extract_glm_headings,
+    locate_title_in_pages,
     match_title_in_pages,
     recover_structure,
 )
@@ -80,6 +81,62 @@ class TestMatchTitleInPages(unittest.TestCase):
     def test_norm_spaces(self):
         pgs = [{"page_num": 1, "content": "第一章  绪论\n正文"}]
         self.assertEqual(match_title_in_pages("第一章 绪论", pgs), 1)
+
+
+class TestNormLineCache(unittest.TestCase):
+    """定位器的行归一化懒缓存：质检门逐条目 + 切章逐锚点都扫整本——同一批
+    页块对象只归一化每行一次，二次起直接复用 _norm_lines。"""
+
+    def test_lazy_cache_populated_and_reused(self):
+        from unittest.mock import patch
+
+        from core.generation import llm_structure as ls
+
+        pgs = [
+            {"page_num": 2, "content": "第一章 绪论\n绪论正文。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 3, "content": "第二章 方法\n方法正文。",
+             "engine": "glm", "is_error": False},
+        ]
+        real_norm = ls._normalize_title
+        calls = {"n": 0}
+
+        def counting(s):
+            calls["n"] += 1
+            return real_norm(s)
+
+        with patch.object(ls, "_normalize_title", side_effect=counting):
+            self.assertEqual(ls.locate_title_in_pages("第一章 绪论", pgs), (0, 0))
+            self.assertGreater(calls["n"], 1)        # 标题 1 次 + 命中页逐行
+            self.assertIn("_norm_lines", pgs[0])     # 只建访问过的页
+            self.assertNotIn("_norm_lines", pgs[1])
+            # 缓存值必须等于真归一化（防缓存内容与重算不一致）
+            self.assertEqual(pgs[0]["_norm_lines"],
+                             [real_norm(l.strip())
+                              for l in pgs[0]["content"].splitlines()])
+
+            # 第二个标题：已建缓存的页零重复归一化，只有标题 + 未访问页的行
+            before = calls["n"]
+            self.assertEqual(ls.locate_title_in_pages("第二章 方法", pgs), (1, 0))
+            self.assertIn("_norm_lines", pgs[1])
+            self.assertEqual(calls["n"] - before, 3)  # 1 标题 + pgs[1] 两行
+
+            # 同标题再查：整池行全命中缓存，只剩标题本身 1 次
+            before = calls["n"]
+            self.assertEqual(ls.locate_title_in_pages("第二章 方法", pgs), (1, 0))
+            self.assertEqual(calls["n"] - before, 1)
+
+    def test_two_line_join_uses_cached_norms(self):
+        """两行拼接（「第一章」+「绪论」）在缓存页上行为不变。"""
+        pgs = [
+            {"page_num": 1, "content": "第一章\n绪论\n绪论正文。",
+             "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "第二章 方法\n方法正文。",
+             "engine": "glm", "is_error": False},
+        ]
+        self.assertEqual(locate_title_in_pages("第一章 绪论", pgs), (0, 0))
+        # 缓存已就位后再定位，仍走同一命中逻辑
+        self.assertEqual(locate_title_in_pages("第一章 绪论", pgs), (0, 0))
 
 
 class TestRecoverStructure(unittest.TestCase):

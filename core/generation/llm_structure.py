@@ -54,6 +54,8 @@ def locate_title_in_pages(title: str, pages: list[dict], *, skip_pages=None,
     - 校验（match_title_in_pages）与切章共用本定位器，保证「校验命中 = 切章命中」
     - two_line：支持「第一章」+「绪论」拆两行的标题拼接再匹配（计划 T5）
     - skip_pages：目录页页码集合，锚点与校验都必须排除（执行增补 1）
+    - 懒缓存 pb["_norm_lines"]：一行内容的归一化 ~8 个正则/次，而质检门对
+      每条 outline、切章对每个锚点各扫整本一遍——同一批页块对象共用一份
     """
     norm = _normalize_title(title)
     if not norm:
@@ -62,17 +64,20 @@ def locate_title_in_pages(title: str, pages: list[dict], *, skip_pages=None,
     for pi, pb in enumerate(pages):
         if pb.get("page_num") in skip:
             continue
-        lines = (pb.get("content") or "").splitlines()
-        for li, line in enumerate(lines):
-            ln = _normalize_title(line.strip())
+        norms = pb.get("_norm_lines")
+        if norms is None:
+            norms = [_normalize_title(l.strip())
+                     for l in (pb.get("content") or "").splitlines()]
+            pb["_norm_lines"] = norms
+        for li, ln in enumerate(norms):
             if _norm_hit(ln, norm):
                 return (pi, li)
-            if two_line and li + 1 < len(lines) and ln:
+            if two_line and li + 1 < len(norms) and ln:
                 # 拆两行的标题：仅当首行本身是标题的短前缀（如「第一章」）
                 # 才与下一行拼接——否则任意上文行拼上标题行都会误命中
                 # （K3 温病守恒回归：正文末句+章标题被拼成假锚点）
                 if 2 <= len(ln) <= 12 and norm.startswith(ln):
-                    joined = ln + _normalize_title(lines[li + 1].strip())
+                    joined = ln + norms[li + 1]
                     if _norm_hit(joined, norm):
                         return (pi, li)
     return None
