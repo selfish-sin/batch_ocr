@@ -24,6 +24,7 @@ import re
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -256,7 +257,8 @@ class MinerUClient:
                  model_version: str = "vlm", chunk_pages: int = DEFAULT_CHUNK_PAGES,
                  poll_interval: float = 2.0, poll_max_interval: float = 10.0,
                  task_timeout: float = TASK_TIMEOUT_SEC,
-                 request_timeout: Tuple[float, float] = (10, 60)):
+                 request_timeout: Tuple[float, float] = (10, 60),
+                 max_concurrent: int = 2):
         self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.model_version = model_version or "vlm"
@@ -265,6 +267,9 @@ class MinerUClient:
         self.poll_max_interval = poll_max_interval
         self.task_timeout = task_timeout
         self.request_timeout = request_timeout
+        # 块级并行度：>200 页的书切多块时，各块「上传+轮询」并行等待，
+        # 不再串行叠加（单块失败语义不变，仍只记 errors 不中断）
+        self.max_concurrent = max(1, int(max_concurrent or 1))
         self._session = build_retry_session()
 
     @property
@@ -286,18 +291,45 @@ class MinerUClient:
             return {}, {}
         pages: Dict[int, str] = {}
         errors: Dict[int, str] = {}
-        for chunk in _chunk_ranges(sorted(page_nums), self.chunk_pages):
-            try:
-                got = self._extract_chunk(pdf_path, chunk)
+        chunks = list(_chunk_ranges(sorted(page_nums), self.chunk_pages))
+
+        def _merge(chunk: List[int], got, exc: Exception | None) -> None:
+            """主线程合并单块结果：块失败只记 errors，不影响其他块。"""
+            if exc is None:
                 pages.update(got)
-            except MinerUApiError as e:
-                logger.warning("MinerU 块失败 %s: %s", chunk, e)
+            elif isinstance(exc, MinerUApiError):
+                logger.warning("MinerU 块失败 %s: %s", chunk, exc)
                 for pn in chunk:
-                    errors[pn] = f"{e.error_type}: {e}"
+                    errors[pn] = f"{exc.error_type}: {exc}"
+            else:
+                logger.error("MinerU 块异常 %s: %s", chunk, exc,
+                             exc_info=(type(exc), exc, exc.__traceback__))
+                for pn in chunk:
+                    errors[pn] = f"unknown: {exc}"
+
+        if len(chunks) <= 1:
+            for chunk in chunks:
+                try:
+                    _merge(chunk, self._extract_chunk(pdf_path, chunk), None)
+                except Exception as e:
+                    _merge(chunk, None, e)
+            return pages, errors
+
+        workers = min(self.max_concurrent, len(chunks))
+        logger.info("MinerU 多块并行: %d 块 × 并发 %d", len(chunks), workers)
+
+        def _run(chunk: List[int]):
+            try:
+                return chunk, self._extract_chunk(pdf_path, chunk), None
             except Exception as e:
-                logger.exception("MinerU 块异常 %s", chunk)
-                for pn in chunk:
-                    errors[pn] = f"unknown: {e}"
+                return chunk, None, e
+
+        # requests.Session 发送线程安全；_build_chunk_pdf 各自独立临时文件；
+        # 结果统一由主线程合并，worker 之间无共享写
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="mineru-chunk") as pool:
+            for chunk, got, exc in pool.map(_run, chunks):
+                _merge(chunk, got, exc)
         return pages, errors
 
     # ---------- 单块流程 ----------

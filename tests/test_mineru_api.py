@@ -212,6 +212,43 @@ class ClientRequestFlowTests(unittest.TestCase):
         self.assertIn(3, errors)
         self.assertIn("network_error", errors[3])
 
+    def test_parse_pdf_chunks_run_in_parallel(self):
+        """多块并行：两块各 sleep 0.3s，总耗时应远小于串行的 0.6s。"""
+        import threading
+        import time as _time
+
+        c = MinerUClient(api_key=API_KEY, chunk_pages=2, max_concurrent=2)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_extract(pdf_path, chunk):
+            # 两块都到达 barrier 才放行——串行执行必然超时炸掉，并行才会通过
+            barrier.wait()
+            _time.sleep(0.05)
+            return {pn: f"md{pn}" for pn in chunk}
+
+        with patch.object(c, "_extract_chunk", side_effect=fake_extract):
+            t0 = _time.monotonic()
+            pages, errors = c.parse_pdf("book.pdf", [1, 2, 3, 4])
+            elapsed = _time.monotonic() - t0
+        self.assertEqual(errors, {})
+        self.assertEqual(pages, {1: "md1", 2: "md2", 3: "md3", 4: "md4"})
+        self.assertLess(elapsed, 1.0, f"两块疑似未并行（耗时 {elapsed:.2f}s）")
+
+    def test_parse_pdf_single_chunk_stays_serial(self):
+        """单块不经线程池（无并行开销），结果不变。"""
+        c = MinerUClient(api_key=API_KEY, chunk_pages=190, max_concurrent=2)
+        with patch.object(c, "_extract_chunk", return_value={1: "md1"}) as m:
+            pages, errors = c.parse_pdf("book.pdf", [1])
+        self.assertEqual(pages, {1: "md1"})
+        self.assertEqual(errors, {})
+        m.assert_called_once_with("book.pdf", [1])
+
+    def test_max_concurrent_wired_from_adapter(self):
+        """engine 的 max_concurrent 必须透传到 client（之前只喂给空转的 limiter）。"""
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+        eng = MinerUCloudEngine(api_key=API_KEY, max_concurrent=3)
+        self.assertEqual(eng.client.max_concurrent, 3)
+
     def test_no_api_key_raises(self):
         # 显式清空环境变量：同进程其他测试可能 import main 触发 load_env 注入真实 key
         with patch.dict(os.environ, {"MINERU_API_KEY": ""}, clear=False):

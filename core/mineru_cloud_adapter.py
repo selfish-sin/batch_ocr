@@ -38,6 +38,7 @@ class MinerUCloudEngine:
             model_version=self.model_version,
             chunk_pages=chunk_pages,
             task_timeout=task_timeout,
+            max_concurrent=max_concurrent,
         )
         self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
         self.requires_single_worker = True  # 上传/轮询/下载全程串行
