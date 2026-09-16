@@ -51,6 +51,13 @@ except Exception:
     Notifier = None
     TrayIcon = None
 
+# UI 图标：统一取 Windows 系统图标字体（Segoe Fluent Icons / MDL2）渲染
+# 的线性图标；字体或 Pillow 缺失时 available() 为 False，全 GUI 退回纯文字。
+try:
+    from core import ui_icons as UI_ICONS
+except Exception:
+    UI_ICONS = None
+
 # 单实例：重复点击桌面图标 → 唤起已有进程的主窗口，不另开新进程
 try:
     from core.single_instance import (is_first_instance, signal_show_window,
@@ -642,8 +649,28 @@ class BatchOCRGUI:
         self.root.option_add("*selectBackground", T.ACCENT_BG)
         self.root.option_add("*selectForeground", T.INK)
 
-    def _section(self, parent, title, **pack_kw):
-        """带标题的卡片分区（紧凑）。"""
+    def _icon(self, name, size=12, color=None, angle=0):
+        """取图标 PhotoImage；不可用 / 失败返回 None（调用方退回纯文字）。
+
+        模块级已强缓存 PhotoImage，此处再存一份引用，避免任何情况下被 GC。
+        angle 用于旋转动画（任务清单运行中的转圈）。
+        """
+        if UI_ICONS is None or not name:
+            return None
+        try:
+            color = color or T.INK_SOFT
+            img = UI_ICONS.tk_icon(name, size, color, angle)
+        except Exception:
+            return None
+        if img is None:
+            return None
+        if not hasattr(self, "_icon_refs"):
+            self._icon_refs = {}
+        self._icon_refs[(name, size, color, angle)] = img
+        return img
+
+    def _section(self, parent, title, icon=None, **pack_kw):
+        """带标题的卡片分区（紧凑）。icon 为图标名，不可用时退回细色条。"""
         wrap = tk.Frame(parent, bg=T.BG)
         pack_kw.setdefault("fill", "x")
         pack_kw.setdefault("pady", (0, 6))
@@ -651,7 +678,11 @@ class BatchOCRGUI:
 
         head = tk.Frame(wrap, bg=T.BG)
         head.pack(fill="x", pady=(0, 3))
-        tk.Frame(head, bg=T.ACCENT_SOFT, width=2, height=11).pack(side="left", padx=(0, 6))
+        mark = self._icon(icon, 13, T.ACCENT) if icon else None
+        if mark is not None:
+            tk.Label(head, image=mark, bg=T.BG).pack(side="left", padx=(0, 5))
+        else:
+            tk.Frame(head, bg=T.ACCENT_SOFT, width=2, height=11).pack(side="left", padx=(0, 6))
         tk.Label(
             head, text=title, bg=T.BG, fg=T.INK_SOFT,
             font=self._font(9, bold=True),
@@ -664,10 +695,11 @@ class BatchOCRGUI:
         body.pack(fill="x")
         return body
 
-    def _btn(self, parent, text, command=None, kind="ghost", width=None, **kw):
+    def _btn(self, parent, text, command=None, kind="ghost", width=None, icon=None, **kw):
         """kind: primary | danger | ghost | accent
 
         danger 不用硬红底白/黑字，改为浅暖红底 + 柔红字 + 细描边（克制警示）。
+        icon= 图标名（取按钮自身文字色渲染；不可用时保持纯文字）。
         """
         styles = {
             "primary": dict(
@@ -692,6 +724,11 @@ class BatchOCRGUI:
             ),
         }
         s = styles.get(kind, styles["ghost"])
+        img = self._icon(icon, 12, s["fg"]) if icon else None
+        if img is not None:
+            kw.setdefault("image", img)
+            kw.setdefault("compound", "left")
+            text = " " + text          # 图标与文字之间留一点呼吸
         btn = tk.Button(
             parent, text=text, command=command,
             font=self._font(8, bold=(kind in ("primary", "accent"))),
@@ -699,7 +736,7 @@ class BatchOCRGUI:
             padx=10, pady=3, highlightthickness=0,
             **s, **kw,
         )
-        if width is not None:
+        if width is not None and img is None:   # 带 image 时 -width 按像素解释，会压扁
             btn.configure(width=width)
         if kind == "ghost":
             btn.configure(
@@ -729,6 +766,61 @@ class BatchOCRGUI:
             font=self._font(size, bold=bold),
             **kw,
         )
+
+    def _caption(self, parent, text, icon=None, fg=None, bg=None, size=8):
+        """小标题行（图标 + 粗体文字）；图标不可用时退回纯文字。"""
+        bg = bg or T.SURFACE
+        fg = fg or T.INK_SOFT
+        row = tk.Frame(parent, bg=bg)
+        img = self._icon(icon, 12, fg) if icon else None
+        if img is not None:
+            tk.Label(row, image=img, bg=bg).pack(side="left", padx=(0, 4))
+        tk.Label(row, text=text, bg=bg, fg=fg,
+                 font=self._font(size, bold=True)).pack(side="left")
+        return row
+
+    def _titled_box(self, parent, title, icon=None, **kw):
+        """带图标标题的 LabelFrame（图标不可用时退回原本的纯文字标题）。"""
+        box = tk.LabelFrame(parent, **kw)
+        box_bg = kw.get("bg") or T.SURFACE
+        img = self._icon(icon, 13, kw.get("fg") or T.INK) if icon else None
+        if img is None:
+            box.configure(text=f"  {title}  ")
+            return box
+        head = tk.Frame(box, bg=box_bg)
+        tk.Label(head, image=img, bg=box_bg).pack(side="left")
+        tk.Label(head, text=" " + title + " ", bg=box_bg, fg=kw.get("fg") or T.INK,
+                 font=kw.get("font")).pack(side="left")
+        box.configure(labelwidget=head)
+        return box
+
+    def _plain_btn(self, parent, text, icon=None, **kw):
+        """对话框里的原生按钮（保留系统默认外观）+ 前置线性图标。
+
+        注意：Tk 的 -width 在带 image 时按像素解释，会把按钮压扁——带图标时丢掉
+        width，让按钮按内容自适应。
+        """
+        width = kw.pop("width", None)
+        btn = tk.Button(parent, text=text, **kw)
+        img = self._icon(icon, 12, kw.get("fg") or T.INK_SOFT) if icon else None
+        if img is not None:
+            btn.config(image=img, compound="left", text=" " + text)
+        elif width is not None:
+            btn.config(width=width)
+        return btn
+
+    def _inline_icon(self, label, icon, color=None):
+        """给已有 Label（compound=left）换前置图标；icon 为 None 时清除。"""
+        if label is None:
+            return
+        img = self._icon(icon, 12, color) if icon else None
+        try:
+            if img is not None:
+                label.configure(image=img, compound="left")
+            else:
+                label.configure(image="")
+        except tk.TclError:
+            pass
 
 
     # ═══════════════════════════════════════════════════════
@@ -780,21 +872,25 @@ class BatchOCRGUI:
         self.notebook = ttk.Notebook(nb_wrap)
         self.notebook.pack(fill="both", expand=True)
 
-        self.tab_main = tk.Frame(self.notebook, bg=T.BG, padx=8, pady=6)
-        self.notebook.add(self.tab_main, text="处理")
-        self._build_main_tab()
+        self._add_tab("tab_main", "处理", "play", self._build_main_tab)
+        self._add_tab("tab_history", "历史", "history", self._build_history_tab)
+        self._add_tab("tab_usage", "用量", "chart", self._build_usage_tab)
+        self._add_tab("tab_model", "模型", "chip", self._build_model_tab)
 
-        self.tab_history = tk.Frame(self.notebook, bg=T.BG, padx=8, pady=6)
-        self.notebook.add(self.tab_history, text="历史")
-        self._build_history_tab()
+    def _add_tab(self, attr, text, icon, builder):
+        """加一个带图标的页签（图标不可用时退回纯文字 tab）。
 
-        self.tab_usage = tk.Frame(self.notebook, bg=T.BG, padx=8, pady=6)
-        self.notebook.add(self.tab_usage, text="用量")
-        self._build_usage_tab()
-
-        self.tab_model = tk.Frame(self.notebook, bg=T.BG, padx=8, pady=6)
-        self.notebook.add(self.tab_model, text="模型")
-        self._build_model_tab()
+        先挂 self.<attr> 再建内容：各 _build_*_tab 都从 self.tab_* 取容器。
+        """
+        frame = tk.Frame(self.notebook, bg=T.BG, padx=8, pady=6)
+        img = self._icon(icon, 13, T.INK_SOFT)
+        if img is not None:
+            self.notebook.add(frame, text=" " + text, image=img, compound="left")
+        else:
+            self.notebook.add(frame, text=text)
+        setattr(self, attr, frame)
+        builder()
+        return frame
 
 
     def _on_scroll_frame_configure(self, event):
@@ -869,7 +965,7 @@ class BatchOCRGUI:
         m.configure(bg=T.BG)
 
         # 工作模式
-        body = self._section(m, "工作模式")
+        body = self._section(m, "工作模式", icon="sliders")
         body.configure(bg=T.SURFACE)
         for text, val in (
             ("标准流程（推荐）— 识别 → 文档生成", "full"),
@@ -884,20 +980,24 @@ class BatchOCRGUI:
             ).pack(fill="x", pady=2)
 
         # 导入 / 输出
-        body = self._section(m, "文件")
+        body = self._section(m, "文件", icon="folder")
         r1 = tk.Frame(body, bg=T.SURFACE); r1.pack(fill="x", pady=(0, 5))
         tk.Label(r1, text="导入", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8)).pack(side="left")
-        self._btn(r1, "添加文件", self.choose_files, "ghost").pack(side="left", padx=(6, 1))
-        self._btn(r1, "添加文件夹", self.choose_folder, "ghost").pack(side="left", padx=1)
-        self._btn(r1, "清空", self._clear_files, "ghost").pack(side="left", padx=1)
+        self._btn(r1, "添加文件", self.choose_files, "ghost", icon="doc").pack(
+            side="left", padx=(6, 1))
+        self._btn(r1, "添加文件夹", self.choose_folder, "ghost", icon="folder").pack(
+            side="left", padx=1)
+        self._btn(r1, "清空", self._clear_files, "ghost", icon="trash").pack(side="left", padx=1)
 
         r2 = tk.Frame(body, bg=T.SURFACE); r2.pack(fill="x")
         tk.Label(r2, text="输出", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8)).pack(side="left")
         self._entry(r2, self.output_var, width=46).pack(side="left", padx=6, fill="x", expand=True)
-        self._btn(r2, "选择", self.choose_output, "ghost").pack(side="left", padx=1)
-        self._btn(r2, "打开", self.open_output, "ghost").pack(side="left", padx=1)
+        self._btn(r2, "选择", self.choose_output, "ghost", icon="folder-open").pack(
+            side="left", padx=1)
+        self._btn(r2, "打开", self.open_output, "ghost", icon="open-external").pack(
+            side="left", padx=1)
 
         # 拖拽导入栏：嵌在文件区底部，虚线框 + 柔和层次
         self._build_drop_zone(body)
@@ -906,7 +1006,7 @@ class BatchOCRGUI:
         self._build_file_list(body)
 
         # 处理流程
-        body = self._section(m, "处理流程")
+        body = self._section(m, "处理流程", icon="flow")
         self.lbl_flow = tk.Label(
             body, text="", bg=T.SURFACE, fg=T.INK_SOFT,
             font=self._font(10), justify="left", anchor="w",
@@ -931,7 +1031,7 @@ class BatchOCRGUI:
         )
 
         # 输出与并发
-        body = self._section(m, "输出与并发")
+        body = self._section(m, "输出与并发", icon="download")
         row = tk.Frame(body, bg=T.SURFACE); row.pack(fill="x")
         tk.Checkbutton(
             row, text="Markdown", variable=self.out_md_var,
@@ -996,22 +1096,23 @@ class BatchOCRGUI:
         # 操作按钮
         br = tk.Frame(m, bg=T.BG)
         br.pack(fill="x", pady=(0, 6))
-        self.btn_start = self._btn(br, "开始处理", self.start, "primary")
+        self.btn_start = self._btn(br, "开始处理", self.start, "primary", icon="play")
         self.btn_start.pack(side="left", padx=(0, 6))
-        self.btn_stop = self._btn(br, "停止", self.stop, "danger")
+        self.btn_stop = self._btn(br, "停止", self.stop, "danger", icon="stop")
         self.btn_stop.configure(state="disabled")
         self.btn_stop.pack(side="left", padx=3)
-        self.btn_skip = self._btn(br, "跳过当前", self.skip_current, "ghost")
+        self.btn_skip = self._btn(br, "跳过当前", self.skip_current, "ghost", icon="next")
         self.btn_skip.configure(state="disabled")
         self.btn_skip.pack(side="left", padx=3)
         # 完成记录入口：结算页是自动弹窗，常被用户随手关掉/被别的窗口挡住——
         # 这里随时可重开上批结算内容（数据来自 settlement_snapshot 定格快照）。
-        self.btn_record = self._btn(br, "完成记录", self._reopen_last_settlement, "ghost")
+        self.btn_record = self._btn(br, "完成记录", self._reopen_last_settlement, "ghost",
+                                    icon="list")
         self.btn_record.configure(state="disabled")
         self.btn_record.pack(side="left", padx=(12, 0))
 
         # 批次完成效果：用户清单（左） + 完成结果（右） 50/50 分栏，一览全图
-        body = self._section(m, "批次完成效果")
+        body = self._section(m, "批次完成效果", icon="check-circle")
         split = tk.Frame(body, bg=T.SURFACE)
         split.pack(fill="both", expand=True)
         split.columnconfigure(0, weight=1, uniform="half")
@@ -1022,8 +1123,7 @@ class BatchOCRGUI:
         left = tk.Frame(split, bg=T.SURFACE)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
-        tk.Label(left, text="用户清单", bg=T.SURFACE, fg=T.INK_SOFT,
-                 font=self._font(8, bold=True)).pack(anchor="w")
+        self._caption(left, "用户清单", "list").pack(anchor="w")
         self.task_progress_var = tk.StringVar(value="")
         tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
                  fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
@@ -1059,11 +1159,14 @@ class BatchOCRGUI:
         # 右栏：批次完成结果（计数 / 交付判定 / 需复核明细 / 未成功 / MinerU 剩余额度）
         right = tk.Frame(split, bg=T.SURFACE)
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        tk.Label(right, text="批次完成结果", bg=T.SURFACE, fg=T.INK_SOFT,
-                 font=self._font(8, bold=True)).pack(anchor="w")
+        self._caption(right, "批次完成结果", "check-circle").pack(anchor="w")
         self.result_status_var = tk.StringVar(value="尚未开始")
-        tk.Label(right, textvariable=self.result_status_var, bg=T.SURFACE,
-                 fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 2))
+        status_row = tk.Frame(right, bg=T.SURFACE)
+        status_row.pack(anchor="w", pady=(1, 2))
+        self.result_status_icon = tk.Label(status_row, bg=T.SURFACE)
+        self.result_status_icon.pack(side="left", padx=(0, 4))
+        tk.Label(status_row, textvariable=self.result_status_var, bg=T.SURFACE,
+                 fg=T.MUTED, font=self._font(8)).pack(side="left")
         self.result_counts_var = tk.StringVar(value="")
         tk.Label(right, textvariable=self.result_counts_var, bg=T.SURFACE,
                  fg=T.INK_SOFT, font=self._font(8)).pack(anchor="w")
@@ -1071,7 +1174,7 @@ class BatchOCRGUI:
         self.result_delivery_label = tk.Label(
             right, textvariable=self.result_delivery_var, bg=T.SURFACE,
             fg=T.INK_SOFT, font=self._font(8), justify="left",
-            anchor="nw", wraplength=340)
+            anchor="nw", wraplength=340, compound="left")
         self.result_delivery_label.pack(anchor="w", fill="x", pady=(3, 0))
         self.result_quota_var = tk.StringVar(value="")
         self.result_quota_label = tk.Label(
@@ -1082,13 +1185,13 @@ class BatchOCRGUI:
         self.result_review_label = tk.Label(
             right, textvariable=self.result_review_var, bg=T.SURFACE,
             fg=T.WARN, font=self._font(8), justify="left",
-            anchor="nw", wraplength=340)
+            anchor="nw", wraplength=340, compound="left")
         self.result_review_label.pack(anchor="w", fill="x", pady=(3, 0))
         self.result_failed_var = tk.StringVar(value="")
         self.result_failed_label = tk.Label(
             right, textvariable=self.result_failed_var, bg=T.SURFACE,
             fg=T.DANGER, font=self._font(8), justify="left",
-            anchor="nw", wraplength=340)
+            anchor="nw", wraplength=340, compound="left")
         self.result_failed_label.pack(anchor="w", fill="x", pady=(3, 0))
 
         # 多行文本换行宽度跟随栏宽（窄窗口不截断）
@@ -1100,8 +1203,9 @@ class BatchOCRGUI:
         right.bind("<Configure>", _sync_wraplength)
 
         # 进度
-        body = self._section(m, "进度")
+        body = self._section(m, "进度", icon="clock")
         self.stage_labels = {}
+        self.stage_icons = {}
         for key, name in [("recognize", "文本识别"), ("output", "文档生成")]:
             row = tk.Frame(body, bg=T.SURFACE); row.pack(fill="x", pady=2)
             var = tk.StringVar(value="等待中")
@@ -1109,11 +1213,15 @@ class BatchOCRGUI:
                 row, text=name, width=10, anchor="e", bg=T.SURFACE, fg=T.MUTED,
                 font=self._font(9),
             ).pack(side="left")
+            icon_lbl = tk.Label(row, bg=T.SURFACE)
+            icon_lbl.pack(side="left", padx=(8, 4))
+            self._inline_icon(icon_lbl, "clock", T.MUTED)
             tk.Label(
                 row, textvariable=var, anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
                 font=self._font(9),
-            ).pack(side="left", padx=8)
+            ).pack(side="left")
             self.stage_labels[key] = var
+            self.stage_icons[key] = icon_lbl
 
         eng_row = tk.Frame(body, bg=T.SURFACE); eng_row.pack(fill="x", pady=(6, 0))
         tk.Label(
@@ -1123,7 +1231,7 @@ class BatchOCRGUI:
         self.engine_var = tk.StringVar(value="—")
         self.engine_label = tk.Label(
             eng_row, textvariable=self.engine_var, anchor="w",
-            bg=T.SURFACE, fg=T.ACCENT, font=self._font(9, bold=True),
+            bg=T.SURFACE, fg=T.ACCENT, font=self._font(9, bold=True), compound="left",
         )
         self.engine_label.pack(side="left", padx=8)
         self.scan_var = tk.StringVar(value="")
@@ -1179,6 +1287,14 @@ class BatchOCRGUI:
         self.log.tag_configure("engine", foreground="#B8A88C")
         self.log.tag_configure("file", foreground="#D8D2C6", font=self._font(8, bold=True, mono=True))
         self.log.tag_configure("progress", foreground="#9A968E")
+        # 内联图标字形：日志里的 emoji（✅ ⚠️ 📄 …）换成图标字体字形，
+        # 只覆盖字体不改颜色（行 tag 的配色照旧生效）；字体缺失时保持原样。
+        self._log_icon_tag = None
+        if UI_ICONS is not None:
+            _fam = UI_ICONS.font_family()
+            if _fam:
+                self.log.tag_configure("icon", font=(_fam, 8))
+                self._log_icon_tag = "icon"
 
         self._bind_log_wheel()
         self._on_mode_change()
@@ -1231,14 +1347,21 @@ class BatchOCRGUI:
         row = tk.Frame(self.drop_inner, bg=T.DROP_BG, cursor="hand2")
         row.pack()
 
-        # 左侧柔和标识块（不用刺眼图标）
+        # 左侧柔和标识块（线性 download 图标，悬停换亮色）
         badge = tk.Frame(row, bg=T.ACCENT_BG, width=28, height=28, cursor="hand2")
         badge.pack(side="left", padx=(0, 10))
         badge.pack_propagate(False)
-        self.drop_badge_lbl = tk.Label(
-            badge, text="↓", bg=T.ACCENT_BG, fg=T.ACCENT,
-            font=self._font(12), cursor="hand2",
-        )
+        self._drop_badge_off = self._icon("download", 15, T.ACCENT)
+        self._drop_badge_on = self._icon("download", 15, T.SURFACE)
+        if self._drop_badge_off is not None:
+            self.drop_badge_lbl = tk.Label(
+                badge, image=self._drop_badge_off, bg=T.ACCENT_BG, cursor="hand2",
+            )
+        else:
+            self.drop_badge_lbl = tk.Label(
+                badge, text="↓", bg=T.ACCENT_BG, fg=T.ACCENT,
+                font=self._font(12), cursor="hand2",
+            )
         self.drop_badge_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
         text_col = tk.Frame(row, bg=T.DROP_BG, cursor="hand2")
@@ -1315,7 +1438,12 @@ class BatchOCRGUI:
         try:
             self.drop_canvas.configure(bg=bg)
             self.drop_badge_lbl.master.configure(bg=badge_bg)
-            self.drop_badge_lbl.configure(bg=badge_bg, fg=badge_fg)
+            if getattr(self, "_drop_badge_off", None) is not None:
+                self.drop_badge_lbl.configure(
+                    bg=badge_bg,
+                    image=self._drop_badge_on if active else self._drop_badge_off)
+            else:
+                self.drop_badge_lbl.configure(bg=badge_bg, fg=badge_fg)
             self.drop_hint.configure(bg=bg, fg=hint_fg, text=hint_text)
             self.drop_sub.configure(bg=bg)
         except Exception:
@@ -1356,6 +1484,9 @@ class BatchOCRGUI:
         # 标题行
         hdr = tk.Frame(frame, bg=T.SURFACE)
         hdr.pack(fill="x")
+        hdr_icon = self._icon("list", 12, T.MUTED)
+        if hdr_icon is not None:
+            tk.Label(hdr, image=hdr_icon, bg=T.SURFACE).pack(side="left", padx=(0, 4))
         tk.Label(hdr, text=f"已导入 {len(paths)} 个文件", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8)).pack(side="left")
 
@@ -1384,13 +1515,21 @@ class BatchOCRGUI:
             display = os.path.basename(norm)
             if len(display) > 50:
                 display = display[:24] + "…" + display[-24:]
-            tk.Label(row, text="·", bg=T.SURFACE, fg=T.ACCENT_SOFT,
-                     font=self._font(9)).pack(side="left")
+            row_icon = self._icon("doc", 12, T.ACCENT_SOFT)
+            if row_icon is not None:
+                tk.Label(row, image=row_icon, bg=T.SURFACE).pack(side="left")
+            else:
+                tk.Label(row, text="·", bg=T.SURFACE, fg=T.ACCENT_SOFT,
+                         font=self._font(9)).pack(side="left")
             tk.Label(row, text=display, bg=T.SURFACE, fg=T.INK_SOFT,
                      font=self._font(8), anchor="w").pack(side="left", padx=(4, 0))
             # × 删除按钮
-            btn = tk.Label(row, text="×", bg=T.SURFACE, fg=T.DANGER,
-                           font=self._font(9, bold=True), cursor="hand2")
+            rm_icon = self._icon("close", 11, T.DANGER)
+            if rm_icon is not None:
+                btn = tk.Label(row, image=rm_icon, bg=T.SURFACE, cursor="hand2")
+            else:
+                btn = tk.Label(row, text="×", bg=T.SURFACE, fg=T.DANGER,
+                               font=self._font(9, bold=True), cursor="hand2")
             btn.pack(side="right", padx=(4, 0))
             btn.bind("<Button-1>", lambda e, p=norm: self._remove_file(p))
             self._file_list_rows.append(row)
@@ -1507,29 +1646,7 @@ class BatchOCRGUI:
             # 运行中自动加入任务清单
             if self.running and hasattr(self, "_task_items"):
                 for p in added:
-                    name = os.path.basename(p)
-                    if name in self._task_items:
-                        continue
-                    row = tk.Frame(self._task_list_inner, bg=T.SURFACE)
-                    row.pack(fill="x", pady=1)
-                    icon_lbl = tk.Label(row, text="○", width=2, anchor="e",
-                                        bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-                    icon_lbl.pack(side="left")
-                    name_lbl = tk.Label(row, text=name, anchor="w", bg=T.SURFACE,
-                                        fg=T.MUTED, font=self._font(8))
-                    name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
-                    rm_btn = tk.Label(row, text="×", width=2, anchor="e", cursor="hand2",
-                                      bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-                    rm_btn.pack(side="right")
-                    rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
-                    progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
-                                            fg=T.MUTED, font=self._font(8))
-                    progress_lbl.pack(side="right", padx=(0, 6))
-                    self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
-                                              "status": "pending", "row": row,
-                                              "rm_btn": rm_btn, "path": p,
-                                              "progress": progress_lbl}
-                    self._task_order.append(name)
+                    self._add_task_row(os.path.basename(p), p)
                 self._recount_task_header()
         elif skipped:
             self._update_status(f"跳过 {skipped} 个不支持的文件类型")
@@ -1600,30 +1717,8 @@ class BatchOCRGUI:
             paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
             added = 0
             for p in paths:
-                name = os.path.basename(p)
-                if name in self._task_items:
-                    continue
-                row = tk.Frame(self._task_list_inner, bg=T.SURFACE)
-                row.pack(fill="x", pady=1)
-                icon_lbl = tk.Label(row, text="○", width=2, anchor="e",
-                                    bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-                icon_lbl.pack(side="left")
-                name_lbl = tk.Label(row, text=name, anchor="w", bg=T.SURFACE,
-                                    fg=T.MUTED, font=self._font(8))
-                name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
-                rm_btn = tk.Label(row, text="×", width=2, anchor="e", cursor="hand2",
-                                  bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-                rm_btn.pack(side="right")
-                rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
-                progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
-                                        fg=T.MUTED, font=self._font(8))
-                progress_lbl.pack(side="right", padx=(0, 6))
-                self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
-                                          "status": "pending", "row": row,
-                                          "rm_btn": rm_btn, "path": p,
-                                          "progress": progress_lbl}
-                self._task_order.append(name)
-                added += 1
+                if self._add_task_row(os.path.basename(p), p):
+                    added += 1
             if added:
                 self._recount_task_header()
                 self._update_status(f"已加入队列 {added} 个文件")
@@ -1636,7 +1731,7 @@ class BatchOCRGUI:
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
         self.running = True; self.start_time = time.time()
-        self.btn_start.config(text="加入队列", state="normal")
+        self.btn_start.config(text=" 加入队列", state="normal")
         self.btn_stop.config(state="normal")
         self.btn_skip.config(state="normal")
         # 隐藏文件列表区
@@ -1650,8 +1745,11 @@ class BatchOCRGUI:
             self._init_task_list()
         self.log.delete("1.0", tk.END)
         for v in self.stage_labels.values(): v.set("· 等待中")
+        for k in getattr(self, "stage_icons", {}):
+            self._inline_icon(self.stage_icons[k], "clock", T.MUTED)
         if hasattr(self, "engine_var"):
             self.engine_var.set("—")
+            self._inline_icon(self.engine_label, None)
         if hasattr(self, "scan_var"):
             self.scan_var.set("")
         self._update_status("处理中..."); self._tick_timer()
@@ -1700,9 +1798,9 @@ class BatchOCRGUI:
             with open(SKIP_SIGNAL_FILE, "w", encoding="utf-8") as f:
                 f.write(str(int(time.time())))
             self._append_log("⏭ 已请求跳过当前文件（下一个文件继续）\n", "info")
-            self.btn_skip.config(state="disabled", text="跳过中...")
+            self.btn_skip.config(state="disabled", text=" 跳过中...")
             self.root.after(2000, lambda: self.btn_skip.config(
-                state="normal" if self.running else "disabled", text="⏭ 跳过当前"))
+                state="normal" if self.running else "disabled", text=" 跳过当前"))
         except Exception as e:
             self._append_log(f"跳过信号写入失败: {e}\n", "error")
 
@@ -1713,12 +1811,15 @@ class BatchOCRGUI:
         for v in self._task_items.values():
             if v["status"] == "running":
                 v["status"] = "pending"
-                v["icon"].config(text="○", fg=T.MUTED)
+                self._set_task_icon(v, "pending")
                 v["name"].config(fg=T.MUTED)
                 if v.get("rm_btn"):
-                    v["rm_btn"].config(text="×", cursor="hand2")
+                    rm_img = self._icon("close", 11, T.MUTED)
+                    v["rm_btn"].config(text="" if rm_img is not None else "×",
+                                       image=rm_img if rm_img is not None else "",
+                                       cursor="hand2")
         self.btn_stop.config(state="disabled")
-        self.btn_skip.config(state="disabled", text="⏭ 跳过当前")
+        self.btn_skip.config(state="disabled", text=" 跳过当前")
         self.progress.stop(); self.progress["mode"] = "determinate"
         try:
             if os.path.exists(SKIP_SIGNAL_FILE):
@@ -1745,7 +1846,7 @@ class BatchOCRGUI:
             return
 
         # 全部完成，恢复 UI
-        self.btn_start.config(text="开始处理", state="normal")
+        self.btn_start.config(text=" 开始处理", state="normal")
         if hasattr(self, "_file_list_frame"):
             self._file_list_frame.pack(fill="x", pady=(6, 0))
         self._update_status(msg)
@@ -1767,14 +1868,66 @@ class BatchOCRGUI:
         self.root.after(1000, self._tick_timer)
 
     # ─── 任务清单 ───────────────────────────────────────────
-    _SPINNER_CHARS = "◐◓◑◒"
+    _SPINNER_STEPS = 8              # 运行中转圈：sync 图标每帧旋转 45°
     _STATUS_ICON = {
-        "pending": ("○", T.MUTED),
-        "running": ("◐", "#1677ff"),
-        "done":    ("✓", "#2e7d32"),
-        "error":   ("✗", "#d32f2f"),
-        "skipped": ("⏭", "#9a6700"),
+        "pending": ("ring", T.MUTED),
+        "running": ("sync", "#1677ff"),
+        "done":    ("check-circle", "#2e7d32"),
+        "error":   ("error", "#d32f2f"),
+        "skipped": ("next", "#9a6700"),
     }
+    # 图标不可用时的字符兜底（老机器没装图标字体也不至于空白）
+    _STATUS_TEXT = {"pending": "○", "running": "◐", "done": "✓",
+                    "error": "✗", "skipped": "⏭"}
+
+    def _add_task_row(self, name, path):
+        """在用户清单追加一行；已存在返回 False（三处入队路径共用一份）。"""
+        if name in self._task_items:
+            return False
+        row = tk.Frame(self._task_list_inner, bg=T.SURFACE)
+        row.pack(fill="x", pady=1)
+        img = self._icon("ring", 12, T.MUTED)
+        if img is not None:
+            icon_lbl = tk.Label(row, image=img, bg=T.SURFACE)
+        else:
+            icon_lbl = tk.Label(row, text="○", width=2, anchor="e",
+                                bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
+        icon_lbl.pack(side="left")
+        name_lbl = tk.Label(row, text=name, anchor="w", bg=T.SURFACE,
+                            fg=T.MUTED, font=self._font(8))
+        name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
+        rm_img = self._icon("close", 11, T.MUTED)
+        if rm_img is not None:
+            rm_btn = tk.Label(row, image=rm_img, bg=T.SURFACE, cursor="hand2")
+        else:
+            rm_btn = tk.Label(row, text="×", width=2, anchor="e", cursor="hand2",
+                              bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
+        rm_btn.pack(side="right")
+        rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
+        progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
+                                fg=T.MUTED, font=self._font(8))
+        progress_lbl.pack(side="right", padx=(0, 6))
+        self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
+                                  "status": "pending", "row": row,
+                                  "rm_btn": rm_btn, "path": path,
+                                  "progress": progress_lbl}
+        self._task_order.append(name)
+        return True
+
+    def _set_task_icon(self, item, status, angle=0):
+        """刷新某行的状态图标（不可用时退回字符符号）。"""
+        icon, color = self._STATUS_ICON.get(status, ("ring", T.MUTED))
+        lbl = item.get("icon")
+        if lbl is None:
+            return
+        img = self._icon(icon, 12, color, angle)
+        try:
+            if img is not None:
+                lbl.config(image=img, text="", fg=color)
+            else:
+                lbl.config(image="", text=self._STATUS_TEXT.get(status, "?"), fg=color)
+        except tk.TclError:
+            pass
 
     def _init_task_list(self):
         """批量开始时，从 input_var 构建任务清单。"""
@@ -1786,27 +1939,7 @@ class BatchOCRGUI:
 
         paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
         for p in paths:
-            name = os.path.basename(p)
-            row = tk.Frame(self._task_list_inner, bg=T.SURFACE)
-            row.pack(fill="x", pady=1)
-            icon_lbl = tk.Label(row, text="○", width=2, anchor="e",
-                                bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-            icon_lbl.pack(side="left")
-            name_lbl = tk.Label(row, text=name, anchor="w", bg=T.SURFACE,
-                                fg=T.MUTED, font=self._font(8))
-            name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
-            rm_btn = tk.Label(row, text="×", width=2, anchor="e", cursor="hand2",
-                              bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-            rm_btn.pack(side="right")
-            rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
-            progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
-                                    fg=T.MUTED, font=self._font(8))
-            progress_lbl.pack(side="right", padx=(0, 6))
-            self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
-                                      "status": "pending", "row": row,
-                                      "rm_btn": rm_btn, "path": p,
-                                      "progress": progress_lbl}
-            self._task_order.append(name)
+            self._add_task_row(os.path.basename(p), p)
 
         self._recount_task_header()
 
@@ -1836,12 +1969,11 @@ class BatchOCRGUI:
         if not item:
             return
         item["status"] = status
-        icon, color = self._STATUS_ICON.get(status, ("?", T.MUTED))
-        item["icon"].config(text=icon, fg=color)
+        self._set_task_icon(item, status)
         fg = T.INK_SOFT if status in ("done", "running") else T.MUTED
         item["name"].config(fg=fg)
         if status != "pending" and item.get("rm_btn"):
-            item["rm_btn"].config(text="", cursor="")
+            item["rm_btn"].config(image="", text="", cursor="")
 
         if status == "running":
             self._start_spinner(filename)
@@ -1911,10 +2043,10 @@ class BatchOCRGUI:
         if not item or item["status"] != "running":
             self._spinner_id = None
             return
-        ch = self._SPINNER_CHARS[self._spinner_frame % len(self._SPINNER_CHARS)]
-        item["icon"].config(text=ch)
+        angle = (self._spinner_frame % self._SPINNER_STEPS) * (360 // self._SPINNER_STEPS)
+        self._set_task_icon(item, "running", angle=angle)
         self._spinner_frame += 1
-        self._spinner_id = self.root.after(200, self._tick_spinner)
+        self._spinner_id = self.root.after(130, self._tick_spinner)
 
     def _stop_spinner(self):
         if self._spinner_id:
@@ -2153,7 +2285,9 @@ class BatchOCRGUI:
         if key and key in self.stage_labels:
             pages = data.get("pages", "")
             self.root.after(0, lambda k=key, p=pages:
-                self.stage_labels[k].set(f"◉ {p}" if p else "◉ 进行中"))
+                self.stage_labels[k].set(p if p else "进行中"))
+            self.root.after(0, lambda k=key:
+                self._inline_icon(self.stage_icons[k], "sync", T.ACCENT))
 
         engine = data.get("engine", "")
         scan = data.get("scan", "")
@@ -2162,34 +2296,35 @@ class BatchOCRGUI:
         if stage == "预检" and scan:
             ratio_str = f"文本比例 {text_ratio:.0%}" if isinstance(text_ratio, (int, float)) else ""
             if scan == "text_pdf":
-                scan_text = f"📰 文字型PDF {ratio_str}（将直接提取文字，跳过OCR）"
-                color = "#2e7d32"
+                scan_text = f" 文字型PDF {ratio_str}（将直接提取文字，跳过OCR）"
+                color, icon = "#2e7d32", "doc"
             elif scan == "scanned_or_image_pdf":
-                scan_text = f"🔍 扫描型PDF {ratio_str}（将走OCR）"
-                color = "#9a6700"
+                scan_text = f" 扫描型PDF {ratio_str}（将走OCR）"
+                color, icon = "#9a6700", "search"
             elif scan == "empty_pdf":
-                scan_text = "⚠️ 空PDF"
-                color = "#d32f2f"
+                scan_text = " 空PDF"
+                color, icon = "#d32f2f", "warning"
             else:
-                scan_text = f"预检: {scan} {ratio_str}"
-                color = "#888"
-            self.root.after(0, lambda s=scan_text, c=color: (
-                self.engine_var.set(s), self.engine_label.config(fg=c)))
-            self.root.after(0, lambda: self.stage_labels["recognize"].set("◉ 预检中..."))
+                scan_text = f" 预检: {scan} {ratio_str}"
+                color, icon = "#888", None
+            self.root.after(0, lambda s=scan_text, c=color, i=icon: (
+                self.engine_var.set(s), self.engine_label.config(fg=c),
+                self._inline_icon(self.engine_label, i, c)))
+            self.root.after(0, lambda: self.stage_labels["recognize"].set("预检中..."))
 
         elif stage == "文本识别" and engine:
             if engine == "pdf_text":
-                eng_text = "📰 文字提取（PDF文本层，无OCR）"
-                color = "#2e7d32"
+                eng_text = " 文字提取（PDF文本层，无OCR）"
+                color, icon = "#2e7d32", "doc"
             elif engine in ("glm", "glm-ocr"):
-                eng_text = f"🔍 OCR · GLM 视觉模型"
-                color = "#1677ff"
+                eng_text = " OCR · GLM 视觉模型"
+                color, icon = "#1677ff", "search"
             elif engine == "rapid":
-                eng_text = "🔍 OCR · Rapid 本地引擎"
-                color = "#9a6700"
+                eng_text = " OCR · Rapid 本地引擎"
+                color, icon = "#9a6700", "search"
             else:
-                eng_text = f"🔍 引擎: {engine}"
-                color = "#555"
+                eng_text = f" 引擎: {engine}"
+                color, icon = "#555", "search"
             avg = data.get("avg")
             eta = data.get("eta")
             extra = []
@@ -2197,14 +2332,16 @@ class BatchOCRGUI:
             if eta: extra.append(f"ETA {eta}")
             if extra:
                 eng_text += " · " + " · ".join(extra)
-            self.root.after(0, lambda s=eng_text, c=color: (
-                self.engine_var.set(s), self.engine_label.config(fg=c)))
+            self.root.after(0, lambda s=eng_text, c=color, i=icon: (
+                self.engine_var.set(s), self.engine_label.config(fg=c),
+                self._inline_icon(self.engine_label, i, c)))
 
         elif stage == "文档生成":
             step = data.get("step", "")
             if step:
-                self.root.after(0, lambda s=f"📦 生成: {step}": (
-                    self.engine_var.set(s), self.engine_label.config(fg="#555")))
+                self.root.after(0, lambda s=f" 生成: {step}": (
+                    self.engine_var.set(s), self.engine_label.config(fg="#555"),
+                    self._inline_icon(self.engine_label, "doc-lines", "#555")))
             # v2 结构分析阶段统计（F4 批次汇总口径）
             if step == "结构分析":
                 st = getattr(self, "_v2_stats", None)
@@ -2485,8 +2622,13 @@ class BatchOCRGUI:
             pass
 
         pad = 16
-        tk.Label(w, text="✅ 处理完成！", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(13, bold=True)).pack(anchor="w", padx=pad, pady=(14, 0))
+        title_row = tk.Frame(w, bg=T.SURFACE)
+        title_row.pack(anchor="w", padx=pad, pady=(14, 0))
+        title_icon = self._icon("check-circle", 20, T.SUCCESS)
+        if title_icon is not None:
+            tk.Label(title_row, image=title_icon, bg=T.SURFACE).pack(side="left", padx=(0, 8))
+        tk.Label(title_row, text="处理完成！", bg=T.SURFACE, fg=T.INK,
+                 font=self._font(13, bold=True)).pack(side="left")
         tk.Label(w, text=f"完成时间 {snap['time']}", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8), anchor="w").pack(anchor="w", padx=pad, pady=(2, 4))
         if st and st["books"]:
@@ -2494,14 +2636,20 @@ class BatchOCRGUI:
                               f"命中缓存 {st['cache_hits']} 本 · 降级 {st['degraded']} 本"),
                      bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9),
                      anchor="w", justify="left").pack(anchor="w", padx=pad)
-            tk.Label(w, text=(f"交付判定：🟢 可交付 {st['pass']} 本 · "
-                              f"🟡 需人工复核 {st['review']} 本"),
-                     bg=T.SURFACE, fg="#2e7d32" if not st["review"] else "#9a6700",
-                     font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(2, 0))
+            d_color = "#2e7d32" if not st["review"] else "#9a6700"
+            delivery_lbl = tk.Label(
+                w, text=(f" 交付判定：可交付 {st['pass']} 本 · "
+                         f"需人工复核 {st['review']} 本"),
+                bg=T.SURFACE, fg=d_color, font=self._font(9), anchor="w", compound="left")
+            delivery_lbl.pack(anchor="w", padx=pad, pady=(2, 0))
+            self._inline_icon(delivery_lbl, "check-circle", d_color)
             if st["review"]:
-                tk.Label(w, text=f"📕 需人工复核 {st['review']} 本，原因与处理建议如下：",
-                         bg=T.SURFACE, fg=T.WARN, font=self._font(9, bold=True),
-                         anchor="w").pack(anchor="w", padx=pad, pady=(4, 0))
+                review_head = tk.Label(
+                    w, text=f" 需人工复核 {st['review']} 本，原因与处理建议如下：",
+                    bg=T.SURFACE, fg=T.WARN, font=self._font(9, bold=True),
+                    anchor="w", compound="left")
+                review_head.pack(anchor="w", padx=pad, pady=(4, 0))
+                self._inline_icon(review_head, "warning", T.WARN)
                 for line in format_review_lines(snap["review_books"]):
                     is_head = not line.startswith("    ")
                     tk.Label(w, text=line, bg=T.SURFACE,
@@ -2522,9 +2670,12 @@ class BatchOCRGUI:
             err_n = sum(1 for _n, s in snap["failed"] if s == "error")
             skip_n = len(failed) - err_n
             tk.Frame(w, bg=T.LINE, height=1).pack(fill="x", padx=pad, pady=(10, 8))
-            tk.Label(w, text=f"✗ 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
-                     bg=T.SURFACE, fg=T.DANGER, font=self._font(10, bold=True),
-                     anchor="w").pack(anchor="w", padx=pad)
+            fail_head = tk.Label(
+                w, text=f" 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
+                bg=T.SURFACE, fg=T.DANGER, font=self._font(10, bold=True),
+                anchor="w", compound="left")
+            fail_head.pack(anchor="w", padx=pad)
+            self._inline_icon(fail_head, "error", T.DANGER)
             for n in failed[:6]:
                 tk.Label(w, text=f"  · {n[:46]}", bg=T.SURFACE, fg=T.INK_SOFT,
                          font=self._font(8), anchor="w").pack(anchor="w", padx=pad)
@@ -2536,16 +2687,18 @@ class BatchOCRGUI:
         btns.pack(fill="x", padx=pad, pady=(12, 14))
         if all_paths:
             self._btn(btns, "重新处理",
-                      lambda: self._close_and_retry(w, all_paths), "accent").pack(side="left")
+                      lambda: self._close_and_retry(w, all_paths), "accent",
+                      icon="refresh").pack(side="left")
         if failed:
             self._btn(btns, f"重试未成功 {len(failed)} 本",
                       lambda: self._close_and_retry(
                           w, [snap["paths"][n] for n in failed]),
-                      "danger").pack(side="left", padx=(6, 0))
+                      "danger", icon="sync").pack(side="left", padx=(6, 0))
         out = self.output_var.get()
         if os.path.isdir(out):
-            self._btn(btns, "打开输出目录", lambda: os.startfile(out), "ghost").pack(side="right")
-        self._btn(btns, "关闭", w.destroy, "ghost").pack(side="right", padx=(0, 6))
+            self._btn(btns, "打开输出目录", lambda: os.startfile(out), "ghost",
+                      icon="folder-open").pack(side="right")
+        self._btn(btns, "关闭", w.destroy, "ghost", icon="close").pack(side="right", padx=(0, 6))
 
         # 居中于主窗口
         w.update_idletasks()
@@ -2607,11 +2760,14 @@ class BatchOCRGUI:
         if not hasattr(self, "result_status_var"):
             return
         if self.running:
-            self.result_status_var.set("⏳ 处理中…")
+            self.result_status_var.set("处理中…")
+            self._inline_icon(self.result_status_icon, "sync", T.MUTED)
         else:
             snap = getattr(self, "_last_settlement", None)
             self.result_status_var.set(
-                f"✅ 上批完成 {snap['time']}" if snap else "尚未开始")
+                f"上批完成 {snap['time']}" if snap else "尚未开始")
+            self._inline_icon(self.result_status_icon,
+                              "check-circle" if snap else None, T.SUCCESS)
         done, err, skip, remain = task_breakdown(
             v["status"] for v in self._task_items.values())
         self.result_counts_var.set(
@@ -2619,29 +2775,34 @@ class BatchOCRGUI:
         st = getattr(self, "_v2_stats", None)
         if st and st["books"]:
             self.result_delivery_var.set(
-                f"🟢 可交付 {st['pass']} 本 · 🟡 需复核 {st['review']} 本\n"
+                f" 可交付 {st['pass']} 本 · 需复核 {st['review']} 本\n"
                 f"结构恢复：{st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本"
                 f" · 降级 {st['degraded']} 本")
-            self.result_delivery_label.configure(
-                fg="#2e7d32" if not st["review"] else "#9a6700")
+            d_color = "#2e7d32" if not st["review"] else "#9a6700"
+            self.result_delivery_label.configure(fg=d_color)
+            self._inline_icon(self.result_delivery_label, "check-circle", d_color)
         else:
             self.result_delivery_var.set("")
+            self._inline_icon(self.result_delivery_label, None)
         review = getattr(self, "_review_books", None) or []
         self.result_review_var.set(
-            "\n".join(format_review_lines(review)) if review else "")
+            (" " + "\n".join(format_review_lines(review))) if review else "")
+        self._inline_icon(self.result_review_label, "warning" if review else None, T.WARN)
         failed = [n for n in self._task_order
                   if self._task_items[n]["status"] in ("error", "skipped")]
         if failed:
             err_n = sum(1 for n in failed
                         if self._task_items[n]["status"] == "error")
-            lines = [f"✗ 未成功 {len(failed)} 本"
+            lines = [f" 未成功 {len(failed)} 本"
                      f"（失败 {err_n} · 跳过 {len(failed) - err_n}）"]
             lines.extend(f"  · {n[:46]}" for n in failed[:6])
             if len(failed) > 6:
                 lines.append(f"  …共 {len(failed)} 本")
             self.result_failed_var.set("\n".join(lines))
+            self._inline_icon(self.result_failed_label, "error", T.DANGER)
         else:
             self.result_failed_var.set("")
+            self._inline_icon(self.result_failed_label, None)
         q = getattr(self, "_quota_line", None)
         if q:
             self.result_quota_var.set(q[0])
@@ -2652,8 +2813,22 @@ class BatchOCRGUI:
 
     def _append_log(self, text, tag=None):
         def do():
-            if tag: self.log.insert(tk.END, text, tag)
-            else: self.log.insert(tk.END, text)
+            runs = None
+            if UI_ICONS is not None and self._log_icon_tag:
+                runs = UI_ICONS.split_emoji(text)
+                if len(runs) == 1 and not runs[0][1]:
+                    runs = None      # 无 emoji：走普通插入，零额外开销
+            if runs is None:
+                if tag: self.log.insert(tk.END, text, tag)
+                else: self.log.insert(tk.END, text)
+            else:
+                for seg, is_icon in runs:
+                    tags = tuple(t for t in
+                                 (tag, self._log_icon_tag if is_icon else None) if t)
+                    if tags:
+                        self.log.insert(tk.END, seg, tags)
+                    else:
+                        self.log.insert(tk.END, seg)
             if self.auto_scroll.get():
                 self.log.see(tk.END)
         self.root.after(0, do)
@@ -3076,9 +3251,12 @@ class BatchOCRGUI:
         ).pack(anchor="w", pady=(0, 6))
 
         tb = tk.Frame(tab, bg=T.BG); tb.pack(fill="x", pady=(0, 6))
-        self._btn(tb, "重新处理", self._history_rerun, "accent").pack(side="left", padx=(0, 4))
-        self._btn(tb, "刷新", self._history_refresh, "ghost").pack(side="left", padx=3)
-        self._btn(tb, "清空", self._history_clear, "ghost").pack(side="left", padx=3)
+        self._btn(tb, "重新处理", self._history_rerun, "accent", icon="refresh").pack(
+            side="left", padx=(0, 4))
+        self._btn(tb, "刷新", self._history_refresh, "ghost", icon="refresh").pack(
+            side="left", padx=3)
+        self._btn(tb, "清空", self._history_clear, "ghost", icon="trash").pack(
+            side="left", padx=3)
 
         tree_wrap = tk.Frame(
             tab, bg=T.SURFACE, highlightthickness=1, highlightbackground=T.LINE, bd=0,
@@ -3097,7 +3275,7 @@ class BatchOCRGUI:
         sb.pack(side="right", fill="y")
         self._history_refresh()
 
-        body = self._section(tab, "从缓存重新输出", pady=(14, 4))
+        body = self._section(tab, "从缓存重新输出", icon="refresh", pady=(14, 4))
         tk.Label(
             body,
             text="列出缓存中 OCR 已完成的文件，勾选后可秒级重生成 Markdown，无需再跑识别。",
@@ -3143,9 +3321,11 @@ class BatchOCRGUI:
         ).pack(side="left", padx=(12, 0))
 
         btn_row = tk.Frame(body, bg=T.SURFACE); btn_row.pack(fill="x", pady=(8, 0))
-        self.btn_reoutput = self._btn(btn_row, "  开始重新输出  ", self._reoutput_from_cache, "primary")
+        self.btn_reoutput = self._btn(btn_row, " 开始重新输出 ", self._reoutput_from_cache,
+                                      "primary", icon="refresh")
         self.btn_reoutput.pack(side="left", padx=(0, 8))
-        self._btn(btn_row, "刷新列表", self._refresh_cache_tree, "ghost").pack(side="left", padx=4)
+        self._btn(btn_row, "刷新列表", self._refresh_cache_tree, "ghost",
+                  icon="refresh").pack(side="left", padx=4)
         self.ro_status_var = tk.StringVar(value="")
         tk.Label(
             btn_row, textvariable=self.ro_status_var, bg=T.SURFACE, fg=T.MUTED, font=self._font(9),
@@ -3194,9 +3374,12 @@ class BatchOCRGUI:
         self.usage_tree.bind("<<TreeviewSelect>>", self._on_usage_run_select)
 
         btn_row = tk.Frame(tab, bg=T.BG); btn_row.pack(fill="x", pady=(0, 10))
-        self._btn(btn_row, "刷新", self._refresh_usage_tree, "ghost").pack(side="left", padx=(0, 6))
-        self._btn(btn_row, "打开报告", self._open_usage_report, "accent").pack(side="left", padx=4)
-        self._btn(btn_row, "删除记录", self._delete_usage_run, "ghost").pack(side="left", padx=4)
+        self._btn(btn_row, "刷新", self._refresh_usage_tree, "ghost",
+                  icon="refresh").pack(side="left", padx=(0, 6))
+        self._btn(btn_row, "打开报告", self._open_usage_report, "accent",
+                  icon="doc-lines").pack(side="left", padx=4)
+        self._btn(btn_row, "删除记录", self._delete_usage_run, "ghost",
+                  icon="trash").pack(side="left", padx=4)
         self.usage_status_var = tk.StringVar(value="")
         tk.Label(
             btn_row, textvariable=self.usage_status_var, bg=T.BG, fg=T.MUTED, font=self._font(9),
@@ -3209,9 +3392,10 @@ class BatchOCRGUI:
         )
         self.mineru_quota_label.pack(side="right")
 
-        det_frame = tk.LabelFrame(tab, text="  本次各引擎用量明细  ", padx=12, pady=10,
-                                 bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
-                                 bd=1, relief="solid", highlightbackground=T.LINE)
+        det_frame = self._titled_box(tab, "本次各引擎用量明细", "chart",
+                                     padx=12, pady=10,
+                                     bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+                                     bd=1, relief="solid", highlightbackground=T.LINE)
         det_frame.pack(fill="x", pady=(0, 4))
         det_cols = ("engine", "calls", "ok", "err", "elapsed", "prompt", "completion", "total", "token_src")
         self.usage_detail_tree = ttk.Treeview(det_frame, columns=det_cols, show="headings",
@@ -3229,9 +3413,10 @@ class BatchOCRGUI:
         self.usage_detail_tree.configure(yscrollcommand=dsb.set)
         self.usage_detail_tree.pack(side="left", fill="both", expand=True); dsb.pack(side="right", fill="y")
 
-        err_frame = tk.LabelFrame(tab, text="  失败 / 兜底调用（前 50 条）  ", padx=12, pady=10,
-                                 bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
-                                 bd=1, relief="solid", highlightbackground=T.LINE)
+        err_frame = self._titled_box(tab, "失败 / 兜底调用（前 50 条）", "warning",
+                                     padx=12, pady=10,
+                                     bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+                                     bd=1, relief="solid", highlightbackground=T.LINE)
         err_frame.pack(fill="both", expand=True, pady=(0, 4))
         err_cols = ("time", "engine", "page", "elapsed", "error_type", "extra")
         self.usage_err_tree = ttk.Treeview(err_frame, columns=err_cols, show="headings",
@@ -3634,8 +3819,8 @@ class BatchOCRGUI:
         ).pack(anchor="w", pady=(0, 6))
 
         # ── 工作槽位 ──
-        slot_frame = tk.LabelFrame(
-            tab, text="  工作槽位  ", padx=14, pady=12,
+        slot_frame = self._titled_box(
+            tab, "工作槽位", "sliders", padx=14, pady=12,
             bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
             bd=1, relief="solid", highlightbackground=T.LINE,
         )
@@ -3669,9 +3854,11 @@ class BatchOCRGUI:
 
             self._btn(
                 row, "编辑", lambda k=slot_key, p=pool_type: self._edit_slot_card(k, p), "ghost",
+                icon="edit",
             ).pack(side="left", padx=4)
             self._btn(
                 row, "测试", lambda k=slot_key, p=pool_type: self._test_slot(k, p), "accent",
+                icon="globe",
             ).pack(side="left", padx=2)
 
         setattr(self, "slot_ocr_var", self.slot_vars["ocr"])
@@ -3693,8 +3880,8 @@ class BatchOCRGUI:
 
         pools_frame = tk.Frame(tab, bg=T.BG); pools_frame.pack(fill="both", expand=True, pady=4)
 
-        self.visual_pool_frame = tk.LabelFrame(
-            pools_frame, text="  视觉模型池  ", padx=10, pady=8,
+        self.visual_pool_frame = self._titled_box(
+            pools_frame, "视觉模型池", "chip", padx=10, pady=8,
             bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
             bd=1, relief="solid", highlightbackground=T.LINE,
         )
@@ -3703,9 +3890,12 @@ class BatchOCRGUI:
         self._render_card_pools()
 
         btn_frame = tk.Frame(tab, bg=T.BG); btn_frame.pack(fill="x", pady=12)
-        self._btn(btn_frame, "  保存配置  ", self._save_cards, "primary").pack(side="left", padx=(0, 8))
-        self._btn(btn_frame, "测试全部连接", self._test_all_connections, "accent").pack(side="left", padx=4)
-        self._btn(btn_frame, "从 .env 重新加载", self._reload_from_env, "ghost").pack(side="left", padx=4)
+        self._btn(btn_frame, " 保存配置 ", self._save_cards, "primary",
+                  icon="save").pack(side="left", padx=(0, 8))
+        self._btn(btn_frame, "测试全部连接", self._test_all_connections, "accent",
+                  icon="globe").pack(side="left", padx=4)
+        self._btn(btn_frame, "从 .env 重新加载", self._reload_from_env, "ghost",
+                  icon="download").pack(side="left", padx=4)
 
     # ═══════════════════════════════════════════════════════
     #  OCR 精度（模型通用）
@@ -3739,8 +3929,9 @@ class BatchOCRGUI:
         下一批次由 main.py 注入引擎（render_dpi 由 router 读取，图片编码在
         GLM / Hunyuan 适配器内生效）。
         """
-        frame = tk.LabelFrame(
-            tab, text="  OCR 精度（模型通用 · 作用于当前 OCR 引擎）  ", padx=14, pady=10,
+        frame = self._titled_box(
+            tab, "OCR 精度（模型通用 · 作用于当前 OCR 引擎）", "settings",
+            padx=14, pady=10,
             bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
             bd=1, relief="solid", highlightbackground=T.LINE,
         )
@@ -3828,9 +4019,12 @@ class BatchOCRGUI:
         self._update_precision_hint()
 
         btn_row = tk.Frame(frame, bg=T.SURFACE); btn_row.pack(fill="x", pady=(8, 0))
-        self._btn(btn_row, "保存精度设置", self._save_precision_settings, "primary").pack(side="left")
-        self._btn(btn_row, "恢复默认", self._reset_precision_settings, "ghost").pack(side="left", padx=6)
-        self._btn(btn_row, "自检送图规格", self._precision_selfcheck, "ghost").pack(side="left", padx=6)
+        self._btn(btn_row, "保存精度设置", self._save_precision_settings, "primary",
+                  icon="save").pack(side="left")
+        self._btn(btn_row, "恢复默认", self._reset_precision_settings, "ghost",
+                  icon="undo").pack(side="left", padx=6)
+        self._btn(btn_row, "自检送图规格", self._precision_selfcheck, "ghost",
+                  icon="check-circle").pack(side="left", padx=6)
 
     def _update_precision_hint(self):
         hint = getattr(self, "_precision_hint", None)
@@ -4024,12 +4218,12 @@ class BatchOCRGUI:
 
         未配置层时明确告知「跳过 LLM 结构恢复，仍会出书」（C4 预期管理）。
         """
-        frame = tk.LabelFrame(
-            tab, text=" 结构恢复（v2 章节大纲 LLM 层，可选） ",
+        frame = self._titled_box(
+            tab, "结构恢复（v2 章节大纲 LLM 层，可选）", "flow",
             bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9, bold=True), padx=6, pady=4)
         frame.pack(fill="x", pady=(0, 8))
         self._struct_frame = frame
-        self._btn(frame, "＋ 添加层", self._add_struct_layer, "ghost").pack(
+        self._btn(frame, "添加层", self._add_struct_layer, "ghost", icon="add").pack(
             anchor="e", padx=4, pady=(2, 0))
         self._render_struct_layers()
 
@@ -4070,17 +4264,25 @@ class BatchOCRGUI:
             tk.Checkbutton(row, text=f"L{i + 1}", variable=enabled, command=_toggle,
                            font=self._font(8), bg=T.SURFACE).pack(side="left")
             info = f"{l.get('name') or f'L{i + 1}'} · {l.get('model', '')} @ {l.get('base_url', '')}"
-            key_mark = " · 🔑" if l.get("api_key") else " · ⚠️无Key"
-            tk.Label(row, text=info + key_mark, font=self._font(8), fg=T.INK_SOFT,
+            has_key = bool(l.get("api_key"))
+            key_img = self._icon("key" if has_key else "warning", 12,
+                                 T.SUCCESS if has_key else T.WARN)
+            if key_img is not None:
+                tk.Label(row, image=key_img, bg=T.SURFACE).pack(side="left", padx=(6, 2))
+            else:
+                info += " · 🔑" if has_key else " · ⚠️无Key"
+            tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
                      bg=T.SURFACE, anchor="w").pack(side="left", padx=6, fill="x",
-                                                     expand=True)
-            for text, cmd in (("↑", lambda idx=i: self._move_struct_layer(idx, -1)),
-                              ("↓", lambda idx=i: self._move_struct_layer(idx, 1)),
-                              ("编辑", lambda idx=i: self._edit_struct_layer(idx)),
-                              ("测试", lambda idx=i: self._test_struct_layer(idx)),
-                              ("删除", lambda idx=i: self._del_struct_layer(idx))):
-                tk.Button(row, text=text, width=4 if len(text) > 1 else 2,
-                          font=self._font(8), command=cmd).pack(side="left", padx=1)
+                                                    expand=True)
+            for text, cmd, icon in (
+                    ("↑", lambda idx=i: self._move_struct_layer(idx, -1), "upload"),
+                    ("↓", lambda idx=i: self._move_struct_layer(idx, 1), "download"),
+                    ("编辑", lambda idx=i: self._edit_struct_layer(idx), "edit"),
+                    ("测试", lambda idx=i: self._test_struct_layer(idx), "globe"),
+                    ("删除", lambda idx=i: self._del_struct_layer(idx), "trash")):
+                self._plain_btn(row, text, icon=icon, font=self._font(8),
+                                width=4 if len(text) > 1 else 2,
+                                command=cmd).pack(side="left", padx=1)
 
     def _save_cards_quiet(self):
         with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
@@ -4199,11 +4401,13 @@ class BatchOCRGUI:
                         self.slot_vars[slot_key].set(fallback)
 
                 if hasattr(self, "slot_hints") and slot_key in self.slot_hints:
+                    hint = self.slot_hints[slot_key]
                     if not usable:
-                        self.slot_hints[slot_key].config(
-                            text="⚠ 无可用卡片（请到下方卡片池填 API Key）")
+                        hint.config(text=" 无可用卡片（请到下方卡片池填 API Key）")
+                        self._inline_icon(hint, "warning", T.WARN)
                     else:
-                        self.slot_hints[slot_key].config(text="")
+                        self._inline_icon(hint, None)
+                        hint.config(text="")
 
         for frame in [self.visual_pool_frame]:
             for w in frame.winfo_children():
@@ -4220,10 +4424,18 @@ class BatchOCRGUI:
     def _render_pool(self, parent, pool_key, active_ids, is_visual):
         cards = self.cards.get(pool_key, [])
 
-        tk.Label(
-            parent, text="● 已填 Key　　○ 未填 Key　　◆ 本地引擎（免 Key）",
-            font=self._font(8), bg=T.SURFACE, fg=T.MUTED, anchor="w",
-        ).pack(fill="x", pady=(0, 2), padx=2)
+        legend = tk.Frame(parent, bg=T.SURFACE)
+        legend.pack(fill="x", pady=(0, 2), padx=2)
+        for icon_name, text, color in (("check-circle", "已填 Key", T.SUCCESS),
+                                       ("warning", "未填 Key", T.WARN),
+                                       ("chip", "本地引擎（免 Key）", T.SUCCESS)):
+            item = tk.Frame(legend, bg=T.SURFACE)
+            item.pack(side="left", padx=(0, 14))
+            img = self._icon(icon_name, 12, color)
+            if img is not None:
+                tk.Label(item, image=img, bg=T.SURFACE).pack(side="left", padx=(0, 4))
+            tk.Label(item, text=text, font=self._font(8), bg=T.SURFACE,
+                     fg=T.MUTED, anchor="w").pack(side="left")
 
         for card in cards:
             card_id = card["id"]
@@ -4244,24 +4456,33 @@ class BatchOCRGUI:
             )
             card_frame.pack(fill="x", pady=4, padx=2)
 
-            icon = "●" if has_key else "○"
+            # 卡片状态标识与图例同源：已填 Key / 未填 Key / 本地引擎
             if is_local:
-                icon = "◆"
+                mark_icon, mark_color = "chip", T.SUCCESS
+            elif has_key:
+                mark_icon, mark_color = "check-circle", T.SUCCESS
+            else:
+                mark_icon, mark_color = "warning", T.WARN
 
             name_row = tk.Frame(card_frame, bg=bg)
             name_row.pack(fill="x")
+            mark_img = self._icon(mark_icon, 13, mark_color)
+            if mark_img is not None:
+                tk.Label(name_row, image=mark_img, bg=bg).pack(side="left", padx=(0, 5))
 
             if is_local:
                 status_text, status_color = "本地引擎 · 免 Key", T.SUCCESS
             elif has_key:
                 status_text, status_color = "已填 API Key", T.SUCCESS
             else:
-                status_text, status_color = "⚠ 未填 API Key", T.WARN
+                status_text, status_color = " 未填 API Key", T.WARN
             status_label = tk.Label(
                 name_row, text=status_text, font=self._font(8, bold=True),
-                bg=bg, fg=status_color, anchor="e",
+                bg=bg, fg=status_color, anchor="e", compound="left",
             )
             status_label.pack(side="right")
+            if not (is_local or has_key):
+                self._inline_icon(status_label, "warning", T.WARN)
             if card_id == "hunyuan-ocr":
                 # 本地 llama-server 真实状态：后台探测（health 1.5s 超时），
                 # 不阻塞 UI；可手动「拉起服务」（_launch_hy_server），
@@ -4273,7 +4494,9 @@ class BatchOCRGUI:
                 slot_tags.append("[OCR]")
             tag_text = " " + " ".join(slot_tags) if slot_tags else ""
 
-            name_text = f"{icon}  {card['name']}{tag_text}"
+            name_text = f"{card['name']}{tag_text}"
+            if mark_img is None:      # 图标不可用时退回字符标识
+                name_text = f"{'◆' if is_local else ('●' if has_key else '○')}  {name_text}"
             tk.Label(
                 name_row, text=name_text, font=self._font(10, bold=True),
                 bg=bg, fg=fg_active, anchor="w",
@@ -4308,31 +4531,26 @@ class BatchOCRGUI:
             if card_id == "hunyuan-ocr":
                 # 手动拉起本地 llama-server（default-arg 绑定当前卡片的
                 # status_label，防循环变量晚绑定串卡）
-                hy_btn = self._btn(btn_row, "拉起服务", None, "ghost")
+                hy_btn = self._btn(btn_row, "拉起服务", None, "ghost", icon="power")
                 hy_btn.config(command=lambda b=hy_btn, sl=status_label:
                               self._launch_hy_server(b, sl))
                 hy_btn.pack(side="left", padx=(0, 4))
-            self._btn(btn_row, "编辑", lambda c=card: self._edit_card_dialog(c), "ghost").pack(
-                side="left", padx=(0, 4)
-            )
+            self._btn(btn_row, "编辑", lambda c=card: self._edit_card_dialog(c), "ghost",
+                      icon="edit").pack(side="left", padx=(0, 4))
 
             if not card.get("builtin"):
-                self._btn(btn_row, "删除", lambda c=card: self._delete_card(c), "ghost").pack(
-                    side="left", padx=4
-                )
+                self._btn(btn_row, "删除", lambda c=card: self._delete_card(c), "ghost",
+                          icon="trash").pack(side="left", padx=4)
 
             if not is_local:
-                self._btn(btn_row, "测试", lambda c=card: self._test_card(c), "ghost").pack(
-                    side="left", padx=4
-                )
+                self._btn(btn_row, "测试", lambda c=card: self._test_card(c), "ghost",
+                          icon="globe").pack(side="left", padx=4)
             if not is_local:
-                self._btn(btn_row, "模型列表", lambda c=card: self._list_models(c), "ghost").pack(
-                    side="left", padx=4
-                )
+                self._btn(btn_row, "模型列表", lambda c=card: self._list_models(c), "ghost",
+                          icon="list").pack(side="left", padx=4)
 
-        self._btn(parent, "添加模型", lambda v=is_visual: self._add_card(v), "ghost").pack(
-            fill="x", pady=8, padx=2
-        )
+        self._btn(parent, "添加模型", lambda v=is_visual: self._add_card(v), "ghost",
+                  icon="add").pack(fill="x", pady=8, padx=2)
 
     def _refresh_hy_status_async(self, status_label, bg):
         """后台探测 HunyuanOCR llama-server 状态并刷新卡片文字。
@@ -4347,17 +4565,19 @@ class BatchOCRGUI:
                 from core.hunyuan_ocr_adapter import HunyuanOCREngine
                 eng = HunyuanOCREngine()
                 if not (eng.server_exe.is_file() and eng.model_path.is_file()):
-                    text, color = "⚠ 本地服务文件缺失", T.WARN
+                    text, color, icon = " 本地服务文件缺失", T.WARN, "warning"
                 elif eng.available:
-                    text, color = "服务运行中 · 免 Key", T.SUCCESS
+                    text, color, icon = " 服务运行中 · 免 Key", T.SUCCESS, "check-circle"
                 else:
-                    text, color = "未运行 · 点「拉起服务」或批次开始自动拉起（约12s）", T.MUTED
+                    text, color, icon = ("未运行 · 点「拉起服务」或批次开始自动拉起（约12s）",
+                                         T.MUTED, None)
             except Exception:
                 return
             def _apply():
                 try:
                     if status_label.winfo_exists():
                         status_label.config(text=text, fg=color)
+                        self._inline_icon(status_label, icon, color)
                 except tk.TclError:
                     pass
             self.root.after(0, _apply)
@@ -4388,8 +4608,9 @@ class BatchOCRGUI:
             return
         self._hy_launching = True
         try:
-            btn.config(state="disabled", text="拉起中…")
+            btn.config(state="disabled", text=" 拉起中…")
             status_label.config(text="拉起中 · 模型加载约 12s", fg=T.WARN)
+            self._inline_icon(status_label, "sync", T.WARN)
         except tk.TclError:
             self._hy_launching = False
             return
@@ -4404,16 +4625,19 @@ class BatchOCRGUI:
                 try:
                     if not btn.winfo_exists():
                         return
-                    btn.config(state="normal", text="拉起服务")
+                    btn.config(state="normal", text=" 拉起服务")
                     if not status_label.winfo_exists():
                         return
                     if ok:
-                        status_label.config(text="服务运行中 · 免 Key", fg=T.SUCCESS)
+                        status_label.config(text=" 服务运行中 · 免 Key", fg=T.SUCCESS)
+                        self._inline_icon(status_label, "check-circle", T.SUCCESS)
                     elif missing:
-                        status_label.config(text="⚠ 本地服务文件缺失", fg=T.WARN)
+                        status_label.config(text=" 本地服务文件缺失", fg=T.WARN)
+                        self._inline_icon(status_label, "warning", T.WARN)
                     else:
                         status_label.config(
                             text="拉起失败 · 详见 output/logs/hunyuan_server.log", fg=T.WARN)
+                        self._inline_icon(status_label, "error", T.WARN)
                 except tk.TclError:
                     pass
             self.root.after(0, _apply)
@@ -4468,11 +4692,11 @@ class BatchOCRGUI:
             fields["base_url"], _ = _add_field("Base URL", "base_url")
             key_var, key_entry = _add_field("API Key", "api_key", show="*")
 
-            tk.Button(w, text="📋 获取", font=("Microsoft YaHei", 8),
-                      width=8,
-                      command=lambda kv=key_var, c=card, d=w, mv=fields["model_id"]:
-                          self._list_models_from_dialog(c, kv.get(), d, mv)
-                      ).grid(row=2, column=3, padx=2, sticky="w")
+            self._plain_btn(w, "获取", icon="download", font=("Microsoft YaHei", 8),
+                            width=8,
+                            command=lambda kv=key_var, c=card, d=w, mv=fields["model_id"]:
+                                self._list_models_from_dialog(c, kv.get(), d, mv)
+                            ).grid(row=2, column=3, padx=2, sticky="w")
 
             show_key_var = tk.BooleanVar(value=False)
             def _toggle_key():
@@ -4524,12 +4748,14 @@ class BatchOCRGUI:
 
         btn_row = tk.Frame(w); btn_row.grid(row=row, column=0, columnspan=4, pady=14)
         if not is_local:
-            tk.Button(btn_row, text="🔍 测试连接",
-                      command=lambda kv=key_var, c=card, d=w: self._test_card_from_dialog(c, kv.get(), d),
-                      font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
-            tk.Button(btn_row, text="📋 获取模型列表",
-                      command=lambda kv=key_var, c=card, d=w: self._list_models_from_dialog(c, kv.get(), d),
-                      font=("Microsoft YaHei", 9), width=14).pack(side="left", padx=4)
+            self._plain_btn(btn_row, "测试连接", icon="globe",
+                            command=lambda kv=key_var, c=card, d=w:
+                                self._test_card_from_dialog(c, kv.get(), d),
+                            font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
+            self._plain_btn(btn_row, "获取模型列表", icon="list",
+                            command=lambda kv=key_var, c=card, d=w:
+                                self._list_models_from_dialog(c, kv.get(), d),
+                            font=("Microsoft YaHei", 9), width=16).pack(side="left", padx=4)
         tk.Button(btn_row, text="保存", command=_save,
                   bg=T.PRIMARY, fg=T.PRIMARY_FG, font=("Microsoft YaHei", 9),
                   width=10).pack(side="left", padx=4)
@@ -4724,13 +4950,14 @@ class BatchOCRGUI:
 
             self._render_card_pools()
             self._update_status(f"{card['name']} model_id 已切换为 {chosen}")
-            status_var.set(f"✅ 已应用：{chosen}")
+            status_var.set(f"已应用：{chosen}")
             w.destroy()
 
         btn_row = tk.Frame(w); btn_row.pack(fill="x", padx=10, pady=(4, 10))
-        tk.Button(btn_row, text="✅ 应用", command=_apply,
-                  bg=T.PRIMARY, fg=T.PRIMARY_FG, font=("Microsoft YaHei", 9, "bold"),
-                  width=12).pack(side="left", padx=4)
+        self._plain_btn(btn_row, "应用", icon="check", command=_apply,
+                        bg=T.PRIMARY, fg=T.PRIMARY_FG,
+                        font=("Microsoft YaHei", 9, "bold"),
+                        width=12).pack(side="left", padx=4)
         tk.Button(btn_row, text="复制模型ID", width=12,
                   font=("Microsoft YaHei", 9),
                   command=lambda: (self.root.clipboard_clear(),
@@ -4926,10 +5153,10 @@ class BatchOCRGUI:
     def _show_test_result(self, ok, name, detail, dialog=None):
         if ok:
             msg = f"✅ {name}\n{detail}"
-            self._update_status(f"{name} 连接成功 ✅")
+            self._update_status(f"{name} 连接成功")
         else:
             msg = f"❌ {name}\n{detail}"
-            self._update_status(f"{name} 连接失败 ❌")
+            self._update_status(f"{name} 连接失败")
         if dialog:
             messagebox.showinfo("测试结果", msg, parent=dialog)
         else:
