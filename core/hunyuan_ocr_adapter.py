@@ -112,6 +112,15 @@ class HunyuanOCREngine:
         self.request_timeout = self._as_float(
             overrides.get("request_timeout", extra.get("request_timeout")), DEFAULT_REQUEST_TIMEOUT
         )
+        # 卡片「OCR 精度」：render_dpi 由 router.get_recommended_dpi 读取
+        # （0 = 用引擎内置默认 120），图片质量/格式控制送图编码
+        self.render_dpi = self._as_int(overrides.get("render_dpi", extra.get("render_dpi")), 0)
+        self.image_quality = self._as_int(
+            overrides.get("image_quality", extra.get("image_quality")), 95
+        )
+        self.image_format = str(
+            overrides.get("image_format", extra.get("image_format")) or ""
+        ).strip().lower()
         self.base_url = f"http://{self.host}:{self.port}"
 
         self._session = requests.Session()
@@ -141,15 +150,41 @@ class HunyuanOCREngine:
             return default
 
     @staticmethod
-    def _image_to_base64(image: Any) -> str:
+    def _as_int(value: Any, default: int) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _pick_format(self, image: Any) -> str:
+        """送图编码格式：卡片「OCR 精度」指定优先，默认 PNG（无损，精度优先）。"""
+        if self.image_format in ("jpeg", "jpg", "png"):
+            return "png" if self.image_format == "png" else "jpeg"
+        return "png"
+
+    def _encode_image(self, image: Any) -> tuple[str, str]:
+        """图片 → (base64, 格式)。
+
+        默认 PNG 无损（llama.cpp 侧实测 120 DPI 满分质量）；用户在卡片
+        「OCR 精度」里显式选 JPEG 时才走有损压缩（体积小，小字边缘有伪影）。
+        """
         if isinstance(image, Image.Image):
+            fmt = self._pick_format(image)
             buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            return base64.b64encode(buf.getvalue()).decode()
+            if fmt == "jpeg":
+                img = image if image.mode == "RGB" else image.convert("RGB")
+                img.save(buf, format="JPEG", quality=self.image_quality)
+            else:
+                image.save(buf, format="PNG")
+            return base64.b64encode(buf.getvalue()).decode(), fmt
         if isinstance(image, (bytes, bytearray)):
-            return base64.b64encode(bytes(image)).decode()
+            return base64.b64encode(bytes(image)).decode(), "png"
         with open(image, "rb") as f:
-            return base64.b64encode(f.read()).decode()
+            return base64.b64encode(f.read()).decode(), "png"
+
+    def _image_to_base64(self, image: Any) -> str:
+        """兼容旧调用：只要 base64 部分。"""
+        return self._encode_image(image)[0]
 
     def _health_check(self, timeout: float = 1.5) -> bool:
         try:
@@ -297,7 +332,7 @@ class HunyuanOCREngine:
                                       f"llama-server 未就绪（port={self.port}）")
 
         try:
-            image_b64 = self._image_to_base64(image)
+            image_b64, img_fmt = self._encode_image(image)
         except Exception as exc:
             self._push_usage({
                 "engine": self.engine_id, "model": self.model, "stage": "recognize",
@@ -314,7 +349,7 @@ class HunyuanOCREngine:
                 "role": "user",
                 "content": [
                     {"type": "image_url",
-                     "image_url": {"url": "data:image/png;base64," + image_b64}},
+                     "image_url": {"url": f"data:image/{img_fmt};base64," + image_b64}},
                     {"type": "text", "text": DOC_PARSE_PROMPT},
                 ],
             }],

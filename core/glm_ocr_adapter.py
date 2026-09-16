@@ -33,7 +33,8 @@ class GLMOCREngine:
     GLM layout_parsing 端点不返 token 字段，三列 token 永远 None，extra 标 no_token_info=true。
     """
 
-    def __init__(self, api_key=None, base_url=None, qpm=60, max_concurrent=2, model=None):
+    def __init__(self, api_key=None, base_url=None, qpm=60, max_concurrent=2, model=None,
+                 render_dpi=None, image_quality=None, image_format=None):
         self.api_key = api_key or os.getenv("GLM_API_KEY")
         # GLM-OCR 卡片 base_url 现在约定写到 SDK 根（如 https://open.bigmodel.cn/api/paas/v4），
         # adapter 自动补 /layout_parsing。也兼容旧写法（直接写完整 layout_parsing URL）。
@@ -55,6 +56,13 @@ class GLMOCREngine:
         self._cooldown_until = 0.0
         # 带自动重试的 Session（应对间歇性代理/网络抖动）
         self._session = _build_retry_session()
+        # ── 卡片「OCR 精度」参数（模型配置页可调，main._create_ocr_router 从卡片注入）──
+        # render_dpi：由 router.get_recommended_dpi 读取（0 = 用引擎内置默认 120）
+        self.render_dpi = self._as_int(render_dpi, 0)
+        # image_quality：JPEG 压缩质量（95 默认；小字锐利边缘 q90 有明显伪影）
+        self.image_quality = self._as_int(image_quality, 95)
+        # image_format："" = 自动（RGB→JPEG / 其它→PNG），"png" 强制无损
+        self.image_format = str(image_format or "").strip().lower()
         # 资源记账
         self._usage_log = []
         self._usage_lock = threading.Lock()
@@ -172,12 +180,8 @@ class GLMOCREngine:
 
         model = self.model
         image_b64 = self._image_to_base64(image)
-
-        # 判断格式（JPEG小图更快，PNG保真）
-        if isinstance(image, Image.Image):
-            fmt = "jpeg" if image.mode == "RGB" else "png"
-        else:
-            fmt = "png"
+        # 与实际编码一致的 data URI 前缀（卡片可能强制无损 PNG）
+        fmt = self._pick_format(image)
 
         payload = {
             "model": model,
@@ -386,6 +390,21 @@ class GLMOCREngine:
                     })
         return words
 
+    @staticmethod
+    def _as_int(value, default: int) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _pick_format(self, image) -> str:
+        """决定送图编码格式：卡片指定优先，否则 RGB→jpeg / 其它→png。"""
+        if self.image_format in ("jpeg", "jpg", "png"):
+            return "png" if self.image_format == "png" else "jpeg"
+        if isinstance(image, Image.Image):
+            return "jpeg" if image.mode == "RGB" else "png"
+        return "png"
+
     def _image_to_base64(self, image) -> str:
         """PIL Image / numpy数组 → base64字符串"""
         if isinstance(image, Image.Image):
@@ -393,15 +412,21 @@ class GLMOCREngine:
         else:
             pil_img = Image.fromarray(image)
 
+        fmt = self._pick_format(image)
+
         # JPEG格式更小更快（对OCR够用），非RGB先转
         if pil_img.mode in ("RGBA", "LA", "P"):
             pil_img = pil_img.convert("RGB")
 
         # JPEG格式更小更快；q90 对锐利文字边缘有可见压缩伪影（小字场景掉精度），
-        # q95 体积仅涨 ~30% 但边缘伪影明显减轻，对识别是净收益
+        # q95 体积仅涨 ~30% 但边缘伪影明显减轻，对识别是净收益。
+        # 质量/格式可被卡片「OCR 精度」覆盖（image_quality / image_format）；
+        # 走 JPEG 时保证真的编成 JPEG（灰度等模式转 RGB），否则 data URI 前缀会对不上。
         buf = BytesIO()
-        if pil_img.mode == "RGB":
-            pil_img.save(buf, format="JPEG", quality=95)
+        if fmt == "jpeg":
+            if pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB")
+            pil_img.save(buf, format="JPEG", quality=self.image_quality)
         else:
             pil_img.save(buf, format="PNG")
         return base64.b64encode(buf.getvalue()).decode("utf-8")

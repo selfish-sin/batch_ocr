@@ -119,6 +119,27 @@ class OCREngineRouterTests(unittest.TestCase):
         paddle_router = OCREngineRouter(primary_engine=engine, primary_engine_id="paddleocr")
         self.assertEqual(paddle_router.get_recommended_dpi(1), 150)
 
+    def test_card_render_dpi_overrides_engine_default(self):
+        """卡片「OCR 精度」显式 DPI 覆盖引擎内置默认（模型通用，本地引擎同样吃）。"""
+        engine = FakeEngine({"text": "ok"})
+        engine.render_dpi = 240
+        router = OCREngineRouter(primary_engine=engine, primary_engine_id="glm")
+        self.assertEqual(router.get_recommended_dpi(1), 240)
+
+        paddle = FakeEngine({"text": "ok"})
+        paddle.render_dpi = 200
+        paddle_router = OCREngineRouter(primary_engine=paddle, primary_engine_id="paddleocr")
+        self.assertEqual(paddle_router.get_recommended_dpi(1), 200)
+
+    def test_invalid_card_render_dpi_falls_back_to_default(self):
+        """0 / 非法覆盖值一律回落引擎内置默认，不改变既有口径。"""
+        engine = FakeEngine({"text": "ok"})
+        router = OCREngineRouter(primary_engine=engine, primary_engine_id="glm")
+        for bad in (0, "0", "", "abc", None):
+            with self.subTest(bad=bad):
+                engine.render_dpi = bad
+                self.assertEqual(router.get_recommended_dpi(1), 120)
+
     def test_circuit_breaker_half_open_probe_success(self):
         """半开状态：试探成功 → 完全重置熔断器。"""
         primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})

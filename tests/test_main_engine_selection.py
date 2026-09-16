@@ -285,6 +285,39 @@ class MainEngineSelectionTests(unittest.TestCase):
         self.assertEqual(router._cb_cooldown_cap, 40)
         self.assertEqual(router.document_fallback_wait_seconds, 90)
 
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_card_precision_dpi_reaches_engine_and_router(self):
+        """卡片「OCR 精度」的 render_dpi 注入引擎实例，并被 router 读取。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": False},
+            "paddleocr": {"enabled": False},
+            "mineru": {"enabled": False},
+        }
+        card = {"id": "rapid-ocr", "is_local": True, "extra": {"render_dpi": 240}}
+        router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(router.primary_engine_id, "rapid")
+        self.assertEqual(router.primary.render_dpi, 240)
+        self.assertEqual(router.get_recommended_dpi(10), 240)
+
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.GLMOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_invalid_card_precision_dpi_keeps_engine_default(self):
+        """非法 render_dpi 不注入，引擎保持内置默认口径（rapid 小书 200）。"""
+        config = {
+            "rapid": {"enabled": True},
+            "glm": {"enabled": False},
+            "paddleocr": {"enabled": False},
+            "mineru": {"enabled": False},
+        }
+        card = {"id": "rapid-ocr", "is_local": True, "extra": {"render_dpi": "high"}}
+        router, _meta = main._create_ocr_router(config, self.cards(card))
+        self.assertEqual(getattr(router.primary, "render_dpi", 0), 0)
+        self.assertEqual(router.get_recommended_dpi(10), 200)
+
 
 
 if __name__ == "__main__":

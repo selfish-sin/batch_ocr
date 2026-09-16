@@ -255,7 +255,20 @@ class OCREngineRouter:
         return bool(getattr(self.primary, "document_level", False))
 
     def get_recommended_dpi(self, total_pages: int) -> int:
-        """Return the render DPI preferred by the selected primary engine."""
+        """Return the render DPI preferred by the selected primary engine.
+
+        优先级：卡片「OCR 精度」显式覆盖 > 引擎内置默认。
+        `primary.render_dpi > 0` 即覆盖（由 main._inject_card_precision 从
+        model_cards.json 卡片 extra 注入，前端模型配置页「OCR 精度」区域可调）；
+        0 / 缺失 / 非法值一律回落引擎内置默认，保持既有口径不变。
+        """
+        override = getattr(self.primary, "render_dpi", 0)
+        try:
+            dpi = int(override or 0)
+        except (TypeError, ValueError):
+            dpi = 0
+        if dpi > 0:
+            return dpi
         if self.primary_engine_id == "glm":
             # 120 DPI：token 成本与像素数成正比，120≈150 的 64%（省约 36%）；
             # A4 ≈ 992×1403，仍低于 GLM-OCR 原生分辨率上限（~2048）。

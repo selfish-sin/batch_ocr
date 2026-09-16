@@ -1510,6 +1510,30 @@ def _warmup_local_engines(ocr) -> None:
 _DEFAULT_FALLBACK_ORDER = ["glm-ocr", "hunyuan-ocr", "paddleocr", "rapid-ocr"]
 
 
+def _inject_card_precision(engine, card):
+    """把卡片「OCR 精度」的 render_dpi 注入引擎实例（router.get_recommended_dpi 读取）。
+
+    模型通用：任何引擎都能被卡片显式 DPI 覆盖；0 / 缺失 = 用引擎内置默认，
+    保持 GLM=120 / Hunyuan=120 / Paddle=150 / Rapid=150~200 的既有口径。
+    图片质量/格式是引擎构造期参数（GLM/Hunyuan 各自解析卡片 extra），不走这里。
+    """
+    if engine is None or not isinstance(card, dict):
+        return
+    extra = card.get("extra") or {}
+    try:
+        dpi = int(extra.get("render_dpi") or 0)
+    except (TypeError, ValueError):
+        logger.warning("卡片 %s 的 render_dpi 非法（%r），回落引擎默认",
+                       card.get("id"), extra.get("render_dpi"))
+        return
+    if dpi <= 0:
+        return
+    try:
+        engine.render_dpi = dpi
+    except Exception as exc:  # 引擎不可写属性（异常对象/代理）不应中断装配
+        logger.warning("注入渲染 DPI 失败 card=%s dpi=%s: %s", card.get("id"), dpi, exc)
+
+
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
                        document_fallback_wait_seconds=None, quality_gate_enabled=None):
     """Create the selected OCR primary with a full fallback chain.
@@ -1562,12 +1586,17 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         glm_key = (glm_card.get("api_key") or "").strip() or os.getenv("GLM_API_KEY") or ""
         if glm_key:
             try:
+                glm_extra = glm_card.get("extra") or {}
                 glm_engine = GLMOCREngine(
                     api_key=glm_key,
                     base_url=glm_card.get("base_url") or None,
                     model=glm_card.get("model_id") or None,
-                    qpm=(glm_card.get("extra") or {}).get("qpm", 60),
-                    max_concurrent=(glm_card.get("extra") or {}).get("max_concurrent", 2),
+                    qpm=glm_extra.get("qpm", 60),
+                    max_concurrent=glm_extra.get("max_concurrent", 2),
+                    # 卡片「OCR 精度」（模型配置页可调）：渲染 DPI / 送图编码
+                    render_dpi=glm_extra.get("render_dpi", 0),
+                    image_quality=glm_extra.get("image_quality", 95),
+                    image_format=glm_extra.get("image_format"),
                 )
                 engine_map["glm-ocr"] = ("glm", glm_engine)
             except Exception as exc:
@@ -1688,6 +1717,14 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         else:
             logger.warning("Fallback 引擎 %s 不可用 (available=False)，仍加入链路以备恢复", eid)
         fallback_engines.append((eid, engine))
+
+    # 卡片「OCR 精度」渲染 DPI 注入（模型通用）：主引擎由 router.get_recommended_dpi
+    # 读取；兜底引擎一并注入，便于将来按引擎渲染时口径一致
+    _cards_by_id = {
+        c.get("id"): c for c in (cards or {}).get("visual_cards", []) if c.get("id")
+    }
+    for _cid, (_eid, _eng) in engine_map.items():
+        _inject_card_precision(_eng, _cards_by_id.get(_cid))
 
     return OCREngineRouter(
         rapid_engine=rapid,

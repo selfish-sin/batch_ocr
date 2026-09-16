@@ -3667,6 +3667,10 @@ class BatchOCRGUI:
         # 绑定 OCR 槽位变化事件
         cb.bind("<<ComboboxSelected>>", lambda e: self._on_ocr_slot_change(), add="+")
 
+        # OCR 精度（模型通用：自动跟随当前选中的 OCR 引擎卡片）
+        self.slot_vars["ocr"].trace_add("write", lambda *_: self._render_precision_section())
+        self._build_precision_section(tab)
+
         # ── 卡片池 ──
         # ── F3：结构恢复层（v2 章节大纲 LLM cascade，可选）──
         self._build_struct_section(tab)
@@ -3686,6 +3690,211 @@ class BatchOCRGUI:
         self._btn(btn_frame, "  保存配置  ", self._save_cards, "primary").pack(side="left", padx=(0, 8))
         self._btn(btn_frame, "测试全部连接", self._test_all_connections, "accent").pack(side="left", padx=4)
         self._btn(btn_frame, "从 .env 重新加载", self._reload_from_env, "ghost").pack(side="left", padx=4)
+
+    # ═══════════════════════════════════════════════════════
+    #  OCR 精度（模型通用）
+    # ═══════════════════════════════════════════════════════
+    DPI_AUTO_LABEL = "自动（引擎默认）"
+    DPI_CHOICES = ["120", "150", "200", "240", "300"]
+    IMG_QUALITY_CHOICES = ["90", "92", "95", "98"]
+    # 送图编码由卡片控制的引擎（其余引擎本地直接读原图，编码设置无意义）
+    IMG_QUALITY_ENGINES = {"glm-ocr", "hunyuan-ocr"}
+    # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
+    PRECISION_DOC_LEVEL = {"mineru-ocr"}
+    # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示）
+    DEFAULT_DPI_TEXT = {
+        "glm-ocr": "120 DPI",
+        "hunyuan-ocr": "120 DPI",
+        "paddleocr": "150 DPI",
+        "rapid-ocr": "150~200 DPI",
+        "mineru-ocr": "不适用",
+    }
+
+    def _build_precision_section(self, tab):
+        """模型配置页「OCR 精度」区（工作槽位下方，模型通用、常驻可见）。
+
+        作用于当前 OCR 引擎对应的卡片：设置写进 model_cards.json 卡片 extra，
+        下一批次由 main.py 注入引擎（render_dpi 由 router 读取，图片编码在
+        GLM / Hunyuan 适配器内生效）。
+        """
+        frame = tk.LabelFrame(
+            tab, text="  OCR 精度（模型通用 · 作用于当前 OCR 引擎）  ", padx=14, pady=10,
+            bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+            bd=1, relief="solid", highlightbackground=T.LINE,
+        )
+        frame.pack(fill="x", pady=(0, 8))
+        self._precision_frame = frame
+        self._render_precision_section()
+
+    def _precision_card(self):
+        """当前 OCR 槽位对应的视觉卡片；未选择/卡片不存在返回 None。"""
+        if not hasattr(self, "slot_vars") or "ocr" not in self.slot_vars:
+            return None
+        return self._find_card(self.slot_vars["ocr"].get(), "visual")
+
+    @staticmethod
+    def _extra_int(extra, key, default=0):
+        try:
+            return int((extra or {}).get(key) or default)
+        except (TypeError, ValueError):
+            return default
+
+    def _render_precision_section(self):
+        frame = getattr(self, "_precision_frame", None)
+        if frame is None or not frame.winfo_exists():
+            return
+        for w in frame.winfo_children():
+            w.destroy()
+
+        card = self._precision_card()
+        if card is None:
+            self._label(frame, "（未选择 OCR 引擎）", muted=True, size=8).pack(anchor="w")
+            return
+
+        card_id = card.get("id", "")
+        extra = card.get("extra") or {}
+        doc_level = card_id in self.PRECISION_DOC_LEVEL
+        img_ok = card_id in self.IMG_QUALITY_ENGINES and not doc_level
+        dpi_now = self._extra_int(extra, "render_dpi", 0)
+
+        head = tk.Frame(frame, bg=T.SURFACE); head.pack(fill="x")
+        self._label(head, f"当前引擎：{card.get('name', card_id)}",
+                    bold=True, size=9).pack(side="left")
+        self._label(head, f"默认 {self.DEFAULT_DPI_TEXT.get(card_id, '引擎内置默认')}",
+                    muted=True, size=8).pack(side="left", padx=8)
+
+        row = tk.Frame(frame, bg=T.SURFACE); row.pack(fill="x", pady=(6, 2))
+
+        self._label(row, "渲染 DPI：", muted=True, size=9).pack(side="left")
+        dpi_values = [self.DPI_AUTO_LABEL] + list(self.DPI_CHOICES)
+        self._dpi_var = tk.StringVar(value=str(dpi_now) if dpi_now > 0 else self.DPI_AUTO_LABEL)
+        if self._dpi_var.get() not in dpi_values:
+            self._dpi_var.set(self.DPI_AUTO_LABEL)
+        dpi_cb = ttk.Combobox(row, textvariable=self._dpi_var, values=dpi_values,
+                              state="readonly", width=16)
+        dpi_cb.pack(side="left", padx=(0, 14))
+        dpi_cb.bind("<<ComboboxSelected>>", lambda e: self._update_precision_hint())
+
+        self._label(row, "图片编码：", muted=True, size=9).pack(side="left")
+        self._img_quality_var = tk.StringVar(
+            value=str(self._extra_int(extra, "image_quality", 95)))
+        img_cb = ttk.Combobox(row, textvariable=self._img_quality_var,
+                              values=list(self.IMG_QUALITY_CHOICES),
+                              state="readonly", width=5)
+        img_cb.pack(side="left", padx=(0, 6))
+        self._label(row, "质量", muted=True, size=8).pack(side="left", padx=(0, 12))
+
+        self._lossless_var = tk.BooleanVar(
+            value=str(extra.get("image_format") or "").lower() == "png")
+        lossless_cb = tk.Checkbutton(
+            row, text="无损 PNG", variable=self._lossless_var,
+            font=self._font(8), bg=T.SURFACE, fg=T.INK_SOFT,
+            activebackground=T.SURFACE, selectcolor=T.SURFACE,
+            command=self._update_precision_hint,
+        )
+        lossless_cb.pack(side="left")
+
+        if doc_level:
+            dpi_cb.config(state="disabled")
+        if not img_ok:
+            img_cb.config(state="disabled")
+            lossless_cb.config(state="disabled")
+
+        self._precision_hint = self._label(
+            frame, "", muted=True, size=8, anchor="w", justify="left", wraplength=620)
+        self._precision_hint.pack(fill="x", pady=(6, 0))
+        self._update_precision_hint()
+
+        btn_row = tk.Frame(frame, bg=T.SURFACE); btn_row.pack(fill="x", pady=(8, 0))
+        self._btn(btn_row, "保存精度设置", self._save_precision_settings, "primary").pack(side="left")
+        self._btn(btn_row, "恢复默认", self._reset_precision_settings, "ghost").pack(side="left", padx=6)
+
+    def _update_precision_hint(self):
+        hint = getattr(self, "_precision_hint", None)
+        if hint is None or not hint.winfo_exists():
+            return
+        card = self._precision_card()
+        if card is None:
+            return
+        card_id = card.get("id", "")
+        parts = []
+        if card_id in self.PRECISION_DOC_LEVEL:
+            parts.append("文档级引擎整 PDF 上传解析，不经过本机页面渲染，渲染参数对它是空操作。")
+        else:
+            sel = getattr(self, "_dpi_var", None)
+            sel = sel.get() if sel is not None else self.DPI_AUTO_LABEL
+            if sel == self.DPI_AUTO_LABEL:
+                parts.append(f"自动 = 用引擎内置默认（{self.DEFAULT_DPI_TEXT.get(card_id, '内置默认')}）。")
+            else:
+                try:
+                    parts.append(
+                        f"相对 120 DPI，送图像素数/耗时约 {(int(sel) / 120.0) ** 2:.1f}×"
+                        "（云端引擎按像素计 token，越高越贵）。")
+                except (TypeError, ValueError):
+                    pass
+            if card_id in self.IMG_QUALITY_ENGINES:
+                if self._lossless_var.get():
+                    parts.append("无损 PNG：文字边缘零压缩伪影，体积约为 JPEG 的 3~5 倍。")
+                else:
+                    parts.append("JPEG 质量越高，小字边缘伪影越少；98 接近无损。")
+            else:
+                parts.append("该引擎在本地直接读取原图，图片编码设置不适用。")
+        hint.config(text="  ".join(parts))
+
+    def _save_precision_settings(self):
+        card = self._precision_card()
+        if card is None:
+            messagebox.showinfo("提示", "请先选择 OCR 引擎")
+            return
+        card_id = card.get("id", "")
+        if card_id in self.PRECISION_DOC_LEVEL:
+            messagebox.showinfo("提示", "文档级引擎整 PDF 上传解析，暂无可调精度参数")
+            return
+
+        extra = card.setdefault("extra", {})
+        sel = self._dpi_var.get()
+        if sel == self.DPI_AUTO_LABEL:
+            extra.pop("render_dpi", None)
+        else:
+            try:
+                extra["render_dpi"] = int(sel)
+            except (TypeError, ValueError):
+                extra.pop("render_dpi", None)
+
+        if card_id in self.IMG_QUALITY_ENGINES:
+            try:
+                extra["image_quality"] = int(self._img_quality_var.get())
+            except (TypeError, ValueError):
+                extra.pop("image_quality", None)
+            if self._lossless_var.get():
+                extra["image_format"] = "png"
+            else:
+                extra.pop("image_format", None)
+
+        try:
+            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            messagebox.showerror("错误", f"保存失败：{e}")
+            return
+        self._render_card_pools()
+        self._update_status("OCR 精度设置已保存（下一批次生效）")
+
+    def _reset_precision_settings(self):
+        card = self._precision_card()
+        if card is None:
+            return
+        extra = card.setdefault("extra", {})
+        for key in ("render_dpi", "image_quality", "image_format"):
+            extra.pop(key, None)
+        try:
+            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            messagebox.showerror("错误", f"保存失败：{e}")
+            return
+        self._render_card_pools()
+        self._update_status("已恢复引擎默认精度（下一批次生效）")
 
     def _build_struct_section(self, tab):
         """F3：结构恢复层编辑器——有序层列表（启用/排序/编辑/测试）。
@@ -3882,6 +4091,9 @@ class BatchOCRGUI:
         self._render_pool(self.visual_pool_frame, "visual_cards",
                           active_ids={active_ocr}, is_visual=True)
 
+        # 卡片池重渲染后同步精度区（槽位/卡片参数可能已变）
+        self._render_precision_section()
+
     def _render_pool(self, parent, pool_key, active_ids, is_visual):
         cards = self.cards.get(pool_key, [])
 
@@ -3951,6 +4163,18 @@ class BatchOCRGUI:
                 sub_text = "本地免配置"
             elif card.get("provider"):
                 sub_text = f"{card['provider']} · {sub_text}"
+            # 精度覆盖可见化（卡片池一眼看到是否被改过默认渲染参数）
+            _extra = card.get("extra") or {}
+            _bits = []
+            _dpi = self._extra_int(_extra, "render_dpi", 0)
+            if _dpi > 0:
+                _bits.append(f"{_dpi} DPI")
+            if _dpi > 0 and str(_extra.get("image_format") or "").lower() == "png":
+                _bits.append("无损 PNG")
+            elif _dpi > 0:
+                _bits.append(f"JPEG q{self._extra_int(_extra, 'image_quality', 95)}")
+            if _bits:
+                sub_text = f"{sub_text} · {' · '.join(_bits)}" if sub_text else " · ".join(_bits)
             tk.Label(
                 sub_row, text=sub_text, font=self._font(8),
                 bg=bg, fg=T.MUTED, anchor="w",
@@ -4154,7 +4378,9 @@ class BatchOCRGUI:
                 target["model_id"] = fields.get("model_id", tk.StringVar(value="")).get()
                 target["base_url"] = fields.get("base_url", tk.StringVar(value="")).get()
                 target["api_key"] = key_var.get()
-                new_extra = {}
+                # 保留卡片 extra 的其它键（如「OCR 精度」的 render_dpi / image_quality /
+                # image_format），只覆盖本对话框负责的 qpm / max_concurrent
+                new_extra = dict(target.get("extra") or {})
                 if is_visual:
                     try: new_extra["qpm"] = int(qpm_var.get())
                     except ValueError: pass

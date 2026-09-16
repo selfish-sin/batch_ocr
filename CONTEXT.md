@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 最近核对：2026-09-06（hy 卡「拉起服务」手动拉起按钮 + 卡片顺序提前 paddle，44fef1a；用户待办五项 GUI 人工走查确认全清）；2026-09-05（backlog 假成品+prompt 膨胀批次：硬交付线第三门→第四门（识别完整性）/ run_output+GUI 重输出空壳拒写 / evidence 候选行跳过目录页去重——针灸学中药学候选末页 18/21→43）；2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
+> 最近核对：2026-09-16（模型配置页新增「OCR 精度」通用区：卡片级渲染 DPI 覆盖 + 送图编码质量/无损 PNG，模型通用、下一批次生效；卡片编辑对话框不再重建 extra 抹掉精度键）；2026-09-06（hy 卡「拉起服务」手动拉起按钮 + 卡片顺序提前 paddle，44fef1a；用户待办五项 GUI 人工走查确认全清）；2026-09-05（backlog 假成品+prompt 膨胀批次：硬交付线第三门→第四门（识别完整性）/ run_output+GUI 重输出空壳拒写 / evidence 候选行跳过目录页去重——针灸学中药学候选末页 18/21→43）；2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
 
@@ -19,7 +19,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 
 | 档位 | 引擎 | 默认 | 说明 |
 |---|---|---|---|
-| 高 | GLM-OCR | 可选 | 云端，需 API Key；页渲染 120 DPI（坑点 23 曾 100→150 提精度，2026-08-31 省 token 降回 120，约省 36%） |
+| 高 | GLM-OCR | 可选 | 云端，需 API Key；页渲染 120 DPI（坑点 23 曾 100→150 提精度，2026-08-31 省 token 降回 120，约省 36%）；DPI 与送图编码可在 GUI「OCR 精度」区按卡片覆盖（见下「OCR 精度」） |
 | 高·本地 | HunyuanOCR-1.5（hunyuan-ocr 卡） | 兜底 | llama.cpp Q8_0（D:\tmp\hyocr15，删前先迁移），免 Key；llama-server 跟随宿主进程退出（零孤儿），批次开始预热（`ocr.engines.hunyuan.preheat` 可关）；GUI 卡片显示服务真实状态 + 「拉起服务」手动拉起按钮（单飞防抖，复用 ensure_server），卡片池顺序在 paddle 之前（09-06） |
 | 高·文档级 | MinerU 云（mineru-ocr 卡） | 可选 | mineru.net v4 API，整 PDF 上传按页回填 md；免费 1000 页/天高优先；卡 key 留空走 `MINERU_API_KEY` |
 | **中** | **PaddleOCR 经典** | **是** | 常驻 worker；非 VL；输出 MD |
@@ -84,7 +84,7 @@ db 页记录
 | `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
 | `core/single_instance.py` | 单实例锁：命名互斥体判重 + 命名事件唤起（重复点桌面图标 → 唤起已有进程，不另开） |
 | `core/ocr_router.py` | 引擎路由/降级（熔断阈值/冷却可配）+ get_recommended_dpi + document_level |
-| `gui.py` | Tkinter 主界面：用户清单/导入栏/结算页（`settlement_snapshot` 快照渲染 + 「完成记录」入口）、批次完成效果面板（`_refresh_result_panel`）、批次完成态（改队列交互/结算页/导入栏自动清空/完成面板时读） |
+| `gui.py` | Tkinter 主界面：用户清单/导入栏/结算页（`settlement_snapshot` 快照渲染 + 「完成记录」入口）、批次完成效果面板（`_refresh_result_panel`）、OCR 精度区（`_build_precision_section`/`_render_precision_section`/`_save_precision_settings`，模型通用，跟随 OCR 槽位）、批次完成态（改队列交互/结算页/导入栏自动清空/完成面板/精度设置时读） |
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
@@ -98,6 +98,7 @@ db 页记录
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
 - **引擎路由配置**（`config.yaml`）：`ocr.engines.fallback_order` 控制逐页 fallback 链顺序（默认 `glm-ocr→paddleocr→rapid-ocr`，卡片 id；文档级引擎不进链）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测仅 GLM；坑点 23，可关）。MinerU 日额度多处可见：GUI 用量页右上角「今日 MinerU：N / 1000 页」（已用视角；`Database.get_mineru_daily_pages` 聚合 extra.batch_pages，CLI 汇总同口径）+ 结算页/主界面批次完成面板「MinerU 今日剩余：N / 1,000 页」（剩余视角 `mineru_quota_text(remaining=True)`，2026-08-28 加）+ 运行日志里 run_workflow 开始时的 `[额度]` 行与完成后的资源消耗汇总行（用户口径：写日志+结果页展示即可，不做更多专属 UI）。
 - **GUI 行为**（`config.yaml` 的 `gui:` 段，gui.py `_load_gui_config` 读取，缺字段用内置默认）：`tray.{enabled, close_to_tray}`（默认开）——关窗=收进托盘后台继续，真正退出走托盘菜单「退出」；`notifications.{enabled, min_interval_seconds}`（默认开，同类 10s 限流）——通知口径见坑点 18。
+- **OCR 精度**（`model_cards.json` 卡片 `extra`，GUI 模型配置页工作槽位正下方「OCR 精度」区，**模型通用**——自动作用于当前选中的 OCR 引擎卡片）：`render_dpi`（0/缺失 = 引擎内置默认；>0 显式覆盖，`main._inject_card_precision` 注入引擎实例，`OCREngineRouter.get_recommended_dpi` 优先读它——GLM/Hunyuan/Paddle/Rapid 全部适用）；`image_quality`（90~98，JPEG 质量，默认 95）与 `image_format`（`"png"` = 强制无损，体积约 3~5 倍）——仅对送图引擎 GLM / Hunyuan 生效（本地 Paddle/Rapid 直接读原图，MinerU 上传 PDF 原件，均不适用）。改完下一批次生效；卡片池副标题会显示覆盖摘要（`150 DPI · 无损 PNG`）。
 - 向后兼容：缺字段不崩（C10 有测试）。
 
 ## CLI
