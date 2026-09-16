@@ -265,6 +265,22 @@ def parse_tkdnd_files(data):
     return paths
 
 
+def render_precision_sample(path, dpi):
+    """按 DPI 渲染精度自检样张（PDF 第 1 页 / 图片原图）→ PIL Image。
+
+    与主线渲染同口径：fitz `Matrix(dpi/72, dpi/72)`；只在本机做，不调用任何模型。
+    """
+    from PIL import Image
+    if os.path.splitext(path)[1].lower() == ".pdf":
+        import fitz
+        with fitz.open(path) as doc:
+            page = doc[0]
+            zoom = float(dpi) / 72.0
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    return Image.open(path).convert("RGB")
+
+
 class Theme:
     # 对比度刻意压低：灰墨 + 浅暖灰，避免硬黑/硬白
     BG = "#F0EDE8"
@@ -3701,13 +3717,19 @@ class BatchOCRGUI:
     IMG_QUALITY_ENGINES = {"glm-ocr", "hunyuan-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
     PRECISION_DOC_LEVEL = {"mineru-ocr"}
-    # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示）
+    # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
         "glm-ocr": "120 DPI",
         "hunyuan-ocr": "120 DPI",
         "paddleocr": "150 DPI",
         "rapid-ocr": "150~200 DPI",
         "mineru-ocr": "不适用",
+    }
+    DEFAULT_DPI_VALUE = {
+        "glm-ocr": 120,
+        "hunyuan-ocr": 120,
+        "paddleocr": 150,
+        "rapid-ocr": 150,
     }
 
     def _build_precision_section(self, tab):
@@ -3808,6 +3830,7 @@ class BatchOCRGUI:
         btn_row = tk.Frame(frame, bg=T.SURFACE); btn_row.pack(fill="x", pady=(8, 0))
         self._btn(btn_row, "保存精度设置", self._save_precision_settings, "primary").pack(side="left")
         self._btn(btn_row, "恢复默认", self._reset_precision_settings, "ghost").pack(side="left", padx=6)
+        self._btn(btn_row, "自检送图规格", self._precision_selfcheck, "ghost").pack(side="left", padx=6)
 
     def _update_precision_hint(self):
         hint = getattr(self, "_precision_hint", None)
@@ -3834,7 +3857,7 @@ class BatchOCRGUI:
                     pass
             if card_id in self.IMG_QUALITY_ENGINES:
                 if self._lossless_var.get():
-                    parts.append("无损 PNG：文字边缘零压缩伪影，体积约为 JPEG 的 3~5 倍。")
+                    parts.append("无损 PNG：文字边缘零压缩伪影，体积明显更大（扫描书页约 3~5 倍）。")
                 else:
                     parts.append("JPEG 质量越高，小字边缘伪影越少；98 接近无损。")
             else:
@@ -3895,6 +3918,106 @@ class BatchOCRGUI:
             return
         self._render_card_pools()
         self._update_status("已恢复引擎默认精度（下一批次生效）")
+
+    def _precision_selfcheck(self):
+        """精度自检：本机按两种 DPI 渲染+编码同一页，列出送图规格差异。
+
+        全程不调用模型、不耗额度——精度的生效点（fitz 渲染、PIL 编码）本来就在
+        本机，规格差异即「参数已生效」的直接证据；模型侧识别增益需实测对照。
+        """
+        card = self._precision_card()
+        if card is None:
+            messagebox.showinfo("提示", "请先选择 OCR 引擎")
+            return
+        path = next((p for p in (x.strip() for x in self.input_var.get().split("|"))
+                     if p and os.path.isfile(p)), None)
+        if not path:
+            messagebox.showinfo("精度自检", "请先在主界面导入一个 PDF 或图片，再执行自检")
+            return
+
+        card_id = card.get("id", "")
+        extra = card.get("extra") or {}
+        cur_dpi = self._extra_int(extra, "render_dpi", 0)
+        base_dpi = self.DEFAULT_DPI_VALUE.get(card_id, 150)
+        quality = self._extra_int(extra, "image_quality", 95)
+        lossless = str(extra.get("image_format") or "").lower() == "png"
+        self._update_status("精度自检中（仅本机渲染，不调用模型）...")
+
+        def _run():
+            try:
+                if cur_dpi <= 0 or cur_dpi == base_dpi:
+                    dpi_list = [cur_dpi if cur_dpi > 0 else base_dpi]
+                else:
+                    dpi_list = [cur_dpi, base_dpi]
+                specs = [self._precision_probe(path, d, card_id, quality, lossless)
+                         for d in dpi_list]
+                text = self._format_precision_report(
+                    path, card, specs, cur_dpi, base_dpi, quality, lossless)
+                self.root.after(0, lambda t=text: (
+                    self._update_status("精度自检完成"),
+                    self._show_test_result(True, "精度自检", t)))
+            except Exception as e:
+                self.root.after(0, lambda err=e: (
+                    self._update_status("精度自检失败"),
+                    self._show_test_result(False, "精度自检", f"自检失败：{err}")))
+
+        threading.Thread(target=_run, daemon=True, name="precision-selfcheck").start()
+
+    @staticmethod
+    def _precision_probe(path, dpi, card_id, quality, lossless):
+        """渲染样张 + 按卡片编码参数生成送图 → {dpi,width,height,bytes,fmt}。"""
+        img = render_precision_sample(path, dpi)
+        spec = {"dpi": dpi, "width": img.width, "height": img.height,
+                "bytes": None, "fmt": None}
+        if card_id not in BatchOCRGUI.IMG_QUALITY_ENGINES:
+            return spec  # 本地引擎直读原图 / 文档级上传 PDF 原件：无送图编码环节
+        if card_id == "hunyuan-ocr":
+            from core.hunyuan_ocr_adapter import HunyuanOCREngine
+            eng = HunyuanOCREngine(card={
+                "id": card_id,
+                "extra": {"image_quality": quality,
+                          "image_format": "png" if lossless else "jpeg"},
+            })
+        else:
+            from core.glm_ocr_adapter import GLMOCREngine
+            eng = GLMOCREngine(api_key="", image_quality=quality,
+                               image_format="png" if lossless else None)
+        b64 = eng._image_to_base64(img)
+        spec["bytes"] = len(b64) * 3 // 4  # base64 还原为原始字节量级
+        spec["fmt"] = "PNG" if lossless else "JPEG"
+        return spec
+
+    @staticmethod
+    def _format_precision_report(path, card, specs, cur_dpi, base_dpi, quality, lossless):
+        fmt_text = "无损 PNG" if lossless else f"JPEG q{quality}"
+        lines = [f"样张：{os.path.basename(path)}（第 1 页）",
+                 f"引擎：{card.get('name', card.get('id', ''))}", ""]
+        for spec in specs:
+            if cur_dpi <= 0:
+                tag = f"当前=自动 → 引擎默认 {spec['dpi']} DPI"
+            elif spec["dpi"] == cur_dpi:
+                tag = f"当前设置   {spec['dpi']} DPI"
+            else:
+                tag = f"引擎默认   {spec['dpi']} DPI"
+            line = f"  {tag} · {fmt_text}\n    渲染 {spec['width']}×{spec['height']} px"
+            if spec["bytes"]:
+                line += f" · 送图 {spec['bytes'] / 1024:.0f} KB（{spec['fmt']}）"
+            lines.append(line)
+        if len(specs) == 2 and specs[1]["width"] and specs[1]["height"]:
+            ratio = ((specs[0]["width"] * specs[0]["height"])
+                     / (specs[1]["width"] * specs[1]["height"]))
+            lines += ["", f"  → 送图像素 {ratio:.2f}×（云端按图片计 token，成本同比例）"]
+        lines += [
+            "",
+            "说明：",
+            "· 渲染（fitz）与图片编码（JPEG/PNG）都在本机完成，模型只接收最终图片——",
+            "  上面两组尺寸/体积不同，就是参数已生效的直接证据，不存在「模型不支持」。",
+            "· 模型侧是否真的识别更准，只能对照实测：同一页用两种 DPI 各跑一次比识别文本。",
+            "· 混合 PDF（文本层页占比 >30%）会自动把 OCR 页 DPI 压到 ≤144，",
+            "  实际值以运行日志里的 <N>dpi 为准。",
+            "· 改完 DPI 重跑要勾「忽略缓存」（或「强制 OCR」），否则已缓存页不会重新识别。",
+        ]
+        return "\n".join(lines)
 
     def _build_struct_section(self, tab):
         """F3：结构恢复层编辑器——有序层列表（启用/排序/编辑/测试）。
