@@ -4357,24 +4357,53 @@ class BatchOCRGUI:
                 self.root.after(0, lambda: self._show_test_result(
                     False, name, "配置不全（Base URL / 模型 / API Key）", None))
                 return
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": "回复：OK"}],
+                # 256 而非 8：推理模型即使不关思考也要先把思考写完才出正文，
+                # 额度给太小会把「其实能通」的层误判成失败（09-18 实测 L3：
+                # max_tokens=8 恒空、256 正常返回，正式管线实际用 8192）
+                "max_tokens": 256, "temperature": 0,
+            }
+            # 层里配了关思考开关才传（不支持的端点传了会 400）；没配就按正式
+            # 调用口径原样测——测出来的才是这层实际出书时的真实表现。
+            effort = layer.get("reasoning_effort")
+            if effort:
+                payload["reasoning_effort"] = effort
             try:
-                resp = _req.post(endpoint, json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "回复：OK"}],
-                    "max_tokens": 8, "temperature": 0,
-                }, headers={"Authorization": f"Bearer {key}",
-                            "Content-Type": "application/json"},
-                    timeout=(10, 30), proxies={"http": None, "https": None})
+                resp = _req.post(endpoint, json=payload,
+                                 headers={"Authorization": f"Bearer {key}",
+                                          "Content-Type": "application/json"},
+                                 timeout=(10, 30), proxies={"http": None, "https": None})
                 if resp.status_code == 200:
                     data = resp.json() if resp.text else {}
-                    content = ""
                     ch = (data.get("choices") or [])
-                    if ch:
-                        content = (ch[0].get("message") or {}).get("content") or ""
-                    ok = bool(content.strip())
-                    self.root.after(0, lambda: self._show_test_result(
-                        ok, name,
-                        f"端点: {endpoint}\n模型: {model}\n返回: {content[:60]}", None))
+                    msg = (ch[0].get("message") or {}) if ch else {}
+                    content = (msg.get("content") or "").strip()
+                    reasoning = (msg.get("reasoning_content") or "").strip()
+                    if content:
+                        self.root.after(0, lambda: self._show_test_result(
+                            True, name,
+                            f"端点: {endpoint}\n模型: {model}\n返回: {content[:60]}", None))
+                    elif reasoning:
+                        # 坑点 7 经典症状：推理模型把 token 全烧在思考里 → 正文恒空。
+                        # 端点其实连通，笼统报「连接失败」会让人查错方向。
+                        if not effort:
+                            hint = ("端点连通，但正文为空：该模型把 token 全用在思考"
+                                    "(reasoning)上。\n结构恢复要求严格 JSON，正文恒空 → "
+                                    "这一层实际永远失败。\n修复：点「编辑」把 "
+                                    "reasoning_effort 设为 none。")
+                        else:
+                            hint = ("端点连通，但正文为空：思考仍未被关掉。\n"
+                                    "修复：确认该端点支持 reasoning_effort=none，"
+                                    "或改用非推理模型。")
+                        self.root.after(0, lambda: self._show_test_result(
+                            False, name, hint, None))
+                    else:
+                        self.root.after(0, lambda: self._show_test_result(
+                            False, name,
+                            f"端点: {endpoint}\n模型: {model}\n返回 200 但正文为空",
+                            None))
                 else:
                     self.root.after(0, lambda: self._show_test_result(
                         False, name,
