@@ -627,8 +627,12 @@ _ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 # R4 HTML 标签：<div ...>...</div> 等 —— 去标签留内容（成对块级标签）。
 # 含表格族/img/a：OCR 残片里的 <a href="p1">、<img width>、<caption> 等错位标签
 # 会让 epubcheck RSC-005/007 报错（K3 温病学/回归实跑踩过）
+# sub/sup/u/s 等内联标签 09-18 补入：OCR 输出的 <sub> 常无闭合（如
+# 「K<sub>n}$elimination」），漏洗会让 markdown 透传未闭合标签 →
+# _chapter_to_xhtml 的 ET 校验失败 → 整章降级为纯文本（中药药理学实测）
 _HTML_BLOCK_TAG_RE = re.compile(
     r"</?(?:div|span|p|center|font|b|i|strong|em|a"
+    r"|sub|sup|u|s|small|big|mark|del|ins"
     r"|table|thead|tbody|tfoot|caption|tr|td|th|img|figure|figcaption)\b[^>]*>")
 # R5 目录点引线 + 页码：行内 「··· 28」 / 「... 28」 / 「. . . 28」
 # 保留标题，只删点引线和页码尾巴
@@ -655,6 +659,28 @@ _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(([^)\n]{1,120})\)")
 # 合法链接目标：锚点 / 绝对 URL / 带常见文件扩展名的相对路径
 _LINK_TARGET_OK_RE = re.compile(
     r"\.(?:html?|xhtml|css|png|jpe?g|gif|svg|webp|md|pdf|epub|txt)$", re.I)
+# R12 裸尖括号残片：OCR 把 ‹..› 一类符号识别成 <xxx>（实测 <d> <sein> <x>
+# <n> <f> <r>，以及含非 ASCII 字母的 <Nichtgruendenköennen>）。未闭合同样
+# 会破坏 XHTML 合法性 → 整章降级（09-18 中药药理学/中医各家学说/形而上学
+# 导论实测）。除 markdown 真会生成的标签外一律剥掉；带空格/属性的标签不在
+# 此列（如 <a id="..">、<td colspan="2"> 由 R4 处理）。
+# 标签名限定拉丁字母开头（含 À-ÿ 变音字母，覆盖 Nichtgruendenköennen 这类），
+# 刻意不匹配 CJK：「<畸形>」是正文内容而非标签，删了会丢字（回归实测）
+_HTML_STRAY_TAG_RE = re.compile(r"</?([a-zA-ZÀ-ÿ][a-zA-ZÀ-ÿ0-9]{0,39})>")
+_HTML_KEEP_TAGS = frozenset((
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "br", "hr", "img",
+    "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "code",
+    "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption",
+    "em", "strong", "b", "i", "u", "s", "sub", "sup", "a", "abbr",
+    "aside", "div", "span",
+))
+# R13 孤立空标题行：某个符号被 OCR 识别成单独一行 #（实测中医各家学说
+# 「…甘温之人\n\n#\n参、羊肉…」），会渲染成空的 <h1>，并把一句话劈成
+# 两段（EPUB 里那一章就出现 <h1></h1>，09-18 用户实测）。
+# 空标题行后面紧跟非空行 → 说明它是插在句子中间的，连同其前换行一并删掉，
+# 上下文重新连成一段；两侧本来就是独立段落（后侧有空行）的只删标题行。
+_EMPTY_HEADING_BLOCK_RE = re.compile(r"\n+[ \t]*#{1,6}[ \t]*\n(?=\S)")
+_EMPTY_HEADING_LINE_RE = re.compile(r"^[ \t]*#{1,6}[ \t]*$", re.M)
 
 
 def _md_link_target_ok(url: str) -> bool:
@@ -705,11 +731,11 @@ def _strip_latex(s: str) -> str:
 def clean_publish_markdown(md: str) -> str:
     """出版前清洗 OCR/MD 杂字。adapter 入库前 + 输出层兜底共用此函数。
 
-    按 R1-R11 顺序应用（每条都有实测样本支撑）：
+    按 R1-R13 顺序应用（每条都有实测样本支撑）：
       R1 删源文件元数据 JSON 块 + 前导英文说明
       R2 删来源链接行（annas.blog.org 等）
       R3 删图片占位符死链 ![](page=N,bbox=[...])
-      R4 去块级 HTML 标签留内容
+      R4 去块级/内联 HTML 标签留内容（含 sub/sup 等 OCR 常用残片）
       R5 删目录点引线+页码（保留标题）
       R6 $\textcircled{N}$ → [^N] 脚注引用
       R7 删【接上页】/【接下页】
@@ -717,6 +743,8 @@ def clean_publish_markdown(md: str) -> str:
       R10 LaTeX 残片清洗（先于 R9：解包会拼出新伪链接）
       R9 伪链接去链接语法留文字（殿后兜 R10 的产物）
       R11 删控制字符
+      R12 剥掉白名单外的裸尖括号残片（<d> <sein> 等 OCR 噪声）
+      R13 删孤立空标题行（会渲染成空 <h1> 并劈开句子）
 
     幂等：多次调用结果一致（adapter 清一遍、输出层再清一遍不叠加副作用）。
     """
@@ -778,6 +806,17 @@ def clean_publish_markdown(md: str) -> str:
     # R11 控制字符：OCR 源数据偶带 NUL(0x0) 等，是非法 XML 字符
     # （epubcheck RSC-016 实测剑桥欧洲经济史）
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+
+    # R12 裸尖括号残片：白名单外的 <xxx> 一律剥掉（未闭合会毁整章 XHTML）
+    s = _HTML_STRAY_TAG_RE.sub(
+        lambda m: m.group(0) if m.group(1).lower() in _HTML_KEEP_TAGS else "",
+        s,
+    )
+
+    # R13 孤立空标题行：连同前后空行整块删掉——上下文重新连成一段，
+    # 原本被劈开的句子得以还原；漏网的（行首/行尾）再单独删一次
+    s = _EMPTY_HEADING_BLOCK_RE.sub("\n", s)
+    s = _EMPTY_HEADING_LINE_RE.sub("", s)
 
     # 收尾：压掉清洗产生的连续空行（>2 连续空行压成 2）
     s = re.sub(r"\n{3,}", "\n\n", s)

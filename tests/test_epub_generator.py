@@ -356,6 +356,45 @@ class CleanTests(unittest.TestCase):
         self.assertIn("前文", out)
         self.assertIn("后文", out)
 
+    def test_clean_unclosed_sub_tag(self):
+        """R4 扩展：OCR 输出的未闭合 <sub> 被清除。
+
+        实测来源：「K<sub>n}$elimination ...」——未闭合标签被 markdown 透传，
+        ET 校验 mismatched tag → 整章降级为纯文本（中药药理学 09-18）。
+        """
+        from core.text_utils import clean_publish_markdown
+        out = clean_publish_markdown("常数 K<sub>n}$elimination rate constant")
+        self.assertNotIn("<sub>", out)
+        self.assertIn("elimination rate constant", out)
+
+    def test_clean_stray_angle_tags(self):
+        """R12：白名单外的裸标签剥掉、内容保留（<d> <sein> 等 OCR 噪声）。"""
+        from core.text_utils import clean_publish_markdown
+        md = "前文 <d>噪声</d> <sein>xx</sein> 后文 <Nichtgruendenköennen> 保留正文"
+        out = clean_publish_markdown(md)
+        self.assertNotIn("<d>", out)
+        self.assertNotIn("</d>", out)
+        self.assertNotIn("<sein>", out)
+        self.assertNotIn("Nichtgruendenköennen>", out)
+        self.assertIn("噪声", out)
+        self.assertIn("xx", out)
+        self.assertIn("保留正文", out)
+
+    def test_clean_empty_heading_line_merges_split_sentence(self):
+        """R13：孤立空标题行删除，被它劈开的句子重新连成一段。"""
+        from core.text_utils import clean_publish_markdown
+        md = "甘寒泻火，甘温之人\n\n#\n参、羊肉滋养中气。"
+        out = clean_publish_markdown(md)
+        self.assertNotRegex(out, r"(?m)^[ \t]*#{1,6}[ \t]*$")
+        self.assertIn("甘温之人\n参、羊肉", out)
+
+    def test_clean_empty_heading_block_keeps_paragraphs(self):
+        """R13：两侧本就是独立段落（后侧有空行）时只删标题行、不强行合并。"""
+        from core.text_utils import clean_publish_markdown
+        out = clean_publish_markdown("第一段。\n\n##\n\n第二段。")
+        self.assertNotRegex(out, r"(?m)^[ \t]*#{1,6}[ \t]*$")
+        self.assertIn("第一段。\n\n第二段。", out)
+
     def test_clean_html_div(self):
         """R4：<div align> 去标签留内容。"""
         from core.text_utils import clean_publish_markdown

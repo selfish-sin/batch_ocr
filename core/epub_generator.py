@@ -24,6 +24,8 @@ import re
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html import entities as _html_entities
+from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
@@ -378,6 +380,102 @@ def _degrade_to_safe(md_text: str, section_slugs: list[str] | None = None) -> st
     return "".join(parts) if parts else "<p></p>"
 
 
+class _XhtmlBalancer(HTMLParser):
+    """把畸形 HTML 片段重建为标签平衡的 XHTML（降级前的抢救，2026-09-18）。
+
+    背景：OCR 内容里偶有未闭合标签（如 `K<sub>n}`）、错位标签或裸噪声标签
+    （`<d>` / `<Nichtgruendenköennen>`），会让 ET 校验失败。原策略是**整章
+    降级为纯文本**——一个标签问题就毁掉整章的表格/加粗/列表格式（实测 28
+    次）。这里用容错解析重建：自动补齐未闭合标签、丢弃找不到开标签的结束
+    标签，尽量保住格式。
+
+    只在正常校验失败后调用；重建结果还要再过一次 ET 校验，仍不过才真降级。
+    """
+
+    _VOID = frozenset((
+        "br", "hr", "img", "meta", "link", "input", "area", "base",
+        "col", "embed", "source", "track", "wbr",
+    ))
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._parts: list[str] = []
+        self._stack: list[str] = []
+
+    @staticmethod
+    def _render_attrs(attrs) -> str:
+        out = []
+        for key, val in attrs:
+            if val is None:
+                out.append(f" {key}")
+            else:
+                safe = _xml_escape(val, {'"': "&quot;"})
+                out.append(f' {key}="{safe}"')
+        return "".join(out)
+
+    def handle_starttag(self, tag, attrs):
+        self._parts.append(f"<{tag}{self._render_attrs(attrs)}>")
+        if tag not in self._VOID:
+            self._stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self._parts.append(f"<{tag}{self._render_attrs(attrs)}/>")
+
+    def handle_endtag(self, tag):
+        # 找不到开标签的结束标签直接丢弃；其间未闭合的标签顺带补齐
+        if tag in self._stack:
+            while self._stack:
+                cur = self._stack.pop()
+                self._parts.append(f"</{cur}>")
+                if cur == tag:
+                    break
+
+    def handle_data(self, data):
+        # data 里的裸 & 是非法 XML 字符；实体走 handle_entityref，不会重复转义
+        self._parts.append(data.replace("&", "&amp;"))
+
+    def handle_entityref(self, name):
+        # 没有 DTD 时 XML 只认这 5 个预定义实体；&nbsp; 等 HTML 命名实体会
+        # 让 ET 报 undefined entity，转成数字引用（未知实体直接丢弃）
+        if name in _XML_PREDEFINED_ENTITIES:
+            self._parts.append(f"&{name};")
+            return
+        ch = (_html_entities.html5.get(f"{name};")
+              or _html_entities.html5.get(name))
+        if ch:
+            self._parts.append("".join(f"&#{ord(c)};" for c in ch))
+
+    def handle_charref(self, name):
+        self._parts.append(f"&#{name};")
+
+    def finish(self) -> str:
+        while self._stack:
+            self._parts.append(f"</{self._stack.pop()}>")
+        # 非法 XML 控制字符（OCR 偶发）会让 ET 报 invalid token
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", "".join(self._parts))
+
+
+_XML_PREDEFINED_ENTITIES = frozenset(("amp", "lt", "gt", "quot", "apos"))
+
+
+def _salvage_balanced(fragment: str) -> str | None:
+    """尝试把畸形片段修复成可解析的 XHTML；失败返回 None（交给降级）。"""
+    if not fragment:
+        return None
+    try:
+        parser = _XhtmlBalancer()
+        parser.feed(fragment)
+        parser.close()
+        fixed = parser.finish()
+        ET.fromstring(
+            f'<div xmlns="{_XHTML_NS}" '
+            f'xmlns:epub="http://www.idpf.org/2007/ops">{fixed}</div>'
+        )
+        return fixed
+    except Exception:
+        return None
+
+
 # 圈号脚注引用 [^N]（清洗阶段由 $\textcircled{N}$ 转来）
 _FOOTNOTE_REF_RE = re.compile(r"\[\^(\d+)\]")
 # 句末标点（抽取行内脚注定义时，到此处截断）
@@ -643,6 +741,7 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
     # 圈号脚注：抽行内注释为定义
     md = _extract_inline_footnotes(md)
 
+    body_fragment = ""
     try:
         # extra 除 attr_list 外全保留：attr_list 会把 OCR 残留花括号
         # （希腊字母 LaTeX 展开后的 {epołoa}）变成 <em epołoa="epołoa"> 非法属性
@@ -671,9 +770,16 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
         )
         body_html = title_html + body_fragment
     except Exception as e:
-        # 降级：标题保留 + 正文全转义（但保留节标题为 <h3 id>，供 nav 二级跳转）
-        logger.warning("EPUB 章节 XHTML 校验失败，降级为纯文本: %s", e)
-        body_html = title_html + _degrade_to_safe(md, section_slugs)
+        # 抢救：先把畸形片段重建为标签平衡的 XHTML（常见成因是 OCR 留下的
+        # 未闭合/错位标签），能救回就保住表格/加粗/列表格式；救不回才整章降级。
+        salvaged = _salvage_balanced(body_fragment)
+        if salvaged is not None:
+            logger.info("EPUB 章节 XHTML 标签已修复（未降级）: %s", e)
+            body_html = title_html + salvaged
+        else:
+            # 降级：标题保留 + 正文全转义（但保留节标题为 <h3 id>，供 nav 二级跳转）
+            logger.warning("EPUB 章节 XHTML 校验失败，降级为纯文本: %s", e)
+            body_html = title_html + _degrade_to_safe(md, section_slugs)
 
     # 编码安全：确保 title 是合法 UTF-8（杜绝 GBK 残留）
     head_title = title or "正文"
