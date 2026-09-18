@@ -44,6 +44,51 @@ class NormalizeCircledTests(unittest.TestCase):
         self.assertEqual(_normalize_circled(src), src)
 
 
+class EncodeImageTypeTests(unittest.TestCase):
+    """送图编码必须兼容兜底链传入的全部图片类型（回归锁，2026-09-18）。
+
+    背景：fallback-only 救援传的是 fitz 渲染/preprocess_image 产出的 numpy
+    数组，`_encode_image` 早期只认 PIL/bytes/路径，遇 ndarray 落到
+    `open(ndarray)` 抛 TypeError → error_type=invalid_image，hunyuan 这一层
+    每次都被跳过（实测 6 次刷日志，最后靠 paddle 才救回）。
+    口径须与 glm._image_to_base64 / paddle._save_image 一致。
+    """
+
+    @staticmethod
+    def _engine():
+        return HunyuanOCREngine(port=_free_port(), auto_start=False)
+
+    def test_ndarray_input_encodes_as_png(self):
+        import base64
+
+        import numpy as np
+        arr = np.full((40, 30, 3), 255, dtype=np.uint8)
+        b64, fmt = self._engine()._encode_image(arr)
+        self.assertEqual(fmt, "png")
+        self.assertEqual(base64.b64decode(b64)[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_pil_bytes_path_inputs_still_work(self):
+        import os
+        import tempfile
+
+        from PIL import Image
+        eng = self._engine()
+        img = Image.new("RGB", (30, 40), "white")
+        self.assertEqual(eng._encode_image(img)[1], "png")          # PIL
+        self.assertEqual(eng._encode_image(b"\x89PNG-fake")[1], "png")  # bytes
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "t.png")
+            img.save(path)
+            self.assertEqual(eng._encode_image(path)[1], "png")     # 路径
+
+    def test_ndarray_respects_card_jpeg_override(self):
+        import numpy as np
+        eng = self._engine()
+        eng.image_format = "jpeg"
+        arr = np.full((40, 30, 3), 255, dtype=np.uint8)
+        self.assertEqual(eng._encode_image(arr)[1], "jpeg")
+
+
 class _Handler(BaseHTTPRequestHandler):
     """打桩 llama-server：/health 200；/v1/chat/completions 回罐头内容。"""
 

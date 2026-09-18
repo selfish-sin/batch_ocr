@@ -165,22 +165,31 @@ class HunyuanOCREngine:
     def _encode_image(self, image: Any) -> tuple[str, str]:
         """图片 → (base64, 格式)。
 
+        输入类型必须与「主引擎/兜底链」调用口径对齐：accepts PIL Image、
+        numpy 数组（fitz 渲染 / preprocess_image 产物）、bytes、文件路径。
+        漏掉 numpy 分支会让 `open(ndarray)` 抛 TypeError → invalid_image，
+        整条兜底链在 fallback-only 救援里少一层（2026-09-18 实测：paddle 能救
+        回的页，hunyuan 每次都先失败一次再落 paddle，刷满日志）。
+
         默认 PNG 无损（llama.cpp 侧实测 120 DPI 满分质量）；用户在卡片
         「OCR 精度」里显式选 JPEG 时才走有损压缩（体积小，小字边缘有伪影）。
         """
-        if isinstance(image, Image.Image):
-            fmt = self._pick_format(image)
-            buf = io.BytesIO()
-            if fmt == "jpeg":
-                img = image if image.mode == "RGB" else image.convert("RGB")
-                img.save(buf, format="JPEG", quality=self.image_quality)
-            else:
-                image.save(buf, format="PNG")
-            return base64.b64encode(buf.getvalue()).decode(), fmt
         if isinstance(image, (bytes, bytearray)):
             return base64.b64encode(bytes(image)).decode(), "png"
-        with open(image, "rb") as f:
-            return base64.b64encode(f.read()).decode(), "png"
+        if isinstance(image, (str, os.PathLike)):
+            with open(image, "rb") as f:
+                return base64.b64encode(f.read()).decode(), "png"
+        # PIL Image 直接用；其余（numpy ndarray 等）交给 PIL 转换——
+        # 与 glm_ocr_adapter._image_to_base64 / paddleocr_adapter._save_image 同口径。
+        pil = image if isinstance(image, Image.Image) else Image.fromarray(image)
+        fmt = self._pick_format(pil)
+        buf = io.BytesIO()
+        if fmt == "jpeg":
+            img = pil if pil.mode == "RGB" else pil.convert("RGB")
+            img.save(buf, format="JPEG", quality=self.image_quality)
+        else:
+            pil.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode(), fmt
 
     def _image_to_base64(self, image: Any) -> str:
         """兼容旧调用：只要 base64 部分。"""
