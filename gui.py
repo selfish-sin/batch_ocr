@@ -383,7 +383,9 @@ class BatchOCRGUI:
         self.ocr_workers_var = tk.IntVar(value=2)       # 页面级 OCR 并发（随 OCR 卡片联动）
         self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
         self.out_md_var = tk.BooleanVar(value=True)
-        self.out_epub_var = tk.BooleanVar(value=True)
+        # EPUB 默认关闭：章节 XHTML 校验不通过时会整章降级为纯文本、
+        # 丢掉表格/加粗等格式，默认产物收敛为 MD + TXT，需要 EPUB 时手动勾选
+        self.out_epub_var = tk.BooleanVar(value=False)
         self.out_txt_var = tk.BooleanVar(value=True)
 
         self.running = False
@@ -3306,7 +3308,8 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         ).pack(side="left")
-        self.ro_epub_var = tk.BooleanVar(value=True)
+        # 与主流程默认对齐：重输出默认也只勾 MD + TXT
+        self.ro_epub_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             fmt_row, text="EPUB", variable=self.ro_epub_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
@@ -4242,6 +4245,17 @@ class BatchOCRGUI:
             if isinstance(child, tk.Button):
                 continue
             child.destroy()
+        # UI 层说明：这块最容易被误认成 OCR 引擎，必须常驻讲清楚（用户 09-18 反馈）
+        tk.Label(
+            frame,
+            text="这里不是 OCR 引擎，别和上面的「工作槽位」搞混：\n"
+                 "· OCR 只负责把每一页变成文字；下面这几层是「结构恢复」——用 LLM 通读正文，"
+                 "找出「第几章在第几页」，成品才有目录和章节划分。\n"
+                 "· 按 L1 → L2 → L3 顺序逐层尝试：上层失败自动换下层，全失败就降级出书"
+                 "（用标题硬切或整本一章，并标「需复核」），不会假装成品。\n"
+                 "· 每本书只调 1 次左右（不是每页），成本远低于 OCR。不配也能出书，配了章节质量更好。",
+            font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
+            anchor="w", justify="left").pack(fill="x", padx=8, pady=(4, 6))
         layers = self._struct_layers()
         if not layers:
             tk.Label(
