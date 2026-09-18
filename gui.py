@@ -1976,7 +1976,7 @@ class BatchOCRGUI:
             item["rm_btn"].config(image="", text="", cursor="")
 
         if status == "running":
-            self._start_spinner(filename)
+            self._start_spinner()
 
         self._recount_task_header()
 
@@ -2027,24 +2027,24 @@ class BatchOCRGUI:
         self.task_progress_bar["value"] = done + err + skip
         self._refresh_result_panel()
 
-    def _start_spinner(self, filename):
-        """为当前运行文件启动旋转动画。"""
-        self._stop_spinner()
-        self._spinner_target = filename
-        self._spinner_frame = 0
-        self._tick_spinner()
+    def _start_spinner(self):
+        """确保旋转动画在跑：一个动画驱动全部 running 行（多 worker 并发时各行状态独立）。"""
+        if self._spinner_id is None:
+            self._spinner_frame = 0
+            self._tick_spinner()
 
     def _tick_spinner(self):
-        target = getattr(self, "_spinner_target", None)
-        if not target or not self.running:
+        if not self.running:
             self._spinner_id = None
             return
-        item = self._task_items.get(target)
-        if not item or item["status"] != "running":
+        items = [v for v in self._task_items.values() if v["status"] == "running"]
+        if not items:
             self._spinner_id = None
             return
-        angle = (self._spinner_frame % self._SPINNER_STEPS) * (360 // self._SPINNER_STEPS)
-        self._set_task_icon(item, "running", angle=angle)
+        # 取负 → 顺时针（PIL rotate 正角为逆时针）
+        angle = -(self._spinner_frame % self._SPINNER_STEPS) * (360 // self._SPINNER_STEPS)
+        for item in items:
+            self._set_task_icon(item, "running", angle=angle)
         self._spinner_frame += 1
         self._spinner_id = self.root.after(130, self._tick_spinner)
 
@@ -2052,7 +2052,6 @@ class BatchOCRGUI:
         if self._spinner_id:
             self.root.after_cancel(self._spinner_id)
             self._spinner_id = None
-        self._spinner_target = None
 
     def _run_process(self):
         main_py = os.path.join(os.path.dirname(__file__), "main.py")
