@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from html import unescape as _html_unescape
 
 
 def fix_ocr_spacing(text: str) -> str:
@@ -659,14 +660,13 @@ _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(([^)\n]{1,120})\)")
 # 合法链接目标：锚点 / 绝对 URL / 带常见文件扩展名的相对路径
 _LINK_TARGET_OK_RE = re.compile(
     r"\.(?:html?|xhtml|css|png|jpe?g|gif|svg|webp|md|pdf|epub|txt)$", re.I)
-# R12 裸尖括号残片：OCR 把 ‹..› 一类符号识别成 <xxx>（实测 <d> <sein> <x>
-# <n> <f> <r>，以及含非 ASCII 字母的 <Nichtgruendenköennen>）。未闭合同样
-# 会破坏 XHTML 合法性 → 整章降级（09-18 中药药理学/中医各家学说/形而上学
-# 导论实测）。除 markdown 真会生成的标签外一律剥掉；带空格/属性的标签不在
-# 此列（如 <a id="..">、<td colspan="2"> 由 R4 处理）。
-# 标签名限定拉丁字母开头（含 À-ÿ 变音字母，覆盖 Nichtgruendenköennen 这类），
-# 刻意不匹配 CJK：「<畸形>」是正文内容而非标签，删了会丢字（回归实测）
-_HTML_STRAY_TAG_RE = re.compile(r"</?([a-zA-ZÀ-ÿ][a-zA-ZÀ-ÿ0-9]{0,39})>")
+# R12 尖括号残片：OCR 把 ‹..› / 书名号 / 人名标注识别成 <...>（实测 <d>、
+# <sein>、<Nichtgruendenköennen>、<patrick abercrombie>、<january 2003>）。
+# 未闭合、无值属性都会被 markdown 透传 → ET 校验失败 → 整章降级
+# （09-18 中药药理学/冷战国际史研究/形而上学导论等实测）。
+# 处理：白名单内的真标签原样保留，其余**转义成文本**——保内容、不丢字
+# （「<畸形>」这类正文尖括号必须留下来，删掉会丢字，回归测试锁住）。
+_HTML_ANY_BRACKET_RE = re.compile(r"</?[^<>\n]{1,80}>")
 _HTML_KEEP_TAGS = frozenset((
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "br", "hr", "img",
     "ul", "ol", "li", "dl", "dt", "dd", "blockquote", "pre", "code",
@@ -674,6 +674,26 @@ _HTML_KEEP_TAGS = frozenset((
     "em", "strong", "b", "i", "u", "s", "sub", "sup", "a", "abbr",
     "aside", "div", "span",
 ))
+
+
+def _escape_stray_brackets(s: str) -> str:
+    """R12：白名单外的尖括号片段转义为文本。
+
+    `<d>` / `<sein>` / `<patrick abercrombie>` / `<january 2003>` 都不是
+    合法 HTML 标签，保留原样会被 markdown 当标签透传而毁掉 XHTML；转义后
+    在正文里原样显示（内容不丢），EPUB/TXT 都不再因此降级。
+    """
+    def _repl(m: "re.Match[str]") -> str:
+        text = m.group(0)
+        inner = text[1:-1].lstrip("/")
+        name = re.split(r"[\s/]", inner, 1)[0].lower()
+        if name in _HTML_KEEP_TAGS:
+            return text
+        return (text.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;"))
+
+    return _HTML_ANY_BRACKET_RE.sub(_repl, s)
 # R13 孤立空标题行：某个符号被 OCR 识别成单独一行 #（实测中医各家学说
 # 「…甘温之人\n\n#\n参、羊肉…」），会渲染成空的 <h1>，并把一句话劈成
 # 两段（EPUB 里那一章就出现 <h1></h1>，09-18 用户实测）。
@@ -807,11 +827,8 @@ def clean_publish_markdown(md: str) -> str:
     # （epubcheck RSC-016 实测剑桥欧洲经济史）
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
 
-    # R12 裸尖括号残片：白名单外的 <xxx> 一律剥掉（未闭合会毁整章 XHTML）
-    s = _HTML_STRAY_TAG_RE.sub(
-        lambda m: m.group(0) if m.group(1).lower() in _HTML_KEEP_TAGS else "",
-        s,
-    )
+    # R12 尖括号残片：白名单外的 <...> 转义成文本（保内容、不丢字）
+    s = _escape_stray_brackets(s)
 
     # R13 孤立空标题行：连同前后空行整块删掉——上下文重新连成一段，
     # 原本被劈开的句子得以还原；漏网的（行首/行尾）再单独删一次
@@ -853,6 +870,8 @@ def strip_markdown(md: str) -> str:
     s = re.sub(r"(?<!\*)\*([^*\n]{1,80})\*(?!\*)", r"\1", s)                # *斜体*（不碰 ** ）
     s = re.sub(r"`([^`\n]{1,120})`", r"\1", s)                              # `行内代码`
     s = re.sub(r"\n{3,}", "\n\n", s)
+    # 实体还原：R12 转义过的尖括号片段在纯文本里要还原成字符（&lt;x&gt; → <x>）
+    s = _html_unescape(s)
     return s.strip() + "\n" if s.strip() else ""
 
 

@@ -21,6 +21,7 @@ import hashlib
 import html as _html
 import logging
 import re
+import sys
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -380,6 +381,11 @@ def _degrade_to_safe(md_text: str, section_slugs: list[str] | None = None) -> st
     return "".join(parts) if parts else "<p></p>"
 
 
+# XML 合法名字（标签名/属性名）：OCR 噪声会造出 <s®j5inifib®...> 这种含
+# 非 ASCII 符号的"标签"，直接输出会让 ET 报 invalid token，必须丢弃标签壳
+_XML_NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9._:-]*$")
+
+
 class _XhtmlBalancer(HTMLParser):
     """把畸形 HTML 片段重建为标签平衡的 XHTML（降级前的抢救，2026-09-18）。
 
@@ -406,22 +412,35 @@ class _XhtmlBalancer(HTMLParser):
     def _render_attrs(attrs) -> str:
         out = []
         for key, val in attrs:
+            if not _XML_NAME_OK.match(key):
+                continue  # 非法属性名（OCR 噪声）丢弃
             if val is None:
-                out.append(f" {key}")
-            else:
-                safe = _xml_escape(val, {'"': "&quot;"})
-                out.append(f' {key}="{safe}"')
+                # XML 不接受无值属性（<january 2003> 非法），补成 name="name"
+                val = key
+            safe = _xml_escape(val, {'"': "&quot;"})
+            out.append(f' {key}="{safe}"')
         return "".join(out)
 
     def handle_starttag(self, tag, attrs):
-        self._parts.append(f"<{tag}{self._render_attrs(attrs)}>")
-        if tag not in self._VOID:
+        if not _XML_NAME_OK.match(tag):
+            return  # 非法标签名：丢壳留内容
+        rendered = self._render_attrs(attrs)
+        if tag in self._VOID:
+            # void 元素必须自闭合：markdown 偶发输出 <br>/<hr>（HTML 风格），
+            # 在 XML 里会被当成未闭合开始标签 → mismatched tag
+            self._parts.append(f"<{tag}{rendered}/>")
+        else:
+            self._parts.append(f"<{tag}{rendered}>")
             self._stack.append(tag)
 
     def handle_startendtag(self, tag, attrs):
+        if not _XML_NAME_OK.match(tag):
+            return
         self._parts.append(f"<{tag}{self._render_attrs(attrs)}/>")
 
     def handle_endtag(self, tag):
+        if not _XML_NAME_OK.match(tag):
+            return
         # 找不到开标签的结束标签直接丢弃；其间未闭合的标签顺带补齐
         if tag in self._stack:
             while self._stack:
@@ -707,6 +726,32 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
     return body_html
 
 
+_MD_EXTENSIONS = ["abbr", "def_list", "fenced_code", "footnotes",
+                  "md_in_html", "tables", "sane_lists"]
+
+
+def _md_to_xhtml5(md: str) -> str:
+    """markdown → xhtml5 片段。
+
+    极深的列表嵌套会让 markdown 的块解析递归触顶（RecursionError，实测
+    马尔库塞文集「书签」章），此时临时抬高递归上限重试一次——正常内容
+    不会走到这个分支。
+    """
+    import markdown
+
+    try:
+        return markdown.markdown(md, output_format="xhtml5",
+                                 extensions=_MD_EXTENSIONS)
+    except RecursionError:
+        old = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old, 20000))
+        try:
+            return markdown.markdown(md, output_format="xhtml5",
+                                     extensions=_MD_EXTENSIONS)
+        finally:
+            sys.setrecursionlimit(old)
+
+
 def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
                       front_matter: bool = False,
                       options: "EpubOptions | None" = None,
@@ -743,14 +788,7 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
 
     body_fragment = ""
     try:
-        # extra 除 attr_list 外全保留：attr_list 会把 OCR 残留花括号
-        # （希腊字母 LaTeX 展开后的 {epołoa}）变成 <em epołoa="epołoa"> 非法属性
-        # （epubcheck RSC-005 实测伽达默尔著作集）；本项目 md 生成端从不用 attr_list 语法
-        body_fragment = markdown.markdown(
-            md, output_format="xhtml5",
-            extensions=["abbr", "def_list", "fenced_code", "footnotes",
-                        "md_in_html", "tables", "sane_lists"],
-        )
+        body_fragment = _md_to_xhtml5(md)
         # 语义后处理：加粗字段 → p.fld，表标题 → caption，表格 → thead/th
         body_fragment = _postprocess_semantic_xhtml(body_fragment)
         # 圈号脚注后处理：epub:type

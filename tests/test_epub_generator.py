@@ -368,17 +368,29 @@ class CleanTests(unittest.TestCase):
         self.assertIn("elimination rate constant", out)
 
     def test_clean_stray_angle_tags(self):
-        """R12：白名单外的裸标签剥掉、内容保留（<d> <sein> 等 OCR 噪声）。"""
+        """R12：白名单外的尖括号片段转义为文本（内容不丢、不再毁 XHTML）。
+
+        实测来源：<d>/<sein>/<Nichtgruendenköennen>（无空格）与
+        <patrick abercrombie>/<january 2003>（带空格）——后者原先漏处理，
+        被 markdown 当标签透传 → ET 校验 invalid token → 整章降级。
+        """
         from core.text_utils import clean_publish_markdown
-        md = "前文 <d>噪声</d> <sein>xx</sein> 后文 <Nichtgruendenköennen> 保留正文"
+        md = ("前文 <d>噪声</d> <sein>xx</sein> "
+              "<patrick abercrombie> 保留正文")
         out = clean_publish_markdown(md)
-        self.assertNotIn("<d>", out)
-        self.assertNotIn("</d>", out)
-        self.assertNotIn("<sein>", out)
-        self.assertNotIn("Nichtgruendenköennen>", out)
+        self.assertNotIn("<d>", out)                      # 不再是标签
+        self.assertIn("&lt;d&gt;", out)                   # 而是转义文本
+        self.assertIn("&lt;patrick abercrombie&gt;", out)  # 带空格的同样处理
         self.assertIn("噪声", out)
         self.assertIn("xx", out)
         self.assertIn("保留正文", out)
+
+    def test_clean_keeps_real_tags(self):
+        """R12：白名单内的真标签（带属性）不被转义，交给 R4 处理。"""
+        from core.text_utils import clean_publish_markdown
+        # <a id=".."> 带属性、是合法标签形态 → R12 不动它（R4 才负责删）
+        out = clean_publish_markdown('正文 <a id="锚点">锚</a> 结尾')
+        self.assertNotIn("&lt;a", out)
 
     def test_clean_empty_heading_line_merges_split_sentence(self):
         """R13：孤立空标题行删除，被它劈开的句子重新连成一段。"""
