@@ -17,6 +17,13 @@ if sys.platform == "win32":
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+# GUI 进程自身也要加载 .env：结构层 Key 状态显示 / 「测试」按钮 / 送图自检
+# 都直接读 os.environ。批处理是另一条子进程（main.py 导入时各自 load_env），
+# 此处不加载的话，Key 只存 .env 时界面会误报「无Key」且测试必然失败。
+from core.env_loader import load_env
+
+load_env()
+
 # 输出能力（用于"从缓存重输出"功能）——只引入输出相关模块，不拉 OCR/openai
 try:
     from core.database import Database
@@ -4236,6 +4243,50 @@ class BatchOCRGUI:
             sc["layers"] = []
         return sc["layers"]
 
+    def _struct_env_value(self, name):
+        """结构层用的 .env 取值：os.environ 优先，缺失时回落文件直读（_env_value）。
+
+        双通道是刻意的：os.environ 依赖 load_env() 已被调用，文件直读不依赖；
+        两者都查可避免界面/测试因加载时序问题误判成「无 Key」。
+        """
+        if not name:
+            return ""
+        return (os.getenv(name) or "").strip() or self._env_value(name)
+
+    def _struct_layer_key(self, layer):
+        """按 load_struct_layers 的口径解析该层实际生效的 Key。
+
+        顺序与 core.generation.providers.load_struct_layers 一致：
+        层内 api_key > 层指定 api_key_env 的环境变量 > 全局 STRUCT_LLM_API_KEY。
+        GUI 的「测试」按钮必须走这个口径，否则 Key 只存 .env 时测试必然误报失败。
+        """
+        card_key = (layer.get("api_key") or "").strip()
+        if card_key:
+            return card_key
+        var = (layer.get("api_key_env") or "").strip()
+        if var:
+            env_key = self._struct_env_value(var)
+            if env_key:
+                return env_key
+        return self._struct_env_value("STRUCT_LLM_API_KEY")
+
+    def _struct_key_source(self, layer):
+        """结构层 Key 的来源：("card", None) / ("env", 变量名) / (None, None)。
+
+        与 load_struct_layers 的解析顺序保持一致：层内显式 api_key >
+        api_key_env 指定变量 > 全局 STRUCT_LLM_API_KEY。
+        卡片里不再放 Key 时（Key 存 .env），这里仍能正确显示「已配置」，
+        避免界面显示「无 Key」诱导用户把 Key 重抄回卡片。
+        """
+        if (layer.get("api_key") or "").strip():
+            return "card", None
+        var = (layer.get("api_key_env") or "").strip()
+        if var and self._struct_env_value(var):
+            return "env", var
+        if self._struct_env_value("STRUCT_LLM_API_KEY"):
+            return "env", "STRUCT_LLM_API_KEY"
+        return None, None
+
     def _render_struct_layers(self):
         frame = getattr(self, "_struct_frame", None)
         if frame is None:
@@ -4276,10 +4327,14 @@ class BatchOCRGUI:
             tk.Checkbutton(row, text=f"L{i + 1}", variable=enabled, command=_toggle,
                            font=self._font(8), bg=T.SURFACE).pack(side="left")
             info = f"{l.get('name') or f'L{i + 1}'} · {l.get('model', '')} @ {l.get('base_url', '')}"
-            has_key = bool(l.get("api_key"))
+            key_src, key_var = self._struct_key_source(l)
+            has_key = key_src is not None
             key_img = self._icon("key" if has_key else "warning", 12,
                                  T.SUCCESS if has_key else T.WARN)
-            if key_img is not None:
+            if key_src == "env":
+                # Key 在 .env，不在卡片：明确标出来源，避免误判「无Key」而重抄
+                info += f" · Key 来自 .env({key_var})"
+            elif key_img is not None:
                 tk.Label(row, image=key_img, bg=T.SURFACE).pack(side="left", padx=(6, 2))
             else:
                 info += " · 🔑" if has_key else " · ⚠️无Key"
@@ -4329,7 +4384,7 @@ class BatchOCRGUI:
         layer = self._struct_layers()[idx]
         w = tk.Toplevel(self.root)
         w.title(f"编辑结构恢复层 L{idx + 1}")
-        w.geometry("480x240")
+        w.geometry("520x300")
         w.transient(self.root)
         w.grab_set()
         fields = {}
@@ -4344,15 +4399,32 @@ class BatchOCRGUI:
             tk.Entry(w, textvariable=fields[key], width=36,
                      show=show).grid(row=r, column=1, padx=8, pady=6, sticky="w")
 
+        # Key 来源提示：Key 存 .env 时输入框本就是空的，必须讲清楚
+        # 「留空 = 继续用 .env」，否则用户会以为 Key 丢了而重抄回卡片。
+        _src, _var = self._struct_key_source(layer)
+        if _src == "env":
+            _hint = f"Key 已配置好（来源：.env 的 {_var}）。留空即继续使用，无需重填。"
+        else:
+            _hint = "留空 = 该层无 Key，调用时会跳过本层。"
+        tk.Label(w, text=_hint, font=("Microsoft YaHei", 8), fg=T.MUTED,
+                 anchor="w", justify="left", wraplength=430).grid(
+            row=4, column=0, columnspan=2, padx=8, sticky="w")
+
         def _save():
             for k, v in fields.items():
-                layer[k] = v.get().strip()
+                val = v.get().strip()
+                if k == "api_key" and not val:
+                    # 留空 → 保持「无卡片 Key」，继续走 .env 解析
+                    # （api_key_env / STRUCT_LLM_API_KEY），不动 api_key_env 字段
+                    layer["api_key"] = ""
+                    continue
+                layer[k] = val
             self._save_cards_quiet()
             self._render_struct_layers()
             w.destroy()
 
         tk.Button(w, text="保存", command=_save, bg=T.PRIMARY, fg=T.PRIMARY_FG,
-                  font=("Microsoft YaHei", 9), width=10).grid(row=4, column=0,
+                  font=("Microsoft YaHei", 9), width=10).grid(row=5, column=0,
                                                               columnspan=2, pady=12)
 
     def _test_struct_layer(self, idx):
@@ -4363,7 +4435,7 @@ class BatchOCRGUI:
             base = (layer.get("base_url") or "").rstrip("/")
             endpoint = base if base.endswith("/chat/completions") \
                 else base + "/chat/completions"
-            key = layer.get("api_key") or ""
+            key = self._struct_layer_key(layer)
             model = layer.get("model") or ""
             name = f"结构层 L{idx + 1}"
             if not (key and model and base):
@@ -4887,7 +4959,8 @@ class BatchOCRGUI:
             messagebox.showinfo("模型列表", f"{card['name']}\n本地引擎，无需获取模型列表", parent=dialog)
             return
 
-        api_key = card.get("api_key", "")
+        # 与 _card_has_key 同口径：卡片 Key 优先，缺失时回落 .env（Key 只存 .env 时也能用）
+        api_key = (card.get("api_key") or "").strip() or self._card_env_key(card)
         if not api_key:
             messagebox.showwarning("提示", f"{card['name']}\n请先填写 API Key", parent=dialog)
             return
