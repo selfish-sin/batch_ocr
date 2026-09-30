@@ -15,6 +15,74 @@
 | 卸载建议 | GLM-OCR **可以卸**；`hunyuan-ocr` **建议留作兜底**；PaddleOCR / RapidOCR **必须留**（安全网，成本 0） |
 | 综合建议 | **值得做，但要分阶段验证后再动手改代码**；不要一次性"只留这个模型" |
 
+## 0.5 Phase 0 实测结果（2026-09-30 已完成，全部通过）
+
+**结论：GGUF 路线彻底打通，且现有二进制就能直接跑。最大风险已解除。**
+
+| 检查项 | 结果 |
+|---|---|
+| 模型下载 | ✅ `model.safetensors` **1666 MB**（单文件模型，与仓库一致）落到 `D:\tmp\xiaomiocr0\weights\` |
+| 转换脚本 | ✅ 从 llama.cpp **master**（commit `22bdcc4`，2026-09-30）克隆到 `D:\tmp\xiaomiocr0\llamacpp-src` |
+| 架构支持 | ✅ `conversion/qwen3vl.py` 显式注册 **`Qwen3_5ForConditionalGeneration`**（`src/models/qwen35.cpp` 提供 C++ 实现） |
+| 转换产物 | ✅ 主模型 f16 1485.5 MB → **Q8_0 795 MB (8.52 BPW)**；视觉塔 mmproj f16 197.7 MB；**全程仅 44 秒** |
+| MTP 头 | ✅ 转换阶段 `blk.24.nextn.*` 正确写出；推理阶段被 llama.cpp 忽略（`unused tensor ... ignoring`），**不影响精度** |
+| **现有二进制兼容性** | ✅ **b10712 直接加载成功**，无需换 llama.cpp 二进制（识别为 Qwen-VL 系列） |
+| CUDA | ✅ 显存增量仅 **1.43 GB**（基线 1596 → 3030 MiB），比 hunyuan 的 2.1 GB 更省 |
+| 服务启动 | ✅ 3 秒就绪 |
+
+### 单页实测（真实扫描页 `D:\tmp\hyocr15\real_page.png`，梅洛-庞蒂）
+
+| 指标 | Xiaomi-OCR-0 | HunyuanOCR-1.5（对照） |
+|---|---|---|
+| 冷启动单页 | **4.37 s** | 3.6~4.2 s |
+| 热态单页 | **2.72 s**（prompt cache 命中 4089 token） | 3.6~4.2 s |
+| 生成速度 | **144.9 tok/s**（热） | ~100 tok/s |
+| prompt tokens | 4093 | 4152 |
+| 输出 token | 394 | ~385 |
+| 显存 | **1.43 GB** | 2.1 GB |
+
+**输出质量对比（同一页，逐项）**：
+
+| 项 | Xiaomi-OCR-0 | HunyuanOCR-1.5 |
+|---|---|---|
+| 正文准确率 | 完全一致（`problemgeschichtlich` 外文括注正确） | 完全一致 |
+| 标点 | ✅ **全角**（，：。）直接可用 | ❌ 半角，需后处理 |
+| 正文内圈码 | ✅ **原生 `①②③`** | ❌ `$ {}^{①} $` LaTeX 垃圾 |
+| 脚注行 | ✅ **`① 勒韦：...` 干净** | ❌ `$ \textcircled{1} $勒韦:...` |
+| 数字区间 | ✅ `第15—16页` 破折号正确 | ❌ `第15-16页` 半角 |
+| 脚注①②③整块抓取 | ✅ | ✅ |
+| 页面截断位置 | 一致 | 一致 |
+
+> **对后处理的影响**：hunyuan 需要 `_normalize_circled` + `fix_ocr_punctuation` 那套 LaTeX 残渣修复；Xiaomi-OCR-0 **原生输出即接近 publish 级**，后处理可以更轻。
+
+### 复用命令（Phase 0 产物路径）
+
+```powershell
+# 转换（已跑过，44 秒）
+D:\tmp\hyocr15\.venv\Scripts\python.exe D:\tmp\xiaomiocr0\llamacpp-src\convert_hf_to_gguf.py D:\tmp\xiaomiocr0\weights --outfile D:\tmp\xiaomiocr0\xiaomiocr0-f16.gguf --outtype f16
+D:\tmp\hyocr15\.venv\Scripts\python.exe D:\tmp\xiaomiocr0\llamacpp-src\convert_hf_to_gguf.py D:\tmp\xiaomiocr0\weights --outfile D:\tmp\xiaomiocr0\mmproj-xiaomiocr0-f16.gguf --mmproj
+D:\tmp\hyocr15\llamacpp\rt\llama-quantize.exe D:\tmp\xiaomiocr0\xiaomiocr0-f16.gguf D:\tmp\xiaomiocr0\xiaomiocr0-Q8_0.gguf Q8_0
+
+# 生产同构启动（照 hunyuan 适配器的参数形态）
+D:\tmp\hyocr15\llamacpp\rt\llama-server.exe -m D:\tmp\xiaomiocr0\xiaomiocr0-Q8_0.gguf --mmproj D:\tmp\xiaomiocr0\mmproj-xiaomiocr0-f16.gguf -ngl 99 -c 8192 --host 127.0.0.1 --port 8200
+```
+
+### Phase 0 新发现的坑点
+
+1. **`huggingface_hub` 直连 HF 会卡死**：Xet 传输后端在本机直连时 `.incomplete` 停在 0 字节不动（tqdm 停在 1/6）。解法有两条：`HF_HUB_DISABLE_XET=1`，或直接用 `curl.exe -L -C - --retry` 拉 `resolve/main/*`（实测 **11~15 MB/s**，1.66 GB 约 2 分钟）。**curl 更稳。**
+2. **`--image-min-tokens 1024`**：llama-server 启动会警告 `Qwen-VL models require at minimum 1024 image tokens ... try adding --image-min-tokens 1024`。本次默认设置输出已完全正确，但若后续遇到漏字/错位，这是第一个要试的开关。
+3. **PowerShell 脚本必须存成 UTF-8 with BOM**：`write_to_file` 默认写无 BOM，PS 5.1 会按 GBK 解析导致中文串语法崩。本次 `build_gguf.ps1` 踩过。
+4. **`-no-cnv` 在 b10712 不存在**（新版本参数）；测试宁可起 `llama-server` 走 HTTP，与生产适配器完全同构，也避免 CLI 交互模式挂起。
+
+### 连带的清理（已执行）
+
+- 删除 `D:\tmp\hyocr15\llamacpp\cudart.zip`(373.3 MB) + `llama-bin.zip`(239 MB) —— 已解压的安装包
+- 删除中断下载残留 `D:\tmp\xiaomiocr0\weights\.cache`(914.1 MB)
+- 删除两个空日志 `gui_debug.log` / `gui_test.log`
+- 合计回收约 **1.5 GB**；测试服务已停止，显存回到 1474 MiB
+
+> Route A（transformers 原生）**已无必要**：GGUF 路线实测 2.7~4.4 s/页，transformers 预估 60~100 s/页，差距 20 倍以上。§3 的 Route A 仅留作精度交叉验证的备选。
+
 ## 1. 模型事实（已核实）
 
 | 项 | 值 | 来源 |
