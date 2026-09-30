@@ -44,7 +44,7 @@
       "is_local": true,
       "builtin": true,
       "extra": {
-        "client_python": "D:\\path\\python.exe",
+        "client_python": "D:\\projects\\batch_ocr\\vendor\\runtime\\paddle-venv\\Scripts\\python.exe",
         "det_model": "PP-OCRv5_mobile_det",
         "rec_model": "PP-OCRv5_mobile_rec",
         "lang": "ch",

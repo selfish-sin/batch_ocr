@@ -29,7 +29,14 @@ from core.text_utils import fix_ocr_punctuation, fix_ocr_spacing, words_to_markd
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CLIENT_PYTHON = Path(r"D:\path\python.exe")
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 项目内专用 worker 解释器（vendor/ 不入 git；重建脚本 vendor/scripts/setup_paddle_venv.ps1）
+VENDORED_CLIENT_PYTHON = (
+    _PROJECT_ROOT / "vendor" / "runtime" / "paddle-venv" / "Scripts" / "python.exe"
+)
+# 旧的外置解释器：仅当项目内环境缺失时兜底（保持向后兼容）
+LEGACY_CLIENT_PYTHON = Path(r"D:\path\python.exe")
+DEFAULT_CLIENT_PYTHON = VENDORED_CLIENT_PYTHON
 DEFAULT_WORKER_SCRIPT = Path(__file__).with_name("paddleocr_worker.py")
 DEFAULT_DET_MODEL = "PP-OCRv5_mobile_det"
 DEFAULT_REC_MODEL = "PP-OCRv5_mobile_rec"
@@ -49,6 +56,8 @@ def _discover_client_python(preferred: Optional[Path] = None) -> Optional[Path]:
         return preferred
     if DEFAULT_CLIENT_PYTHON.is_file():
         return DEFAULT_CLIENT_PYTHON
+    if LEGACY_CLIENT_PYTHON.is_file():
+        return LEGACY_CLIENT_PYTHON
     return preferred if preferred and preferred.is_file() else None
 
 
@@ -192,6 +201,14 @@ class PaddleOCREngine:
             env = os.environ.copy()
             env["FLAGS_use_mkldnn"] = "0"
             env["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+            # worker 经 stdout 走 JSON 行（ensure_ascii=False 的原始中文），
+            # 父进程按 UTF-8 解码（encoding="utf-8"）。子进程不设这两项时
+            # stdout 用系统 locale——中文 Windows = GBK，中文被写成 GBK 字节，
+            # 父进程解不出 → 全变 U+FFFD 替换符，质量门（replacement_char）
+            # 把每一页判乱码拒掉。此前只在 PYTHONUTF8=1 的 shell 里才正常，
+            # 属隐式环境依赖（本地实测 777/1029 字符是替换符），这里显式钉死。
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             log_dir = Path(tempfile.gettempdir()) / "batch_ocr_paddleocr"
             log_dir.mkdir(parents=True, exist_ok=True)
             stderr_path = log_dir / "worker.stderr.log"

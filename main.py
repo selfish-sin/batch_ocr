@@ -1660,7 +1660,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                 "model_id": "PP-OCRv5_mobile",
                 "is_local": True,
                 "extra": {
-                    "client_python": r"D:\path\python.exe",
+                    # 项目内专用 worker 解释器（重建：vendor/scripts/setup_paddle_venv.ps1）
+                    "client_python": str(
+                        Path(__file__).resolve().parent
+                        / "vendor" / "runtime" / "paddle-venv" / "Scripts" / "python.exe"
+                    ),
                     "det_model": "PP-OCRv5_mobile_det",
                     "rec_model": "PP-OCRv5_mobile_rec",
                     "auto_start": True,
