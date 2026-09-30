@@ -42,6 +42,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
   - `codegraph`：索引 `d:/projects`（跨项目通用），查符号、跨文件调用链、理解代码结构时用它，比盲目读文件高效。
   - `Exa`：联网搜索，需要查外部资料 / 文档 / 最新信息时调用。
   - （Chrome DevTools 可选，需先开 `chrome.exe --remote-debugging-port=9222`，日常 OCR 开发用不到。）
+- **本机 CUDA / GPU**：位置、谁在用、装新模型走哪条路线 → 一律看 `docs/CUDA_ENV.md`，并先跑 `scripts\cuda_report.ps1`（一条命令打印 GPU/驱动、llama.cpp CUDA 后端位置、各解释器 torch 是否带 CUDA、显存预算）。**禁止全盘乱找 CUDA**。判据红线：`output/logs/hunyuan_server.log` 里搜不到 CUDA 行**不代表**没上 GPU（该 llama.cpp 构建不打印 device/load_tensors），只能用显存增量或进程模块表判断。
 - **改动前习惯**：用 codegraph 或全局搜索确认没有重复实现，再动手。常量 / 配置单点定义，跨层改动先理清数据流（见 `CONTEXT.md` 第 4、6 节）。
 - **数据库约定**：SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。
 - **错误处理**：OCR / AI 引擎返回带 `error_type`（如 `missing_api_key` / `cooldown` / `network_error` / `sensitive_content`），不要裸抛异常，让 router 走兜底。
