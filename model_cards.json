@@ -18,18 +18,17 @@
       }
     },
     {
-      "id": "hunyuan-ocr",
-      "name": "HunyuanOCR-1.5（本地 / llama.cpp）",
+      "id": "xiaomi-ocr",
+      "name": "Xiaomi-OCR-0（本地 / llama.cpp）",
       "provider": "本地引擎",
       "type": "visual",
-      "model_id": "HunyuanOCR-1.5-Q8_0",
+      "model_id": "Xiaomi-OCR-0-Q8_0",
       "is_local": true,
       "builtin": true,
       "extra": {
-        "server_exe": "D:\\tmp\\hyocr15\\llamacpp\\rt\\llama-server.exe",
-        "model_path": "D:\\tmp\\hyocr15\\llamacpp\\HunyuanOCR-Q8_0.gguf",
-        "mmproj_path": "D:\\tmp\\hyocr15\\llamacpp\\mmproj-HunyuanOCR-Q8_0.gguf",
-        "port": 8123,
+        "local_server": true,
+        "port": 8124,
+        "image_min_tokens": 1024,
         "auto_start": true,
         "startup_timeout": 120,
         "request_timeout": 600,
@@ -87,7 +86,6 @@
     "layers": [
       {
         "base_url": "https://token.sensenova.cn/v1",
-        "api_key": "sk-SndyR3ucdeiUgLPPF7w2oLSRx1CLBDbG",
         "model": "glm-5.2",
         "enabled": true,
         "name": "glm-5.2 (SenseNova)",
@@ -97,13 +95,19 @@
       },
       {
         "base_url": "https://token.sensenova.cn/v1",
-        "api_key": "sk-SndyR3ucdeiUgLPPF7w2oLSRx1CLBDbG",
         "model": "deepseek-v4-flash",
         "enabled": true,
         "name": "v4-flash (SenseNova)",
         "reasoning_effort": "none",
         "qpm": 30,
         "max_concurrent": 2
+      },
+      {
+        "base_url": "https://tokenrhythm.studio/v1",
+        "api_key_env": "STRUCT_LLM_KEY_TOKENRHYTHM",
+        "model": "deepseek-flash",
+        "enabled": true,
+        "name": "纪元律动"
       }
     ]
   }

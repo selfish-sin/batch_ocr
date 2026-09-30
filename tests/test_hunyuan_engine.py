@@ -174,7 +174,7 @@ class MockServerEngineTests(unittest.TestCase):
 
 
 class AssemblyOrderTests(unittest.TestCase):
-    """fallback 链顺序：hunyuan-ocr 必须在 paddleocr 之前。"""
+    """fallback 链顺序：xiaomi-ocr 必须在 paddleocr 之前（09-30 取代 hunyuan-ocr）。"""
 
     class _Stub:
         def __init__(self, *a, **k):
@@ -184,13 +184,13 @@ class AssemblyOrderTests(unittest.TestCase):
     @patch("main.PaddleOCREngine", _Stub)
     @patch("main.GLMOCREngine", _Stub)
     @patch("main.RapidOCREngine", _Stub)
-    @patch("main.HunyuanOCREngine", _Stub)
-    def test_hunyuan_before_paddle_in_default_chain(self):
+    @patch("main.XiaomiOCREngine", _Stub)
+    def test_xiaomi_before_paddle_in_default_chain(self):
         config = {
             "rapid": {"enabled": True},
             "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
-            "hunyuan": {"enabled": True},
+            "xiaomi": {"enabled": True},
         }
         cards = {
             "slots": {"ocr": "glm-ocr"},
@@ -198,20 +198,20 @@ class AssemblyOrderTests(unittest.TestCase):
         }
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertIn("hunyuan", ids)
+        self.assertIn("xiaomi", ids)
         self.assertIn("paddleocr", ids)
-        self.assertLess(ids.index("hunyuan"), ids.index("paddleocr"))
+        self.assertLess(ids.index("xiaomi"), ids.index("paddleocr"))
 
     @patch("main.PaddleOCREngine", _Stub)
     @patch("main.GLMOCREngine", _Stub)
     @patch("main.RapidOCREngine", _Stub)
-    @patch("main.HunyuanOCREngine", _Stub)
-    def test_hunyuan_disabled_falls_back_to_old_chain(self):
+    @patch("main.XiaomiOCREngine", _Stub)
+    def test_xiaomi_disabled_falls_back_to_old_chain(self):
         config = {
             "rapid": {"enabled": True},
             "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
-            "hunyuan": {"enabled": False},
+            "xiaomi": {"enabled": False},
         }
         cards = {
             "slots": {"ocr": "glm-ocr"},
@@ -219,7 +219,7 @@ class AssemblyOrderTests(unittest.TestCase):
         }
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertNotIn("hunyuan", ids)
+        self.assertNotIn("xiaomi", ids)
         self.assertEqual(ids, ["paddleocr", "rapid"])
 
     def test_dpi_recommendation(self):

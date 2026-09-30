@@ -44,7 +44,7 @@ from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
-from core.hunyuan_ocr_adapter import HunyuanOCREngine
+from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer
 
 logger = logging.getLogger(__name__)
@@ -1506,8 +1506,9 @@ def _warmup_local_engines(ocr) -> None:
 
 # 逐页 fallback 链默认顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
 # 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
-# hunyuan-ocr = HunyuanOCR-1.5 本地（llama.cpp），08-31 接入，插在 paddle 之前。
-_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "hunyuan-ocr", "paddleocr", "rapid-ocr"]
+# xiaomi-ocr = Xiaomi-OCR-0 本地（llama.cpp，0.8B VL），2026-09-30 接入，
+# 取代已退役的 hunyuan-ocr；插在 paddle 之前。
+_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "xiaomi-ocr", "paddleocr", "rapid-ocr"]
 
 
 def _inject_card_precision(engine, card):
@@ -1540,11 +1541,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
 
     档位：
       高 = GLM（云端）/ MinerU（云端文档级，可选卡 mineru-ocr）
-      本 = HunyuanOCR-1.5（llama.cpp 本地，08-31 接入）
+      本 = Xiaomi-OCR-0（llama.cpp 本地，09-30 接入）
       中 = 经典 PaddleOCR（本地，非 VL）
       低 = RapidOCR 兜底
-    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役。
-    Fallback 顺序：GLM → HunyuanOCR → PaddleOCR → Rapid（文档级引擎不进 fallback），
+    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代。
+    Fallback 顺序：GLM → Xiaomi-OCR-0 → PaddleOCR → Rapid（文档级引擎不进 fallback），
     顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
@@ -1559,8 +1560,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     paddle_enabled = paddle_cfg.get("enabled", True)
     mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
     mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
-    hunyuan_cfg = (ocr_eng_cfg.get("hunyuan", {}) or {})
-    hunyuan_enabled = hunyuan_cfg.get("enabled", True)  # 本地 llama.cpp；二进制/权重缺失时 available=False 自动跳过
+    xiaomi_cfg = (ocr_eng_cfg.get("xiaomi", {}) or {})
+    xiaomi_enabled = xiaomi_cfg.get("enabled", True)  # 本地 llama.cpp；二进制/权重缺失时 available=False 自动跳过
 
     # --- Build all engines by card id ---
     engine_map: dict[str, tuple[str, Any]] = {}  # id -> (engine_id, engine_obj)
@@ -1629,18 +1630,18 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         else:
             logger.info("MinerU-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
 
-    # HunyuanOCR-1.5 本地（llama.cpp 常驻服务，无需 key）：paddle 之前的本地兜底（08-31）
-    hunyuan_engine = None
-    if hunyuan_enabled:
+    # Xiaomi-OCR-0 本地（llama.cpp 常驻服务，无需 key）：paddle 之前的本地兜底（09-30）
+    xiaomi_engine = None
+    if xiaomi_enabled:
         try:
-            hunyuan_card = next(
-                (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "hunyuan-ocr"),
+            xiaomi_card = next(
+                (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "xiaomi-ocr"),
                 None,
             ) or {}
-            hunyuan_engine = HunyuanOCREngine(card=hunyuan_card)
-            engine_map["hunyuan-ocr"] = ("hunyuan", hunyuan_engine)
+            xiaomi_engine = XiaomiOCREngine(card=xiaomi_card)
+            engine_map["xiaomi-ocr"] = ("xiaomi", xiaomi_engine)
         except Exception as exc:
-            logger.error("HunyuanOCR engine construction failed: %s", exc, exc_info=True)
+            logger.error("XiaomiOCR engine construction failed: %s", exc, exc_info=True)
 
     # 经典 PaddleOCR（中档默认）
     paddle_engine = None
@@ -1689,11 +1690,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         logger.warning(
             "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
         fallback_order = _DEFAULT_FALLBACK_ORDER
-    # 旧配置/旧默认链里的短键名（glm/mineru/hunyuan/rapid）归一化成 engine_map
+    # 旧配置/旧默认链里的短键名（glm/mineru/xiaomi/hunyuan/rapid）归一化成 engine_map
     # 的注册键，避免每次启动刷「Fallback 引擎 mineru 未配置或未构建成功」误导日志
     fallback_order = [
         {"glm": "glm-ocr", "mineru": "mineru-ocr",
-         "hunyuan": "hunyuan-ocr", "rapid": "rapid-ocr"}.get(fid, fid)
+         "xiaomi": "xiaomi-ocr", "hunyuan": "hunyuan-ocr",
+         "rapid": "rapid-ocr"}.get(fid, fid)
         for fid in fallback_order
     ]
     fallback_engines: list[tuple[str, Any]] = []
@@ -1736,8 +1738,10 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             mineru_engine if (mineru_fallback and mineru_engine is not None
                               and mineru_engine is not primary) else None
         ),
-        # 本地常驻服务引擎：preheat_local_servers() 批次开始前预热 hy llama-server
-        hunyuan_engine=hunyuan_engine,
+        # 本地常驻服务引擎：preheat_local_servers() 批次开始前预热（冷启动 ~3~12s）
+        local_server_engines=(
+            [("xiaomi", xiaomi_engine)] if xiaomi_engine is not None else []
+        ),
         # 熔断参数（config ocr.circuit_breaker，默认 5 次 / 30s，退避封顶 300s）
         cb_failure_threshold=int(
             (circuit_breaker_cfg or {}).get("failure_threshold", 5) or 5),
@@ -1798,7 +1802,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     by_engine = summary["by_engine"]
     calls_all = db.get_run_calls(run_id)
 
-    engine_order = ["glm", "hunyuan", "paddleocr", "rapid", "mineru"]
+    engine_order = ["glm", "xiaomi", "paddleocr", "rapid", "mineru"]
     by_engine_sorted = sorted(by_engine, key=lambda x: engine_order.index(x["engine"]) if x["engine"] in engine_order else 99)
     err_by_engine = {}
     for c in calls_all:
@@ -1991,9 +1995,9 @@ def main():
         logger.error("Invalid OCR model configuration: %s", exc)
         p.error(str(exc))
 
-    # 批次开始前后台预热本地常驻服务（hy llama-server，冷启动 ~12s 藏进
-    # 主引擎前几页识别时间）；可配 ocr.engines.hunyuan.preheat=false 关闭
-    if (ocr_eng_cfg.get("hunyuan", {}) or {}).get("preheat", True):
+    # 批次开始前后台预热本地常驻服务（xiaomi llama-server，冷启动 ~3~12s 藏进
+    # 主引擎前几页识别时间）；可配 ocr.engines.xiaomi.preheat=false 关闭
+    if (ocr_eng_cfg.get("xiaomi", {}) or {}).get("preheat", True):
         ocr.preheat_local_servers()
 
     rapid = ocr.rapid

@@ -90,6 +90,7 @@ class OCREngineRouter:
         primary_engine_id: Optional[str] = None,
         fallback_engines: Optional[list[tuple[str, Any]]] = None,
         document_fallback: Any = None,
+        local_server_engines: Optional[list[tuple[str, Any]]] = None,
         hunyuan_engine: Any = None,
         cb_failure_threshold: int = 5,
         cb_cooldown_sec: float = 30.0,
@@ -114,8 +115,17 @@ class OCREngineRouter:
         # 文档级兜底引擎（如 MinerU 云）：熔断时不走本地 fallback，交 run_recognize
         # 做整本文档级救援。只当主引擎用，不能进 per-page fallback 链。
         self.document_fallback = document_fallback
-        # 本地常驻服务引擎（HunyuanOCR llama-server），供 preheat_local_servers 预热；
-        # 线程镜像路由克隆不传此项 → 预热自然只在主路由发生一次
+        # 本地常驻服务引擎（llama.cpp llama-server 等），供 preheat_local_servers 预热；
+        # 线程镜像路由克隆不传此项 → 预热自然只在主路由发生一次。
+        # 泛化为列表：以后再加本地服务引擎（如已接入的 Xiaomi-OCR-0）不必再改 router 签名。
+        self.local_server_engines: list[tuple[str, Any]] = [
+            (str(eid), eng) for eid, eng in (local_server_engines or []) if eng is not None
+        ]
+        # 向后兼容：旧的 hunyuan_engine= 单参调用等价于本地服务列表加一项
+        if hunyuan_engine is not None and all(
+            eng is not hunyuan_engine for _, eng in self.local_server_engines
+        ):
+            self.local_server_engines.append(("hunyuan", hunyuan_engine))
         self.hunyuan_engine = hunyuan_engine
 
         self._fallbacks: list[tuple[str, Any]] = []
@@ -152,30 +162,33 @@ class OCREngineRouter:
         self._cb_lock = threading.Lock()
 
     def preheat_local_servers(self) -> None:
-        """后台预热本地常驻服务（目前仅 HunyuanOCR llama-server）。
+        """后台预热本地常驻服务（Xiaomi-OCR-0 / 历史 HunyuanOCR 的 llama-server）。
 
-        daemon 线程里 ensure_server()：冷启动 ~12s 与主引擎前几页识别并行，
-        轮到 hy 兜底时 0 等待。服务生命周期=跟随宿主进程（宿主退出服务即退，
+        daemon 线程里逐个 ensure_server()：冷启动 ~3~12s 与主引擎前几页识别并行，
+        轮到本地兜底时 0 等待。服务生命周期=跟随宿主进程（宿主退出服务即退，
         不留常驻/孤儿）；外部已跑的实例经 health_check 直接复用。
-        无 hunyuan_engine（测试/线程镜像克隆）时是空操作。
+        无本地服务引擎（测试/线程镜像克隆）时是空操作。
         """
-        eng = self.hunyuan_engine
-        if eng is None:
+        targets = [
+            (eid, eng) for eid, eng in self.local_server_engines if eng is not None
+        ]
+        if not targets:
             return
 
         def _run():
-            try:
-                if eng.available:
-                    logger.info("HunyuanOCR llama-server 已在运行，无需预热")
-                    return
-                t0 = time.time()
-                if eng.ensure_server():
-                    logger.info("HunyuanOCR llama-server 预热完成（%.1fs）",
-                                time.time() - t0)
-            except Exception as exc:
-                logger.warning("HunyuanOCR 预热失败（不影响兜底链）: %s", exc)
+            for eid, eng in targets:
+                try:
+                    if eng.available:
+                        logger.info("%s llama-server 已在运行，无需预热", eid)
+                        continue
+                    t0 = time.time()
+                    if eng.ensure_server():
+                        logger.info("%s llama-server 预热完成（%.1fs）",
+                                    eid, time.time() - t0)
+                except Exception as exc:
+                    logger.warning("%s 预热失败（不影响兜底链）: %s", eid, exc)
 
-        threading.Thread(target=_run, daemon=True, name="hy-preheat").start()
+        threading.Thread(target=_run, daemon=True, name="local-server-preheat").start()
 
     @staticmethod
     def _infer_engine_id(engine: Any) -> str:
@@ -275,9 +288,10 @@ class OCREngineRouter:
             # 精度口径：100 DPI 中文小字错字率偏高（坑点 23），120 为省 token 的折中，
             # 若小字掉精度明显可回 150。
             return 120
-        if self.primary_engine_id == "hunyuan":
-            # 本地 HyOCR（llama.cpp）：120 DPI 实测满分质量（08-31 可行性报告），
-            # 服务端自动控制视觉 token；更高 DPI 只增提示词长度不减错误
+        if self.primary_engine_id in ("xiaomi", "hunyuan"):
+            # 本地 VL 引擎（llama.cpp）：120 DPI 实测满分质量（HunyuanOCR 08-31、
+            # Xiaomi-OCR-0 09-30 可行性报告结论一致），服务端自动控制视觉 token；
+            # 更高 DPI 只增提示词长度不减错误
             return 120
         if self.primary_engine_id == "paddleocr":
             # 中层：150 兼顾 CPU 速度与清晰度

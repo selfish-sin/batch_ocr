@@ -28,9 +28,17 @@ from core.text_utils import clean_publish_markdown as _clean_ocr_markdown
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SERVER_EXE = Path(r"D:\tmp\hyocr15\llamacpp\rt\llama-server.exe")
-DEFAULT_MODEL_PATH = Path(r"D:\tmp\hyocr15\llamacpp\HunyuanOCR-Q8_0.gguf")
-DEFAULT_MMPROJ_PATH = Path(r"D:\tmp\hyocr15\llamacpp\mmproj-HunyuanOCR-Q8_0.gguf")
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# 已退役（2026-09-30，被 Xiaomi-OCR-0 取代）：链路里不再构建本引擎，
+# 权重与二进制备份在项目 vendor/ 内，需要时把卡片加回 model_cards.json 即可复活。
+DEFAULT_SERVER_EXE = _PROJECT_ROOT / "vendor" / "llamacpp" / "llama-server.exe"
+DEFAULT_MODEL_PATH = (
+    _PROJECT_ROOT / "vendor" / "models" / "hunyuan-ocr-1.5" / "HunyuanOCR-Q8_0.gguf"
+)
+DEFAULT_MMPROJ_PATH = (
+    _PROJECT_ROOT / "vendor" / "models" / "hunyuan-ocr-1.5" / "mmproj-HunyuanOCR-Q8_0.gguf"
+)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8123
 DEFAULT_CTX = 8192

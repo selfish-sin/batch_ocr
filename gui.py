@@ -3906,20 +3906,20 @@ class BatchOCRGUI:
     DPI_CHOICES = ["120", "150", "200", "240", "300"]
     IMG_QUALITY_CHOICES = ["90", "92", "95", "98"]
     # 送图编码由卡片控制的引擎（其余引擎本地直接读原图，编码设置无意义）
-    IMG_QUALITY_ENGINES = {"glm-ocr", "hunyuan-ocr"}
+    IMG_QUALITY_ENGINES = {"glm-ocr", "xiaomi-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
     PRECISION_DOC_LEVEL = {"mineru-ocr"}
     # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
         "glm-ocr": "120 DPI",
-        "hunyuan-ocr": "120 DPI",
+        "xiaomi-ocr": "120 DPI",
         "paddleocr": "150 DPI",
         "rapid-ocr": "150~200 DPI",
         "mineru-ocr": "不适用",
     }
     DEFAULT_DPI_VALUE = {
         "glm-ocr": 120,
-        "hunyuan-ocr": 120,
+        "xiaomi-ocr": 120,
         "paddleocr": 150,
         "rapid-ocr": 150,
     }
@@ -3929,7 +3929,7 @@ class BatchOCRGUI:
 
         作用于当前 OCR 引擎对应的卡片：设置写进 model_cards.json 卡片 extra，
         下一批次由 main.py 注入引擎（render_dpi 由 router 读取，图片编码在
-        GLM / Hunyuan 适配器内生效）。
+        GLM / Xiaomi 适配器内生效）。
         """
         frame = self._titled_box(
             tab, "OCR 精度（模型通用 · 作用于当前 OCR 引擎）", "settings",
@@ -4167,17 +4167,16 @@ class BatchOCRGUI:
                 "bytes": None, "fmt": None}
         if card_id not in BatchOCRGUI.IMG_QUALITY_ENGINES:
             return spec  # 本地引擎直读原图 / 文档级上传 PDF 原件：无送图编码环节
-        if card_id == "hunyuan-ocr":
-            from core.hunyuan_ocr_adapter import HunyuanOCREngine
-            eng = HunyuanOCREngine(card={
-                "id": card_id,
-                "extra": {"image_quality": quality,
-                          "image_format": "png" if lossless else "jpeg"},
-            })
-        else:
+        if card_id == "glm-ocr":
             from core.glm_ocr_adapter import GLMOCREngine
             eng = GLMOCREngine(api_key="", image_quality=quality,
                                image_format="png" if lossless else None)
+        else:
+            # 本地 llama.cpp 送图引擎（Xiaomi-OCR-0 等）：卡片级编码参数
+            eng = BatchOCRGUI._build_local_server_engine(
+                {"id": card_id,
+                 "extra": {"image_quality": quality,
+                           "image_format": "png" if lossless else "jpeg"}})
         b64 = eng._image_to_base64(img)
         spec["bytes"] = len(b64) * 3 // 4  # base64 还原为原始字节量级
         spec["fmt"] = "PNG" if lossless else "JPEG"
@@ -4525,11 +4524,11 @@ class BatchOCRGUI:
             status_label.pack(side="right")
             if not (is_local or has_key):
                 self._inline_icon(status_label, "warning", T.WARN)
-            if card_id == "hunyuan-ocr":
+            if self._is_local_server_card(card):
                 # 本地 llama-server 真实状态：后台探测（health 1.5s 超时），
-                # 不阻塞 UI；可手动「拉起服务」（_launch_hy_server），
+                # 不阻塞 UI；可手动「拉起服务」（_launch_local_server），
                 # 批次装配时 main.py 仍会自动预热
-                self._refresh_hy_status_async(status_label, bg)
+                self._refresh_local_server_status_async(card, status_label, bg)
 
             slot_tags = []
             if card_id == self.slot_vars["ocr"].get():
@@ -4570,13 +4569,13 @@ class BatchOCRGUI:
 
             btn_row = tk.Frame(card_frame, bg=bg)
             btn_row.pack(fill="x", pady=(8, 0))
-            if card_id == "hunyuan-ocr":
-                # 手动拉起本地 llama-server（default-arg 绑定当前卡片的
+            if self._is_local_server_card(card):
+                # 手动拉起本地 llama-server（default-arg 绑定当前卡片的 card 与
                 # status_label，防循环变量晚绑定串卡）
-                hy_btn = self._btn(btn_row, "拉起服务", None, "ghost", icon="power")
-                hy_btn.config(command=lambda b=hy_btn, sl=status_label:
-                              self._launch_hy_server(b, sl))
-                hy_btn.pack(side="left", padx=(0, 4))
+                ls_btn = self._btn(btn_row, "拉起服务", None, "ghost", icon="power")
+                ls_btn.config(command=lambda b=ls_btn, sl=status_label, c=card:
+                              self._launch_local_server(c, b, sl))
+                ls_btn.pack(side="left", padx=(0, 4))
             self._btn(btn_row, "编辑", lambda c=card: self._edit_card_dialog(c), "ghost",
                       icon="edit").pack(side="left", padx=(0, 4))
 
@@ -4594,27 +4593,56 @@ class BatchOCRGUI:
         self._btn(parent, "添加模型", lambda v=is_visual: self._add_card(v), "ghost",
                   icon="add").pack(fill="x", pady=8, padx=2)
 
-    def _refresh_hy_status_async(self, status_label, bg):
-        """后台探测 HunyuanOCR llama-server 状态并刷新卡片文字。
+    # ── 本地常驻服务引擎（llama.cpp llama-server 一类）通用逻辑 ──────────
+    # 一律从卡片数据判定，不再按引擎 id 硬编码：以后新增本地服务引擎
+    # （Xiaomi-OCR-0 之后还会有别的）无需再改 GUI。
+
+    @staticmethod
+    def _is_local_server_card(card):
+        """卡片是否代表「本地常驻服务」引擎（需要真实状态探测 + 手动拉起按钮）。
+
+        判据（数据驱动）：卡片 extra 显式声明 local_server，
+        或给出了 server_exe（旧 hunyuan 卡片的口径）。
+        """
+        if not isinstance(card, dict):
+            return False
+        extra = card.get("extra") or {}
+        return bool(extra.get("local_server")) or bool(extra.get("server_exe"))
+
+    @staticmethod
+    def _build_local_server_engine(card, **overrides):
+        """按卡片 id 构造本地常驻服务引擎实例（GUI 探测/拉起/自检共用）。"""
+        card_id = (card or {}).get("id") if isinstance(card, dict) else None
+        if card_id == "hunyuan-ocr":
+            # 已退役，仅保留旧卡片仍可用（权重备份在 vendor/models/hunyuan-ocr-1.5）
+            from core.hunyuan_ocr_adapter import HunyuanOCREngine
+            return HunyuanOCREngine(card=card or {}, **overrides)
+        from core.xiaomi_ocr_adapter import XiaomiOCREngine
+        return XiaomiOCREngine(card=card or {}, **overrides)
+
+    def _refresh_local_server_status_async(self, card, status_label, bg):
+        """后台探测本地 llama-server 状态并刷新卡片文字。
 
         探测（health 1.5s 超时，adapter 内部 30s 缓存）在 daemon 线程做，
         不阻塞 UI；卡片重渲染后旧 label 已销毁，回 UI 前用 winfo_exists 防护。
         生命周期规则：服务跟随宿主进程退出，不留常驻；批次装配时自动预热
-        （main.py preheat）；手动拉起走卡片「拉起服务」按钮（_launch_hy_server）。
+        （main.py preheat）；手动拉起走卡片「拉起服务」按钮（_launch_local_server）。
         """
         def _probe():
             try:
-                from core.hunyuan_ocr_adapter import HunyuanOCREngine
-                eng = HunyuanOCREngine()
+                eng = self._build_local_server_engine(card)
                 if not (eng.server_exe.is_file() and eng.model_path.is_file()):
                     text, color, icon = " 本地服务文件缺失", T.WARN, "warning"
                 elif eng.available:
                     text, color, icon = " 服务运行中 · 免 Key", T.SUCCESS, "check-circle"
                 else:
-                    text, color, icon = ("未运行 · 点「拉起服务」或批次开始自动拉起（约12s）",
-                                         T.MUTED, None)
+                    text, color, icon = (
+                        "未运行 · 点「拉起服务」或批次开始自动拉起（约 3~12s）",
+                        T.MUTED, None,
+                    )
             except Exception:
                 return
+
             def _apply():
                 try:
                     if status_label.winfo_exists():
@@ -4623,47 +4651,53 @@ class BatchOCRGUI:
                 except tk.TclError:
                     pass
             self.root.after(0, _apply)
-        threading.Thread(target=_probe, daemon=True, name="hy-status").start()
+        threading.Thread(target=_probe, daemon=True, name="local-server-status").start()
 
-    def _hy_engine(self):
-        """GUI 进程内共享的 HunyuanOCREngine 实例（拉起按钮专用）。
+    def _local_server_engine(self, card):
+        """GUI 进程内按卡片共享的本地服务引擎实例（拉起按钮专用）。
 
         必须常驻复用而非每次新建：_start_lock 串行化并发点击防双拉，
         _proc 挂在实例上，atexit close() 在 GUI 退出时回收自己拉起的
         llama-server（与批次子进程同口径——服务跟随宿主进程退出）。
         """
-        eng = getattr(self, "_hy_engine_obj", None)
+        if not hasattr(self, "_local_server_engine_objs"):
+            self._local_server_engine_objs = {}
+        card_id = (card or {}).get("id") or "default"
+        eng = self._local_server_engine_objs.get(card_id)
         if eng is None:
-            from core.hunyuan_ocr_adapter import HunyuanOCREngine
-            eng = HunyuanOCREngine()
-            self._hy_engine_obj = eng
+            eng = self._build_local_server_engine(card)
+            self._local_server_engine_objs[card_id] = eng
         return eng
 
-    def _launch_hy_server(self, btn, status_label):
-        """手动拉起 HunyuanOCR llama-server（后台线程，冷启动约 12s）。
+    def _launch_local_server(self, card, btn, status_label):
+        """手动拉起本地 llama-server（后台线程，冷启动约 3~12s）。
 
-        单飞防抖：拉起期间禁用按钮，重复点击直接忽略；已在运行的实例
+        单飞防抖（按卡片）：拉起期间禁用按钮，重复点击直接忽略；已在运行的实例
         （含批次子进程拉起的）经 ensure_server 首步 health 直接复用，
         不会二次拉起。结果只改当前卡片状态行，不弹窗。
         """
-        if getattr(self, "_hy_launching", False):
+        card_id = (card or {}).get("id") or "default"
+        if not hasattr(self, "_local_server_launching"):
+            self._local_server_launching = set()
+        if card_id in self._local_server_launching:
             return
-        self._hy_launching = True
+        self._local_server_launching.add(card_id)
         try:
             btn.config(state="disabled", text=" 拉起中…")
-            status_label.config(text="拉起中 · 模型加载约 12s", fg=T.WARN)
+            status_label.config(text="拉起中 · 模型加载约 3~12s", fg=T.WARN)
             self._inline_icon(status_label, "sync", T.WARN)
         except tk.TclError:
-            self._hy_launching = False
+            self._local_server_launching.discard(card_id)
             return
 
         def _run():
-            eng = self._hy_engine()
+            eng = self._local_server_engine(card)
             ok = eng.ensure_server()
             missing = not (eng.server_exe.is_file() and eng.model_path.is_file())
+            log_name = f"{getattr(eng, 'engine_id', 'xiaomi')}_server.log"
 
             def _apply():
-                self._hy_launching = False
+                self._local_server_launching.discard(card_id)
                 try:
                     if not btn.winfo_exists():
                         return
@@ -4678,13 +4712,13 @@ class BatchOCRGUI:
                         self._inline_icon(status_label, "warning", T.WARN)
                     else:
                         status_label.config(
-                            text="拉起失败 · 详见 output/logs/hunyuan_server.log", fg=T.WARN)
+                            text=f"拉起失败 · 详见 output/logs/{log_name}", fg=T.WARN)
                         self._inline_icon(status_label, "error", T.WARN)
                 except tk.TclError:
                     pass
             self.root.after(0, _apply)
 
-        threading.Thread(target=_run, daemon=True, name="hy-launch").start()
+        threading.Thread(target=_run, daemon=True, name="local-server-launch").start()
 
     def _edit_slot_card(self, slot_key, pool_type):
         card_id = self.slot_vars[slot_key].get()

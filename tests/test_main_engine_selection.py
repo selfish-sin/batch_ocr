@@ -200,6 +200,7 @@ class MainEngineSelectionTests(unittest.TestCase):
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
     @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.XiaomiOCREngine", StubEngine)
     def test_fallback_order_config_is_honored(self):
         """fallback_order 配置决定逐页链顺序；主引擎自身不进链。"""
         config = {
@@ -225,12 +226,13 @@ class MainEngineSelectionTests(unittest.TestCase):
         del config["fallback_order"]
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["glm", "hunyuan", "paddleocr"],
-                         "默认顺序：glm → hunyuan → paddle（08-31 接入 hunyuan）")
+        self.assertEqual(ids, ["glm", "xiaomi", "paddleocr"],
+                         "默认顺序：glm → xiaomi → paddle（09-30 接入 Xiaomi-OCR-0）")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
     @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.XiaomiOCREngine", StubEngine)
     def test_fallback_order_unknown_id_skipped_and_bad_type_falls_back(self):
         """未知 id 静默跳过；fallback_order 非列表时回退默认链。"""
         config = {
@@ -251,12 +253,12 @@ class MainEngineSelectionTests(unittest.TestCase):
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
         self.assertEqual(ids, ["glm", "paddleocr"],
-                         "未知 id missing-card 被跳过；显式链序不含 hunyuan-ocr 则不进链")
+                         "未知 id missing-card 被跳过；显式链序不含 xiaomi-ocr 则不进链")
 
         config["fallback_order"] = "glm-ocr,paddleocr"
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["glm", "hunyuan", "paddleocr"], "非法 fallback_order 回退默认链")
+        self.assertEqual(ids, ["glm", "xiaomi", "paddleocr"], "非法 fallback_order 回退默认链")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.GLMOCREngine", StubEngine)
