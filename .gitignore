@@ -38,3 +38,7 @@ tools/epubcheck/*.jar
 .zcode/tmp/diag_out/
 .zcode/tmp/e2e_in/
 .zcode/tmp/e2e_out/
+
+# vendor：本地模型与推理运行时（体积大，绝不入 git；重建方式见 docs/CUDA_ENV.md）
+vendor/
+
