@@ -19,8 +19,8 @@
 | HunyuanOCR 权重（Q8_0 + mmproj） | `D:\tmp\hyocr15\llamacpp\*.gguf` | 约 1.3 GB |
 | **CUDA torch 环境 A** | `D:\Games\MinerU\.venv` | torch **2.7.1+cu126**，GPU 可用，带 transformers 4.57.6 |
 | **CUDA torch 环境 B** | `D:\tmp\hyocr15\.venv` | torch **2.13.0+cu130**，GPU 可用，带 transformers 5.16.1 |
-| 项目主解释器（**不是 venv**） | `D:\path\python.exe` | torch 2.12.0**+cpu**、paddle **CPU 版** |
-| 项目 venv（残缺，无 torch） | `D:\projects\batch_ocr\venv` | 只有 rapidocr + onnxruntime(CPU) |
+| 项目 GUI/主流程解释器 | `D:\projects\batch_ocr\venv` | `start.vbs`/`start.ps1` 用它跑 `gui.py`；含 rapidocr_onnxruntime + onnxruntime(CPU) + pymupdf + tkinterdnd2，**本来就不需要 torch** |
+| PaddleOCR worker 解释器 | `D:\path\python.exe` | `model_cards.json` 里 `paddleocr.client_python` 显式指定；torch 2.12.0**+cpu**、paddle 3.3.1 **CPU 版** |
 | Ollama 的 CUDA runner（非本应用） | `C:\Users\<user>\AppData\Local\Programs\Ollama\lib\ollama\cuda_v12\|cuda_v13\` | — |
 | 驱动安装残留（别当 CUDA 用） | `C:\Program Files\NVIDIA Corporation\Installer2\...\cudart64_65.dll` | 无关 |
 
@@ -70,7 +70,7 @@
 | `D:\Games\MinerU\.venv` | 2.7.1+cu126 | 4.57.6 | 老架构模型；已是完整可用环境（accelerate/mineru 齐全） |
 | `D:\tmp\hyocr15\.venv` | 2.13.0+cu130 | 5.16.1 | **新架构模型优先用它**（transformers 5.x） |
 
-> 不要往 `D:\path\python.exe`（项目主解释器）或项目 `venv` 里装 torch —— 前者是 CPU 版且是生产解释器，污染风险高；后者没有 torch。
+> **不要往项目两个解释器里装 torch**（`D:\path\python.exe` = PaddleOCR worker、`venv` = GUI 主流程）——都是生产环境，污染风险高。新模型一律放独立 venv。
 
 **新 llama.cpp 项目落地清单**
 1. 新建独立目录（如 `D:\tmp\<name>\`），不要覆盖 `hyocr15`。
@@ -98,7 +98,7 @@ Get-Process -Name llama-server | ForEach-Object { $_.Modules | Where-Object { $_
 ## 5. 坑点
 
 1. **日志判 GPU = 错**。本机 llama.cpp 构建不打印 device/offload 行，必须看显存增量或模块表。
-2. **`python` ≠ 项目解释器**。PATH 上的 `python` 是 `D:\path\python.exe`；项目 `venv` 是残缺的（无 torch/paddle），`model_cards.json` 里 paddleocr 卡的 `extra.client_python` 显式指向 `D:\path\python.exe`。
+2. **项目有两个解释器，别搞混，也都别删**。GUI/主流程 = `D:\projects\batch_ocr\venv`（`start.vbs`/`start.ps1` 用它启动 `gui.py`，装的是 rapidocr+onnxruntime+pymupdf+tkinterdnd2，**本来就不需要 torch/paddle**，不是"残缺"）；PaddleOCR worker = `D:\path\python.exe`（`model_cards.json` 的 `paddleocr.client_python` 显式指定）。PATH 上的 `python` 就是后者。
 3. **没有 nvcc 不等于没 CUDA**。pip wheel 与 llama.cpp 自带运行时，走源码编译（flash-attn 等）才会需要 Toolkit，本机那条路是断的。
 4. **`onnxruntime-gpu` 易被 CPU 包覆盖**，装完必须验 `get_available_providers()`。
 5. **6 GB 显存是硬约束**。hunyuan 独占 ~2.1 GB；再挂一个 GPU 模型前先算余量，两个 VLM 同时常驻会爆。

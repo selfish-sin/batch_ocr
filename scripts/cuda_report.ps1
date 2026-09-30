@@ -115,10 +115,10 @@ for name in ("torch", "onnxruntime", "paddle"):
 '@ | Set-Content -Path $probeFile -Encoding UTF8
 
 $interpreters = [ordered]@{
-    '项目主解释器 (model_cards.json 里 paddleocr.client_python)' = 'D:\path\python.exe'
-    '项目 venv'                                                 = 'D:\projects\batch_ocr\venv\Scripts\python.exe'
-    'MinerU venv'                                               = 'D:\Games\MinerU\.venv\Scripts\python.exe'
-    'hyocr15 实验 venv'                                         = 'D:\tmp\hyocr15\.venv\Scripts\python.exe'
+    '项目 GUI 解释器 (start.vbs 用这个)'                        = 'D:\projects\batch_ocr\venv\Scripts\python.exe'
+    'PaddleOCR worker 解释器 (paddleocr.client_python)'         = 'D:\path\python.exe'
+    'MinerU venv (独立软件的运行时, 勿删)'                       = 'D:\Games\MinerU\.venv\Scripts\python.exe'
+    'hyocr15 实验 venv (transformers 新架构走这个)'              = 'D:\tmp\hyocr15\.venv\Scripts\python.exe'
 }
 
 foreach ($label in $interpreters.Keys) {
