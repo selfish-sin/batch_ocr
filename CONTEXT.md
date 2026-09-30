@@ -88,6 +88,7 @@ db 页记录
 | `gui.py` | Tkinter 主界面：用户清单/导入栏/结算页（`settlement_snapshot` 快照渲染 + 「完成记录」入口）、批次完成效果面板（`_refresh_result_panel`）、OCR 精度区（`_build_precision_section`/`_render_precision_section`/`_save_precision_settings`，模型通用，跟随 OCR 槽位）、图标体系（`_icon` / `_btn(icon=)` / `_section(icon=)` / `_caption` / `_inline_icon` / `_titled_box` / `_plain_btn` / `_add_tab`；日志 emoji 由 `_append_log` 按 `split_emoji` 分段打 `icon` tag 换字形）、批次完成态（改队列交互/结算页/导入栏自动清空/完成面板/精度设置/加图标时读） |
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
 | `docs/CUDA_ENV.md` + `scripts/cuda_report.ps1` | **CUDA/GPU 环境地图 + 一键体检**：GPU/驱动、llama.cpp CUDA 后端与运行时位置、4 个 Python 解释器各自 torch/onnxruntime/paddle 的 CUDA 状态、装新模型走哪条路（GGUF→llama.cpp / HF→哪个 CUDA venv / ONNX-gpu）、6GB 显存预算与 6 条坑点。**装新模型、排查「GPU 没生效」、换机器时先读它 + 跑 `scripts\cuda_report.ps1`，不要全盘乱找** |
+| `docs/xiaomi_ocr0_feasibility.md` + `docs/engine_retention_plan.md` | **引擎迁移预案（待执行，未改代码）**：① Xiaomi-OCR-0 接入评估（已核实 0.8B/Qwen3.5-VL、OmniDocBench 96.83、必须走 llama.cpp GGUF、改动点定位到行、GLM 退役面）；② PaddleOCR vs HunyuanOCR 留卸决策（实测全历史 hunyuan 仅 1 页 / paddleocr 365 页、显存互斥、每批次 20~105s 预热开销）。**换主引擎、退役 GLM-OCR/hunyuan、卸载引擎前必读** |
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
 | `AGENT_WORKFLOW.md` | AI Agent 通用工作流规范（项目固化权威副本，AGENTS.md 顶部有摘要接线）——判定任务 S/M/L 分级、五阶段流程、COMMIT-DISCIPLINE、push 门禁时读 |
