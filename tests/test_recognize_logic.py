@@ -24,6 +24,22 @@ class BlankPageTests(unittest.TestCase):
 
 
 class ClassifyPdfPagesTests(unittest.TestCase):
+    def test_short_hidden_title_is_available_as_text_fallback(self):
+        """真实文本提取器把短标题归为 OCR 页，但不能丢掉它的兜底文本。"""
+        import fitz
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "title.pdf"
+            with fitz.open() as doc:
+                page = doc.new_page()
+                page.insert_text((72, 72), "Chapter One", render_mode=3)
+                doc.save(pdf)
+
+            text, ocr, _, _, fallback = _classify_pdf_pages(str(pdf), 1)
+            self.assertEqual(text, {})
+            self.assertEqual(ocr, {1})
+            self.assertEqual(fallback, {1: "Chapter One"})
+
     @patch("main.extract_pdf_text_pages")
     def test_force_ocr_all_pages(self, mock_extract):
         mock_extract.return_value = [

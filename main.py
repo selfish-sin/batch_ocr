@@ -259,7 +259,8 @@ def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
     text_fallback = {}
     for item in items:
         pn = int(item["page_num"])
-        if item.get("has_text") and (item.get("text") or "").strip():
+        # has_text 只决定是否跳过 OCR（默认至少 20 字符）；短章题也要保留兜底。
+        if (item.get("text") or "").strip():
             text_fallback[pn] = item["text"]
 
     if force_ocr:
