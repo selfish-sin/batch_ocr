@@ -3206,10 +3206,15 @@ class BatchOCRGUI:
         # v2 管线一次跑六阶段，md/txt/epub 共享同一份结构切章结果——
         # 逐格式各跑一次 = LLM 结构恢复 ×format 次数（最多 3 轮×N 层/次）
         try:
-            from core.generation.pipeline import GenerateOptions, generate
-            result = generate(out_dir, stem, dps,
-                              GenerateOptions(file_path=str(filepath or ""),
-                                              epub=bool(want_epub)))
+            from core.generation.pipeline import GenerateOptions
+            from core.output_identity import output_target
+            selected = [fmt for fmt, wanted in (("md", want_md), ("epub", want_epub),
+                                                ("txt", want_txt)) if wanted]
+            source = filepath or str(Path(out_dir) / f"file_{fid}")
+            with output_target(out_dir, source, stem) as target:
+                result = target.generate(dps, selected,
+                                         GenerateOptions(file_path=str(filepath or ""),
+                                                         epub=bool(want_epub)))
 
             # 假成品防线：无章可交时 render 只剩书名标题行——空壳拒绝落盘
             report = result.get("report") or {}
@@ -3220,10 +3225,7 @@ class BatchOCRGUI:
 
             generated = []
             if want_md:
-                p = Path(out_dir) / "markdown" / f"{stem}.md"
                 if result.get("md"):
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text(result["md"], encoding="utf-8")
                     generated.append("md")
             if want_epub:
                 if result.get("epub"):
@@ -3231,10 +3233,7 @@ class BatchOCRGUI:
                 else:
                     self._append_log(f"[重输出] {stem} epub 生成失败（见进度日志）\n", "error")
             if want_txt:
-                p = Path(out_dir) / "txt" / f"{stem}.txt"
                 if result.get("txt"):
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text(result["txt"], encoding="utf-8")
                     generated.append("txt")
 
             if not generated:
@@ -3245,6 +3244,8 @@ class BatchOCRGUI:
             db.add_log(fid, "INFO", f"从缓存重输出: {', '.join(generated)}")
             return True, f"生成 {', '.join(generated)}"
         except Exception as e:
+            db.mark_stage(fid, "output", "error")
+            db.add_log(fid, "ERROR", f"从缓存重输出失败: {e}")
             return False, f"异常: {e}"
 
 

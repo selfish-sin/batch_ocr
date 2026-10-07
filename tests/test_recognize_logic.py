@@ -182,15 +182,13 @@ class OutputAndCacheTests(unittest.TestCase):
             fid = fr["id"]
             db.add_page(fid, 1)
             db.update_page_ocr(fid, 1, "done", text="cached-text", engine="pdf_text")
-            db.mark_stage(fid, "output", "done")
-            md_dir = Path(tmp) / "markdown"
-            md_dir.mkdir()
-            existing = md_dir / "a.md"
-            existing.write_text("OLD", encoding="utf-8")
+            _, initial = run_output(db, fake, tmp, output_name="a")
+            existing = Path(initial["md"])
+            original = existing.read_text(encoding="utf-8")
 
             _, res = run_output(db, fake, tmp, force=False, output_name="a")
             self.assertEqual(res.get("status"), "skipped")
-            self.assertEqual(existing.read_text(encoding="utf-8"), "OLD")
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
 
             _, res2 = run_output(db, fake, tmp, force=True, output_name="a")
             self.assertNotEqual(res2.get("status"), "skipped")

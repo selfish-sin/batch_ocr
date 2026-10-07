@@ -1,0 +1,156 @@
+"""Persistent source ownership and verified output caching for CLI and GUI."""
+
+import hashlib
+import json
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+
+_FORMATS = {"md": "markdown", "txt": "txt", "epub": "epub"}
+_PAGE_FIELDS = ("page_num", "ocr_status", "ocr_text", "ocr_md_text",
+                "ocr_words_json", "ocr_engine", "error_msg")
+
+
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """OS locks also serialize threads and release automatically on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if not handle.tell():
+            handle.write(b"0")
+            handle.flush()
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + 600
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"输出锁等待超时: {path}")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".output-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class OutputTarget:
+    """Used under output_target's per-source lock throughout a generation."""
+
+    def __init__(self, output_dir: str, source: str, preferred: str) -> None:
+        self.root = Path(output_dir)
+        self.source = os.path.normcase(str(Path(source).resolve()))
+        self.meta_dir = self.root / ".output-ownership"
+        self.index_path = self.meta_dir / "index.json"
+        with _file_lock(self.meta_dir / "index.lock"):
+            index = self._read_index()
+            entry = index.get(self.source)
+            if entry is None:
+                if not preferred or Path(preferred).name != preferred or preferred in {".", ".."}:
+                    raise ValueError(f"无效输出名称: {preferred}")
+                occupied = {item["stem"].casefold() for item in index.values()}
+                digest = hashlib.sha256(self.source.encode("utf-8")).hexdigest()[:12]
+                stem, attempt = preferred, 0
+                while stem.casefold() in occupied or any(self._path(stem, fmt).exists() for fmt in _FORMATS):
+                    attempt += 1
+                    stem = f"{preferred}_{digest}" + (f"_{attempt}" if attempt > 1 else "")
+                entry = {"stem": stem, "formats": {}}
+                index[self.source] = entry
+                self._write_index(index)
+            self.stem = entry["stem"]
+
+    def _read_index(self) -> dict:
+        if not self.index_path.exists():
+            return {}
+        # Invalid ownership data is a visible error, never permission to overwrite.
+        data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("输出归属索引损坏")
+        return data
+
+    def _write_index(self, index: dict) -> None:
+        _atomic_write(self.index_path, json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    def _path(self, stem: str, fmt: str) -> Path:
+        return self.root / _FORMATS[fmt] / f"{stem}.{fmt}"
+
+    def path(self, fmt: str) -> Path:
+        return self._path(self.stem, fmt)
+
+    @staticmethod
+    def fingerprint(pages: list[dict[str, Any]]) -> str:
+        payload = [{key: page.get(key) for key in _PAGE_FIELDS}
+                   for page in sorted(pages, key=lambda p: p.get("page_num", 0))]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def cached(self, pages: list[dict[str, Any]], formats: list[str]) -> bool:
+        fingerprint = self.fingerprint(pages)
+        with _file_lock(self.meta_dir / "index.lock"):
+            entries = self._read_index()[self.source]["formats"]
+            for fmt in formats:
+                record, path = entries.get(fmt), self.path(fmt)
+                if not record or record["fingerprint"] != fingerprint or not path.is_file():
+                    return False
+                if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
+                    return False
+        return True
+
+    def generate(self, pages: list[dict[str, Any]], formats: list[str],
+                 options: Any, progress_cb: Any = None) -> dict:
+        from core.generation.pipeline import generate
+        # EPUB writes during rendering; stage it so a failed run cannot clobber a book.
+        with tempfile.TemporaryDirectory(dir=self.meta_dir, prefix="render-") as staging:
+            title = Path(options.file_path).stem if options.file_path else self.stem
+            result = generate(staging, title, pages, options, progress_cb)
+            if not (result.get("report") or {}).get("chapters"):
+                raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
+            content = {}
+            for fmt in formats:
+                value = result.get(fmt)
+                if not value:
+                    raise RuntimeError(f"所选格式未产出: {fmt}")
+                content[fmt] = Path(value).read_bytes() if fmt == "epub" else value.encode("utf-8")
+            with _file_lock(self.meta_dir / "index.lock"):
+                index = self._read_index()
+                entry = index[self.source]
+                for fmt, data in content.items():
+                    _atomic_write(self.path(fmt), data)
+                    entry["formats"][fmt] = {"fingerprint": self.fingerprint(pages),
+                                             "sha256": hashlib.sha256(data).hexdigest()}
+                self._write_index(index)
+            return {**result, **{fmt: str(self.path(fmt)) for fmt in formats}}
+
+
+@contextmanager
+def output_target(output_dir: str, source: str, preferred: str | None = None) -> Iterator[OutputTarget]:
+    identity = os.path.normcase(str(Path(source).resolve()))
+    lock_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    with _file_lock(Path(output_dir) / ".output-ownership" / f"{lock_id}.lock"):
+        yield OutputTarget(output_dir, source, preferred or Path(source).stem)

@@ -1076,14 +1076,21 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
     formats: None 或 list，默认 ["md"]。可用值 "md" / "epub" / "txt"。
     """
     formats = list(formats) if formats else ["md"]
+    from core.output_identity import output_target
+    with output_target(output_dir, filepath, output_name) as target:
+        return _run_output_target(db, filepath, force, formats, target)
+
+
+def _run_output_target(db, filepath, force, formats, target):
+    """Generate and cache only artifacts owned by this source."""
     filename = Path(filepath).stem
-    out_stem = output_name or filename
     fr = db.add_file(filepath)
     fid = fr["id"]
+    dps = db.get_all_pages(fid)
 
-    md_path = Path(output_dir) / "markdown" / f"{out_stem}.md"
-    epub_path = Path(output_dir) / "epub" / f"{out_stem}.epub"
-    txt_path = Path(output_dir) / "txt" / f"{out_stem}.txt"
+    md_path = target.path("md")
+    epub_path = target.path("epub")
+    txt_path = target.path("txt")
 
     # 缓存命中：所有已选格式文件都在才算跳过
     want_md = "md" in formats
@@ -1091,9 +1098,7 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
     want_txt = "txt" in formats
     all_cached = (
         db.is_stage_done(fid, "output") and not force
-        and (not want_md or md_path.is_file())
-        and (not want_epub or epub_path.is_file())
-        and (not want_txt or txt_path.is_file())
+        and target.cached(dps, formats)
     )
     if all_cached:
         db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(formats)}")
@@ -1105,8 +1110,6 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
 
     db.add_log(fid, "INFO", f"文档生成: {filepath} (formats={','.join(formats)})")
     _status(file=filename, stage="文档生成", step="开始")
-
-    dps = db.get_all_pages(fid)
 
     # T8 预检：识别未完成页计数 + CLI WARNING（正文会以「⚠️ 识别失败」块呈现）
     pending_pages = sum(1 for p in dps if p.get("ocr_status") == "pending")
@@ -1125,17 +1128,15 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
 
     # v2 生成管线：一次跑六阶段，md/epub 共享同一份切章结果
     try:
-        from core.generation.pipeline import GenerateOptions, generate as _v2_generate
+        from core.generation.pipeline import GenerateOptions
         opts = GenerateOptions(file_path=str(filepath), epub=want_epub)
-        v2 = _v2_generate(output_dir, out_stem, dps, opts, _v2_progress_cb(filename))
+        v2 = target.generate(dps, formats, opts, _v2_progress_cb(filename))
         report = v2.get("report") or {}
         # 假成品防线：所有页空白/被排除时 assemble 无章可交，render 兜底只剩
         # 书名标题行——这种空壳不是成品，写出+标 done = 空 md 假 done
         if not (report.get("chapters") or []):
             raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
         if want_md:
-            md_path.parent.mkdir(parents=True, exist_ok=True)
-            md_path.write_text(v2.get("md") or "", encoding="utf-8")
             md_result = str(md_path)
             generated.append(md_result)
             _status(file=filename, stage="文档生成", step="Markdown", conf="60%")
@@ -1144,8 +1145,6 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
             generated.append(epub_result)
             _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
         if want_txt:
-            txt_path.parent.mkdir(parents=True, exist_ok=True)
-            txt_path.write_text(v2.get("txt") or "", encoding="utf-8")
             txt_result = str(txt_path)
             generated.append(txt_result)
             _status(file=filename, stage="文档生成", step="TXT", conf="100%")
@@ -1188,18 +1187,6 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     stages = stages or ["recognize", "output"]
     formats = list(formats) if formats else ["md"]
     results = []
-    stem_counts = {}
-    for path in files:
-        stem = Path(path).stem.casefold()
-        stem_counts[stem] = stem_counts.get(stem, 0) + 1
-
-    def output_name(fp):
-        stem = Path(fp).stem
-        if stem_counts.get(stem.casefold(), 0) <= 1:
-            return stem
-        suffix = hashlib.sha1(str(Path(fp).resolve()).encode("utf-8")).hexdigest()[:8]
-        return f"{stem}_{suffix}"
-
     total_pages = 0
     file_page_counts = {}
     for f in files:
@@ -1255,7 +1242,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     fr["partial"] = True
             elif st == "output":
                 _, res = run_output(db, fp, output_dir, force=force,
-                                    output_name=output_name(fp), formats=formats)
+                                    formats=formats)
                 fr["output"] = res
                 if res.get("error"):
                     fr["error"] = res["error"]

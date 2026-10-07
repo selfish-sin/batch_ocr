@@ -12,7 +12,7 @@
 - `pdf_to_images(pdf_path, dpi=300, only_pages=None)`：逐次返回 `(page_num, ndarray)`，页码从1开始；单页渲染失败可能跳页。
 - `_classify_pdf_pages(filepath, total_pages, force_ocr=False)`：返回 `(text_by_page, ocr_pages, reason, text_ratio, text_fallback)`。
 - `repair_blank_error_pages(db, dpi=150)`：返回已修复的 `(file_id, page_num)` 列表。
-- `run_recognize` 的 `force` 和 `force_ocr` 分别控制缓存重跑及硬识别；`run_output(..., force=False)` 只在 output=done 且选中格式的文件存在时复用缓存。
+- `run_recognize` 的 `force` 和 `force_ocr` 分别控制缓存重跑及硬识别；`run_output(..., force=False)` 只在 output=done、来源归属明确、页内容摘要及所有选中成品摘要一致时复用缓存。
 
 ## 3. Contracts
 
@@ -21,6 +21,8 @@
 - 维护函数只处理限定的历史空结果错误页；按渲染器返回的真实页码写库。修复后仍有 pending/error 页，不可把全文件标 done。
 - 重新进入识别或实际修复页时，output 标 pending；纯识别缓存命中保留已有 output 状态。即使只运行 recognize，下次 output 也必须生成新内容。
 - 使用 `Database` 写接口；不直接修改生产 DB 来验证这些规则。
+- CLI/GUI 的命名与发布共用 `core.output_identity.output_target`。普通名称被占用时追加规范化来源路径摘要；跨批次重跑保持同一名字。无归属旧成品不认作缓存、不覆盖。
+- 输出目录 `.output-ownership/index.json` 为归属索引；同来源生成使用 OS 文件锁，索引分配/发布使用目录锁。EPUB 先在临时目录生成，所选格式全部产出才发布；成品逐个原子替换，摘要索引最后更新。失败或中断后摘要不一致必重新生成。
 
 ## 4. Validation & Error Matrix
 
@@ -44,6 +46,8 @@
 `tests/test_recognize_logic.py`：真实 PDF 文本提取的短标题用例；维护时真实第2页/隐藏标题/pending页；强制OCR和失败页续跑后 DB、MD 一致；维护修复使 output 阶段失效。不得只 mock `_classify_pdf_pages` 证明短标题修复完成。
 
 只测本地输出的用例须 patch `core.generation.pipeline.load_struct_layers` 为 `[]`、`load_outline_cache` 为 `None`，避免真实 LLM 与生产缓存影响断言；真实 LLM 测试要单独运行。
+
+`tests/test_output_identity.py` 覆盖独立批次/同批次/GUI 命名一致、旧成品保留、正文与成品摘要失效、三格式发布、部分格式失败、跨进程分配和同来源并发生成。
 
 ## 7. Wrong vs Correct
 
