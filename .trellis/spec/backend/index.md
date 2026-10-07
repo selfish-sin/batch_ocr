@@ -19,7 +19,7 @@ This directory contains guidelines for batch_ocr backend development. These file
 | [Error Handling](./error-handling.md) | Error types, fallback chain, propagation | Filled |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | Filled |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels, secrets | Filled |
-| [Runtime Regression Contracts](./runtime-regression-contracts.md) | Current CLI/Tkinter PDF fallback, maintenance, output cache and offline tests | Verified 2026-10-07 |
+| [Runtime Regression Contracts](./runtime-regression-contracts.md) | Current CLI/Tkinter PDF fallback, output ownership, completion checks, shared worker state and cold startup | Verified 2026-10-07 |
 
 ---
 

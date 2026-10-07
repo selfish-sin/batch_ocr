@@ -4,7 +4,7 @@
 
 ## 1. Scope / Trigger
 
-修改 PDF 文本/OCR 分流、空白页维护或识别后的输出缓存时读取。本文避免短标题被阈值误删、渲染返回值误用及新正文仍交付旧输出。
+修改 PDF 文本/OCR 分流、空白页维护、CLI/GUI 成品归属缓存、模型响应完整性、线程记账/熔断和本地冷启动时读取。
 
 ## 2. Signatures
 
@@ -13,6 +13,9 @@
 - `_classify_pdf_pages(filepath, total_pages, force_ocr=False)`：返回 `(text_by_page, ocr_pages, reason, text_ratio, text_fallback)`。
 - `repair_blank_error_pages(db, dpi=150)`：返回已修复的 `(file_id, page_num)` 列表。
 - `run_recognize` 的 `force` 和 `force_ocr` 分别控制缓存重跑及硬识别；`run_output(..., force=False)` 只在 output=done、来源归属明确、页内容摘要及所有选中成品摘要一致时复用缓存。
+- `output_target(output_dir, source, preferred=None)`：上下文管理器，返回 OutputTarget；`cached(pages, formats) -> bool`，`generate(pages, formats, options, progress_cb=None) -> dict`。
+- `OCREngineRouter.share_worker_state(base)`：线程镜像共享账本与同主引擎熔断；`set_usage_context(file_id)` 切换线程归属，`take_usage() -> list[dict]` 原子 drain。
+- `XiaomiOCREngine.available -> bool`（健康），`can_start -> bool`（可启动），`ensure_server() -> bool`（有界启动），`ocr_image(image) -> dict`（text/confidence/error_type）。
 
 ## 3. Contracts
 
@@ -34,6 +37,13 @@
 | 修复一页但另一页 pending | recognize 不得恢复 done |
 | `--force-ocr` 或失败页续跑改变正文 | 旧 output=done 失效，生成的新产物包含新正文 |
 | 无需重识别的缓存命中 | 仍允许复用输出 |
+| 不同路径同名/无归属旧成品占名 | 稳定后缀隔离，不覆盖 |
+| output=done 但正文/成品摘要不同 | 重新生成 |
+| length / 非 stop / 清洗后空正文 | truncated_response / invalid_response / empty_response，失败记账 |
+| 多次 drain / 同线程换书 | 无丢失/重复，保留原 file_id 与 token |
+| 半开探针在途 | 其他线程兜底，primary_ok=False |
+| 本地健康=False，三资产齐备且自动启动 | 允许进入 ocr_image；失败有界兜底 |
+| 启动失败 / 慢启动仍活着 | 30s 冷却 / 不重复创建子进程 |
 
 ## 5. Good / Base / Bad Cases
 

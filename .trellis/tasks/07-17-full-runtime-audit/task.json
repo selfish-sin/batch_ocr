@@ -2,7 +2,7 @@
   "id": "full-runtime-audit",
   "name": "full-runtime-audit",
   "title": "全项目可运行性排障",
-  "description": "",
+  "description": "2026-10-07 四项运行缺陷修复：输出归属、截断响应、共享线程记账/熔断、本地冷启动",
   "status": "in_progress",
   "dev_type": null,
   "scope": null,
@@ -21,6 +21,8 @@
   "children": [],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
-  "meta": {}
+  "notes": "用户已要求处理完四项；406 passed, 6 warnings, 16 subtests passed；GPU/全量书籍/完整 GUI/打包未验证；无 push。",
+  "meta": {
+    "shape": "cli-desktop"
+  }
 }

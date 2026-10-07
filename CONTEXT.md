@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 当前状态（2026-10-07）：质量审计完成，局部修复短 PDF 标题兜底、`--repair-blank` 页码解包/隐藏标题/pending 判定、新识别正文的输出缓存失效，输出单测隔离真实 LLM 与生产缓存。仍待处理：跨批次同名覆盖、Xiaomi 截断响应成功误判、线程路由记账共享断开、本地兜底冷启动被跳过；证据与建议见 `docs/quality-audit-2026-10-07.md`。
+> 当前状态（2026-10-07）：质量审计的四项后续缺陷均已修复：跨批次/GUI 输出归属与正文/成品摘要缓存校验、Xiaomi 截断响应拒绝及失败记账、线程镜像共享账本/文件上下文/熔断与半开单探针、本地兜底按需冷启动和推理串行。保留此前短 PDF 标题兜底、`--repair-blank` 修复及识别后输出缓存失效修复。证据、提交和验证边界见 `docs/quality-audit-2026-10-07.md`。
 
 > 最近核对：2026-09-30（**Xiaomi-OCR-0 接入完成 + 资产收拢 + 链重排**：新增 `core/xiaomi_ocr_adapter.py` 取代 hunyuan-ocr；`_DEFAULT_FALLBACK_ORDER` 改为 `glm-ocr → xiaomi-ocr → paddleocr → rapid-ocr`；router 的 `hunyuan_engine` 泛化为 `local_server_engines` 列表（兼容别名保留）；**GUI 6 处按 `hunyuan-ocr` 硬编码改为数据驱动**（`_is_local_server_card` 按 `extra.local_server`）；**所有模型/运行时资产收进项目 `vendor/`**（7.4GB，.gitignore 排除，不再散落 `D:\tmp`）；`model_cards.json` 3 处 API Key 明文全部移入 `.env`（`api_key_env`，**其中 2 处已在 git 历史中，建议轮换**）。验证：全量 `pytest` **356 passed**；`scripts/smoke_xiaomi_engine.py` 端到端 PASS（primary=xiaomi，fallbacks=[glm,paddleocr,rapid]，单页 14.84s 含冷启动）。**GLM-OCR 未退役（现行使用中）**）；2026-09-30（**Xiaomi-OCR-0 Phase 0 完成**：外来模型已引入并验证——权重 1.66GB 落 `D:\tmp\xiaomiocr0\weights\`，自转 GGUF **Q8_0 795MB** + mmproj 197.7MB（转换+量化 44 秒），**现有 llama.cpp b10712 二进制直接可用**（转换脚本需 llama.cpp master，已克隆到 `D:\tmp\xiaomiocr0\llamacpp-src`）；实测单页：冷 4.37s / 热 2.72s、144.9 tok/s、显存仅 **+1.43GB**（hunyuan 为 2.1GB），输出质量优于 hunyuan（全角标点、原生圈码 ①②③，无需 `_normalize_circled` 修 LaTeX 残渣）。**代码尚未接入**——等用户给节点。详见 `docs/xiaomi_ocr0_feasibility.md` §0.5）；2026-09-30（**CUDA 环境固化**：实测确认本应用 `hunyuan-ocr` 引擎确实跑在 CUDA 上——生产同参启动 llama-server 后显存 1724→3999 MiB（+2.2GB）、进程出现在 nvidia-smi 计算进程表、实载 `nvcuda.dll`/`ggml-cuda.dll`/`cublas64_12.dll`；CUDA 源头 = `D:\tmp\hyocr15\llamacpp\rt\`（llama.cpp cu12.4 自带 CUDA 12 运行时，**本机无系统 CUDA Toolkit/nvcc**，属正常）；新增 `docs/CUDA_ENV.md`（环境地图 + 装新模型决策树 + 坑点）与 `scripts/cuda_report.ps1`（一键体检）。**重大坑点：`hunyuan_server.log` 里搜 `CUDA`/`offload`/`load_tensors` 全 0 命中，但 GPU 确实在用**——该 llama.cpp 构建不打印 device/load_tensors 行，**日志不能用来判断是否上了 GPU**，判据只能用显存增量或进程模块表；另发现 `D:\path` 的 `onnxruntime-gpu` 已被 CPU 包覆盖（`get_available_providers()` 只剩 CPU/Azure），RapidOCR 的 CUDA EP 当前是断的）；2026-09-18（两条排查：① 结构层「连接不上」= GUI 测试按钮 max_tokens=8 + 不透传 reasoning_effort 的正文恒空误报，另 hunyuan 送图漏 numpy 分支致 invalid_image——见坑点 29；② EPUB 整章降级为纯文本的根因=OCR 残留未闭合 HTML 标签 + 渲染层「一失败就整章降级」过粗暴，已补清洗 R12/R13 并加标签平衡抢救（全量 244 本降级清零），同时输出默认改为 MD+TXT——见坑点 30，GUI 默认格式见「配置」）；2026-09-16（UI 图标体系：全界面 emoji/字符符号换成 Segoe Fluent Icons 线性图标——页签/分区标题/按钮/状态/图例/结算页/日志内联字形，新增 core/ui_icons.py，见坑点 28；同日早先：模型配置页新增「OCR 精度」通用区：卡片级渲染 DPI 覆盖 + 送图编码质量/无损 PNG，模型通用、下一批次生效；卡片编辑对话框不再重建 extra 抹掉精度键）；2026-09-06（hy 卡「拉起服务」手动拉起按钮 + 卡片顺序提前 paddle，44fef1a；用户待办五项 GUI 人工走查确认全清）；2026-09-05（backlog 假成品+prompt 膨胀批次：硬交付线第三门→第四门（识别完整性）/ run_output+GUI 重输出空壳拒写 / evidence 候选行跳过目录页去重——针灸学中药学候选末页 18/21→43）；2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
@@ -49,6 +49,7 @@ db 页记录
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
 - **兜底链（永远出书）**：LLM 全败 → GLM 页标题切章 → 整本一章；识别未完成页 → 「⚠️ 识别失败（页 N）」引用块 + 事件 `recognition_incomplete`。
 - **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。**降级结果也缓存**（2026-08-27）：条目带 degraded/degradation/gate_forced 字段，`polish.DEGRADED_CACHE_TTL_SEC`(6h) 内复用零 LLM、过期当 miss 给恢复后的 LLM 重试，正常条目永久有效（`outline_cache_usable` 单点判定；tests/generation/test_degraded_cache.py 锁三态）。
+- **成品归属**（10-07）：CLI/GUI 共用 `core.output_identity.output_target`，来源规范化路径持久分配书名；占名时追加稳定摘要后缀。同来源生成与元数据写入受 OS 文件锁保护；EPUB 先暂存、选中格式全产出才发布。`output/.output-ownership/index.json` 记录来源、页指纹和各格式 SHA-256；output=done、指纹与成品均匹配才缓存。无归属旧成品保留，首次重生成另取名。索引损坏显式失败。
 - **report dict** 不默认落盘，质量信息走前端日志（GUI `[EVENT]` 协议 + 标红）；CLI `--save-report` 可选落盘。
 
 ### 确定性质检门（core/generation/llm_structure.py quality_gate）
@@ -78,6 +79,7 @@ db 页记录
 | `core/generation/render.py` | render_markdown + render_txt + pack_epub + epubcheck 硬验收（render_txt 直出纯文本，不经 TOC/锚点） |
 | `core/text_utils.py` | words_to_markdown / clean_publish_markdown（R1-R11 唯一清洗出口）/ inject_heading_anchors_and_toc / strip_markdown（TXT 去语法，纯文本输出专用）/ is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
+| `core/output_identity.py` | OutputTarget/output_target：CLI/GUI 成品归属、命名、锁、暂存发布及指纹缓存（改同名输出、缓存/并发生成/重输出时读） |
 | `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline） |
 | `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
 | `core/mineru_api.py` | MinerU 云客户端：file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块）；多块**并行**上传/轮询（`MinerUClient(max_concurrent)`，adapter 接线默认 2，2026-09-05——大书整本文档级不再串行叠加等待） |
@@ -86,9 +88,9 @@ db 页记录
 | `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
 | `core/ui_icons.py` | UI 图标渲染：取系统图标字体（Segoe Fluent Icons → MDL2 兜底）按主题色光栅化成 PhotoImage + 缓存，emoji→图标字形映射（`NAMES`/`EMOJI_TO_ICON`/`tk_icon`/`glyph`/`split_emoji`）；字体缺失 `available()` 为 False 时所有调用方退回纯文字（加图标/换图标/排查图标不显示时读，见坑点 28） |
 | `core/single_instance.py` | 单实例锁：命名互斥体判重 + 命名事件唤起（重复点桌面图标 → 唤起已有进程，不另开） |
-| `core/xiaomi_ocr_adapter.py` | **Xiaomi-OCR-0 本地引擎**（llama.cpp 常驻服务）：默认路径走项目 `vendor/`（llama-server.exe + GGUF + mmproj），服务端 `--image-min-tokens 1024`，`engine_id="xiaomi"`、`local_server=True`；`class` 属性供 GUI 数据驱动识别。改本地引擎/换模型/排查 llama-server 时读 |
+| `core/xiaomi_ocr_adapter.py` | **Xiaomi-OCR-0 本地引擎**：vendor 资产，`local_server=True`；available 只探健康，can_start 检 auto_start/三资产/失败冷却30s；ensure_server 防重复子进程；实例锁串行推理；finish_reason=length 拒绝残文且错误账本保留 token（改本地引擎/响应完整性/冷启动时读） |
 | `scripts/smoke_xiaomi_engine.py` | Xiaomi-OCR-0 端到端冒烟：走 `main._create_ocr_router` 真实装配路径跑一页，打印 primary/fallback 链/路径存在性/耗时/输出头——换引擎后先跑它 |
-| `core/ocr_router.py` | 引擎路由/降级（熔断阈值/冷却可配）+ get_recommended_dpi + document_level；**本地常驻服务统一走 `local_server_engines` 列表 + `preheat_local_servers()`**（`hunyuan_engine=` 单参仅作兼容别名） |
+| `core/ocr_router.py` | 引擎路由/降级、DPI、document_level、本地预热；两条逐页链接受健康或可启动引擎。share_worker_state 共用账本与同主引擎熔断；切换文件前绑定旧引擎记录，半开仅1个探针（改路由、并发记账/熔断/冷启动时读） |
 | `gui.py` | Tkinter 主界面：用户清单/导入栏/结算页（`settlement_snapshot` 快照渲染 + 「完成记录」入口）、批次完成效果面板（`_refresh_result_panel`）、OCR 精度区（`_build_precision_section`/`_render_precision_section`/`_save_precision_settings`，模型通用，跟随 OCR 槽位）、图标体系（`_icon` / `_btn(icon=)` / `_section(icon=)` / `_caption` / `_inline_icon` / `_titled_box` / `_plain_btn` / `_add_tab`；日志 emoji 由 `_append_log` 按 `split_emoji` 分段打 `icon` tag 换字形）、批次完成态（改队列交互/结算页/导入栏自动清空/完成面板/精度设置/加图标时读） |
 | `scripts/regress_v2.py` | §8 回归验收（108 本口径，K6 门槛） |
 | `docs/CUDA_ENV.md` + `scripts/cuda_report.ps1` | **CUDA/GPU 环境地图 + 一键体检**：GPU/驱动、llama.cpp CUDA 后端与运行时位置、4 个 Python 解释器各自 torch/onnxruntime/paddle 的 CUDA 状态、装新模型走哪条路（GGUF→llama.cpp / HF→哪个 CUDA venv / ONNX-gpu）、6GB 显存预算与 6 条坑点。**装新模型、排查「GPU 没生效」、换机器时先读它 + 跑 `scripts\cuda_report.ps1`，不要全盘乱找** |
@@ -96,7 +98,8 @@ db 页记录
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
 | `AGENT_WORKFLOW.md` | AI Agent 通用工作流规范（项目固化权威副本，AGENTS.md 顶部有摘要接线）——判定任务 S/M/L 分级、五阶段流程、COMMIT-DISCIPLINE、push 门禁时读 |
-| `docs/quality-audit-2026-10-07.md` + `.trellis/spec/backend/runtime-regression-contracts.md` | 质量审计证据/剩余问题及已实现回归契约（改文本兜底、空白页维护、输出缓存或规划后续优化时读） |
+| `docs/quality-audit-2026-10-07.md` + `.trellis/spec/backend/runtime-regression-contracts.md` | 质量审计/已完成修复及当前回归契约（改文本兜底、输出归属、引擎响应、并发记账与冷启动时读） |
+| `tests/test_output_identity.py` + `tests/test_xiaomi_engine.py` + `tests/test_router_worker_state.py` | 四项修复的离线回归与并发断言（改上述运行契约后读并跑） |
 
 ## 配置
 
