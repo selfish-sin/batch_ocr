@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.database import Database
 from core.output_manager import save_markdown_output
@@ -119,6 +120,13 @@ class DatabaseFieldUpdateTests(unittest.TestCase):
 
 
 class OutputMarkdownTests(unittest.TestCase):
+    def setUp(self):
+        # 隔离真实 LLM 与生产缓存，书签/清洗断言只依赖本地 fixture。
+        for target, value in (("load_struct_layers", []), ("load_outline_cache", None)):
+            mock = patch(f"core.generation.pipeline.{target}", return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def test_blank_page_skipped_no_page_bookmark(self):
         with tempfile.TemporaryDirectory() as tmp:
             pages = [

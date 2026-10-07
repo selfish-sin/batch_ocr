@@ -146,6 +146,13 @@ class RepairBlankPagesTests(unittest.TestCase):
 
 
 class OutputAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        # 输出用例只测本地渲染，不能读取用户的真实结构层配置或历史缓存。
+        for target, value in (("load_struct_layers", []), ("load_outline_cache", None)):
+            mock = patch(f"core.generation.pipeline.{target}", return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def test_blank_page_skipped_no_page_label(self):
         """空白页不占位；书签不用「第 N 页」。"""
         with tempfile.TemporaryDirectory() as tmp:
