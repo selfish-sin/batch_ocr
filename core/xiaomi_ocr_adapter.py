@@ -140,6 +140,8 @@ class XiaomiOCREngine:
         self._session.trust_env = False  # 127.0.0.1 不走系统代理
         self._proc: Optional[subprocess.Popen] = None
         self._start_lock = threading.Lock()
+        self._ocr_lock = threading.Lock()
+        self._start_retry_after = 0.0
         self._avail_cached = False
         self._avail_until = 0.0
         self._usage: list[dict[str, Any]] = []
@@ -210,6 +212,13 @@ class XiaomiOCREngine:
             return False
 
     @property
+    def can_start(self) -> bool:
+        """Cheap routing capability; never probes health or loads a model."""
+        return (self.auto_start and time.monotonic() >= self._start_retry_after
+                and self.server_exe.is_file() and self.model_path.is_file()
+                and self.mmproj_path.is_file())
+
+    @property
     def available(self) -> bool:
         """服务健康即 True（缓存 30s）。不在这里拉起服务——
         装配/GUI 线程会读这个属性，不能被 12s 的模型加载阻塞。"""
@@ -237,10 +246,10 @@ class XiaomiOCREngine:
         with self._start_lock:
             if self._health_check():
                 return True
-            if not (self.server_exe.is_file() and self.model_path.is_file()):
+            if not self.can_start:
                 logger.error(
-                    "Xiaomi-OCR-0 启动失败：llama-server 或权重不存在（exe=%s model=%s）",
-                    self.server_exe, self.model_path,
+                    "Xiaomi-OCR-0 无法启动：缺少资产或启动冷却中（exe=%s model=%s mmproj=%s）",
+                    self.server_exe, self.model_path, self.mmproj_path,
                 )
                 return False
             cmd = [
@@ -255,17 +264,20 @@ class XiaomiOCREngine:
             ]
             log_dir = Path("output/logs")
             log_dir.mkdir(parents=True, exist_ok=True)
-            log_fh = open(log_dir / "xiaomi_server.log", "ab")
             kwargs: dict[str, Any] = {}
             if hasattr(subprocess, "CREATE_NO_WINDOW"):
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             try:
-                self._proc = subprocess.Popen(
-                    cmd, cwd=str(self.server_exe.parent),
-                    stdout=log_fh, stderr=subprocess.STDOUT, **kwargs,
-                )
+                # A slow startup may outlive our wait; don't launch a second server.
+                if self._proc is None or self._proc.poll() is not None:
+                    with open(log_dir / "xiaomi_server.log", "ab") as log_fh:
+                        self._proc = subprocess.Popen(
+                            cmd, cwd=str(self.server_exe.parent),
+                            stdout=log_fh, stderr=subprocess.STDOUT, **kwargs,
+                        )
             except OSError as exc:
                 logger.error("Xiaomi-OCR-0 llama-server 拉起失败：%s", exc)
+                self._start_retry_after = time.monotonic() + HEALTH_CACHE_SECONDS
                 return False
             deadline = time.time() + self.startup_timeout
             while time.time() < deadline:
@@ -274,6 +286,7 @@ class XiaomiOCREngine:
                         "Xiaomi-OCR-0 llama-server 提前退出（code=%s），详见 output/logs/xiaomi_server.log",
                         self._proc.returncode,
                     )
+                    self._start_retry_after = time.monotonic() + HEALTH_CACHE_SECONDS
                     return False
                 if self._health_check(timeout=2.0):
                     logger.info(
@@ -281,10 +294,12 @@ class XiaomiOCREngine:
                         self.port, self._proc.pid,
                     )
                     self._avail_cached = True
+                    self._start_retry_after = 0.0
                     self._avail_until = time.time() + HEALTH_CACHE_SECONDS
                     return True
                 time.sleep(0.5)
             logger.error("Xiaomi-OCR-0 llama-server 启动超时（%.0fs）", self.startup_timeout)
+            self._start_retry_after = time.monotonic() + HEALTH_CACHE_SECONDS
             return False
 
     def close(self) -> None:
@@ -337,6 +352,11 @@ class XiaomiOCREngine:
 
     def ocr_image(self, image: Any) -> dict[str, Any]:
         """识别单页。成功: {text, md_raw, confidence, words, engine}；失败: text="" + error_type。"""
+        # Fallback engines can be called concurrently even with a cloud primary.
+        with self._ocr_lock:
+            return self._ocr_image_serial(image)
+
+    def _ocr_image_serial(self, image: Any) -> dict[str, Any]:
         if not (self.server_exe.is_file() and self.model_path.is_file()):
             self._record_error(0.0, "engine_unavailable", {"reason": "binary_or_weights_missing"})
             return self._error_result(

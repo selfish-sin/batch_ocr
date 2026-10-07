@@ -311,9 +311,15 @@ class OCREngineRouter:
 
     @property
     def has_available_engine(self) -> bool:
-        return self.primary_available or any(
-            getattr(engine, "available", True) for _, engine in self._fallbacks
+        return (self.primary is not None and self._engine_routable(self.primary)) or any(
+            self._engine_routable(engine) for _, engine in self._fallbacks
         )
+
+    @staticmethod
+    def _engine_routable(engine: Any) -> bool:
+        """Health and cold-start capability are distinct from GUI availability."""
+        return bool(getattr(engine, "available", True) or (
+            getattr(engine, "local_server", False) and getattr(engine, "can_start", False)))
 
     @property
     def requires_single_worker(self) -> bool:
@@ -641,7 +647,7 @@ class OCREngineRouter:
         last_result = primary_result
         failed_engine = primary_id
         for fallback_id, fallback_engine in self._fallbacks:
-            if not getattr(fallback_engine, "available", True):
+            if not self._engine_routable(fallback_engine):
                 continue
             error = last_result.get("error") or "empty_ocr_text"
             error_type = last_result.get("error_type") or "empty_response"
@@ -714,7 +720,7 @@ class OCREngineRouter:
         last_result: Optional[dict[str, Any]] = None
         failed_engine = self.primary_engine_id or "primary"
         for fallback_id, fallback_engine in self._fallbacks:
-            if not getattr(fallback_engine, "available", True):
+            if not self._engine_routable(fallback_engine):
                 continue
             error = (last_result or {}).get("error") or "document_rescue_empty"
             error_type = (last_result or {}).get("error_type") or "empty_response"

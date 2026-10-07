@@ -55,6 +55,8 @@ Xiaomi 非流式响应必须有 `finish_reason=stop` 且正文为非空字符串
 
 镜像使用同一主引擎时共用 `_CircuitState` 和锁；半开探针在途时 primary_ok=False，其余请求走兜底。成功关闭，服务失败重新打开，内容拒绝/空响应释放探针但不计引擎故障。独立 Rapid 实例不共用主引擎熔断状态。测试以 Event 阻塞真实调用入口，验证同时只放行一个探针。
 
+本地模型 `available` 仅健康探测；Xiaomi `can_start` 仅检查 auto_start、exe/model/mmproj 和启动失败冷却（30s）。router 正常链、fallback-only 与入口可用性检查接受健康或可启动引擎，GUI 不触发加载。ensure_server 只拉一个子进程，失败有界等待后兜底；仍活着的慢启动进程不重复创建。Xiaomi 推理使用实例锁，即使作为云主引擎的 fallback 也串行。`tests/test_xiaomi_engine.py` 锁冷启动/禁用/缺资产/失败/健康复用/慢启动及并发请求；Popen 和 HTTP 完全打桩。
+
 ## 7. Wrong vs Correct
 
 ```python
