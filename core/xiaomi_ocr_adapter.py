@@ -407,23 +407,43 @@ class XiaomiOCREngine:
             self._record_error(elapsed, "invalid_response", {"reason": "bad_json"})
             return self._error_result("invalid_response", "xm_bad_json", "响应非 JSON")
 
+        if not isinstance(data, dict):
+            self._record_error(elapsed, "invalid_response", {"reason": "invalid_json_shape"})
+            return self._error_result("invalid_response", "xm_bad_response", "响应结构无效")
         usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
         pt = usage.get("prompt_tokens")
         ct = usage.get("completion_tokens")
         try:
-            content = data["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError, TypeError):
-            content = ""
-        if not content.strip():
+            choice = data["choices"][0]
+            finish_reason = choice.get("finish_reason")
+            content = choice["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError, AttributeError):
+            finish_reason, content = None, None
+
+        # Valid-looking paragraphs can still be truncated; reject before cleanup.
+        error_type, error_code, message = None, None, None
+        if finish_reason == "length":
+            error_type, error_code = "truncated_response", "xm_truncated"
+            message = "识别输出达到 token/上下文上限，正文不完整，交给下一层兜底"
+        elif finish_reason != "stop" or not isinstance(content, str):
+            error_type, error_code = "invalid_response", "xm_bad_completion"
+            message = f"响应未正常结束或正文结构无效（finish_reason={finish_reason!r}）"
+        else:
+            content = _clean_ocr_markdown(content)
+            if not content.strip():
+                error_type, error_code, message = "empty_response", "xm_empty", "识别结果为空"
+        if error_type:
             self._push_usage({
                 "engine": self.engine_id, "model": self.model, "stage": "recognize",
                 "elapsed_sec": elapsed, "prompt_tokens": pt, "completion_tokens": ct,
                 "total_tokens": usage.get("total_tokens"), "status": "error",
-                "error_type": "empty_response", "extra": {},
+                "error_type": error_type, "extra": {"finish_reason": finish_reason},
             })
-            return self._error_result("empty_response", "xm_empty", "识别结果为空")
+            return self._error_result(error_type, error_code, message)
 
-        md = _clean_ocr_markdown(content)
+        md = content
         self._push_usage({
             "engine": self.engine_id, "model": self.model, "stage": "recognize",
             "elapsed_sec": elapsed, "prompt_tokens": pt, "completion_tokens": ct,

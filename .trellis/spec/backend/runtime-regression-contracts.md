@@ -49,6 +49,8 @@
 
 `tests/test_output_identity.py` 覆盖独立批次/同批次/GUI 命名一致、旧成品保留、正文与成品摘要失效、三格式发布、部分格式失败、跨进程分配和同来源并发生成。
 
+Xiaomi 非流式响应必须有 `finish_reason=stop` 且正文为非空字符串（清洗后也非空）。`length` 为 `truncated_response`，其他/缺失结束标记为 `invalid_response`；残文不得进入正文或标成功。错误账本保留响应 token 和 finish_reason，由 router 有界兜底，不用同一 token 上限反复请求。`tests/test_xiaomi_engine.py` 用 mock HTTP 锁正常、截断、空、坏 JSON/结构及真实 router 降级。
+
 ## 7. Wrong vs Correct
 
 ```python
