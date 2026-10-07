@@ -208,7 +208,7 @@ def repair_blank_error_pages(db, dpi=150):
     ).fetchall()
     if not rows:
         return fixed
-    # 按文件分组渲染（渲染整本按页序走，只判目标页）
+    # 按文件分组，只渲染目标页，并保留 PDF 中不可见的短标题文字层。
     by_file: dict[int, dict] = {}
     for r in rows:
         by_file.setdefault(r["fid"], {"path": r["path"], "pages": set()})["pages"].add(r["page_num"])
@@ -217,23 +217,34 @@ def repair_blank_error_pages(db, dpi=150):
             ftype = get_file_type(info["path"])
             targets = info["pages"]
             if ftype == "pdf":
-                for pn, img in enumerate(pdf_to_images(info["path"], dpi=dpi), start=1):
-                    if pn in targets and _is_blank_page(img, threshold=0.98):
-                        db.update_page_ocr(fid, pn, "done", text="", md_text="",
-                                           confidence=1.0, engine="blank_inferred",
-                                           words=[])
-                        fixed.append((fid, pn))
+                text_fallback = {
+                    int(item["page_num"]): item["text"]
+                    for item in extract_pdf_text_pages(info["path"])
+                    if (item.get("text") or "").strip()
+                }
+                for pn, img in pdf_to_images(info["path"], dpi=dpi, only_pages=targets):
+                    if pn not in targets:
+                        continue
+                    result = _blank_terminal_judge(img, pn, text_fallback)
+                    if result is None:
+                        continue
+                    db.update_page_ocr(fid, pn, "done", text=result["text"],
+                                       md_text=result["md_raw"], confidence=result["confidence"],
+                                       engine=result["engine"], words=result["words"],
+                                       error_msg=result["error_msg"])
+                    fixed.append((fid, pn))
             else:
                 im = image_to_array(info["path"])
                 if 1 in targets and _is_blank_page(im, threshold=0.98):
                     db.update_page_ocr(fid, 1, "done", text="", md_text="",
-                                       confidence=1.0, engine="blank_inferred", words=[])
+                                       confidence=1.0, engine="blank_inferred", words=[],
+                                       error_msg=None)
                     fixed.append((fid, 1))
-            # 该文件不再有 error 页 → 恢复 done
+            # 该文件所有页完成才恢复 done；仍有 pending 页时保持未完成状态。
             remaining = db.conn.execute(
-                "select count(*) c from pages where file_id=? and ocr_status='error'",
+                "select count(*) c from pages where file_id=? and ocr_status != 'done'",
                 (fid,)).fetchone()["c"]
-            if not remaining and fixed:
+            if not remaining and any(fixed_fid == fid for fixed_fid, _ in fixed):
                 db.update_file_status(fid, "done")
                 db.mark_stage(fid, "recognize", "done")
                 db.add_log(fid, "INFO", "repair_blank: 复判空白页后恢复 done")

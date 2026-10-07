@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from core.database import Database
 from core.output_manager import save_markdown_output
-from main import _classify_pdf_pages, _is_blank_page, run_output
+from main import _classify_pdf_pages, _is_blank_page, repair_blank_error_pages, run_output
 
 
 class BlankPageTests(unittest.TestCase):
@@ -93,6 +93,56 @@ class ClassifyPdfPagesTests(unittest.TestCase):
         self.assertEqual(ocr, {1, 2})
         self.assertEqual(reason, "scanned_or_image_pdf")
         self.assertEqual(fallback, {})
+
+
+class RepairBlankPagesTests(unittest.TestCase):
+    def _repair_pdf(self, tmp, *, hidden_title=False, first_status="done"):
+        import fitz
+
+        pdf = Path(tmp) / "repair.pdf"
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.draw_rect(page.rect, color=(0, 0, 0), fill=(0, 0, 0))
+            page = doc.new_page()
+            if hidden_title:
+                page.insert_text((72, 72), "Chapter One", render_mode=3)
+            doc.save(pdf)
+        db = Database(str(Path(tmp) / "t.db"))
+        self.addCleanup(db.close)
+        fid = db.add_file(str(pdf), total_pages=2)["id"]
+        db.add_page(fid, 1)
+        db.add_page(fid, 2)
+        db.update_page_ocr(fid, 1, first_status, text="body" if first_status == "done" else "")
+        db.update_page_ocr(fid, 2, "error", error_msg="empty_ocr_text")
+        db.update_file_status(fid, "error")
+        db.mark_stage(fid, "recognize", "error")
+        return db, fid, repair_blank_error_pages(db, dpi=72)
+
+    def test_repairs_target_page_using_renderer_page_number(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db, fid, fixed = self._repair_pdf(tmp)
+        self.assertEqual(fixed, [(fid, 2)])
+        page = db.get_page(fid, 2)
+        self.assertEqual(page["ocr_status"], "done")
+        self.assertEqual(page["ocr_engine"], "blank_inferred")
+        self.assertIsNone(page["error_msg"])
+        self.assertEqual(db.get_page(fid, 1)["ocr_text"], "body")
+        self.assertTrue(db.is_stage_done(fid, "recognize"))
+
+    def test_repairs_hidden_title_with_text_instead_of_blank(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db, fid, fixed = self._repair_pdf(tmp, hidden_title=True)
+        self.assertEqual(fixed, [(fid, 2)])
+        page = db.get_page(fid, 2)
+        self.assertEqual(page["ocr_engine"], "pdf_text_fallback")
+        self.assertEqual(page["ocr_text"], "Chapter One")
+
+    def test_pending_page_prevents_marking_whole_file_done(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db, fid, fixed = self._repair_pdf(tmp, first_status="pending")
+        self.assertEqual(fixed, [(fid, 2)])
+        self.assertFalse(db.is_stage_done(fid, "recognize"))
+        self.assertEqual(db.get_file_by_id(fid)["status"], "error")
 
 
 class OutputAndCacheTests(unittest.TestCase):
