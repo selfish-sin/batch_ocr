@@ -1,71 +1,21 @@
-# 全项目可运行性排障设计
+# 四项缺陷修复设计（2026-10-07）
 
-## Scope And Baseline
+## 输出归属
 
-本次在现有单体结构内修复，不迁移目录、不引入未来 Web 分层。运行数据流保持：
+新增 core/output_identity.py，按规范化来源路径持久分配输出名。通过输出目录中元数据的 OS 文件锁保护分配/发布，原子替换成品与归属记录；普通名称被其他来源或无归属旧成品占用时使用路径摘要后缀。元数据带逐页识别内容摘要及各格式成品摘要；缓存必须匹配二者。CLI/GUI 调用同一模块，EPUB 先生成在临时目录再发布，避免管线提前覆盖。保留正常书名用于正文标题。无 DB schema 变更。
 
-```text
-start*.bat / gui.py / main.py
-        -> scan_directory
-        -> PDF text layer OR OCREngineRouter(GLM -> RapidOCR)
-        -> Database (WAL + Lock)
-        -> save_markdown_output
-        -> GUI history / usage / logs
-```
+## 响应完整性
 
-## Change Boundaries
+Xiaomi 只接受正常结束标记 stop；length 报 truncated_response，其他结束标记报 invalid_response，空/无效 JSON 保留错误契约。即使残文合法也不成功。异常响应记账保留服务器 token；由现有有界逐页路由兜底，不新增无限重试。
 
-### Entry Points And Packaging
+## 并发记账
 
-- `start.bat` 只提供当前 CLI/GUI/依赖安装选项，不再构造旧 AI 参数。
-- `start_gui.bat`、`run_gui_debug.bat`、`build.bat` 统一优先使用 `venv\Scripts\python.exe`，缺失时给出可操作错误。
-- `build.spec` 仅收集当前实际 import 的模块和 `config.yaml`、`model_cards.json` 等必要数据，不引用已删除目录。
+共享状态对象包含记录、线程上下文、锁以及主引擎熔断状态。take_usage 原地清空共享列表。本地记录入队时绑定 file_id；云引擎线程标签在上下文切换前 drain 并绑定，防止旧记录借用新文件上下文。半开状态先判断探针在途，只允许一次调用；内容拒绝释放探针但不计服务故障。
 
-### OCR Data Contract
+## 冷启动
 
-OCR router 的结果字典是主流程边界，当前字段保持：
+Xiaomi 增加轻量 can_start 判定（auto_start 与 exe/model/mmproj 存在）；router 的两条逐页链允许 available 或 can_start。ensure_server 仍负责有界健康等待及启动锁；单实例推理锁保证作为 fallback 时也不会同时请求服务。GUI available 不加载模型。
 
-```text
-text, md_raw, confidence, words, engine,
-fallback_from, fallback_reason, fallback_error_type, elapsed_sec
-```
+## 验证与边界
 
-PDF worker 必须原样透传主流程需要的字段。文本层决策只读取 `force_ocr`；缓存决策只读取 `force`，两者互不替代。
-
-### Configuration
-
-- `ocr.preprocess.denoise` 传入 `preprocess_image()`，由 CLI 初始化后沿 `main -> run_workflow -> run_recognize` 单向传递。
-- 删除无消费者的 `error_handling.report_failed_pages` 及对应死参数；失败页仍始终记录到页面状态、日志和用量信息。
-- 其他配置通过测试建立“配置键 -> 读取点”映射。
-
-### GUI And Network Tests
-
-- GUI 命令构造继续集中于现有 `_build_cmd()` / `_run_process()`，测试只验证参数契约，不启动付费 OCR。
-- 模型连接/模型列表使用当前已声明的 `requests`，统一 URL 拼接、超时、HTTP 分类与脱敏错误；不重新引入仅为测试连接而存在的 `openai` SDK。
-- Tkinter 测试使用实际 `TkinterDnD.Tk()`，避免普通 `tk.Tk()` 造成假失败。
-
-### Database
-
-- 不做 schema 破坏性变更。
-- 现有 `_exec()` 保持单条 SQL 的锁保护；批量写若需调整，增加同层锁保护 helper，不绕过 Database 边界。
-- 测试使用临时数据库验证 WAL、迁移幂等、线程写和缓存读取。
-
-## Compatibility
-
-- 现有 `batch_ocr.db` schema 与 Markdown 输出目录保持不变。
-- 现有 `model_cards.json` 槽位/卡片结构保持兼容，不打印或写入真实 key。
-- CLI 保留当前参数：`--input`、`--output`、`--workers`、`--force`、`--force-ocr`、`--formats md`、`--stages recognize,output`。
-- 修复 `--force` 行为后，可复制 PDF 会重新抽取文本层；需要硬 OCR 的调用方必须显式传 `--force-ocr`，这与参数文案一致。
-
-## Testing Strategy
-
-- 单元：fake DB/fake OCR/mock HTTP，验证分支和结果契约。
-- 集成：临时目录 + SQLite + 合成图片/PDF + RapidOCR，验证离线全链路。
-- GUI：构造真实 root、检查命令和关键 widget 状态，不进入长期 mainloop。
-- 构建：先静态校验 spec 引用，再在 PyInstaller 可用时生成产物并执行 `--help`。
-
-## Risk And Rollback
-
-- 风险最高的是 OCR 元数据与缓存分流，均先加失败测试再修改。
-- 文档和启动脚本只按当前源码能力收敛，不删除实际仍被调用的模块。
-- 用户已有压缩包备份；本任务不使用 Git 回滚。若某项修改导致回归，按文件级补丁撤销本任务对应块，不触碰其他用户改动。
+使用现有输出管线的离线真实生成、临时 DB 和 mock HTTP。全量测试不得访问真实 API 或启动模型；GPU 性能与完整 GUI 人工走查不作为已通过项。每个改动独立提交，元数据不改变历史成品；回滚源码时保留元数据与旧输出即可。
