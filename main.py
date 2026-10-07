@@ -240,11 +240,14 @@ def repair_blank_error_pages(db, dpi=150):
                                        confidence=1.0, engine="blank_inferred", words=[],
                                        error_msg=None)
                     fixed.append((fid, 1))
+            repaired_file = any(fixed_fid == fid for fixed_fid, _ in fixed)
+            if repaired_file:
+                db.mark_stage(fid, "output", "pending")
             # 该文件所有页完成才恢复 done；仍有 pending 页时保持未完成状态。
             remaining = db.conn.execute(
                 "select count(*) c from pages where file_id=? and ocr_status != 'done'",
                 (fid,)).fetchone()["c"]
-            if not remaining and any(fixed_fid == fid for fixed_fid, _ in fixed):
+            if not remaining and repaired_file:
                 db.update_file_status(fid, "done")
                 db.mark_stage(fid, "recognize", "done")
                 db.add_log(fid, "INFO", "repair_blank: 复判空白页后恢复 done")
@@ -536,6 +539,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             pages = [f"--- 第{p['page_num']}页 ---\n{(p.get('ocr_text') or '')}" for p in dps]
             return fid, pages, {"pages": len(dps), "engine": dps[0].get("ocr_engine","") if dps else "cached", "time": "0s"}
 
+    # 一旦重新进入识别（强制 OCR / 失败页续跑），已有输出就不能再按 done 复用。
+    db.mark_stage(fid, "output", "pending")
     db.update_file_status(fid, "processing")
     # 重跑归零；断点续跑保留已完成页数，避免进度条/统计被清掉
     if force or force_ocr:

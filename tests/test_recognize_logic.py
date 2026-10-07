@@ -116,6 +116,7 @@ class RepairBlankPagesTests(unittest.TestCase):
         db.update_page_ocr(fid, 2, "error", error_msg="empty_ocr_text")
         db.update_file_status(fid, "error")
         db.mark_stage(fid, "recognize", "error")
+        db.mark_stage(fid, "output", "done")
         return db, fid, repair_blank_error_pages(db, dpi=72)
 
     def test_repairs_target_page_using_renderer_page_number(self):
@@ -128,6 +129,7 @@ class RepairBlankPagesTests(unittest.TestCase):
         self.assertIsNone(page["error_msg"])
         self.assertEqual(db.get_page(fid, 1)["ocr_text"], "body")
         self.assertTrue(db.is_stage_done(fid, "recognize"))
+        self.assertFalse(db.is_stage_done(fid, "output"))
 
     def test_repairs_hidden_title_with_text_instead_of_blank(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -203,6 +205,41 @@ class OutputAndCacheTests(unittest.TestCase):
             row = db.get_file_by_id(fr["id"])
             self.assertEqual(row["processed_pages"], 7)
             db.close()
+
+    def test_rerecognize_invalidates_existing_output(self):
+        """强制 OCR 或失败页续跑后，输出必须使用新识别文本。"""
+        import fitz
+        import main
+
+        for force_ocr in (True, False):
+            with self.subTest(force_ocr=force_ocr), tempfile.TemporaryDirectory() as tmp:
+                pdf = Path(tmp) / "refresh.pdf"
+                with fitz.open() as doc:
+                    page = doc.new_page(width=100, height=100)
+                    page.draw_rect(page.rect, color=(0, 0, 0), fill=(0, 0, 0))
+                    doc.save(pdf)
+                db = Database(str(Path(tmp) / "t.db"))
+                try:
+                    fid = db.add_file(str(pdf), total_pages=1)["id"]
+                    db.add_page(fid, 1)
+                    db.update_page_ocr(fid, 1, "done", text="old cached body", engine="pdf_text")
+                    db.mark_stage(fid, "recognize", "done")
+                    run_output(db, str(pdf), tmp)
+                    if not force_ocr:
+                        db.update_page_ocr(fid, 1, "error", error_msg="timeout")
+                        db.mark_stage(fid, "recognize", "error")
+                    with patch("main.is_low_quality_image", return_value=False):
+                        results = main.run_workflow(
+                            db, BlankRescueTests._FakePrimary(), [str(pdf)], tmp,
+                            force_ocr=force_ocr, max_retries=0,
+                        )
+                    self.assertEqual(db.get_page(fid, 1)["ocr_text"], "fake-ocr")
+                    self.assertNotEqual(results[0]["output"].get("status"), "skipped")
+                    content = Path(results[0]["output"]["md"]).read_text(encoding="utf-8")
+                    self.assertIn("fake-ocr", content)
+                    self.assertNotIn("old cached body", content)
+                finally:
+                    db.close()
 
 
 class BlankRescueTests(unittest.TestCase):
