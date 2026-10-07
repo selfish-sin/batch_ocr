@@ -51,6 +51,10 @@
 
 Xiaomi 非流式响应必须有 `finish_reason=stop` 且正文为非空字符串（清洗后也非空）。`length` 为 `truncated_response`，其他/缺失结束标记为 `invalid_response`；残文不得进入正文或标成功。错误账本保留响应 token 和 finish_reason，由 router 有界兜底，不用同一 token 上限反复请求。`tests/test_xiaomi_engine.py` 用 mock HTTP 锁正常、截断、空、坏 JSON/结构及真实 router 降级。
 
+线程镜像调用 `share_worker_state` 共用 `_UsageState`；take_usage 必须原地 clear 共享记录，不能换成新列表。Rapid 记录入队就绑定 file_id；带线程标签的引擎账本在切换文件上下文前 drain 并绑定旧 file_id。上下文切换/drain/本地入队同锁，同一引擎去重 drain。`tests/test_router_worker_state.py` 锁重复 flush、多书/多线程的归属、token 保留与无重复/丢失。
+
+镜像使用同一主引擎时共用 `_CircuitState` 和锁；半开探针在途时 primary_ok=False，其余请求走兜底。成功关闭，服务失败重新打开，内容拒绝/空响应释放探针但不计引擎故障。独立 Rapid 实例不共用主引擎熔断状态。测试以 Event 阻塞真实调用入口，验证同时只放行一个探针。
+
 ## 7. Wrong vs Correct
 
 ```python

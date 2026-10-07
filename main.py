@@ -128,8 +128,8 @@ def _thread_local_ocr_router(base):
     create_engine()），因此把主 router 中的 RapidOCR 替换为本线程独立创建的
     实例；GLM 为网络引擎，继续与主 router 共享
     （共享同一限流器才能保持 QPM/并发限制有效）。
-    用量记账列表与主 router 共享同一 list/lock，_flush_ocr_usage() 经主
-    router 的 take_usage() 仍能收集到本线程记录的 RapidOCR 明细。
+    与主 router 共享记账容器/文件上下文，以及同一主引擎的熔断状态；主
+    router 的 take_usage() 多次 drain 仍能收集本线程的 RapidOCR 明细。
     """
     base_rapid = getattr(base, "rapid", None)
     if base_rapid is None or not isinstance(base, OCREngineRouter):
@@ -155,8 +155,7 @@ def _thread_local_ocr_router(base):
         quality_gate_enabled=base.quality_gate_enabled,
     )
     # 与主 router 共享用量记账存储，由主 router 统一 take_usage()
-    clone._fallback_usage = base._fallback_usage
-    clone._fallback_lock = base._fallback_lock
+    clone.share_worker_state(base)
     return clone
 
 

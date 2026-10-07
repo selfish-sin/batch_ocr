@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
@@ -78,6 +79,23 @@ def _estimate_dark_ratio(image: Any) -> float:
         return 0.0
 
 
+@dataclass
+class _UsageState:
+    records: list[dict[str, Any]] = field(default_factory=list)
+    contexts: dict[int, Any] = field(default_factory=dict)
+    engines: list[Any] = field(default_factory=list)
+    lock: Any = field(default_factory=threading.RLock)
+
+
+@dataclass
+class _CircuitState:
+    fail_count: int = 0
+    open_count: int = 0
+    open_until: float = 0.0
+    half_open: bool = False
+    lock: Any = field(default_factory=threading.Lock)
+
+
 class OCREngineRouter:
     """Run the selected primary engine and ordered local fallbacks."""
 
@@ -138,9 +156,10 @@ class OCREngineRouter:
         if rapid_engine is not None and id(rapid_engine) not in seen and rapid_engine is not self.primary:
             self._fallbacks.append(("rapid", rapid_engine))
 
-        self._fallback_usage: list[dict[str, Any]] = []
-        self._fallback_lock = threading.Lock()
-        self._usage_contexts: dict[int, Any] = {}
+        engines = [self.primary] + [eng for _, eng in self._fallbacks] + [self.document_fallback]
+        self._usage_state = _UsageState(engines=[eng for eng in engines
+                                               if callable(getattr(eng, "take_usage", None))])
+        self._breaker = _CircuitState()
 
         # ── 熔断器：主引擎连续失败后暂停，直接走 fallback ──
         # 阈值/冷却可配（config ocr.circuit_breaker，由 _create_ocr_router 透传）；
@@ -159,7 +178,50 @@ class OCREngineRouter:
         self.quality_gate_enabled = quality_gate_enabled
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
-        self._cb_lock = threading.Lock()
+        self._cb_lock = self._breaker.lock
+
+    # Compatibility accessors keep existing diagnostics/tests on the shared state.
+    @property
+    def _cb_fail_count(self) -> int:
+        return self._breaker.fail_count
+
+    @_cb_fail_count.setter
+    def _cb_fail_count(self, value: int) -> None:
+        self._breaker.fail_count = value
+
+    @property
+    def _cb_open_count(self) -> int:
+        return self._breaker.open_count
+
+    @_cb_open_count.setter
+    def _cb_open_count(self, value: int) -> None:
+        self._breaker.open_count = value
+
+    @property
+    def _cb_open_until(self) -> float:
+        return self._breaker.open_until
+
+    @_cb_open_until.setter
+    def _cb_open_until(self, value: float) -> None:
+        self._breaker.open_until = value
+
+    @property
+    def _cb_half_open(self) -> bool:
+        return self._breaker.half_open
+
+    @_cb_half_open.setter
+    def _cb_half_open(self, value: bool) -> None:
+        self._breaker.half_open = value
+
+    def share_worker_state(self, base: "OCREngineRouter") -> None:
+        """Share accounting and the breaker for a common primary engine."""
+        with base._usage_state.lock:
+            known = {id(eng) for eng in base._usage_state.engines}
+            base._usage_state.engines.extend(eng for eng in self._usage_state.engines if id(eng) not in known)
+            self._usage_state = base._usage_state
+        if self.primary is base.primary:
+            self._breaker = base._breaker
+            self._cb_lock = base._cb_lock
 
     def preheat_local_servers(self) -> None:
         """后台预热本地常驻服务（Xiaomi-OCR-0 / 历史 HunyuanOCR 的 llama-server）。
@@ -225,7 +287,8 @@ class OCREngineRouter:
         if not self.primary_available:
             return False
         with self._cb_lock:
-            return not (self._cb_open_until > 0 and time.monotonic() < self._cb_open_until)
+            return not self._cb_half_open and not (
+                self._cb_open_until > 0 and time.monotonic() < self._cb_open_until)
 
     @property
     def primary_recovery_seconds(self) -> float:
@@ -305,40 +368,43 @@ class OCREngineRouter:
 
     def take_usage(self) -> list[dict[str, Any]]:
         """Return engine usage with file contexts attached."""
-        items: list[dict[str, Any]] = []
-        engines = [self.primary] + [engine for _, engine in self._fallbacks]
-        if self.document_fallback is not None:
-            # 文档级兜底（MinerU 云）用量也要落库，否则账本有洞：
-            # 08-18 接入后云端 MinerU 用量从未写进 usage_calls，想核对配额查无数据
-            engines.append(self.document_fallback)
+        with self._usage_state.lock:
+            items = self._collect_engine_usage() + list(self._usage_state.records)
+            self._usage_state.records.clear()
+            return items
+
+    def _collect_engine_usage(self) -> list[dict[str, Any]]:
+        """Called under shared usage lock, before context replacement or drain."""
+        items = []
         seen: set[int] = set()
-        for engine in engines:
-            if engine is None or id(engine) in seen:
+        for engine in self._usage_state.engines:
+            if id(engine) in seen:
                 continue
             seen.add(id(engine))
-            if hasattr(engine, "take_usage"):
-                items.extend(engine.take_usage())
-        with self._fallback_lock:
-            items.extend(self._fallback_usage)
-            self._fallback_usage = []
-            contexts = dict(self._usage_contexts)
-        for item in items:
-            thread_id = item.pop("_thread_id", None)
-            if thread_id is not None:
-                file_id = contexts.get(thread_id)
+            for meta in engine.take_usage():
+                item = dict(meta)
+                thread_id = item.pop("_thread_id", None)
+                file_id = self._usage_state.contexts.get(thread_id)
                 if file_id is not None:
                     item.setdefault("file_id", file_id)
+                items.append(item)
         return items
 
     def set_usage_context(self, file_id: Any) -> None:
-        with self._fallback_lock:
-            self._usage_contexts[threading.get_ident()] = file_id
+        with self._usage_state.lock:
+            tid = threading.get_ident()
+            if tid in self._usage_state.contexts and self._usage_state.contexts[tid] != file_id:
+                # Engine queues carry thread IDs, so bind old calls BEFORE switching books.
+                self._usage_state.records.extend(self._collect_engine_usage())
+            self._usage_state.contexts[tid] = file_id
 
     def _push_fallback_usage(self, meta: dict[str, Any]) -> None:
-        with self._fallback_lock:
+        with self._usage_state.lock:
             item = dict(meta)
-            item.setdefault("_thread_id", threading.get_ident())
-            self._fallback_usage.append(item)
+            file_id = self._usage_state.contexts.get(threading.get_ident())
+            if file_id is not None:
+                item.setdefault("file_id", file_id)
+            self._usage_state.records.append(item)
 
     def _gate_text_quality(self, engine_id: str, text: str, image: Any) -> Optional[str]:
         """OCR 质量门：文本明显乱码 → 返回原因；合格/开关关闭/空文本 → None。
@@ -442,7 +508,9 @@ class OCREngineRouter:
         skip_primary = False
         half_open_probe = False
         with self._cb_lock:
-            if self._cb_open_until > 0 and time.monotonic() < self._cb_open_until:
+            if self._cb_half_open:
+                skip_primary = True
+            elif self._cb_open_until > 0 and time.monotonic() < self._cb_open_until:
                 skip_primary = True
             elif self._cb_open_until > 0 and time.monotonic() >= self._cb_open_until:
                 # 冷却期结束 → 进入半开状态：允许一次试探
@@ -492,9 +560,10 @@ class OCREngineRouter:
                         logger.info(
                             "OCR 熔断恢复: engine=%s 试探成功，完全重置 (之前连续失败%d次)",
                             primary_id, self._cb_fail_count)
-                    self._cb_fail_count = 0
-                    self._cb_half_open = False
-                    self._cb_open_count = 0
+                    if half_open_probe or (not self._cb_half_open and not self._cb_open_until):
+                        self._cb_fail_count = 0
+                        self._cb_half_open = False
+                        self._cb_open_count = 0
                 return primary_result
 
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
@@ -504,8 +573,9 @@ class OCREngineRouter:
                     # 内容拒绝（敏感拦截/返回200但正文空）是页面内容问题，
                     # 不是引擎故障，不触发熔断——否则敏感书一页接一页被拒
                     # 会瞬间打满熔断，误判引擎挂了来回抖动（实测 30 次熔断/197 次探针）
-                    pass
-                elif self._cb_half_open:
+                    if half_open_probe:
+                        self._cb_half_open = False
+                elif half_open_probe:
                     # 半开状态下试探失败 → 立即重新熔断，冷却翻倍（指数退避）
                     self._cb_half_open = False
                     self._cb_fail_count = self._cb_threshold
@@ -514,7 +584,7 @@ class OCREngineRouter:
                     logger.warning(
                         "OCR 熔断重新触发(半开试探失败): engine=%s 暂停%.0fs（第%d次熔断）",
                         primary_id, self._cb_next_cooldown(), self._cb_open_count)
-                else:
+                elif not self._cb_open_until and not self._cb_half_open:
                     self._cb_fail_count += 1
                     if self._cb_fail_count >= self._cb_threshold:
                         self._cb_open_count += 1
