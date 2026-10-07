@@ -19,6 +19,7 @@ This directory contains guidelines for batch_ocr backend development. These file
 | [Error Handling](./error-handling.md) | Error types, fallback chain, propagation | Filled |
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | Filled |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels, secrets | Filled |
+| [Runtime Regression Contracts](./runtime-regression-contracts.md) | Current CLI/Tkinter PDF fallback, maintenance, output cache and offline tests | Verified 2026-10-07 |
 
 ---
 
@@ -32,6 +33,7 @@ Before writing any code in the backend:
 4. Confirm no duplicate implementation exists
 5. Read `design.md` for architecture context
 6. Check `implement.md` for current phase tasks
+7. For current CLI/Tkinter recognition, maintenance and output changes, read `runtime-regression-contracts.md`
 
 ---
 

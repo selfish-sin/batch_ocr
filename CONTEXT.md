@@ -1,5 +1,7 @@
 # batch_ocr CONTEXT
 
+> 当前状态（2026-10-07）：质量审计完成，局部修复短 PDF 标题兜底、`--repair-blank` 页码解包/隐藏标题/pending 判定、新识别正文的输出缓存失效，输出单测隔离真实 LLM 与生产缓存。仍待处理：跨批次同名覆盖、Xiaomi 截断响应成功误判、线程路由记账共享断开、本地兜底冷启动被跳过；证据与建议见 `docs/quality-audit-2026-10-07.md`。
+
 > 最近核对：2026-09-30（**Xiaomi-OCR-0 接入完成 + 资产收拢 + 链重排**：新增 `core/xiaomi_ocr_adapter.py` 取代 hunyuan-ocr；`_DEFAULT_FALLBACK_ORDER` 改为 `glm-ocr → xiaomi-ocr → paddleocr → rapid-ocr`；router 的 `hunyuan_engine` 泛化为 `local_server_engines` 列表（兼容别名保留）；**GUI 6 处按 `hunyuan-ocr` 硬编码改为数据驱动**（`_is_local_server_card` 按 `extra.local_server`）；**所有模型/运行时资产收进项目 `vendor/`**（7.4GB，.gitignore 排除，不再散落 `D:\tmp`）；`model_cards.json` 3 处 API Key 明文全部移入 `.env`（`api_key_env`，**其中 2 处已在 git 历史中，建议轮换**）。验证：全量 `pytest` **356 passed**；`scripts/smoke_xiaomi_engine.py` 端到端 PASS（primary=xiaomi，fallbacks=[glm,paddleocr,rapid]，单页 14.84s 含冷启动）。**GLM-OCR 未退役（现行使用中）**）；2026-09-30（**Xiaomi-OCR-0 Phase 0 完成**：外来模型已引入并验证——权重 1.66GB 落 `D:\tmp\xiaomiocr0\weights\`，自转 GGUF **Q8_0 795MB** + mmproj 197.7MB（转换+量化 44 秒），**现有 llama.cpp b10712 二进制直接可用**（转换脚本需 llama.cpp master，已克隆到 `D:\tmp\xiaomiocr0\llamacpp-src`）；实测单页：冷 4.37s / 热 2.72s、144.9 tok/s、显存仅 **+1.43GB**（hunyuan 为 2.1GB），输出质量优于 hunyuan（全角标点、原生圈码 ①②③，无需 `_normalize_circled` 修 LaTeX 残渣）。**代码尚未接入**——等用户给节点。详见 `docs/xiaomi_ocr0_feasibility.md` §0.5）；2026-09-30（**CUDA 环境固化**：实测确认本应用 `hunyuan-ocr` 引擎确实跑在 CUDA 上——生产同参启动 llama-server 后显存 1724→3999 MiB（+2.2GB）、进程出现在 nvidia-smi 计算进程表、实载 `nvcuda.dll`/`ggml-cuda.dll`/`cublas64_12.dll`；CUDA 源头 = `D:\tmp\hyocr15\llamacpp\rt\`（llama.cpp cu12.4 自带 CUDA 12 运行时，**本机无系统 CUDA Toolkit/nvcc**，属正常）；新增 `docs/CUDA_ENV.md`（环境地图 + 装新模型决策树 + 坑点）与 `scripts/cuda_report.ps1`（一键体检）。**重大坑点：`hunyuan_server.log` 里搜 `CUDA`/`offload`/`load_tensors` 全 0 命中，但 GPU 确实在用**——该 llama.cpp 构建不打印 device/load_tensors 行，**日志不能用来判断是否上了 GPU**，判据只能用显存增量或进程模块表；另发现 `D:\path` 的 `onnxruntime-gpu` 已被 CPU 包覆盖（`get_available_providers()` 只剩 CPU/Azure），RapidOCR 的 CUDA EP 当前是断的）；2026-09-18（两条排查：① 结构层「连接不上」= GUI 测试按钮 max_tokens=8 + 不透传 reasoning_effort 的正文恒空误报，另 hunyuan 送图漏 numpy 分支致 invalid_image——见坑点 29；② EPUB 整章降级为纯文本的根因=OCR 残留未闭合 HTML 标签 + 渲染层「一失败就整章降级」过粗暴，已补清洗 R12/R13 并加标签平衡抢救（全量 244 本降级清零），同时输出默认改为 MD+TXT——见坑点 30，GUI 默认格式见「配置」）；2026-09-16（UI 图标体系：全界面 emoji/字符符号换成 Segoe Fluent Icons 线性图标——页签/分区标题/按钮/状态/图例/结算页/日志内联字形，新增 core/ui_icons.py，见坑点 28；同日早先：模型配置页新增「OCR 精度」通用区：卡片级渲染 DPI 覆盖 + 送图编码质量/无损 PNG，模型通用、下一批次生效；卡片编辑对话框不再重建 extra 抹掉精度键）；2026-09-06（hy 卡「拉起服务」手动拉起按钮 + 卡片顺序提前 paddle，44fef1a；用户待办五项 GUI 人工走查确认全清）；2026-09-05（backlog 假成品+prompt 膨胀批次：硬交付线第三门→第四门（识别完整性）/ run_output+GUI 重输出空壳拒写 / evidence 候选行跳过目录页去重——针灸学中药学候选末页 18/21→43）；2026-09-05（管线优化批次：MinerU 多块并行 max_concurrent / 标题定位归一化行缓存 / assess_ocr_quality Counter / GUI 缓存重输出一次 generate）；2026-09-05（09-05 错误排查批次：日志带日期戳 / MinerU 成功写文件日志 / GLM 读超时不内部重试 / 半截 PDF 三防线落地 / fallback_order 键名归一化——坑点 27）；2026-08-28（GUI 批次完成效果改版：结算页快照化+完成记录入口 / 左右分栏结果面板 / MinerU 剩余行）；2026-08-27 两批优化（OCR 侧质量门推广全引擎 / MinerU 页质检 / 永久错误不重试；生成侧渲染前置过滤 / 降级缓存 TTL / 质检门换层重试——详见管线段与坑点 23/24；同日修复 MinerU 日额度聚合无参调用全废——坑点 25）
 
 ## 一分钟速览
@@ -94,6 +96,7 @@ db 页记录
 | `model_cards.json` | struct_cards（结构层）+ visual_cards |
 | `config.yaml` | ocr.engines 档位 |
 | `AGENT_WORKFLOW.md` | AI Agent 通用工作流规范（项目固化权威副本，AGENTS.md 顶部有摘要接线）——判定任务 S/M/L 分级、五阶段流程、COMMIT-DISCIPLINE、push 门禁时读 |
+| `docs/quality-audit-2026-10-07.md` + `.trellis/spec/backend/runtime-regression-contracts.md` | 质量审计证据/剩余问题及已实现回归契约（改文本兜底、空白页维护、输出缓存或规划后续优化时读） |
 
 ## 配置
 
@@ -120,7 +123,7 @@ python gui.py
 ```
 
 `--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/markdown/{name}.md`、`output/epub/{name}.epub`、`output/txt/{name}.txt`。
-`--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--save-report` 落盘 JSON 报告。
+`--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--force-ocr` 强制硬识别。报告落盘当前由 `GenerateOptions.save_report_path` 控制，CLI 没有 `--save-report` 参数。
 
 ## 坑点表（都有回归用例锁定，改相关代码前先看测试）
 
@@ -135,10 +138,10 @@ python gui.py
 | 7 | 推理模型关思考 | OpenCode Zen free 系必须 `reasoning_effort:"none"`；glm-5.2 偶发 429（v4-flash 二层秒接）；OpenCode Go 端点 /zen/go/v1（gpt-5.6-luna 区域封锁不可用） |
 | 8 | 切片语义 | 下一章锚点页 [0,锚点行) 归前一章；back_matter hint 必须 ≥60% 页位才可信，内容检测限书后半部 |
 | 9 | 两行拼接过度匹配 | 仅当首行本身是标题短前缀（如「第一章」）才与下行拼接 |
-| 10 | 单测隔离 | tests/test_epub_generator.py 用 `_NoStructLayers` mixin、tests/generation/test_render_report.py setUp patch——不隔离会打真实 LLM 且污染 output/structure_cache |
+| 10 | 单测隔离 | tests/test_epub_generator.py 用 `_NoStructLayers` mixin、tests/generation/test_render_report.py setUp patch；2026-10-07 补齐 `test_recognize_logic.OutputAndCacheTests` 与 `test_text_structure.OutputMarkdownTests` 的结构层/缓存隔离（HTTP 拦截验证零请求）。不隔离会打真实 LLM 且污染 output/structure_cache |
 | 11 | 结构层 Key | 卡片留空字段从 STRUCT_LLM_* env 补齐；独立脚本先 load_env() |
 | 12 | 章数 sanity | 质检门 LLM 大纲章数 ∈[1,120]；glm_headings 锚点来自 OCR 实页无幻觉风险，回归判据按页数放宽（680 页辞典 262 词条真实） |
-| 13 | 识别未完成 | blank 0.98 终判 + engine="blank_inferred"；一次性修复函数改写历史 empty_ocr_text 错误页；GUI 批次前弹汇总 |
+| 13 | 识别未完成 | blank 0.98 终判 + engine="blank_inferred"；一次性修复函数改写历史 empty_ocr_text 错误页；GUI 批次前弹汇总。2026-10-07：维护函数直接解包 `pdf_to_images` 的 `(真实页码, ndarray)`（禁止再套 enumerate），只渲染目标页，复用 `_blank_terminal_judge` 保住不可见标题；仍有 pending 页不可标全书 done，修复后 output 标 pending |
 | 14 | 批量静默丢书 | `run_recognize/run_output` 前置段（add_file/update_file_status 等）在各自 try 之外，WAL 锁竞争会抛；旧串行循环（PaddleOCR 单 worker 强制 workers=1）无 try/except，一本抛错即中断后续书且不入库→凭空消失（实测 6 本只做 3 本）。`run_workflow._safe_do` 兜底：隔离未捕获异常 + 尽力补 error 行 + 标失败，串行/并发两条路径共用（tests/test_batch_isolation.py 锁） |
 | 15 | MinerU 云文档级 | 契约：`POST /api/v4/file-urls/batch`（JSON 拿预签名 PUT）→ `PUT` 原字节（无 Content-Type）→ 系统自动提交 → 轮询 `extract-results/batch/{batch_id}`；单文件 ≤200 页/200MB（client 按 190 页切块，fitz `doc.select` 只导需 OCR 页省额度；多块并行，`max_concurrent` 默认 2——2026-09-05）；按页切分用 `*_content_list_v2.json`（**每页一个块列表**，文本嵌 `content.paragraph_content[]`，页序即 0 基 page_idx）或 `*_content_list.json`（扁平带 page_idx）；页眉/页脚/页码块丢弃，API 水印横幅 `...... MinerU · API ......` 过滤（免费档偶发注入）。run_recognize 检测 `document_level` 走 `_document_ocr_pages`，空 md 页留给逐页兜底（blank 0.98 终判），全失败全部页走逐页；无 key 时主引擎落 paddle（tests/test_mineru_api.py + test_document_ocr.py 锁） |
 | 16 | MinerU 文档级兜底 | `config ocr.engines.mineru.fallback`（**默认 true**，需 key）时：主引擎（GLM）**单页失败/漏页** → `ocr_image` 返回 `document_fallback_needed` 标记（不试 paddle/rapid 链，非熔断原因保留逐页重试），循环后 `_rescue_with_document_fallback` 整批走 `_document_ocr_pages` 补漏，仍漏的页 `_fallback_rescue_pages` 用 `ocr_fallback_only`（paddle→rapid）逐页补；**补漏省额度**：fitz `doc.select` 只把漏页抽成临时 PDF 上传（漏 N 页花 N 页额度，`extra.batch_pages` 记实际页数），不是整本；主引擎不健康（`available=False` 或熔断开）→ **轮询等恢复**（每 2s 查 `primary_ok`，`_wait_for_primary_recovery`；上限 `ocr.document_fallback_wait_seconds` 默认 120s，预计恢复超上限不等待直接切），恢复后 2.7 前用主引擎重试失败页（`_retry_pages_with_primary`），仍失败才整本/整批走 MinerU；熔断+document_fallback 时标记原因含 circuit_breaker、`_ocr_worker` 不重试；GLM 与 MinerU 同时挂 → 页 error 可见失败而非静默慢爬（tests/test_document_ocr.py + test_ocr_router.py 锁） |
