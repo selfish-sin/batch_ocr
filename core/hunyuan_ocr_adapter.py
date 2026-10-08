@@ -188,7 +188,7 @@ class HunyuanOCREngine:
             with open(image, "rb") as f:
                 return base64.b64encode(f.read()).decode(), "png"
         # PIL Image 直接用；其余（numpy ndarray 等）交给 PIL 转换——
-        # 与 glm_ocr_adapter._image_to_base64 / paddleocr_adapter._save_image 同口径。
+        # 与 paddleocr_adapter._save_image 同口径。
         pil = image if isinstance(image, Image.Image) else Image.fromarray(image)
         fmt = self._pick_format(pil)
         buf = io.BytesIO()

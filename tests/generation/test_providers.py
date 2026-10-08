@@ -228,22 +228,19 @@ class TestClassifyError(unittest.TestCase):
         self.assertEqual(
             classify_llm_error(code_prefix="glm")["error_type"], "unknown_glm_error")
 
-    def test_glm_adapter_delegates(self):
-        """glm_ocr_adapter._classify_error 委托共享实现且行为不变。"""
-        import os
-        from core.glm_ocr_adapter import GLMOCREngine
-        # 隔离环境：套件内其他测试可能已加载 .env，让 api_key 从 env 兜底
-        saved = os.environ.pop("GLM_API_KEY", None)
-        try:
-            eng = GLMOCREngine(api_key=None)
-            err = eng._classify_error()
-            self.assertEqual(err["error_type"], "missing_api_key")
-            self.assertEqual(err["error_code"], "glm_missing_api_key")
-        finally:
-            if saved is not None:
-                os.environ["GLM_API_KEY"] = saved
-        eng2 = GLMOCREngine(api_key="k")
-        self.assertEqual(eng2._classify_error(429, "rate")["error_type"], "rate_limited")
+    def test_glm_prefix_error_codes_preserved(self):
+        """code_prefix='glm' 的错误码口径不变（历史记账行与旧日志仍按此解读）。
+
+        GLM-OCR 适配器已于 2026-10-08 删除，但它调用过的共享分类器仍在，
+        这里锁住前缀行为，避免将来改 classify_llm_error 时误伤历史数据。
+        """
+        self.assertEqual(
+            classify_llm_error(has_api_key=False, code_prefix="glm")["error_code"],
+            "glm_missing_api_key")
+        self.assertEqual(
+            classify_llm_error(429, "rate", code_prefix="glm")["error_type"], "rate_limited")
+        self.assertEqual(
+            classify_llm_error(code_prefix="glm")["error_code"], "glm_unknown_glm_error")
 
 
 class TestLoadStructLayers(unittest.TestCase):

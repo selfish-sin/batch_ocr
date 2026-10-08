@@ -182,19 +182,17 @@ class AssemblyOrderTests(unittest.TestCase):
             self.init_error = None
 
     @patch("main.PaddleOCREngine", _Stub)
-    @patch("main.GLMOCREngine", _Stub)
-    @patch("main.RapidOCREngine", _Stub)
     @patch("main.XiaomiOCREngine", _Stub)
+    @patch("main.RapidOCREngine", _Stub)
     def test_xiaomi_before_paddle_in_default_chain(self):
         config = {
             "rapid": {"enabled": True},
-            "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
             "xiaomi": {"enabled": True},
         }
         cards = {
-            "slots": {"ocr": "glm-ocr"},
-            "visual_cards": [{"id": "glm-ocr", "model_id": "glm-ocr", "extra": {}}],
+            "slots": {"ocr": "rapid-ocr"},
+            "visual_cards": [{"id": "rapid-ocr", "is_local": True, "extra": {}}],
         }
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
@@ -203,24 +201,22 @@ class AssemblyOrderTests(unittest.TestCase):
         self.assertLess(ids.index("xiaomi"), ids.index("paddleocr"))
 
     @patch("main.PaddleOCREngine", _Stub)
-    @patch("main.GLMOCREngine", _Stub)
-    @patch("main.RapidOCREngine", _Stub)
     @patch("main.XiaomiOCREngine", _Stub)
+    @patch("main.RapidOCREngine", _Stub)
     def test_xiaomi_disabled_falls_back_to_old_chain(self):
         config = {
             "rapid": {"enabled": True},
-            "glm": {"enabled": True},
             "paddleocr": {"enabled": True},
             "xiaomi": {"enabled": False},
         }
         cards = {
-            "slots": {"ocr": "glm-ocr"},
-            "visual_cards": [{"id": "glm-ocr", "model_id": "glm-ocr", "extra": {}}],
+            "slots": {"ocr": "rapid-ocr"},
+            "visual_cards": [{"id": "rapid-ocr", "is_local": True, "extra": {}}],
         }
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
         self.assertNotIn("xiaomi", ids)
-        self.assertEqual(ids, ["paddleocr", "rapid"])
+        self.assertEqual(ids, ["paddleocr"])
 
     def test_dpi_recommendation(self):
         eng = HunyuanOCREngine(port=_free_port(), auto_start=False)

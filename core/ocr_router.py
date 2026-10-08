@@ -99,6 +99,12 @@ class _CircuitState:
 class OCREngineRouter:
     """Run the selected primary engine and ordered local fallbacks."""
 
+    # 截断检测（带图对比页面暗密度）适用的引擎：这些 VL 引擎成功时把
+    # confidence 写死 0.95、不返回词级明细，没有真实质量信号，乱字/截断页
+    # 只能靠质量门拦。GLM-OCR 已于 2026-10-08 因额度耗尽退役，保留在集合里
+    # 仅兼容历史库回放；hunyuan 同为已退役的 llama.cpp VL，一并保留。
+    _TRUNCATION_GATE_ENGINES = frozenset({"glm", "xiaomi", "hunyuan"})
+
     def __init__(
         self,
         rapid_engine: Any = None,
@@ -352,10 +358,9 @@ class OCREngineRouter:
         if dpi > 0:
             return dpi
         if self.primary_engine_id == "glm":
+            # GLM-OCR 已退役（2026-10-08，额度耗尽）；此分支仅为历史库回放保留。
             # 120 DPI：token 成本与像素数成正比，120≈150 的 64%（省约 36%）；
             # A4 ≈ 992×1403，仍低于 GLM-OCR 原生分辨率上限（~2048）。
-            # 精度口径：100 DPI 中文小字错字率偏高（坑点 23），120 为省 token 的折中，
-            # 若小字掉精度明显可回 150。
             return 120
         if self.primary_engine_id in ("xiaomi", "hunyuan"):
             # 本地 VL 引擎（llama.cpp）：120 DPI 实测满分质量（HunyuanOCR 08-31、
@@ -416,13 +421,15 @@ class OCREngineRouter:
         """OCR 质量门：文本明显乱码 → 返回原因；合格/开关关闭/空文本 → None。
 
         纯文本分支全引擎启用（替换符/非法控制符/单字符刷屏/冷僻符号占比，
-        不需要图）；截断检测（带图对比页面暗密度）只对 GLM 生效——GLM 成功
-        confidence 写死 0.95 没有真实质量信号；其余引擎有词级 confidence 且
-        短输出常合法（章题页等），误伤代价是白烧一页补漏额度。
+        不需要图）；截断检测（带图对比页面暗密度）只对「无词级 confidence」的
+        VL 引擎生效——它们的成功 confidence 写死 0.95 没有真实质量信号，
+        乱字/截断页需要在这里拦下；paddle/rapid 有词级 confidence 且短输出
+        常合法（章题页等），误伤代价是白烧一页补漏额度。
         """
         if not self.quality_gate_enabled or not text:
             return None
-        ok, reason = assess_ocr_quality(text, image if engine_id == "glm" else None)
+        ok, reason = assess_ocr_quality(
+            text, image if engine_id in self._TRUNCATION_GATE_ENGINES else None)
         return None if ok else reason
 
     @staticmethod

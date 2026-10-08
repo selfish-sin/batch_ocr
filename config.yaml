@@ -9,17 +9,16 @@ ocr:
     rapid:
       enabled: true                  # 低档兜底
       confidence_threshold: 0.0
-    glm:
-      enabled: true                  # 云端高档（可选）
     mineru:
       enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
-      fallback: true                 # 主引擎（如 GLM）失败/漏页 → 先 MinerU 补漏，MinerU 仍漏的页再 paddle/rapid
+      fallback: true                 # 主引擎失败/漏页 → 先 MinerU 补漏，MinerU 仍漏的页再 paddle/rapid
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）
       # 旧的 hunyuan.enabled 配置键已退役；若仍存在会被忽略（引擎已从链路移除）
     # 逐页 fallback 链顺序（卡片 id；文档级引擎 mineru-ocr 只能当主引擎，不进此链）
-    fallback_order: ["glm-ocr", "xiaomi-ocr", "paddleocr", "rapid-ocr"]
+    # GLM-OCR 已于 2026-10-08 因额度耗尽退役；残留的 glm 配置键会被忽略
+    fallback_order: ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
 
   # 熔断器：主引擎连续失败 failure_threshold 次后直接走 fallback；
   # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
@@ -34,7 +33,8 @@ ocr:
 
   # OCR 质量门：任一引擎返回文本但明显乱码（替换符/控制符/单字符刷屏/
   # 冷僻符号>15%）→ 视同识别失败走兜底链；主引擎与兜底各层都拦，
-  # MinerU 回填页也过门；带图截断检测只对 GLM 生效
+  # MinerU 回填页也过门；带图截断检测只对无词级 confidence 的 VL 引擎生效
+  # （原为 GLM，GLM 退役后改为 Xiaomi-OCR-0）
   quality_gate:
     enabled: true
 
@@ -43,7 +43,7 @@ ocr:
 
 batch:
   max_workers: 1
-  ocr_workers: 0                     # 0=自动（GLM/Rapid→2，PaddleOCR→1）
+  ocr_workers: 0                     # 0=自动（Rapid→2，PaddleOCR/Xiaomi→1）
   file_filter:
     extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"]
     min_size: 0

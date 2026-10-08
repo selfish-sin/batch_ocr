@@ -6,7 +6,7 @@
 - 错误一律返回 {"error_type": ...} 不抛异常，让上层兜底（项目硬约定）
 - 单层内网络/限流类错误指数退避重试 max_retries 次；JSON 解析失败不重试网络
 - 带 retry_feedback 时可对同层重问一次（把反馈拼进 user 消息）
-- 错误分类与 glm_ocr_adapter._classify_error 单点统一（本模块为唯一定义处）
+- 错误分类与各引擎适配器单点统一（本模块为唯一定义处）
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ _RETRYABLE_ERRORS = {"network_error", "rate_limited", "server_error", "timeout"}
 def build_retry_session() -> "requests.Session":
     """构建带自动重试的 requests Session（应对间歇性网络抖动）。
 
-    glm_ocr_adapter 与本模块共用同一实现（单点定义）。
+    MinerU 云适配器与本模块共用同一实现（单点定义）。
     """
     import requests
     from requests.adapters import HTTPAdapter
@@ -67,8 +67,10 @@ def classify_llm_error(status_code=None, body="", exception=None, *,
                        has_api_key=True, code_prefix="llm") -> dict:
     """把 LLM API 失败原因归类，方便日志/报告统计。
 
-    单点定义：glm_ocr_adapter._classify_error 委托本函数（前缀 glm），
-    vlm/struct 层直接使用（前缀 llm）。分类口径必须与旧 GLM 行为逐分支一致。
+    单点定义：各调用方（结构层、MinerU 适配器）直接使用本函数并传各自前缀；
+    vlm/struct 层用前缀 llm，mineru 用前缀 mineru。
+    GLM-OCR 适配器已于 2026-10-08 删除（额度耗尽），其前缀 glm 的历史记账行
+    仍按本函数的分类口径解读，故 code_prefix="glm" 的行为不得改动。
     """
     text = (body or "")
     if exception is not None:

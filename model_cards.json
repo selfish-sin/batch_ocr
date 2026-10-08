@@ -1,22 +1,8 @@
 {
   "slots": {
-    "ocr": "glm-ocr"
+    "ocr": "mineru-ocr"
   },
   "visual_cards": [
-    {
-      "id": "glm-ocr",
-      "name": "GLM-OCR",
-      "provider": "智谱AI",
-      "type": "visual",
-      "model_id": "glm-ocr",
-      "base_url": "https://open.bigmodel.cn/api/paas/v4",
-      "api_key": "",
-      "builtin": true,
-      "extra": {
-        "qpm": 60,
-        "max_concurrent": 2
-      }
-    },
     {
       "id": "xiaomi-ocr",
       "name": "Xiaomi-OCR-0（本地 / llama.cpp）",

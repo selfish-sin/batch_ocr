@@ -1,7 +1,9 @@
-"""MinerU 当日页数额度聚合测试（Database 直测 + GUI 文案纯函数）。
+"""MinerU 当日额度聚合测试（Database 直测 + GUI 文案纯函数）。
 
-MinerU 一条 usage = 一个文档块，页数藏在 extra.batch_pages——不聚合就
-答不出「免费 1000 页/天还剩多少」（2026-08-27 修复可见性盲区）。
+2026-10-08 更正：**计费单位是「文件份数」不是「页」**——MinerU 后台显示
+「今日解析文件数 / 5000」，一次任务提交扣 1 份，与该文件页数无关（实测
+8 页书提交即扣 1 份）。展示口径改用 `get_mineru_daily_files`（COUNT 提交数）；
+旧的 `get_mineru_daily_pages`（SUM batch_pages）保留但不再用于额度展示。
 """
 
 import os
@@ -77,23 +79,77 @@ class MineruDailyPagesTests(unittest.TestCase):
         self.assertEqual(pages, 50)
 
 
+class MineruDailyFilesTests(unittest.TestCase):
+    """2026-10-08 起展示口径 = **文件份数**（MinerU 按文件计费，不按页）。
+
+    一次任务提交 = 1 份，与该文件多少页无关：8 页的书与 190 页的书都扣 1 份。
+    旧 `get_mineru_daily_pages`（SUM batch_pages）保留但不再用于展示。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def test_counts_submissions_not_pages(self):
+        _insert_call(self.db, "mineru", '{"batch_pages": 8}', "2026-08-27 10:00:00")
+        _insert_call(self.db, "mineru", '{"batch_pages": 190}', "2026-08-27 12:30:00")
+        # 别的引擎、别的日期都不算
+        _insert_call(self.db, "glm", '{"chars": 500}', "2026-08-27 13:00:00")
+        _insert_call(self.db, "mineru", '{"batch_pages": 999}', "2026-08-26 09:00:00")
+
+        self.assertEqual(self.db.get_mineru_daily_files("2026-08-27"), 2,
+                         "2 次提交 = 2 份，与 batch_pages 8/190 无关")
+        self.assertEqual(self.db.get_mineru_daily_files("2030-01-01"), 0)
+
+    def test_counts_failed_submissions_too(self):
+        """失败任务同样可能已占用配额，按已用示警更安全（与旧口径一致）。"""
+        _insert_call(self.db, "mineru", '{"batch_pages": 5}', "2026-08-27 10:00:00",
+                     status="error")
+        self.assertEqual(self.db.get_mineru_daily_files("2026-08-27"), 1)
+
+    def test_no_arg_defaults_to_today(self):
+        """无参调用（GUI 用量页 + CLI 开始前/完成汇总）聚合本地今天。"""
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        _insert_call(self.db, "mineru", '{"batch_pages": 50}', now)
+        _insert_call(self.db, "mineru", '{"batch_pages": 999}', "2020-01-01 09:00:00")
+        self.assertEqual(self.db.get_mineru_daily_files(), 1)
+
+    def test_no_arg_binds_one_param(self):
+        """回归坑点 25：params=None 是「不绑参数」，SQL 带 ? 会 0 绑定抛错。"""
+        import inspect
+        src = inspect.getsource(Database.get_mineru_daily_files)
+        self.assertIn("(day,)", src,
+                      "必须恒绑定 1 个参数，不能传 None")
+
+
 class MineruQuotaTextTests(unittest.TestCase):
+    """文案口径：5000 份文件/天（2026-10-08 后台截图 + 真实调用实测更正）。"""
+
     def test_levels(self):
-        self.assertEqual(mineru_quota_text(0), ("今日 MinerU：0 / 1,000 页", "ok"))
-        self.assertEqual(mineru_quota_text(799), ("今日 MinerU：799 / 1,000 页", "ok"))
+        self.assertEqual(mineru_quota_text(0), ("今日 MinerU：0 / 5,000 份", "ok"))
         self.assertEqual(
-            mineru_quota_text(800), ("今日 MinerU：800 / 1,000 页（余额偏少）", "warn"))
+            mineru_quota_text(3999), ("今日 MinerU：3,999 / 5,000 份", "ok"))
+        # 阈值 = cap * 0.8 = 4000，达线即 warn
         self.assertEqual(
-            mineru_quota_text(1000),
-            ("今日 MinerU：1,000 / 1,000 页（额度已用完，走本地引擎）", "full"))
+            mineru_quota_text(4000),
+            ("今日 MinerU：4,000 / 5,000 份（余额偏少）", "warn"))
         self.assertEqual(
-            mineru_quota_text(1234),
-            ("今日 MinerU：1,234 / 1,000 页（额度已用完，走本地引擎）", "full"))
+            mineru_quota_text(5000),
+            ("今日 MinerU：5,000 / 5,000 份（额度已用完，走本地引擎）", "full"))
+        self.assertEqual(
+            mineru_quota_text(6000),
+            ("今日 MinerU：6,000 / 5,000 份（额度已用完，走本地引擎）", "full"))
 
     def test_bad_input_tolerated(self):
         text, level = mineru_quota_text(None)
-        self.assertIn("0 / 1,000", text)
+        self.assertIn("0 / 5,000", text)
         self.assertEqual(level, "ok")
+
+    def test_unit_is_files_not_pages(self):
+        """口径防回归：文案不得再出现「页」，也不得再显示 1,000 上限。"""
+        text, _ = mineru_quota_text(123)
+        self.assertNotIn("页", text)
+        self.assertIn("份", text)
 
 
 class MineruQuotaRemainingTextTests(unittest.TestCase):
@@ -102,23 +158,26 @@ class MineruQuotaRemainingTextTests(unittest.TestCase):
     def test_levels(self):
         self.assertEqual(
             mineru_quota_text(0, remaining=True),
-            ("MinerU 今日剩余：1,000 / 1,000 页", "ok"))
+            ("MinerU 今日剩余：5,000 / 5,000 份", "ok"))
         self.assertEqual(
             mineru_quota_text(200, remaining=True),
-            ("MinerU 今日剩余：800 / 1,000 页", "ok"))
+            ("MinerU 今日剩余：4,800 / 5,000 份", "ok"))
         self.assertEqual(
-            mineru_quota_text(800, remaining=True),
-            ("MinerU 今日剩余：200 / 1,000 页（余额偏少）", "warn"))
+            mineru_quota_text(3999, remaining=True),
+            ("MinerU 今日剩余：1,001 / 5,000 份", "ok"))
         self.assertEqual(
-            mineru_quota_text(1000, remaining=True),
-            ("MinerU 今日剩余：0 / 1,000 页（额度已用完，走本地引擎）", "full"))
+            mineru_quota_text(4000, remaining=True),
+            ("MinerU 今日剩余：1,000 / 5,000 份（余额偏少）", "warn"))
         self.assertEqual(
-            mineru_quota_text(1234, remaining=True),
-            ("MinerU 今日剩余：0 / 1,000 页（额度已用完，走本地引擎）", "full"))
+            mineru_quota_text(5000, remaining=True),
+            ("MinerU 今日剩余：0 / 5,000 份（额度已用完，走本地引擎）", "full"))
+        self.assertEqual(
+            mineru_quota_text(6000, remaining=True),
+            ("MinerU 今日剩余：0 / 5,000 份（额度已用完，走本地引擎）", "full"))
 
     def test_bad_input_tolerated(self):
         text, level = mineru_quota_text(None, remaining=True)
-        self.assertIn("1,000 / 1,000", text)
+        self.assertIn("5,000 / 5,000", text)
         self.assertEqual(level, "ok")
 
 

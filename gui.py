@@ -209,23 +209,30 @@ def should_autoclear_import(error_cnt, skipped_cnt):
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
-def mineru_quota_text(pages_today, daily_cap=1000, remaining=False):
+# MinerU 免费额度：**每日 5000 份文件**（账号级、按自然日重置）。
+# 2026-10-08 后台截图 + 真实调用实测更正——计费单位是「文件」不是「页」：
+# 提交一次任务扣 1 份，与该文件页数无关（实测 8 页书提交即扣 1 份）。
+# 单点定义，改口径只改这里（配合 core/database.get_mineru_daily_files）。
+MINERU_DAILY_FILE_CAP = 5000
+
+
+def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=False):
     """MinerU 当日额度文案。
 
     返回 (text, level)，level∈{ok, warn(≥80%), full(≥100%)}。
     remaining=True 用「剩余」视角（结算页/批次完成面板），默认「已用」
     视角（用量页）；两种视角阈值口径一致，单点在本函数。
-    MinerU 免费额度 1000 页/天（账号级、按自然日重置），是「整本切不切
-    MinerU」的决策依据，必须在用量页一眼可见。
+    单位是**文件份数**（见 MINERU_DAILY_FILE_CAP），不是页数——展示成页数
+    会与 MinerU 后台的「今日解析文件数」对不上。
     """
     try:
-        n = max(0, int(pages_today or 0))
+        n = max(0, int(files_today or 0))
     except Exception:
         n = 0
     if remaining:
-        text = f"MinerU 今日剩余：{max(0, daily_cap - n):,} / {daily_cap:,} 页"
+        text = f"MinerU 今日剩余：{max(0, daily_cap - n):,} / {daily_cap:,} 份"
     else:
-        text = f"今日 MinerU：{n:,} / {daily_cap:,} 页"
+        text = f"今日 MinerU：{n:,} / {daily_cap:,} 份"
     if daily_cap and n >= daily_cap:
         return text + "（额度已用完，走本地引擎）", "full"
     if daily_cap and n >= daily_cap * 0.8:
@@ -2114,7 +2121,7 @@ class BatchOCRGUI:
                 # 耗时预估按当前所选引擎档
                 card_id = self.slot_vars["ocr"].get().strip()
                 per_page = 2.0
-                for k, v in (("glm", 2.0), ("paddle", 3.0), ("rapid", 1.0)):
+                for k, v in (("xiaomi", 2.7), ("glm", 2.0), ("paddle", 3.0), ("rapid", 1.0)):
                     if k in card_id:
                         per_page = v
                         break
@@ -2324,9 +2331,13 @@ class BatchOCRGUI:
             if engine == "pdf_text":
                 eng_text = " 文字提取（PDF文本层，无OCR）"
                 color, icon = "#2e7d32", "doc"
-            elif engine in ("glm", "glm-ocr"):
-                eng_text = " OCR · GLM 视觉模型"
+            elif engine in ("xiaomi", "xiaomi-ocr"):
+                eng_text = " OCR · 小米视觉模型（本地）"
                 color, icon = "#1677ff", "search"
+            elif engine in ("glm", "glm-ocr"):
+                # GLM-OCR 已退役（额度耗尽）；仅用于历史库记录的展示
+                eng_text = " OCR · GLM 视觉模型（已退役）"
+                color, icon = "#888", "search"
             elif engine == "rapid":
                 eng_text = " OCR · Rapid 本地引擎"
                 color, icon = "#9a6700", "search"
@@ -2752,7 +2763,7 @@ class BatchOCRGUI:
             db = Database(db_path)
             try:
                 self._quota_line = mineru_quota_text(
-                    db.get_mineru_daily_pages(), remaining=True)
+                    db.get_mineru_daily_files(), remaining=True)
             finally:
                 db.close()
         except Exception as e:
@@ -2959,11 +2970,13 @@ class BatchOCRGUI:
         # ── 文本识别进度 ──
         if stage == "文本识别":
             eng_names = {
-                "glm": "GLM云端", "glm-ocr": "GLM云端",
+                "xiaomi": "小米本地视觉", "xiaomi-ocr": "小米本地视觉",
                 "paddleocr": "PaddleOCR中层", "paddleocr-vl": "PaddleOCR中层",
                 "rapid": "RapidOCR兜底",
                 "rapid-ocr": "RapidOCR兜底",
                 "pdf_text": "PDF文本提取",
+                # GLM-OCR 已退役（额度耗尽）；保留键仅用于历史记录展示
+                "glm": "GLM云端（已退役）", "glm-ocr": "GLM云端（已退役）",
             }
             eng_text = eng_names.get(engine, engine)
             err_text = f" · ⚠{err_count}错" if err_count else ""
@@ -3394,7 +3407,7 @@ class BatchOCRGUI:
         tk.Label(
             btn_row, textvariable=self.usage_status_var, bg=T.BG, fg=T.MUTED, font=self._font(9),
         ).pack(side="left", padx=10)
-        # 当日 MinerU 页数额度（免费 1000 页/天）——整本切不切 MinerU 的决策依据
+        # 当日 MinerU 额度（免费 5000 份文件/天）——整本切不切 MinerU 的决策依据
         self.mineru_quota_var = tk.StringVar(value="")
         self.mineru_quota_label = tk.Label(
             btn_row, textvariable=self.mineru_quota_var,
@@ -3506,8 +3519,8 @@ class BatchOCRGUI:
         db.close()
 
     def _update_mineru_quota(self, db):
-        """刷新用量页右上角的当日 MinerU 页数额度提示。"""
-        text, level = mineru_quota_text(db.get_mineru_daily_pages())
+        """刷新用量页右上角的当日 MinerU 额度提示（按文件份数）。"""
+        text, level = mineru_quota_text(db.get_mineru_daily_files())
         self.mineru_quota_var.set(text)
         self.mineru_quota_label.configure(
             fg=MINERU_QUOTA_COLORS.get(level, T.MUTED))
@@ -3610,9 +3623,6 @@ class BatchOCRGUI:
         return {
             "slots": {"ocr": "paddleocr"},
             "visual_cards": [
-                {"id": "glm-ocr", "name": "GLM-OCR", "provider": "智谱AI", "type": "visual",
-                 "model_id": "glm-ocr", "base_url": "https://open.bigmodel.cn/api/paas/v4",
-                 "api_key": "", "builtin": True, "extra": {"qpm": 60, "max_concurrent": 2}},
                 {"id": "paddleocr", "name": "PaddleOCR（中层 / Markdown）",
                  "provider": "本地引擎", "type": "visual",
                  "model_id": "PP-OCRv5_mobile", "is_local": True, "builtin": True,
@@ -3646,9 +3656,13 @@ class BatchOCRGUI:
         cards.setdefault("visual_cards", [])
         cards.setdefault("text_cards", [])
 
+        # GLM-OCR 于 2026-10-08 因额度耗尽退役：老配置槽位迁到本地 Xiaomi-OCR-0
+        if cards["slots"].get("ocr") == "glm-ocr":
+            cards["slots"]["ocr"] = "xiaomi-ocr"
+
         # 退役卡：旧 VL 槽位、MinerU 槽位都迁到经典 PaddleOCR 中层
         retired = {"paddleocr-vl", "paddleocr-vl-1.5",
-                   "mineru", "mineru-pipeline"}
+                   "mineru", "mineru-pipeline", "glm-ocr"}
         cards["visual_cards"] = [
             c for c in cards["visual_cards"]
             if c.get("id") not in retired
@@ -3656,7 +3670,7 @@ class BatchOCRGUI:
         if cards["slots"].get("ocr") in retired or not cards["slots"].get("ocr"):
             cards["slots"]["ocr"] = "paddleocr"
         if cards["slots"].get("ocr") == "rapid-ocr":
-            # 若用户仍停在纯 Rapid，升级提示为中层默认（不强制改用户主动选择 glm）
+            # 若用户仍停在纯 Rapid，升级提示为中层默认（不强制改用户主动选择）
             pass
         cards["slots"].setdefault("ocr", "paddleocr")
 
@@ -3738,11 +3752,6 @@ class BatchOCRGUI:
             if not found and value:
                 env_lines.append(f"{key}={value}")
 
-        # GLM 卡 Key 空值跳过（Key 只存 .env，防 git 泄露时不能反向清空）
-        glm_card = self._find_card("glm-ocr", "visual")
-        if glm_card and glm_card.get("api_key"):
-            _set_env("GLM_API_KEY", glm_card.get("api_key", ""))
-
         # 结构恢复层同步写 .env（空值跳过：Key 只存 .env，防 git 泄露时不能反向清空）
         layers = ((self.cards.get("struct_cards") or {}).get("layers")) or []
         if layers:
@@ -3773,7 +3782,6 @@ class BatchOCRGUI:
 
     # 卡片 id → .env 变量名（Key 只存 .env，卡片 api_key 留空时凭此判定"已配置"）
     _ENV_KEY_FOR_CARD = {
-        "glm-ocr": "GLM_API_KEY",
         "mineru-ocr": "MINERU_API_KEY",
     }
 
@@ -3914,19 +3922,17 @@ class BatchOCRGUI:
     DPI_CHOICES = ["120", "150", "200", "240", "300"]
     IMG_QUALITY_CHOICES = ["90", "92", "95", "98"]
     # 送图编码由卡片控制的引擎（其余引擎本地直接读原图，编码设置无意义）
-    IMG_QUALITY_ENGINES = {"glm-ocr", "xiaomi-ocr"}
+    IMG_QUALITY_ENGINES = {"xiaomi-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
     PRECISION_DOC_LEVEL = {"mineru-ocr"}
     # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
-        "glm-ocr": "120 DPI",
         "xiaomi-ocr": "120 DPI",
         "paddleocr": "150 DPI",
         "rapid-ocr": "150~200 DPI",
         "mineru-ocr": "不适用",
     }
     DEFAULT_DPI_VALUE = {
-        "glm-ocr": 120,
         "xiaomi-ocr": 120,
         "paddleocr": 150,
         "rapid-ocr": 150,
@@ -4175,16 +4181,11 @@ class BatchOCRGUI:
                 "bytes": None, "fmt": None}
         if card_id not in BatchOCRGUI.IMG_QUALITY_ENGINES:
             return spec  # 本地引擎直读原图 / 文档级上传 PDF 原件：无送图编码环节
-        if card_id == "glm-ocr":
-            from core.glm_ocr_adapter import GLMOCREngine
-            eng = GLMOCREngine(api_key="", image_quality=quality,
-                               image_format="png" if lossless else None)
-        else:
-            # 本地 llama.cpp 送图引擎（Xiaomi-OCR-0 等）：卡片级编码参数
-            eng = BatchOCRGUI._build_local_server_engine(
-                {"id": card_id,
-                 "extra": {"image_quality": quality,
-                           "image_format": "png" if lossless else "jpeg"}})
+        # 本地 llama.cpp 送图引擎（Xiaomi-OCR-0）：卡片级编码参数
+        eng = BatchOCRGUI._build_local_server_engine(
+            {"id": card_id,
+             "extra": {"image_quality": quality,
+                       "image_format": "png" if lossless else "jpeg"}})
         b64 = eng._image_to_base64(img)
         spec["bytes"] = len(b64) * 3 // 4  # base64 还原为原始字节量级
         spec["fmt"] = "PNG" if lossless else "JPEG"

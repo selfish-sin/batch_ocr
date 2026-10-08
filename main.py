@@ -35,7 +35,6 @@ from core.env_loader import load_env; load_env()
 from core.database import Database
 from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
-from core.glm_ocr_adapter import GLMOCREngine
 from core.paddleocr_adapter import PaddleOCREngine
 from core.ocr_router import OCREngineRouter, assess_ocr_quality
 from core.pdf_utils import (get_pdf_page_count, pdf_to_images, image_to_array,
@@ -126,8 +125,7 @@ def _thread_local_ocr_router(base):
 
     RapidOCR 不保证线程安全（见 core/ocr_engine.py 类注释：多 worker 应各自
     create_engine()），因此把主 router 中的 RapidOCR 替换为本线程独立创建的
-    实例；GLM 为网络引擎，继续与主 router 共享
-    （共享同一限流器才能保持 QPM/并发限制有效）。
+    实例；其余引擎（Xiaomi-OCR-0 / PaddleOCR worker）继续与主 router 共享。
     与主 router 共享记账容器/文件上下文，以及同一主引擎的熔断状态；主
     router 的 take_usage() 多次 drain 仍能收集本线程的 RapidOCR 明细。
     """
@@ -149,7 +147,7 @@ def _thread_local_ocr_router(base):
         cb_cooldown_sec=base._cb_cooldown_sec,
         cb_cooldown_cap=base._cb_cooldown_cap,
         # 文档级兜底（MinerU）必须随镜像携带：漏传则多 worker 下逐页链丢
-        # 掉 MinerU 前置补漏，直接退化成 paddle→rapid（GLM/Rapid 默认 2 worker）
+        # 掉 MinerU 前置补漏，直接退化成 paddle→rapid
         document_fallback=base.document_fallback,
         document_fallback_wait_seconds=base.document_fallback_wait_seconds,
         quality_gate_enabled=base.quality_gate_enabled,
@@ -580,7 +578,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 render_dpi = 150 if total_pages > 300 else (200 if total_pages > 100 else 300)
             if class_ratio > 0.3 and not force_ocr:
                 # 混合 PDF 文本页走文本层，OCR 页可降 DPI；但降后不低于 144，
-                # 且基准本身低于 144 时（glm 120）不得反向抬高
+                # 且基准本身低于 144 时（小米 120）不得反向抬高
                 if isinstance(render_dpi, (int, float)):
                     render_dpi = max(min(int(render_dpi), 144), int(render_dpi) - 56)
                 else:
@@ -752,7 +750,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                         pn, res.get("primary_error_type"))
                                     le = res.get("error") or "document_fallback_needed"
                                     break
-                                # 主引擎单页失败（非熔断，GLM 断页漏页）：保留重试，
+                                # 主引擎单页失败（非熔断，主引擎断页漏页）：保留重试，
                                 # 重试穷尽后由文档级兜底补漏（MinerU → 剩余页 paddle/rapid）
                                 le = res.get("error") or "document_fallback_needed"
                                 if att < max_retries:
@@ -1196,15 +1194,16 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         file_page_counts[f] = max(1, count)
         total_pages += file_page_counts[f]
 
-    # 任务开始前报当日 MinerU 页数额度（用户决策 2026-08-27：不做专属 UI，
+    # 任务开始前报当日 MinerU 额度（用户决策 2026-08-27：不做专属 UI，
     # 写日志即可——开始前此行、完成后看资源消耗汇总里的同款行）。
-    # 免费额度 1000 页/天，是「整本切不切 MinerU」的决策依据。
+    # 免费额度 5000 份文件/天，**按文件计费不是按页**（2026-10-08 后台截图
+    # + 真实调用实测：8 页书提交扣 1 份），是「整本切不切 MinerU」的决策依据。
     try:
-        mineru_used = db.get_mineru_daily_pages()
-        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / 1000 页"
-              f"（免费额度，按自然日重置）", flush=True)
+        mineru_used = db.get_mineru_daily_files()
+        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / 5000 份"
+              f"（免费额度，按文件计费、按自然日重置）", flush=True)
     except Exception as e:
-        logger.warning("读取当日 MinerU 页数失败: %s", e)
+        logger.warning("读取当日 MinerU 用量失败: %s", e)
 
     def do(fp):
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
@@ -1315,15 +1314,15 @@ def _load_config():
         "ocr": {
             "engines": {
                 "rapid": {"enabled": True, "confidence_threshold": 0.0},
-                "glm":   {"enabled": True},
+                "xiaomi": {"enabled": True},         # 本地 VL 主引擎（llama.cpp，免 Key）
                 "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
                 "mineru": {"enabled": True, "fallback": True},  # 云端文档级（需 MINERU_API_KEY；主引擎失败页先 MinerU 补漏再 paddle/rapid）
-                "fallback_order": ["glm-ocr", "paddleocr", "rapid-ocr"],
+                "fallback_order": ["xiaomi-ocr", "paddleocr", "rapid-ocr"],
             },
             "circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 30,
                                 "max_cooldown_seconds": 300},
             "document_fallback_wait_seconds": 120,
-            "quality_gate": {"enabled": True},  # GLM 乱码文本视同识别失败走兜底
+            "quality_gate": {"enabled": True},  # 乱码文本视同识别失败走兜底
             "preprocess": {"denoise": True},
         },
         "batch": {
@@ -1392,6 +1391,16 @@ def _resolve_ocr_card(cards, requested_card_id=None):
         else:
             source = "model_cards.json:slots.ocr→paddleocr(migrated)"
 
+    # GLM-OCR 已退役（2026-10-08，额度耗尽）：老配置槽位迁到本地 Xiaomi-OCR-0。
+    # 与 gui.py 的同名迁移保持一致——否则卡片删掉后 CLI 会直接报「无效卡片」。
+    if card_id == "glm-ocr":
+        logger.warning("OCR 卡片 glm-ocr 已退役，解析为 xiaomi-ocr（本地首选）")
+        card_id = "xiaomi-ocr"
+        if requested_card_id is not None:
+            source = "--ocr-card→xiaomi-ocr(migrated)"
+        else:
+            source = "model_cards.json:slots.ocr→xiaomi-ocr(migrated)"
+
     card = next(
         (item for item in (cards or {}).get("visual_cards", []) if item.get("id") == card_id),
         None,
@@ -1459,25 +1468,28 @@ def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None):
 
 
 def _warmup_local_engines(ocr) -> None:
-    """在批量开始前唤醒需要常驻进程的本地 OCR（PaddleOCR 中层）。
+    """在批量开始前唤醒需要常驻进程的本地 OCR（PaddleOCR worker）。
+
+    **只预热当主引擎的 paddle**（2026-10-08）：PaddleOCR worker 冷启动实测 8~82s
+    （日志样本 34/35/22/26/8/43/82/52），而它全历史只处理过 366 页（对照主引擎
+    7.9 万页）。它现在只是兜底链的一层，绝大多数批次一页都用不上——无条件预热等于
+    每批白付几十秒。兜底时由 `ensure_ready()` 按需冷启动（主引擎失败会等它，
+    那几十秒本来就必须付），不在这里提前付。
 
     RapidOCR 进程内加载，无需预热。失败只打日志，不中断流程。
     """
     if ocr is None:
         return
-    engines = []
     primary = getattr(ocr, "primary", None)
+    if primary is None:
+        return
     primary_id = getattr(ocr, "primary_engine_id", "") or ""
-    if primary is not None:
-        engines.append((primary_id or "primary", primary))
-    for eid, eng in getattr(ocr, "_fallbacks", []) or []:
-        if eng is not None and eng is not primary:
-            engines.append((eid, eng))
+
+    engines = []
+    if primary_id == "paddleocr" or "paddle" in type(primary).__name__.lower():
+        engines.append((primary_id or "paddleocr", primary))
 
     for eid, eng in engines:
-        name = type(eng).__name__.lower()
-        if "paddle" not in name and eid != "paddleocr":
-            continue
         ensure = getattr(eng, "ensure_ready", None)
         if not callable(ensure):
             continue
@@ -1509,17 +1521,17 @@ def _warmup_local_engines(ocr) -> None:
 
 # 逐页 fallback 链默认顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
 # 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
-# xiaomi-ocr = Xiaomi-OCR-0 本地（llama.cpp，0.8B VL），2026-09-30 接入，
-# 取代已退役的 hunyuan-ocr；插在 paddle 之前。
-_DEFAULT_FALLBACK_ORDER = ["glm-ocr", "xiaomi-ocr", "paddleocr", "rapid-ocr"]
+# GLM-OCR 于 2026-10-08 因额度耗尽退役（见 docs/xiaomi_ocr0_feasibility.md §5.1）；
+# 本地 Xiaomi-OCR-0（llama.cpp，0.8B VL）升为首选，取代 glm-ocr / 已退役的 hunyuan-ocr。
+_DEFAULT_FALLBACK_ORDER = ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
 
 
 def _inject_card_precision(engine, card):
     """把卡片「OCR 精度」的 render_dpi 注入引擎实例（router.get_recommended_dpi 读取）。
 
     模型通用：任何引擎都能被卡片显式 DPI 覆盖；0 / 缺失 = 用引擎内置默认，
-    保持 GLM=120 / Hunyuan=120 / Paddle=150 / Rapid=150~200 的既有口径。
-    图片质量/格式是引擎构造期参数（GLM/Hunyuan 各自解析卡片 extra），不走这里。
+    保持 Xiaomi=120 / Paddle=150 / Rapid=150~200 的既有口径。
+    图片质量/格式是引擎构造期参数（由各适配器解析卡片 extra），不走这里。
     """
     if engine is None or not isinstance(card, dict):
         return
@@ -1543,23 +1555,22 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     """Create the selected OCR primary with a full fallback chain.
 
     档位：
-      高 = GLM（云端）/ MinerU（云端文档级，可选卡 mineru-ocr）
-      本 = Xiaomi-OCR-0（llama.cpp 本地，09-30 接入）
+      高 = MinerU（云端文档级，可选卡 mineru-ocr）
+      本 = Xiaomi-OCR-0（llama.cpp 本地，09-30 接入；10-08 GLM-OCR 退役后为本地首选）
       中 = 经典 PaddleOCR（本地，非 VL）
       低 = RapidOCR 兜底
-    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代。
-    Fallback 顺序：GLM → Xiaomi-OCR-0 → PaddleOCR → Rapid（文档级引擎不进 fallback），
+    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代；
+    GLM-OCR 因额度耗尽于 2026-10-08 退役（适配器与卡片已删，回滚见 git 历史）。
+    Fallback 顺序：Xiaomi-OCR-0 → PaddleOCR → Rapid（文档级引擎不进 fallback），
     顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
     card_id = card["id"]
 
     rapid_cfg = (ocr_eng_cfg.get("rapid", {}) or {})
-    glm_cfg = (ocr_eng_cfg.get("glm", {}) or {})
     paddle_cfg = (ocr_eng_cfg.get("paddleocr", {}) or {})
     mineru_cfg = (ocr_eng_cfg.get("mineru", {}) or {})
     rapid_enabled = rapid_cfg.get("enabled", True)
-    glm_enabled = glm_cfg.get("enabled", True)
     paddle_enabled = paddle_cfg.get("enabled", True)
     mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
     mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
@@ -1579,34 +1590,6 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             engine_map["rapid-ocr"] = ("rapid", rapid)
         except Exception as exc:
             logger.error("RapidOCR engine construction failed: %s", exc, exc_info=True)
-
-    # GLM（高档云端）
-    glm_engine = None
-    if glm_enabled:
-        glm_card = next(
-            (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "glm-ocr"),
-            None,
-        ) or {}
-        glm_key = (glm_card.get("api_key") or "").strip() or os.getenv("GLM_API_KEY") or ""
-        if glm_key:
-            try:
-                glm_extra = glm_card.get("extra") or {}
-                glm_engine = GLMOCREngine(
-                    api_key=glm_key,
-                    base_url=glm_card.get("base_url") or None,
-                    model=glm_card.get("model_id") or None,
-                    qpm=glm_extra.get("qpm", 60),
-                    max_concurrent=glm_extra.get("max_concurrent", 2),
-                    # 卡片「OCR 精度」（模型配置页可调）：渲染 DPI / 送图编码
-                    render_dpi=glm_extra.get("render_dpi", 0),
-                    image_quality=glm_extra.get("image_quality", 95),
-                    image_format=glm_extra.get("image_format"),
-                )
-                engine_map["glm-ocr"] = ("glm", glm_engine)
-            except Exception as exc:
-                logger.error("GLM OCR engine construction failed: %s", exc, exc_info=True)
-        else:
-            logger.info("GLM-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
 
     # MinerU 云（文档级）：整 PDF 上传解析，按页回填 markdown（T11）
     mineru_engine = None
@@ -1691,14 +1674,15 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         primary = rapid
         primary_id = "rapid"
 
-    # --- Fallback: VLM → GLM → PaddleOCR → Rapid（顺序可配） ---
+    # --- Fallback: Xiaomi-OCR-0 → PaddleOCR → Rapid（顺序可配） ---
     fallback_order = ocr_eng_cfg.get("fallback_order") or _DEFAULT_FALLBACK_ORDER
     if not isinstance(fallback_order, (list, tuple)):
         logger.warning(
             "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
         fallback_order = _DEFAULT_FALLBACK_ORDER
     # 旧配置/旧默认链里的短键名（glm/mineru/xiaomi/hunyuan/rapid）归一化成 engine_map
-    # 的注册键，避免每次启动刷「Fallback 引擎 mineru 未配置或未构建成功」误导日志
+    # 的注册键，避免每次启动刷「Fallback 引擎 mineru 未配置或未构建成功」误导日志。
+    # glm-ocr 保留归一化：老配置里还写着它，映射后走「未构建成功，跳过」而不是被当成未知卡。
     fallback_order = [
         {"glm": "glm-ocr", "mineru": "mineru-ocr",
          "xiaomi": "xiaomi-ocr", "hunyuan": "hunyuan-ocr",
@@ -1758,7 +1742,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             (circuit_breaker_cfg or {}).get("max_cooldown_seconds", 300.0) or 300.0),
         # 主引擎冷却/熔断时先等恢复的上限（config ocr.document_fallback_wait_seconds）
         document_fallback_wait_seconds=float(document_fallback_wait_seconds or 120.0),
-        # OCR 质量门（config ocr.quality_gate.enabled，默认开）：GLM 乱码页视同失败走兜底
+        # OCR 质量门（config ocr.quality_gate.enabled，默认开）：乱码页视同失败走兜底
         quality_gate_enabled=bool(quality_gate_enabled) if quality_gate_enabled is not None else True,
     ), {
         "card": card,
@@ -1809,7 +1793,8 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     by_engine = summary["by_engine"]
     calls_all = db.get_run_calls(run_id)
 
-    engine_order = ["glm", "xiaomi", "paddleocr", "rapid", "mineru"]
+    # 历史运行仍可能查到已退役的 glm/hunyuan 记账行，未命中的排到末尾（99）
+    engine_order = ["xiaomi", "paddleocr", "rapid", "mineru", "glm", "hunyuan"]
     by_engine_sorted = sorted(by_engine, key=lambda x: engine_order.index(x["engine"]) if x["engine"] in engine_order else 99)
     err_by_engine = {}
     for c in calls_all:
@@ -1829,15 +1814,16 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         token_note = "" if e["total"] is not None else "  (API 未提供 token)"
         print(f"  [{eng:>9}]  {calls:>4} 次调用  耗时 {_fmt_seconds(elapsed):>8}"
               f"  prompt {pt} / completion {ct} / total {tt}{token_note}{err_str}")
-    # MinerU 页数额度单独示出：一条 usage = 一个文档块，token 列对它无意义，
-    # 真正要回答的是「免费 1000 页/天还剩多少」
-    mineru_pages = None
+    # MinerU 额度单独示出：一条 usage = 一次任务提交（=1 份文件），token 列对它无意义，
+    # 真正要回答的是「免费 5000 份/天还剩多少」（按文件计费，不是页数）
+    mineru_files = None
     try:
-        mineru_pages = db.get_mineru_daily_pages()
+        mineru_files = db.get_mineru_daily_files()
     except Exception as e:
-        logger.warning("MinerU 当日页数聚合失败: %s", e)
-    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_pages is not None:
-        print(f"  [今日 MinerU] 已用 {mineru_pages} / 1000 页（免费额度，按自然日重置）")
+        logger.warning("MinerU 当日用量聚合失败: %s", e)
+    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_files is not None:
+        print(f"  [今日 MinerU] 已用 {mineru_files} / 5000 份"
+              f"（免费额度，按文件计费、按自然日重置）")
     if elapsed_str:
         print(f"  本次总计耗时: {elapsed_str}")
     print(f"  状态: {run.get('status', '?')}")
@@ -1926,7 +1912,7 @@ def main():
     p.add_argument("--input", "-i", required=True, help="输入文件夹或文件")
     p.add_argument("--output", "-o", default="./output", help="输出目录")
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
-    p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：GLM→2，本地→1）")
+    p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：Rapid→2，本地→1）")
     p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
@@ -2078,8 +2064,9 @@ def main():
         if cfg_ocr_workers > 0:
             effective_ocr_workers = cfg_ocr_workers
         else:
-            # 未配置时：GLM/Rapid 可 2；PaddleOCR 共享 worker 保持 1
-            if ocr.primary_engine_id in ("glm", "rapid"):
+            # 未配置时：Rapid 可 2；PaddleOCR / Xiaomi 共享 worker 保持 1
+            # （Xiaomi 适配器内部 _ocr_lock 已串行化请求，多 worker 无收益）
+            if ocr.primary_engine_id == "rapid":
                 effective_ocr_workers = 2
             else:
                 effective_ocr_workers = 1

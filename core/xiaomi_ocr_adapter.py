@@ -1,7 +1,7 @@
 """Xiaomi-OCR-0 本地适配器（llama.cpp llama-server 常驻服务）。
 
-角色：逐页 fallback 链中的本地 VL 引擎，取代 HunyuanOCR-1.5
-（`glm-ocr → xiaomi-ocr → paddleocr → rapid-ocr`）。
+角色：逐页 fallback 链中的本地 VL 引擎，取代 HunyuanOCR-1.5 与已退役的
+GLM-OCR（`xiaomi-ocr → paddleocr → rapid-ocr`，2026-10-08 起为首选）。
 
 服务端 llama-server（OpenAI 兼容 /v1/chat/completions）由本适配器首次调用时
 自动拉起，atexit 回收自己拉起的进程；外部已运行的实例直接复用、不回收。

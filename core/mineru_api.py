@@ -10,7 +10,10 @@ MinerU 云 API 客户端（文档级 OCR：整 PDF 上传 → 云端解析 → �
   4. 下载 full_zip_url 的 ZIP；按页切分用 content_list_v2.json（顶层按页分组）
      或 *_content_list.json（扁平、每块带 0 基 page_idx + text/text_level）
 
-限制：单文件 ≤200MB、≤200 页/文件、每账号每天 1000 页高优先级（超出降优先级）。
+限制：单文件 ≤200MB、≤200 页/文件；免费额度 **5000 份文件/天**（按文件计费，
+不是按页——2026-10-08 后台截图与真实调用实测更正，一份 8 页的书提交即扣 1 份）。
+另注：`GET /api/v4/quota` 返回的 user_left_quota 是**付费余额**，免费用户为 0，
+**不能用它判断 MinerU 能否使用**（曾据此误判）。
 本模块只做 HTTP + 解析，不持有用量记账（由 mineru_cloud_adapter 负责）。
 """
 

@@ -92,7 +92,7 @@ class Database:
                 status TEXT                     -- ok / partial / error
             );
 
-            -- 每次 API 调用一行（GLM-OCR / RapidOCR 各一行）
+            -- 每次 API 调用一行（各 OCR 引擎各一行；engine 取值为适配器 id）
             CREATE TABLE IF NOT EXISTS usage_calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT NOT NULL,
@@ -101,7 +101,7 @@ class Database:
                 engine TEXT NOT NULL,           -- glm / rapid
                 model TEXT,
                 stage TEXT,                     -- recognize
-                prompt_tokens INTEGER,          -- GLM-OCR / RapidOCR 不返 token，填 NULL
+                prompt_tokens INTEGER,          -- RapidOCR / MinerU 不返 token，填 NULL
                 completion_tokens INTEGER,
                 total_tokens INTEGER,
                 elapsed_sec REAL NOT NULL,
@@ -559,6 +559,27 @@ class Database:
             (day,),
         ).fetchone()
         return int(row["pages"] or 0) if row else 0
+
+    def get_mineru_daily_files(self, day=None):
+        """某自然日（默认今天，本地时区）MinerU 消耗的**文件数**。
+
+        2026-10-08 实测更正：MinerU 后台的口径是「今日解析文件数 / 5000」，
+        **按文件计费而非按页**——一次任务提交 = 1 份文件，与该文件多少页无关
+        （实测 8 页书提交即扣 1 份）。原 `get_mineru_daily_pages` 聚合的
+        `extra.batch_pages` 是「这份文件有多少页」，不是计费单位，据此展示
+        额度会与后台严重不符，故新增本方法作为展示口径的真源。
+
+        一条 usage = 一次任务提交（无论成败都可能已占用配额，按已用示警更安全，
+        与旧方法口径一致）。坏 extra 行不计入 COUNT。
+        """
+        row = self._exec(
+            "SELECT COUNT(*) AS files "
+            "FROM usage_calls "
+            "WHERE engine='mineru' "
+            "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",
+            (day,),
+        ).fetchone()
+        return int(row["files"] or 0) if row else 0
 
     # ===== 日志 =====
 
