@@ -59,10 +59,12 @@ if ($nvcc) {
 }
 
 # ------------------------------------------- 3. llama.cpp CUDA 后端
-Write-Section "3) llama.cpp CUDA 后端（hunyuan-ocr 引擎的算力来源）"
+Write-Section "3) llama.cpp CUDA 后端（本地 VL 引擎 xiaomi-ocr 的算力来源）"
 
-$rt = 'D:\tmp\hyocr15\llamacpp\rt'
-if (Test-Path (Join-Path $rt 'llama-server.exe')) {
+# 2026-09-30 起 llama.cpp 资产已收进项目 vendor/，不再散落 D:\tmp\hyocr15
+$rt = Join-Path $PSScriptRoot '..\vendor\llamacpp'
+$rt = (Resolve-Path $rt -ErrorAction SilentlyContinue).Path
+if ($rt -and (Test-Path (Join-Path $rt 'llama-server.exe'))) {
     Write-Host "  目录: $rt"
     Write-Host ""
 
@@ -84,8 +86,31 @@ if (Test-Path (Join-Path $rt 'llama-server.exe')) {
             Write-Bad "$dll （缺这个 = 会退化为 CPU 推理）"
         }
     }
+
+    Write-Host ""
+    Write-Host "  本地 VL 模型权重：" -ForegroundColor DarkGray
+    $modelRoot = Join-Path $PSScriptRoot '..\vendor\models'
+    if (Test-Path $modelRoot) {
+        # 用 cmd 口径列举：本机 PowerShell 的 Get-ChildItem -Filter 对 *.gguf 枚举不稳，
+        # 会静默漏掉已有模型目录（曾导致小米权重不显示）
+        Get-ChildItem $modelRoot -Directory | ForEach-Object {
+            $gguf = @(cmd /c "dir /b `"$($_.FullName)\*.gguf`" 2^>nul")
+            if ($gguf.Count -gt 0) {
+                $mb = 0
+                foreach ($g in $gguf) {
+                    $p = Join-Path $_.FullName $g
+                    if (Test-Path $p) { $mb += (Get-Item $p).Length }
+                }
+                Write-Ok ("{0}  ({1} 个 gguf, {2} MB)" -f $_.Name, $gguf.Count, [math]::Round($mb / 1MB))
+            } else {
+                Write-Note ("{0}  （无 gguf 权重）" -f $_.Name)
+            }
+        }
+    } else {
+        Write-Bad "未找到 vendor\models"
+    }
 } else {
-    Write-Bad "未找到 $rt\llama-server.exe —— hunyuan-ocr 引擎会不可用"
+    Write-Bad "未找到 vendor\llamacpp\llama-server.exe —— xiaomi-ocr 引擎会不可用"
 }
 
 # ------------------------------------ 4. Python 解释器 × CUDA 状态
@@ -118,7 +143,7 @@ $interpreters = [ordered]@{
     '项目 GUI 解释器 (start.vbs 用这个)'                        = 'D:\projects\batch_ocr\venv\Scripts\python.exe'
     'PaddleOCR worker 解释器 (paddleocr.client_python)'         = 'D:\path\python.exe'
     'MinerU venv (独立软件的运行时, 勿删)'                       = 'D:\Games\MinerU\.venv\Scripts\python.exe'
-    'hyocr15 实验 venv (transformers 新架构走这个)'              = 'D:\tmp\hyocr15\.venv\Scripts\python.exe'
+    'hyocr15 实验 venv (hunyuan 已退役, 仅 transformers 新架构实验时用)' = 'D:\tmp\hyocr15\.venv\Scripts\python.exe'
 }
 
 foreach ($label in $interpreters.Keys) {

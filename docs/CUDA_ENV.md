@@ -7,16 +7,19 @@
 
 1. **GPU 能用**：RTX 3060 Laptop 6GB，驱动 591.86（CUDA 13.1 能力）。空闲可用显存约 **5.1 GB**（系统常驻占 ~1.7 GB）。
 2. **没有系统级 CUDA Toolkit**（无 `nvcc`）——**不影响任何事**。本机所有 CUDA 能力都来自「预编译二进制各自自带 CUDA 运行时」。
-3. **本应用当前真正在用的 CUDA 只有一条**：`hunyuan-ocr` 引擎 → `D:\tmp\hyocr15\llamacpp\rt\`（llama.cpp **cu12.4** 构建）。实测显存 +2.2 GB，进程载入 `nvcuda.dll`。
+3. **本应用当前真正在用的 CUDA 只有一条**：`xiaomi-ocr` 引擎 → `D:\projects\batch_ocr\vendor\llamacpp\`（llama.cpp **cu12.4** 构建）。实测显存 +1.43 GB，进程载入 `nvcuda.dll`。
+
+> ★**2026-09-30 起资产已收进项目 `vendor/`，不再散落 `D:\tmp`**。本文档中仍写 `D:\tmp\hyocr15\...` 的行均为**历史记录**（hunyuan-ocr 时期实测），当前口径以本节与 §1 速查表为准。hunyuan-ocr 已于 09-30 被 Xiaomi-OCR-0 取代并退役接线。
 
 ## 1. 位置速查表（背下这张表就够了）
 
 | 是什么 | 绝对路径 | 状态 |
 |---|---|---|
 | NVIDIA 驱动工具 | `C:\WINDOWS\system32\nvidia-smi.exe` | 可用，驱动 591.86 |
-| **llama.cpp CUDA 后端**（hunyuan-ocr 算力来源） | `D:\tmp\hyocr15\llamacpp\rt\` | **在用**，`ggml-cuda.dll` 513.7 MB |
+| **llama.cpp CUDA 后端**（xiaomi-ocr 算力来源） | `D:\projects\batch_ocr\vendor\llamacpp\` | **在用**，`ggml-cuda.dll` 513.7 MB |
 | llama.cpp 自带 CUDA 12 运行时 | 同上目录 `cudart64_12.dll` / `cublas64_12.dll` / `cublasLt64_12.dll` | 0.5 / 95.4 / 451.6 MB |
-| HunyuanOCR 权重（Q8_0 + mmproj） | `D:\tmp\hyocr15\llamacpp\*.gguf` | 约 1.3 GB |
+| Xiaomi-OCR-0 权重（Q8_0 + F16 + mmproj） | `vendor\models\xiaomi-ocr-0\*.gguf` | 3 个文件共约 2.4 GB（生产用 Q8_0 795MB） |
+| HunyuanOCR 权重（**已退役，2026-10-08 删除**） | ~~`vendor\models\hunyuan-ocr-1.5\`~~ | **已删**（原 3.7GB）；适配器文件与测试仍在，git 可回溯 |
 | **CUDA torch 环境 A** | `D:\Games\MinerU\.venv` | torch **2.7.1+cu126**，GPU 可用，带 transformers 4.57.6 |
 | **CUDA torch 环境 B** | `D:\tmp\hyocr15\.venv` | torch **2.13.0+cu130**，GPU 可用，带 transformers 5.16.1 |
 | 项目 GUI/主流程解释器 | `D:\projects\batch_ocr\venv` | `start.vbs`/`start.ps1` 用它跑 `gui.py`；含 rapidocr_onnxruntime + onnxruntime(CPU) + pymupdf + tkinterdnd2，**本来就不需要 torch** |
@@ -72,13 +75,13 @@
 
 > **不要往项目两个解释器里装 torch**（`D:\path\python.exe` = PaddleOCR worker、`venv` = GUI 主流程）——都是生产环境，污染风险高。新模型一律放独立 venv。
 
-**新 llama.cpp 项目落地清单**
-1. 新建独立目录（如 `D:\tmp\<name>\`），不要覆盖 `hyocr15`。
-2. 从 llama.cpp releases 取 **CUDA 构建**（本机在跑的是 cu12.4；驱动 13.1 向下兼容 cu12）。
-3. 解压后必须确认这 4 个文件在 `rt\`：`ggml-cuda.dll`、`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll`（缺则退化为 CPU）。
-4. 先验证：`rt\llama-cli.exe --list-devices` 必须列出 `CUDA0: ...`。
-5. 权重放同目录；服务用 `-ngl 99` 全量离线。
-6. 接入先跑 `scripts\cuda_report.ps1` 确认显存余量够。
+**新 llama.cpp 模型落地清单（2026-09-30 起的新约定）**
+1. 二进制**复用** `vendor\llamacpp\`（已含 CUDA 后端），**不要重新下载**；只有需要新版架构支持时才升级，升级后务必重跑体检确认 4 个 CUDA 文件仍在。
+2. 权重放 `vendor\models\<model-name>\`，与二进制分离；自转 GGUF 用 `convert_hf_to_gguf.py` + `llama-quantize`（源脚本取 llama.cpp master）。
+3. 压缩等级按显存选：6GB 卡上 Q8_0（~800MB，≈无损）是安全档；Q4_K_M 可再省但小字精度要实测。
+4. 验 CUDA：`vendor\llamacpp\llama-cli.exe --list-devices` 必须列出 `CUDA0: ...`。
+5. 服务用 `-ngl 99` 全量离线；显存预算 5.1 GB 空闲里，单个 VL 模型建议 ≤2 GB。
+6. 接入前跑 `scripts\cuda_report.ps1` 确认余量，接入后跑一次单页真实样本对比再进链路。
 
 ## 4. 一键体检（下次直接用这个）
 
@@ -109,7 +112,7 @@ Get-Process -Name llama-server | ForEach-Object { $_.Modules | Where-Object { $_
 ```powershell
 nvidia-smi                                                                 # 驱动/CUDA 能力/显存
 where.exe nvcc                                                             # 无输出 = 无 Toolkit
-D:\tmp\hyocr15\llamacpp\rt\llama-cli.exe --list-devices                    # 列出 CUDA0
+D:\projects\batch_ocr\vendor\llamacpp\llama-cli.exe --list-devices          # 列出 CUDA0
 D:\path\python.exe -c "import torch,onnxruntime as o,paddle;print(torch.__version__,torch.version.cuda,torch.cuda.is_available());print(o.get_available_providers());print(paddle.is_compiled_with_cuda())"
 D:\Games\MinerU\.venv\Scripts\python.exe -c "import torch;print(torch.__version__,torch.version.cuda,torch.cuda.is_available())"
 D:\tmp\hyocr15\.venv\Scripts\python.exe -c "import torch;print(torch.__version__,torch.version.cuda,torch.cuda.is_available())"
