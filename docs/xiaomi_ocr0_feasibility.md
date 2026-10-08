@@ -187,17 +187,19 @@ D:\tmp\hyocr15\llamacpp\rt\llama-server.exe -m D:\tmp\xiaomiocr0\xiaomiocr0-Q8_0
 
 ## 5. 卸载评估（"完全卸载，只留这个模型"）
 
-### 5.1 可以卸：GLM-OCR（云端）
+### 5.1 可以卸：GLM-OCR（云端） — **已于 2026-10-08 执行**
 
-用户明确不再续订。卸载面：
+触发条件：GLM-OCR 额度耗尽（用户确认不再续订）。实际卸载面（与原计划略有出入，已按实际落地为准）：
 
-- `model_cards.json` 移除 `glm-ocr` 卡；`config.yaml` `ocr.engines.glm.enabled: false`
-- `main.py`：GLM 构造块、`_DEFAULT_FALLBACK_ORDER` 里的 `glm-ocr`、L1801 `engine_order`
-- `gui.py`：`IMG_QUALITY_ENGINES`、`DEFAULT_DPI_TEXT/VALUE` 里的 `glm-ocr`
-- `core/ocr_router.py`：GLM 相关分支
-- **注意**：质量门的"带图截断检测仅 GLM"（CONTEXT 坑点 23）在 GLM 退役后失效，需一并评估
+- `model_cards.json` 移除 `glm-ocr` 卡，`slots.ocr` 切 `xiaomi-ocr`；`config.yaml` 摘 `ocr.engines.glm` 段，`fallback_order` 去 `glm-ocr`
+- `main.py`：GLM 构造块与 import、`_DEFAULT_FALLBACK_ORDER`、`engine_order`（**保留 `glm`/`hunyuan` 在列表尾部**，让历史记账行排序不报错）、`--ocr-workers` 文档；`ocr_workers` 自动判定改为仅 `rapid` → 2；**`_resolve_ocr_card` 增加 `glm-ocr → xiaomi-ocr` 槽位迁移**——卡片删掉后，老配置的 `slots.ocr=glm-ocr` 与 `--ocr-card glm-ocr` 若不迁移会直接报「无效 OCR 模型卡」（原计划只考虑了 GUI 侧迁移，CLI 侧是实施时发现的缺口）
+- `gui.py`：`_default_cards` 的 GLM 卡模板、`IMG_QUALITY_ENGINES`、`DEFAULT_DPI_TEXT/VALUE`、`_ENV_KEY_FOR_CARD`、`_sync_env_file` 的 GLM Key 段、自检分支的 `GLMOCREngine` import；**`retired` 集合加入 `glm-ocr`，且老配置 `slots.ocr=glm-ocr` 先迁移到 `xiaomi-ocr`**（否则卡片删后槽位悬空）
+- `core/ocr_router.py`：`_gate_text_quality` 的 `engine_id == "glm"` 改为类常量 `_TRUNCATION_GATE_ENGINES = {glm, xiaomi, hunyuan}`——**原计划未预见的一点**：截断检测只对 GLM 生效的理由是「其 confidence 写死 0.95 无质量信号」，而 Xiaomi-OCR-0 同样写死 0.95 且不返词级明细（`core/xiaomi_ocr_adapter.py:476`），故这层防护必须一并转给 xiaomi，否则随 GLM 一起消失
+- 删除文件：`core/glm_ocr_adapter.py`、`tools/hyocr15_bench/glm_compare.py`（依赖适配器的一次性对比脚本，硬编码绝对路径且无 Key 即失效）
+- **保留未删**：`OCREngineRouter` 的 `glm_engine` 构造参数、`glm_error`/`glm_error_type` 兼容别名、`classify_llm_error(code_prefix="glm")` 行为——前者属公共契约，后两者是历史 `usage_calls` 记账行的解读口径，删了会让旧数据报错
+- 测试同步：`test_main_engine_selection.py` / `test_hunyuan_engine.py` 的桩引擎 GLM→Xiaomi（卡片 id 与断言一并改）；`test_ocr_precision.py` 的 GLM 编码测试迁到 Xiaomi 适配器；`test_providers.py` 的 `test_glm_adapter_delegates` 改为直锁 `classify_llm_error` 的 glm 前缀行为
 
-> **高危混淆点**：**`glm-ocr` 是 OCR 引擎，与结构层 LLM 无关**。结构层用的是 `struct_cards.layers` 的 L1 **glm-5.2**（SenseNova），还有降级路径名 `glm_headings`（GLM 页标题切章）。**卸 GLM-OCR 绝不能碰结构层和 `glm_headings`**，否则出书结构链全线降级。重命名或清理时务必区分。
+> **高危混淆点（已守住）**：**`glm-ocr` 是 OCR 引擎，与结构层 LLM 无关**。结构层用的是 `struct_cards.layers` 的 L1 **glm-5.2**（SenseNova），还有降级路径名 `glm_headings`（GLM 页标题切章）。**卸 GLM-OCR 绝不能碰结构层和 `glm_headings`**，否则出书结构链全线降级。重命名或清理时务必区分。
 
 ### 5.2 建议留作兜底：`hunyuan-ocr`
 
