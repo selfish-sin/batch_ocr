@@ -16,12 +16,34 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Dict
 
 from core.mineru_api import MinerUApiError, MinerUClient
 from core.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
+
+# classify_llm_error / MinerUApiError 可能产出的全部 error_type。
+# 用来校验从 errors 文本解析出的类型是否可信（不在表内的一律按 unknown 处理，
+# 不让脏值污染熔断状态机）。
+_KNOWN_ERROR_TYPES = frozenset({
+    "auth_error", "bad_request", "internal_error", "invalid_response",
+    "missing_api_key", "quota_error", "rate_limited", "server_error",
+    "task_failed", "timeout", "unknown",
+})
+
+
+def _seconds_until_next_local_midnight() -> float:
+    """到次日零点还有多少秒（用于额度打满后的长冷却）。
+
+    MinerU 免费额度按自然日重置，所以额度耗尽只需锁定到当天结束，
+    次日应自动恢复云端解析（故这里不能用永久熔断）。
+    """
+    now = datetime.now()
+    tomorrow = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return (tomorrow - now).total_seconds()
 
 
 class MinerUCloudEngine:
@@ -114,9 +136,15 @@ class MinerUCloudEngine:
                                             "ok_pages": len(pages),
                                             "error_pages": len(errors)}})
             else:
-                # 全失败：从第一条错误里取类型
-                first = next(iter(errors.values()), "unknown")
-                etype = (first.split(":")[0] if first else "unknown") or "unknown"
+                # 全失败：取第一条错误的类型。parse_pdf 保证 errors 的值以
+                # "<error_type>: " 开头（消息本身可能含冒号，故不能 split(":")[0]——
+                # 那样 "上传失败 HTTP 429: x" 会切成 "上传失败 HTTP 429" 而漏判限流）。
+                first = next(iter(errors.values()), "") or ""
+                etype = first.split(":", 1)[0].strip() if first else "unknown"
+                if etype not in _KNOWN_ERROR_TYPES:
+                    logger.warning("MinerU 错误类型未识别 %r（原文: %s），按 unknown 处理",
+                                   etype, first[:120])
+                    etype = "unknown"
                 self._mark_failure(etype)
                 self._push_usage({"engine": "mineru", "model": self.model_version,
                                   "stage": "recognize", "elapsed_sec": elapsed,
@@ -155,6 +183,18 @@ class MinerUCloudEngine:
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
+        elif error_type == "quota_error":
+            # 额度打满（每日 5000 份文件用完）。不能置 _fatal_error：额度按自然日
+            # 重置，永久停摆会让次日也不再走云端。改为长冷却到「次日零点」，
+            # 当天剩余书籍直接走本地逐页链，不再白跑上传往返。
+            # 注意 _cooldown_until 存的是**绝对时间戳**（对照 available 的
+            # `time.time() >= self._cooldown_until`），故要把相对秒数加上当前时间
+            self._cooldown_until = max(
+                self._cooldown_until,
+                time.time() + _seconds_until_next_local_midnight())
+            logger.warning(
+                "MinerU 额度已用尽（%s），暂停云端解析至次日零点，"
+                "当天剩余页改走本地逐页链", error_type)
         elif error_type in ("rate_limited", "server_error", "network_error",
                             "timeout"):
             self._cooldown_until = time.time() + 30.0

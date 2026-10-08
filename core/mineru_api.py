@@ -287,6 +287,11 @@ class MinerUClient:
         page_nums: 需要 OCR 的 1 基页码列表（文本层页不要传，省额度）。
         返回 (pages: {原页码: md}, errors: {原页码: 错误信息})。
         单块失败记录进 errors 不中断，调用方对失败页逐页兜底。
+
+        errors 的值一律是 `"<error_type>: <消息>"`，且 error_type 取自
+        MinerUApiError.error_type（不靠从消息里猜）——适配器据此判断
+        quota_error / auth_error 等永久性错误。message 本身可能含冒号
+        （如 "上传失败 HTTP 429: rate limited"），故必须靠前缀而非 split。
         """
         if not self.available:
             raise MinerUApiError("MinerU API key 未配置", "missing_api_key")
@@ -302,13 +307,14 @@ class MinerUClient:
                 pages.update(got)
             elif isinstance(exc, MinerUApiError):
                 logger.warning("MinerU 块失败 %s: %s", chunk, exc)
+                etype = exc.error_type or "unknown"
                 for pn in chunk:
-                    errors[pn] = f"{exc.error_type}: {exc}"
+                    errors[pn] = f"{etype}: {exc}"
             else:
                 logger.error("MinerU 块异常 %s: %s", chunk, exc,
                              exc_info=(type(exc), exc, exc.__traceback__))
                 for pn in chunk:
-                    errors[pn] = f"unknown: {exc}"
+                    errors[pn] = f"internal_error: {exc}"
 
         if len(chunks) <= 1:
             for chunk in chunks:

@@ -11,7 +11,10 @@ ocr:
       confidence_threshold: 0.0
     mineru:
       enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
-      fallback: true                 # 主引擎失败/漏页 → 先 MinerU 补漏，MinerU 仍漏的页再 paddle/rapid
+      # ★仅在 MinerU **不是**主引擎时才起作用（主引擎≠mineru 时，主引擎失败页交 MinerU 整本补漏）。
+      # 当前 slots.ocr=mineru-ocr（它就是主引擎），代码会把 document_fallback 置 None
+      # 以免自我兜底，故本项当前无实际作用——保留仅为将来切回逐页主引擎时不用改配置。
+      fallback: true
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）

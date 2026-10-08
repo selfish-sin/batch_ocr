@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import time
 import unittest
 import zipfile
 from unittest.mock import MagicMock, patch
@@ -256,6 +257,80 @@ class ClientRequestFlowTests(unittest.TestCase):
             with self.assertRaises(MinerUApiError) as ctx:
                 c.parse_pdf("book.pdf", [1])
             self.assertEqual(ctx.exception.error_type, "missing_api_key")
+
+
+class ErrorTypePropagationTests(unittest.TestCase):
+    """错误类型必须原样传下去，不能靠从消息文本里猜（2026-10-08）。
+
+    历史缺陷：适配器用 `errors[pn].split(":")[0]` 取 error_type，而真实消息
+    常含冒号（如「上传失败 HTTP 429: rate limited」），会切出垃圾值；更糟的是
+    非 MinerUApiError 原本写死 "unknown"，导致 quota_error 永远到不了
+    _mark_failure，额度打满后当天每本书都白跑一次云端上传往返。
+    """
+
+    def test_parse_pdf_prefixes_real_error_type(self):
+        """块失败时 errors 的值必须以真实 error_type 开头。"""
+        c = MinerUClient(api_key=API_KEY)
+        with patch.object(MinerUClient, "_extract_chunk",
+                          side_effect=MinerUApiError("上传失败 HTTP 429: rate limited",
+                                                     "rate_limited")):
+            _pages, errors = c.parse_pdf("book.pdf", [1, 2])
+        self.assertEqual(len(errors), 2)
+        for msg in errors.values():
+            self.assertTrue(msg.startswith("rate_limited: "), msg)
+
+    def test_non_mineru_exception_is_internal_error(self):
+        """非 MinerUApiError 不再退化成 unknown，标为 internal_error。"""
+        c = MinerUClient(api_key=API_KEY)
+        with patch.object(MinerUClient, "_extract_chunk",
+                          side_effect=ValueError("boom")):
+            _pages, errors = c.parse_pdf("book.pdf", [1])
+        self.assertEqual(next(iter(errors.values())).split(":", 1)[0],
+                         "internal_error")
+
+
+class QuotaExhaustionBreakerTests(unittest.TestCase):
+    """额度打满（每日 5000 份文件）后的行为：当天停用云端、次日自动恢复。"""
+
+    def _engine(self):
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+        return MinerUCloudEngine(api_key=API_KEY)
+
+    def test_quota_error_takes_engine_out_of_service(self):
+        e = self._engine()
+        e._mark_failure("quota_error")
+        self.assertFalse(e.available,
+                         "额度打满后必须立刻不可用，否则每本书白跑一次云端往返")
+        self.assertIsNone(e._fatal_error,
+                          "不能永久停摆：额度按自然日重置，次日要自动恢复")
+
+    def test_quota_cooldown_targets_next_midnight(self):
+        e = self._engine()
+        e._mark_failure("quota_error")
+        remaining = e._cooldown_until - time.time()
+        self.assertGreater(remaining, 0, "冷却必须是未来的绝对时间戳")
+        self.assertLessEqual(remaining, 24 * 3600 + 5,
+                             "最多冷却到次日零点，不该超过一天")
+
+    def test_recovers_after_cooldown_expires(self):
+        e = self._engine()
+        e._mark_failure("quota_error")
+        e._cooldown_until = time.time() - 1   # 模拟跨过零点
+        self.assertTrue(e.available, "次日额度重置后应自动恢复云端解析")
+
+    def test_auth_error_stays_permanent(self):
+        """Token 失效是另一回事：永久停摆，等用户换 Key。"""
+        e = self._engine()
+        e._mark_failure("auth_error")
+        self.assertFalse(e.available)
+        self.assertEqual(e._fatal_error, "auth_error")
+
+    def test_transient_error_uses_short_cooldown(self):
+        e = self._engine()
+        e._mark_failure("network_error")
+        remaining = e._cooldown_until - time.time()
+        self.assertGreater(remaining, 0)
+        self.assertLess(remaining, 120, "瞬时故障只短暂冷却，不该按天锁")
 
 
 if __name__ == "__main__":

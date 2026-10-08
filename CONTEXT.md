@@ -31,9 +31,25 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
 | 退役 | 本地 MinerU / PaddleOCR-VL / VLM-OCR / **HunyuanOCR-1.5** / **GLM-OCR** | — | **GLM-OCR 于 2026-10-08 因额度耗尽彻底卸载**：适配器 + 卡片 + 全链接线已删（git 可回溯），router 的 `glm_engine` 参数与 `glm_error` 别名保留供历史记账行解读。**HunyuanOCR-1.5 于 2026-10-08 连权重一并删除**（`vendor/models/hunyuan-ocr-1.5/`，**实占 3.7GB**——含 GGUF 与完整 HF 原始权重/dflash 子模型，比先前记录的 1.25GB 大得多）；它 09-30 即被 Xiaomi-OCR-0 取代、全历史仅处理 1 页、Real5 90.32 显著低于小米 95.24，回滚价值已尽。适配器文件 `core/hunyuan_ocr_adapter.py` 与其测试保留 |
 
-Fallback（逐页）：`xiaomi-ocr → paddleocr → rapid-ocr`（默认；**MinerU 作主引擎时这条链就是额度耗尽后的本地接住路径**；顺序可配 `ocr.engines.fallback_order`，短键名自动归一化（坑点 27），**残留的 `glm` 短键仍会被归一化后按「未构建成功」跳过**；**文档级引擎 MinerU 不进此链**）。配了 `mineru.fallback: true`（默认，需 key）时**主引擎非 MinerU**（如 Xiaomi）单页失败/漏页 → 不直接掉 paddle/rapid → 循环后整批交 MinerU 文档级补漏 → 仍漏的页再走 paddle→rapid（router.ocr_fallback_only，坑点 16）；**MinerU 自己作主引擎时这条分支不生效**（`document_fallback=None`），失败页直接走上面的逐页链。**任意引擎**返回文本但明显乱码（替换符/控制符/单字符占比>60%/冷僻符号>15%，`assess_ocr_quality` 保守判）→ 视同单页失败——质量门纯文本分支对主/兜底各层全引擎生效（2026-08-27 推广），整链被拦返回 low_quality 失败页，MinerU 回填页质检不过不落库留给逐页兜底（坑点 23）；**带图截断检测按 `OCREngineRouter._TRUNCATION_GATE_ENGINES` 判定**（`{glm, xiaomi, hunyuan}`：这些 VL 引擎把 confidence 写死 0.95、无词级明细，短输出常是截断而非合法章题页；paddle/rapid 有词级 confidence 故不做，误伤代价是白烧补漏额度）。**永久错误**（missing_api_key/auth_error/quota_error）逐页不重试立即断出交兜底（router 补漏标记透传 primary_error_type）——**MinerU 额度耗尽即走此路径**。**MinerU 补漏只吃漏页额度**（fitz doc.select 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度）；主引擎不健康（available=False 或熔断）→ **轮询等恢复**（每 2s 查 `primary_ok`，恢复即提前继续；上限 `ocr.document_fallback_wait_seconds` 默认 120s，**预计恢复超上限则不等待直接切**）→ 仍不可用才整本先走 MinerU。无 MinerU key → 不挂文档级兜底，失败页直接走 per-page 链。熔断参数可配（`ocr.circuit_breaker`：默认 5 次 / 30s 起步，**反复熔断冷却翻倍 30→60→120…封顶 `max_cooldown_seconds` 300s，成功归零**）。
+Fallback（逐页）：`xiaomi-ocr → paddleocr → rapid-ocr`（默认；**MinerU 作主引擎时这条链就是额度耗尽后的本地接住路径**；顺序可配 `ocr.engines.fallback_order`，短键名自动归一化（坑点 27），**残留的 `glm` 短键仍会被归一化后按「未构建成功」跳过**；**文档级引擎 MinerU 不进此链**）。配了 `mineru.fallback: true`（默认，需 key）时**主引擎非 MinerU**（如 Xiaomi）单页失败/漏页 → 不直接掉 paddle/rapid → 循环后整批交 MinerU 文档级补漏 → 仍漏的页再走 paddle→rapid（router.ocr_fallback_only，坑点 16）；**MinerU 自己作主引擎时这条分支不生效**（`document_fallback=None`），失败页直接走上面的逐页链。**任意引擎**返回文本但明显乱码（替换符/控制符/单字符占比>60%/冷僻符号>15%，`assess_ocr_quality` 保守判）→ 视同单页失败——质量门纯文本分支对主/兜底各层全引擎生效（2026-08-27 推广），整链被拦返回 low_quality 失败页，MinerU 回填页质检不过不落库留给逐页兜底（坑点 23）；**带图截断检测按 `OCREngineRouter._TRUNCATION_GATE_ENGINES` 判定**（`{glm, xiaomi, hunyuan}`：这些 VL 引擎把 confidence 写死 0.95、无词级明细，短输出常是截断而非合法章题页；paddle/rapid 有词级 confidence 故不做，误伤代价是白烧补漏额度）。**永久错误**（missing_api_key/auth_error/quota_error）在**逐页**引擎上不重试立即断出交兜底（router 补漏标记透传 primary_error_type）；**MinerU 是文档级引擎不走这条路**，它靠自身冷却机制处理——`quota_error` 触发长冷却到次日零点、`auth_error` 永久停摆（见下节「MinerU 使用策略」）。**MinerU 补漏只吃漏页额度**（fitz doc.select 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度）；主引擎不健康（available=False 或熔断）→ **轮询等恢复**（每 2s 查 `primary_ok`，恢复即提前继续；上限 `ocr.document_fallback_wait_seconds` 默认 120s，**预计恢复超上限则不等待直接切**）→ 仍不可用才整本先走 MinerU。无 MinerU key → 不挂文档级兜底，失败页直接走 per-page 链。熔断参数可配（`ocr.circuit_breaker`：默认 5 次 / 30s 起步，**反复熔断冷却翻倍 30→60→120…封顶 `max_cooldown_seconds` 300s，成功归零**）。
 
-## v2 生成管线（core/generation/，T1-T6）
+## MinerU 使用策略（2026-10-08 确立）
+
+```text
+一本书 → 检出需 OCR 的页（PDF 文本层页跳过，不浪费额度）
+     → 按 190 页/份切块（API 单文件 ≤200 页上限，留余量）
+     → 每块 = 1 次任务提交 = 扣 1 份额度（★按文件计费，与该块页数无关）
+     → MinerU 返回每页 md，成功页直接落库
+     → 失败页留在 pnums → 走逐页链 xiaomi-ocr → paddleocr → rapid-ocr
+```
+
+- **额度成本**：8 页书 = 1 份；191 页 = 2 份；400 页 = 3 份；1000 页 = 6 份。
+- **额度耗尽熔断**（10-08 修复）：`quota_error` 原先既不置 `_fatal_error` 也不冷却 → `available` 恒 True，**当天打满后每本书仍会白跑一次上传往返**（含 3 次重试 + 2/4/6s 退避）。现改为**长冷却到次日零点**：当天剩余书籍直接走本地链，次日 0 点自动恢复云端。
+  - 不能用永久熔断：额度按自然日重置，永久停摆会让次日也不干活（与 `auth_error` 的区别）。
+- **错误类型传递链**（同批修复）：`parse_pdf` 把块级异常写进 `errors` 时曾用 `unknown` 兜底非 `MinerUApiError`，且适配器用 `split(":")[0]` 取类型——而真实消息常含冒号（「上传失败 HTTP 429: rate limited」）会切出垃圾值，两者叠加导致 `quota_error` 永远到不了 `_mark_failure`。现改为：API 层保留真实 `error_type` 前缀（非 API 异常标 `internal_error`），适配器用 `split(":", 1)[0]` + `_KNOWN_ERROR_TYPES` 白名单校验后取用。
+- **`config ocr.engines.mineru.fallback` 当前无实际作用**：MinerU 作主引擎时代码置 `document_fallback=None`（不自我兜底）。已在 config.yaml 加注释说明，仅为将来切回逐页主引擎时保留。
+
+
 
 `pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, txt, epub, report}` 是唯一入口（main.py `run_output` / GUI 缓存重输出 `_reoutput_one` / `save_markdown_output` / `save_txt_output` / `save_epub_output` / `save_epub_from_text|file` 全部走它——重输出多格式选中时**只 generate 一次**，md/txt/epub 从单次结果落盘；2026-09-05 优化，原逐格式各跑一次整管线）。
 
