@@ -2007,8 +2007,9 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         md_lines.append(f"| {eng} | {calls} | {ok} | {err} | {_fmt_seconds(e['total_elapsed'])} | "
                         f"{_fmt_int(e['prompt'])} | {_fmt_int(e['completion'])} | "
                         f"{_fmt_int(e['total'])} | {token_src} |")
-    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_pages is not None:
-        md_lines.append(f"- 今日 MinerU 页数: {mineru_pages} / 1000（免费额度，按自然日重置）")
+    if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_files is not None:
+        md_lines.append(f"今日 MinerU 已用 {mineru_files} / 5000 份"
+                        f"（免费额度，按文件计费、按自然日重置）。")
     md_lines.append("")
 
     errs = [c for c in calls_all if c.get("status") == "error"]

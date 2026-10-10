@@ -205,5 +205,38 @@ class MineruQuotaRemainingTextTests(unittest.TestCase):
         self.assertEqual(level, "ok")
 
 
+class UsageSummaryReportTests(unittest.TestCase):
+    """CLI 资源报告（output/usage/{run_id}.md）里 MinerU 口径防回归。
+
+    2026-10-10 实跑事故：`_print_usage_summary` 写 markdown 报告时仍引用已删除的
+    `mineru_pages`（10-08 改口径时只改了 stdout 那段）→ 只要本次运行用过 MinerU
+    就在收尾处 `NameError` 崩掉（820 中医基础理论 112 页跑完后 rc=1）。识别/输出
+    其实都成功了，用户看到的是「跑完却报错」。只测 DB 聚合漏掉了这条路径。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+        self.out = os.path.join(self.tmp, "out")
+        os.makedirs(self.out, exist_ok=True)
+
+    def test_report_with_mineru_rows_does_not_crash(self):
+        from main import _print_usage_summary
+
+        self.db.start_run("r-mineru", cli_args=["--input", "x"], stages={"recognize": "done"})
+        _insert_call(self.db, "mineru", '{"batch_pages": 112, "chunks": 2}',
+                     datetime.now().isoformat(), run_id="r-mineru")
+        _insert_call(self.db, "xiaomi", "{}", datetime.now().isoformat(), run_id="r-mineru")
+
+        path = _print_usage_summary(self.db, "r-mineru", self.out)
+
+        self.assertIsNotNone(path, "用过 MinerU 的运行必须能正常写出报告")
+        report = open(path, encoding="utf-8").read()
+        self.assertIn("5000 份", report)
+        self.assertIn("按文件计费", report)
+        self.assertNotIn("今日 MinerU 页数", report,
+                         "口径已改为份数，报告里不得再出现按页计费的 MinerU 行")
+
+
 if __name__ == "__main__":
     unittest.main()
