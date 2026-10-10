@@ -113,14 +113,31 @@ def test_epub_is_staged_and_published_to_owned_name(books):
 
 
 def test_missing_selected_format_does_not_replace_previous_output(books):
+    """EPUB 失败不得连坐 md——md 是新算出来的，识别成果不该被一个格式拖死。
+
+    2026-10-10 行为变更：原先「所选格式缺任一个就整本 raise」，staging 临时
+    目录随异常一起删除，识别完美的书交付 0 个文件。现逐格式独立落盘记账，
+    失败的格式单独记账、其余照常交付。
+    """
     db, sources, out = books
     _, initial = run_output(db, sources[0][0], out)
     original = Path(initial["md"]).read_bytes()
     with patch("core.generation.pipeline.pack_epub", return_value=(None, {"pass": False})):
         _, result = run_output(db, sources[0][0], out, force=True, formats=["md", "epub"])
+    assert not result.get("error"), "md 已产出，整本不该被判失败"
+    assert db.is_stage_done(sources[0][1], "output")
+    assert result.get("md") and Path(result["md"]).read_bytes() == original
+    assert not result.get("epub"), "epub 没产出就不能报成功"
+
+
+def test_all_formats_failing_still_fails_the_book(books):
+    """兜底：所有格式都没产出时仍必须判失败（不能交付 0 文件假 done）。"""
+    db, sources, out = books
+    with patch("core.generation.pipeline.pack_epub", return_value=(None, {"pass": False})):
+        # 只选 epub：唯一格式失败 → 没有可交付内容
+        _, result = run_output(db, sources[0][0], out, force=True, formats=["epub"])
     assert result.get("error")
     assert not db.is_stage_done(sources[0][1], "output")
-    assert Path(initial["md"]).read_bytes() == original
 
 
 def _reserve_source(args):

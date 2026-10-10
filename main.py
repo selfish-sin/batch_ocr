@@ -339,6 +339,20 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     if engine is None or not getattr(engine, "ocr_document", None):
         logger.warning("document_level 引擎缺少 ocr_document()，跳过文档级 OCR")
         return set()
+    # 续跑透明化：文档级引擎上传的是**整本** PDF，pnums 只决定哪些页落库。
+    # 所以断点续跑并不会「只传剩下的页」，而是照旧整本上传、按文件再计一份额度
+    # （MinerU 免费额度 5000 份/天）。不说清楚，用户会以为续跑很便宜。
+    try:
+        already = db.get_file_by_id(fid) or {}
+        done_before = int(already.get("processed_pages") or 0)
+    except Exception:
+        done_before = 0
+    if done_before > 0:
+        msg = (f"续跑：本次仍整本上传云端解析并计 1 份额度"
+               f"（已识别 {done_before}/{total_pages} 页不会重复落库，"
+               f"但云端按文件计费、不按剩余页数）")
+        logger.warning("%s: %s", filename, msg)
+        db.add_log(fid, "INFO", msg)
     res = engine.ocr_document(filepath, sorted(pnums))
     pages = res.get("pages") or {}
     errors = res.get("errors") or {}
@@ -1161,18 +1175,26 @@ def _run_output_target(db, filepath, force, formats, target):
         # 书名标题行——这种空壳不是成品，写出+标 done = 空 md 假 done
         if not (report.get("chapters") or []):
             raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
-        if want_md:
+        failed_fmts = v2.get("failed_formats") or {}
+        if want_md and "md" not in failed_fmts:
             md_result = str(md_path)
             generated.append(md_result)
             _status(file=filename, stage="文档生成", step="Markdown", conf="60%")
-        if want_epub and v2.get("epub"):
+        if want_epub and v2.get("epub") and "epub" not in failed_fmts:
             epub_result = v2["epub"]
             generated.append(epub_result)
             _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
-        if want_txt:
+        if want_txt and "txt" not in failed_fmts:
             txt_result = str(txt_path)
             generated.append(txt_result)
             _status(file=filename, stage="文档生成", step="TXT", conf="100%")
+        # 部分格式失败：成功的照常交付，只把失败的记进日志与复核原因，
+        # 绝不因为一个格式（EPUB 依赖缺失之类）把其余已算好的全扔掉
+        for fmt, why in failed_fmts.items():
+            logger.warning("%s: 格式 %s 未产出（%s），其余格式照常交付",
+                           filename, fmt, why)
+            failed.append(f"{fmt}: {why}")
+            db.add_log(fid, "WARNING", f"格式 {fmt} 未产出（{why}），其余格式已交付")
         # 质量摘要进日志（需复核标红由 [EVENT] book_done 承载）
         q = report.get("quality") or {}
         db.add_log(fid, "INFO",

@@ -2,12 +2,15 @@
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 
 _FORMATS = {"md": "markdown", "txt": "txt", "epub": "epub"}
@@ -131,12 +134,25 @@ class OutputTarget:
             result = generate(staging, title, pages, options, progress_cb)
             if not (result.get("report") or {}).get("chapters"):
                 raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
+            # 逐格式独立落盘 + 独立记账：一个格式失败（如 EPUB 依赖缺失）不得
+            # 连坐其余已算好的格式——原先缺任一格式就 raise，staging 目录随
+            # 临时目录一起删除，识别完美的书交付 0 个文件（2026-10-10 排查）。
             content = {}
+            failed = {}
             for fmt in formats:
                 value = result.get(fmt)
                 if not value:
-                    raise RuntimeError(f"所选格式未产出: {fmt}")
-                content[fmt] = Path(value).read_bytes() if fmt == "epub" else value.encode("utf-8")
+                    failed[fmt] = "所选格式未产出"
+                    continue
+                try:
+                    content[fmt] = (Path(value).read_bytes() if fmt == "epub"
+                                    else value.encode("utf-8"))
+                except Exception as exc:
+                    logger.warning("格式 %s 取内容失败: %s", fmt, exc)
+                    failed[fmt] = str(exc)
+            if not content:
+                raise RuntimeError(
+                    "所选格式全部产出失败: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
             with _file_lock(self.meta_dir / "index.lock"):
                 index = self._read_index()
                 entry = index[self.source]
@@ -145,7 +161,10 @@ class OutputTarget:
                     entry["formats"][fmt] = {"fingerprint": self.fingerprint(pages),
                                              "sha256": hashlib.sha256(data).hexdigest()}
                 self._write_index(index)
-            return {**result, **{fmt: str(self.path(fmt)) for fmt in formats}}
+            out = {**result, **{fmt: str(self.path(fmt)) for fmt in content}}
+            if failed:
+                out["failed_formats"] = failed
+            return out
 
 
 @contextmanager

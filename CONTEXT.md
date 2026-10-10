@@ -199,6 +199,8 @@ python gui.py
 
 | 34 | **老库缺列 = 连打开都打不开（10-10）** | `CREATE INDEX ... ON usage_calls(run_id)` 写在 `_create_tables` 的 executescript 里，而 `CREATE TABLE IF NOT EXISTS` 对已存在的表**不补列**——老输出目录下的库只要缺 `run_id`，建索引当场抛 `no such column` → `Database()` 初始化失败 → **迁移根本没机会跑**，页级重试的 `UPDATE pages SET retry_count` 同样会炸。对策：① `_migrate_tables` 补列覆盖 `pages.retry_count` 与 `usage_calls/usage_runs` 的记账列；② 索引从 executescript 挪到 `_create_optional_indexes()`，**迁移之后**按「列确实存在」建。另：**残留 `.skip_signal` 会让下一批第一本书被静默跳过**——信号文件只判存在、不看新鲜度，上个进程若死在「写信号」与「读信号」之间（强杀/托盘退出走 `os._exit` 不清理）文件就留在原地；现批次启动前无条件 `_clear_skip_signal()` 一次 |
 
+| 35 | **半成品能出书 / 续跑悄悄扣额度 / 一格式失败连坐全格式（10-10）** | ① **一个格式失败连坐全部格式**（`core/output_identity.py` `OutputTarget.generate`）：原先「所选格式缺任一个就 raise」，staging 临时目录随异常一起删除——md/txt 明明已经算好，EPUB 依赖一缺就**一本识别完美的书交付 0 个文件**。现逐格式独立取内容、独立落盘、独立记账，失败的进 `failed_formats`，`run_output` 把失败格式写进日志/复核原因后**照常交付其余格式**；全部格式都没产出才判失败（tests/test_output_identity.py）。② **续跑仍整本重解析、照扣 1 份额度**：文档级引擎上传的是整本 PDF，`pnums` 只决定哪些页落库，所以「19/112 续跑」= 再传一次整本、再扣 1 份——不说清楚用户会以为很便宜。现 `_document_ocr_pages` 在 `processed_pages>0` 时明确记一条续跑日志（仍整本上传、按文件计费、已完成页不重复落库）。③ **缓存重输出能把半成品书当成品**：`gui._reoutput_one` 用 `get_all_pages`（含 pending/error 页）且不检查文件整体状态，93 页没识别的书照样「重输出成功」并标 `output=done`。现开跑前统计未识别页，>0 直接拦下并说明「请先重跑识别」——与硬交付线第④条「识别完整才算 pass」同口径（tests/test_reoutput_guard.py）|
+
 ## 硬交付线（T5）
 
 四绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据 ④ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。

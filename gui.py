@@ -3211,6 +3211,22 @@ class BatchOCRGUI:
             return False, "缓存中无 OCR 完成的页面，无法生成输出"
 
         stem = Path(filepath).stem if filepath else (filename or f"file_{fid}")
+
+        # 半成品护栏：pending/error 页会被渲染成整本的 ⚠️ 块，而这条路径
+        # 不检查文件整体状态（93 页没识别的书照样"重输出成功"并标
+        # output=done，用户拿到一本缺九成的书还以为是完整的）。
+        # 已完成的页不参与统计——只数没识别成的。
+        try:
+            _all = db.get_all_pages(fid) if hasattr(db, "get_all_pages") else dps
+            _pending = sum(1 for p in _all if p.get("ocr_status") == "pending")
+            _error = sum(1 for p in _all if p.get("ocr_status") == "error")
+        except Exception:
+            _pending = _error = 0
+        if _pending or _error:
+            return False, (f"该书仍有 {_pending + _error} 页未识别完成"
+                           f"（pending={_pending}, error={_error}），"
+                           f"重输出会得到一本带 ⚠️ 缺页的书；请先重跑识别")
+
         want_md, want_epub, want_txt = ("md" in formats, "epub" in formats, "txt" in formats)
         if want_epub and not HAS_EPUB_LIB:
             self._append_log(f"[重输出] {stem} epub 跳过：缺少 markdown 依赖\n", "error")
