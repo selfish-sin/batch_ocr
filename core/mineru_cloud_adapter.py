@@ -62,7 +62,8 @@ class MinerUCloudEngine:
     engine_id = "mineru"
 
     def __init__(self, api_key=None, model_version="vlm", chunk_pages=190,
-                 qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None):
+                 qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None,
+                 transient_cooldown_sec=30.0):
         self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
         self.model_version = model_version or "vlm"
         self.client = MinerUClient(
@@ -74,6 +75,12 @@ class MinerUCloudEngine:
             cancel_check=cancel_check,
         )
         self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
+        # 瞬时故障（限流/5xx/网络）的冷却时长。
+        # ★为什么不能直接用 config 的 ocr.circuit_breaker.*：那三个键控制的是
+        # router 的**逐页主引擎**熔断器，而文档级主引擎声明 per_page_supported=False，
+        # 逐页路径根本不进熔断状态机 → 那套参数对 MinerU 主引擎全程无效。
+        # MinerU 作主引擎时的真实止损就是这里的 _cooldown_until，故必须给它自己的口。
+        self.transient_cooldown_sec = max(0.0, float(transient_cooldown_sec))
         self.requires_single_worker = True  # 上传/轮询/下载全程串行
         self.document_level = True          # run_recognize 走文档级分支
         # 明确声明「没有逐页接口」：路由逐页路径据此直接跳过本引擎。
@@ -236,7 +243,7 @@ class MinerUCloudEngine:
                 "当天剩余页改走本地逐页链", error_type)
         elif error_type in ("rate_limited", "server_error", "network_error",
                             "timeout", "endpoint_error"):
-            self._cooldown_until = time.time() + 30.0
+            self._cooldown_until = time.time() + self.transient_cooldown_sec
         elif error_type == "cancelled":
             pass  # 用户主动中断，不是故障：既不冷却也不永久停摆
         else:

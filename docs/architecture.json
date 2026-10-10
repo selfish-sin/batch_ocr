@@ -5,60 +5,342 @@
     "title": "batch_ocr 架构总览",
     "locale": "zh-CN",
     "quality_profile": "showcase",
-    "viewBox": [1380, 550],
+    "viewBox": [
+      1380,
+      550
+    ],
     "views": [
-      { "id": "ocr-chain", "label": "OCR 引擎链", "focus": ["entry", "scanner", "router", "glm", "mineru", "paddle", "rapid", "db"], "note": "逐页 fallback 链与 MinerU 文档级补漏、质量门与熔断" },
-      { "id": "generation", "label": "生成管线", "focus": ["db", "pipeline", "llmcascade", "epubcheck", "outputs"], "note": "六阶段生成、LLM 级联质检门与硬交付线" }
+      {
+        "id": "ocr-chain",
+        "label": "OCR 引擎链",
+        "focus": [
+          "entry",
+          "scanner",
+          "router",
+          "mineru",
+          "paddle",
+          "rapid",
+          "db"
+        ],
+        "note": "MinerU 云作主引擎整本解析，失败页回落本地逐页链"
+      },
+      {
+        "id": "generation",
+        "label": "生成管线",
+        "focus": [
+          "db",
+          "pipeline",
+          "llmcascade",
+          "epubcheck",
+          "outputs"
+        ],
+        "note": "六阶段生成、LLM 级联质检门与硬交付线"
+      }
     ]
   },
   "components": [
-    { "id": "entry", "type": "frontend", "label": "入口 GUI / CLI", "sublabel": "gui.py · main.py", "pos": [40, 20], "size": [180, 72] },
-    { "id": "scanner", "type": "backend", "label": "scanner", "sublabel": "输入扫描 · 多路径 \\| 分隔", "pos": [290, 20], "size": [190, 72] },
-    { "id": "router", "type": "backend", "label": "OCREngineRouter", "sublabel": "逐页路由 · 兜底链 · 永久错误断出", "pos": [600, 8], "size": [210, 140], "tag": "质量门 · 熔断" },
-    { "id": "db", "type": "database", "label": "SQLite", "sublabel": "WAL · 页记录 / 文件状态", "pos": [290, 180], "size": [190, 72] },
-    { "id": "glm", "type": "cloud", "label": "GLM-OCR", "sublabel": "云端 · 150 DPI 渲染", "pos": [950, 24], "size": [180, 60] },
-    { "id": "mineru", "type": "cloud", "label": "MinerU 云", "sublabel": "文档级 · 1000 页/天", "pos": [950, 104], "size": [180, 60] },
-    { "id": "paddle", "type": "backend", "label": "PaddleOCR", "sublabel": "常驻 worker · 默认", "pos": [950, 196], "size": [180, 60] },
-    { "id": "rapid", "type": "backend", "label": "RapidOCR", "sublabel": "进程内 ONNX · 兜底", "pos": [950, 272], "size": [180, 60] },
-    { "id": "pipeline", "type": "backend", "label": "生成管线 pipeline", "sublabel": "六阶段 · outline 缓存 6h TTL", "pos": [600, 320], "size": [230, 100] },
-    { "id": "llmcascade", "type": "cloud", "label": "LLM 多层级联", "sublabel": "glm-5.2 → v4-flash → OpenCode", "pos": [1160, 300], "size": [190, 84] },
-    { "id": "outputs", "type": "database", "label": "成品输出", "sublabel": "markdown / epub / txt", "pos": [600, 470], "size": [190, 72] },
-    { "id": "epubcheck", "type": "security", "label": "epubcheck 硬交付线", "sublabel": "0 错 0 警 · 三绿=pass", "pos": [976, 470], "size": [190, 72] }
+    {
+      "id": "entry",
+      "type": "frontend",
+      "label": "入口 GUI / CLI",
+      "sublabel": "gui.py · main.py",
+      "pos": [
+        40,
+        20
+      ],
+      "size": [
+        180,
+        72
+      ]
+    },
+    {
+      "id": "scanner",
+      "type": "backend",
+      "label": "scanner",
+      "sublabel": "输入扫描 · 多路径 \\| 分隔",
+      "pos": [
+        290,
+        20
+      ],
+      "size": [
+        190,
+        72
+      ]
+    },
+    {
+      "id": "router",
+      "type": "backend",
+      "label": "OCREngineRouter",
+      "sublabel": "主引擎 / 兜底链编排",
+      "pos": [
+        600,
+        8
+      ],
+      "size": [
+        210,
+        140
+      ],
+      "tag": "质量门 · 熔断"
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "SQLite",
+      "sublabel": "WAL · 页记录 / 文件状态",
+      "pos": [
+        290,
+        180
+      ],
+      "size": [
+        190,
+        72
+      ]
+    },
+    {
+      "id": "mineru",
+      "type": "cloud",
+      "label": "MinerU 云",
+      "sublabel": "文档级主引擎 · 5000 份文件/天",
+      "pos": [
+        950,
+        104
+      ],
+      "size": [
+        180,
+        60
+      ]
+    },
+    {
+      "id": "paddle",
+      "type": "backend",
+      "label": "PaddleOCR",
+      "sublabel": "常驻 worker · 默认",
+      "pos": [
+        950,
+        196
+      ],
+      "size": [
+        180,
+        60
+      ]
+    },
+    {
+      "id": "rapid",
+      "type": "backend",
+      "label": "RapidOCR",
+      "sublabel": "进程内 ONNX · 兜底",
+      "pos": [
+        950,
+        272
+      ],
+      "size": [
+        180,
+        60
+      ]
+    },
+    {
+      "id": "pipeline",
+      "type": "backend",
+      "label": "生成管线 pipeline",
+      "sublabel": "六阶段 · outline 缓存 6h TTL",
+      "pos": [
+        600,
+        320
+      ],
+      "size": [
+        230,
+        100
+      ]
+    },
+    {
+      "id": "llmcascade",
+      "type": "cloud",
+      "label": "LLM 多层级联",
+      "sublabel": "glm-5.2 → v4-flash → OpenCode",
+      "pos": [
+        1160,
+        300
+      ],
+      "size": [
+        190,
+        84
+      ]
+    },
+    {
+      "id": "outputs",
+      "type": "database",
+      "label": "成品输出",
+      "sublabel": "markdown / epub / txt",
+      "pos": [
+        600,
+        470
+      ],
+      "size": [
+        190,
+        72
+      ]
+    },
+    {
+      "id": "epubcheck",
+      "type": "security",
+      "label": "epubcheck 硬交付线",
+      "sublabel": "0 错 0 警 · 三绿=pass",
+      "pos": [
+        976,
+        470
+      ],
+      "size": [
+        190,
+        72
+      ]
+    }
   ],
   "boundaries": [
-    { "kind": "region", "label": "云端 OCR（key 仅存 .env）", "wraps": ["glm", "mineru"], "pad": 12 },
-    { "kind": "region", "label": "LLM 结构层", "wraps": ["llmcascade"], "pad": 12 }
+    {
+      "kind": "region",
+      "label": "云端 OCR（key 仅存 .env）",
+      "wraps": [
+        "glm",
+        "mineru"
+      ],
+      "pad": 12
+    },
+    {
+      "kind": "region",
+      "label": "LLM 结构层",
+      "wraps": [
+        "llmcascade"
+      ],
+      "pad": 12
+    }
   ],
   "connections": [
-    { "id": "c-import", "from": "entry", "to": "scanner", "label": "导入", "variant": "emphasis" },
-    { "id": "c-dispatch", "from": "scanner", "to": "router", "label": "逐页任务" },
-    { "id": "c-register", "from": "scanner", "to": "db", "label": "登记文件", "labelAt": [385, 136] },
-    { "id": "c-glm", "from": "router", "to": "glm", "fromSide": "top", "toSide": "left" },
-    { "id": "c-mineru", "from": "router", "to": "mineru", "label": "漏页补漏", "labelAt": [845, 78], "variant": "dashed" },
-    { "id": "c-paddle", "from": "router", "to": "paddle", "fromSide": "bottom" },
-    { "id": "c-rapid", "from": "router", "to": "rapid", "fromSide": "bottom", "variant": "dashed" },
-    { "id": "c-writeback", "from": "router", "to": "db", "label": "页记录回写", "fromSide": "bottom" },
-    { "id": "c-collect", "from": "db", "to": "pipeline", "label": "页记录" },
-    { "id": "c-cascade", "from": "pipeline", "to": "llmcascade", "label": "结构恢复" },
-    { "id": "c-epub", "from": "pipeline", "to": "epubcheck", "label": "EPUB3", "labelAt": [923, 445], "fromSide": "bottom", "toSide": "top" },
-    { "id": "c-render", "from": "pipeline", "to": "outputs", "label": "MD/TXT/EPUB3", "labelAt": [715, 460], "variant": "emphasis", "fromSide": "bottom", "toSide": "top" },
-    { "id": "c-verdict", "from": "epubcheck", "to": "outputs", "label": "三绿=pass", "variant": "security" }
+    {
+      "id": "c-import",
+      "from": "entry",
+      "to": "scanner",
+      "label": "导入",
+      "variant": "emphasis"
+    },
+    {
+      "id": "c-dispatch",
+      "from": "scanner",
+      "to": "router",
+      "label": "逐页任务"
+    },
+    {
+      "id": "c-register",
+      "from": "scanner",
+      "to": "db",
+      "label": "登记文件",
+      "labelAt": [
+        385,
+        136
+      ]
+    },
+    {
+      "id": "c-mineru",
+      "from": "router",
+      "to": "mineru",
+      "label": "整本上传解析",
+      "labelAt": [
+        845,
+        78
+      ]
+    },
+    {
+      "id": "c-paddle",
+      "from": "router",
+      "to": "paddle",
+      "fromSide": "bottom"
+    },
+    {
+      "id": "c-rapid",
+      "from": "router",
+      "to": "rapid",
+      "fromSide": "bottom",
+      "variant": "dashed"
+    },
+    {
+      "id": "c-writeback",
+      "from": "router",
+      "to": "db",
+      "label": "页记录回写",
+      "fromSide": "bottom"
+    },
+    {
+      "id": "c-collect",
+      "from": "db",
+      "to": "pipeline",
+      "label": "页记录"
+    },
+    {
+      "id": "c-cascade",
+      "from": "pipeline",
+      "to": "llmcascade",
+      "label": "结构恢复"
+    },
+    {
+      "id": "c-epub",
+      "from": "pipeline",
+      "to": "epubcheck",
+      "label": "EPUB3",
+      "labelAt": [
+        923,
+        445
+      ],
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "c-render",
+      "from": "pipeline",
+      "to": "outputs",
+      "label": "MD/TXT/EPUB3",
+      "labelAt": [
+        715,
+        460
+      ],
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "c-verdict",
+      "from": "epubcheck",
+      "to": "outputs",
+      "label": "三绿=pass",
+      "variant": "security"
+    }
   ],
   "cards": [
-    { "dot": "cyan", "title": "OCR 引擎链", "items": [
-      "逐页 fallback：glm-ocr → paddleocr → rapid-ocr（顺序可配）",
-      "MinerU 文档级补漏只吃漏页额度；熔断冷却翻倍封顶 300s",
-      "质量门：乱码/截断视同失败，全引擎生效；永久错误不重试"
-    ] },
-    { "dot": "emerald", "title": "生成管线（六阶段）", "items": [
-      "collect → page_polish → evidence → llm_structure → assemble → render",
-      "确定性质检门不过带反馈重试 ≤2，仍不过降级出书",
-      "outline 缓存：正常条目永久有效，降级条目 6h TTL"
-    ] },
-    { "dot": "rose", "title": "硬交付线", "items": [
-      "三绿 = epubcheck 0错0警 + 守恒 ≥95% + structure_mode 有依据",
-      "任一不达标标「需复核」，不假装成品",
-      "LLM 全败兜底：GLM 页标题切章 → 整本一章"
-    ] }
+    {
+      "dot": "cyan",
+      "title": "OCR 引擎链",
+      "items": [
+        "主引擎 MinerU 云（文档级）：整本 PDF 上传解析，按页回填 markdown",
+        "单文件 ≤200MB 且 ≤200 页：超 200MB 按体积二分重切（每块各计 1 份）",
+        "额度按文件份数计（5000 份/天），不是按页；打满即冷却到次日零点",
+        "失败页回落本地逐页链：xiaomi-ocr → paddleocr → rapid-ocr"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "生成管线（六阶段）",
+      "items": [
+        "collect → page_polish → evidence → llm_structure → assemble → render",
+        "确定性质检门不过带反馈重试 ≤2，仍不过降级出书",
+        "outline 缓存：正常条目永久有效，降级条目 6h TTL"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "硬交付线",
+      "items": [
+        "三绿 = epubcheck 0错0警 + 守恒 ≥95% + structure_mode 有依据",
+        "任一不达标标「需复核」，不假装成品",
+        "LLM 全败兜底：GLM 页标题切章 → 整本一章"
+      ]
+    }
   ]
 }

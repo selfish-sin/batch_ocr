@@ -41,6 +41,11 @@ DEFAULT_BASE_URL = "https://mineru.net"
 DEFAULT_CHUNK_PAGES = 190  # API 单文件 ≤200 页，留余量
 TASK_TIMEOUT_SEC = 1200    # 单块任务轮询上限（vlm 大块可能较慢）
 MAX_FILE_BYTES = 200 * 1024 * 1024  # API 单文件 ≤200MB，云端硬拒（file size exceeds limit）
+MAX_FILE_PAGES = 200                # API 单文件 ≤200 页
+# 免费档每日份数上限（**按文件计费**：一次任务提交 = 1 份，与该文件页数无关）。
+# 单点常量：gui.MINERU_DAILY_FILE_CAP / main._mineru_daily_cap 都引用它，
+# 口径变更只改这里（2026-10-10：原先只有 gui 有 5000，CLI 是另一份字面量）。
+DAILY_FILE_CAP = 5000
 
 
 class MinerUApiError(Exception):

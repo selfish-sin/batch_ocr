@@ -1247,11 +1247,31 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     # 任务开始前报当日 MinerU 额度（用户决策 2026-08-27：不做专属 UI，
     # 写日志即可——开始前此行、完成后看资源消耗汇总里的同款行）。
     # 免费额度 5000 份文件/天，**按文件计费不是按页**（2026-10-08 后台截图
-    # + 真实调用实测：8 页书提交扣 1 份），是「整本切不切 MinerU」的决策依据。
+    # + 真实调用实测：8 页书提交扣 1 份）。
+    #
+    # ★主引擎身份的关键差别：MinerU 当兜底引擎时只救失败页，烧多少都无所谓；
+    # 现在它每本书都要扣（≥1 份/本，大书按 200MB 体积切块还要多扣），一个
+    # 50 本的批次最坏能吃掉 50+ 份。所以这里必须**拿批次规模去预估够不够**，
+    # 而不是只打印一个数字了事（2026-10-10 核查发现：额度此前只显示、从不参与决策）。
     try:
         mineru_used = db.get_mineru_daily_files()
-        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / 5000 份"
+        mineru_cap = _mineru_daily_cap()
+        remaining = max(0, mineru_cap - mineru_used)
+        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
               f"（免费额度，按文件计费、按自然日重置）", flush=True)
+        # 每本至少 1 份；这里按最保守的 1 份估，重书会更多（只用来预警，不做精确计费）
+        need = len(files)
+        if remaining <= 0:
+            print(f"  [额度] ★今日额度已用尽，本批次将全部走本地逐页链"
+                  f"（MinerU 不再上传）", flush=True)
+            logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本全部走本地链",
+                           mineru_used, mineru_cap, len(files))
+        elif need > remaining:
+            print(f"  [额度] ★注意：本批次 {need} 本、剩余额度仅 {remaining} 份，"
+                  f"预计约 {need - remaining} 本会因额度耗尽改走本地逐页链"
+                  f"（慢很多；大书按体积切块还会多扣）", flush=True)
+            logger.warning("MinerU 额度不足：本批次 %d 本，剩余 %d 份，预计 %d 本将降级本地链",
+                           need, remaining, need - remaining)
     except Exception as e:
         logger.warning("读取当日 MinerU 用量失败: %s", e)
 
@@ -1357,6 +1377,24 @@ def _load_model_cards():
     return None
 
 
+def _mineru_daily_cap():
+    """MinerU 每日份数上限：config.yaml > 引擎默认常量。
+
+    单点定义在 `core.mineru_api.DAILY_FILE_CAP`（gui.MINERU_DAILY_FILE_CAP
+    引用同一常量），口径改动只改一处（2026-10-10：原来只有 gui 有 5000，
+    CLI 侧是写死的字面量）。
+    """
+    from core.mineru_api import DAILY_FILE_CAP
+    try:
+        cfg = _load_config()
+        cap = (((cfg.get("ocr") or {}).get("engines") or {})
+               .get("mineru") or {}).get("daily_file_cap")
+        cap = int(cap) if cap else DAILY_FILE_CAP
+        return cap if cap > 0 else DAILY_FILE_CAP
+    except Exception:
+        return DAILY_FILE_CAP
+
+
 def _load_config():
     """加载 config.yaml —— 系统行为参数。"""
     cfg_path = os.path.join(os.path.dirname(__file__), "config.yaml")
@@ -1366,7 +1404,9 @@ def _load_config():
                 "rapid": {"enabled": True, "confidence_threshold": 0.0},
                 "xiaomi": {"enabled": True},         # 本地 VL 主引擎（llama.cpp，免 Key）
                 "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
-                "mineru": {"enabled": True, "fallback": True},  # 云端文档级（需 MINERU_API_KEY；主引擎失败页先 MinerU 补漏再 paddle/rapid）
+                "mineru": {"enabled": True, "fallback": True,
+                          "daily_file_cap": 5000,
+                          "transient_cooldown_seconds": 30},  # 云端文档级（需 MINERU_API_KEY；兜底位时接主引擎失败页，主引擎位时每本计 1 份起）
                 "fallback_order": ["xiaomi-ocr", "paddleocr", "rapid-ocr"],
             },
             "circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 30,
@@ -1659,6 +1699,10 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     qpm=mineru_extra.get("qpm", 30),
                     max_concurrent=mineru_extra.get("max_concurrent", 2),
                     task_timeout=mineru_extra.get("task_timeout", 1200),
+                    # 瞬时故障冷却：config 的 circuit_breaker 三键只管逐页主引擎的
+                    # 熔断器，文档级主引擎全程不经过它，故单独给 MinerU 一个口
+                    transient_cooldown_sec=float(
+                        (mineru_cfg or {}).get("transient_cooldown_seconds", 30.0) or 30.0),
                     # 文档级调用是一段长阻塞（正常几十分钟），逐页循环里的
                     # 跳过检查够不着：接上「跳过/停止」探针，用户点了才能真中断。
                     cancel_check=_skip_requested,

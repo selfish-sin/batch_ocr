@@ -11,6 +11,14 @@ ocr:
       confidence_threshold: 0.0
     mineru:
       enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
+      # ★免费额度：每日份文件数上限（按文件计费，一次提交 = 1 份，与页数无关）。
+      # 这是「主引擎每天烧多少」的总闸，GUI/CLI 展示与批次预警都用它。
+      daily_file_cap: 5000
+      # 瞬时故障（限流/5xx/网络/轮询超时）的冷却秒数：冷却期内后续书籍直接走
+      # 本地逐页链，不再白跑一次上传往返。额度打满是另一回事（锁到次日零点）。
+      # ★不能用 ocr.circuit_breaker 那三个键——它们只管「逐页主引擎」的熔断器，
+      #   文档级主引擎全程不进那个状态机（per_page_supported=False）。
+      transient_cooldown_seconds: 30
       # ★仅在 MinerU **不是**主引擎时才起作用（主引擎≠mineru 时，主引擎失败页交 MinerU 整本补漏）。
       # 当前 slots.ocr=mineru-ocr（它就是主引擎），代码会把 document_fallback 置 None
       # 以免自我兜底，故本项当前无实际作用——保留仅为将来切回逐页主引擎时不用改配置。
@@ -23,8 +31,11 @@ ocr:
     # GLM-OCR 已于 2026-10-08 因额度耗尽退役；残留的 glm 配置键会被忽略
     fallback_order: ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
 
-  # 熔断器：主引擎连续失败 failure_threshold 次后直接走 fallback；
+  # 熔断器：**逐页主引擎**连续失败 failure_threshold 次后直接走 fallback；
   # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
+  # ★仅对逐页主引擎生效（xiaomi/paddle/rapid 作主引擎时）。当前主引擎是文档级的
+  #   MinerU：它声明 per_page_supported=False，逐页路径不进熔断状态机，
+  #   故这三个键对当前配置全程无效——MinerU 自己的止损见 engines.mineru.transient_cooldown_seconds。
   circuit_breaker:
     failure_threshold: 5
     cooldown_seconds: 30
@@ -32,6 +43,8 @@ ocr:
 
   # 主引擎冷却/熔断时，整本切 MinerU 前先轮询等待恢复的上限（秒）；
   # 恢复即提前继续；预计超时不等待直接走文档级兜底
+  # ★仅在主引擎≠mineru（即配了 document_fallback）时生效。MinerU 自己当主引擎时
+  #   document_fallback 被置 None，本键不参与任何决策。
   document_fallback_wait_seconds: 120
 
   # OCR 质量门：任一引擎返回文本但明显乱码（替换符/控制符/单字符刷屏/

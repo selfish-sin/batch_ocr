@@ -1,6 +1,7 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
 import os, sys, json, subprocess, threading, time, re
+from core.mineru_api import DAILY_FILE_CAP
 
 # Windows 下隐藏控制台黑窗口：必须在任何 heavy import 之前执行，
 # 否则启动阶段（导入 tkinterdnd2 等）黑窗会一直可见。start.bat 一闪即退后，
@@ -212,8 +213,10 @@ def should_autoclear_import(error_cnt, skipped_cnt):
 # MinerU 免费额度：**每日 5000 份文件**（账号级、按自然日重置）。
 # 2026-10-08 后台截图 + 真实调用实测更正——计费单位是「文件」不是「页」：
 # 提交一次任务扣 1 份，与该文件页数无关（实测 8 页书提交即扣 1 份）。
-# 单点定义，改口径只改这里（配合 core/database.get_mineru_daily_files）。
-MINERU_DAILY_FILE_CAP = 5000
+# ★单点定义已移到 core.mineru_api.DAILY_FILE_CAP（CLI 侧 main._mineru_daily_cap
+# 也引用它）——2026-10-10 之前只有 gui 有 5000、CLI 是另一份写死的字面量，
+# 改口径要改两处且容易漏。这里保留本名做兼容别名。
+MINERU_DAILY_FILE_CAP = DAILY_FILE_CAP
 
 
 def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=False):
@@ -2970,6 +2973,8 @@ class BatchOCRGUI:
         # ── 文本识别进度 ──
         if stage == "文本识别":
             eng_names = {
+                "mineru": "MinerU 云端（文档级主引擎）", "mineru-ocr":
+                "MinerU 云端（文档级主引擎）",
                 "xiaomi": "小米本地视觉", "xiaomi-ocr": "小米本地视觉",
                 "paddleocr": "PaddleOCR中层", "paddleocr-vl": "PaddleOCR中层",
                 "rapid": "RapidOCR兜底",
@@ -2980,7 +2985,10 @@ class BatchOCRGUI:
             }
             eng_text = eng_names.get(engine, engine)
             err_text = f" · ⚠{err_count}错" if err_count else ""
-            dpi_text = f" · {dpi}dpi" if dpi else ""
+            # 文档级引擎上传 PDF 原件、不过本机渲染，显示 DPI 是假信息
+            # （gui 别处对 mineru-ocr 已标「不适用」，这里要一致）
+            doc_level = engine in ("mineru", "mineru-ocr")
+            dpi_text = "" if doc_level else (f" · {dpi}dpi" if dpi else "")
             sec = data.get("page_sec")
             sec_text = f" · {sec}s" if sec else ""
             self._append_log(
@@ -3722,19 +3730,30 @@ class BatchOCRGUI:
         self._save_cards()
 
     def _sync_concurrency_defaults(self, *_args):
-        """OCR 卡片切换时联动并发默认值：网络引擎→2，本地引擎→1。"""
+        """OCR 卡片切换时联动并发默认值：文档级→1，本地引擎→1，网络逐页引擎→2。
+
+        ★文档级引擎（MinerU 云）必须单独一档：它声明 requires_single_worker
+        （上传/轮询/下载要串行），main.py 会把 ocr_workers 无条件压回 1——
+        原先按 `is_local` 判定，MinerU 卡没有该字段 → 当成「网络引擎」给 2，
+        用户看到一个永远不生效的数字，max_inflight 还照常预渲染图片给用不上的池。
+        """
         card_id = self.slot_vars["ocr"].get() if hasattr(self, "slot_vars") else ""
-        # 从卡片元数据判断是否本地引擎
+        # 从卡片元数据判断引擎类型
         is_local = False
+        is_doc_level = card_id in self.PRECISION_DOC_LEVEL
         for card in self.cards.get("visual_cards", []):
             if card.get("id") == card_id:
                 is_local = card.get("is_local", False)
                 break
-        ocr_w = 1 if is_local else 2
+        ocr_w = 2 if not (is_local or is_doc_level) else 1
         self.ocr_workers_var.set(ocr_w)
-        self.max_inflight_var.set(ocr_w * 2)
+        # 文档级引擎整本上传、不逐页预渲染，inflight 再高也只是白占内存
+        self.max_inflight_var.set(0 if is_doc_level else ocr_w * 2)
         if hasattr(self, "_ocr_workers_hint"):
-            tag = "本地引擎" if is_local else "网络引擎"
+            if is_doc_level:
+                tag = "文档级引擎（整本上传，并发由引擎强制为1）"
+            else:
+                tag = "本地引擎" if is_local else "网络逐页引擎"
             self._ocr_workers_hint.config(
                 text=f"单个PDF内多页同时OCR  ·  当前{tag}，默认{ocr_w}")
 

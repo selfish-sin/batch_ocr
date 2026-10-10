@@ -63,7 +63,9 @@
       "builtin": false,
       "extra": {
         "qpm": 30,
-        "max_concurrent": 2
+        "max_concurrent": 2,
+        "chunk_pages": 190,
+        "task_timeout": 1200
       }
     }
   ],

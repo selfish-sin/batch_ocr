@@ -16,6 +16,7 @@
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -178,6 +179,62 @@ class LegacyDbMigrationTests(unittest.TestCase):
                db._exec("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         self.assertIn("idx_usage_calls_run", idx)
         self.assertIn("idx_usage_calls_engine", idx)
+
+
+class MineruPrimaryConfigTests(unittest.TestCase):
+    """MinerU 作**主引擎**后的配置口径核查（2026-10-10）。
+
+    MinerU 当初是按「失败页的兜底引擎」设计的，换成主引擎后有几处设定对不上：
+    额度只显示不参与决策、熔断三键对文档级主引擎全程无效、MinerU 自己的
+    瞬时冷却写死不可配、卡片里缺主引擎最该调的参数。
+    """
+
+    def test_daily_cap_is_single_source(self):
+        """额度上限单点：gui / main 引用同一个常量，不再各写一份 5000。"""
+        from core.mineru_api import DAILY_FILE_CAP
+        import gui
+        self.assertEqual(gui.MINERU_DAILY_FILE_CAP, DAILY_FILE_CAP)
+        self.assertEqual(main._mineru_daily_cap(), DAILY_FILE_CAP)
+
+    def test_batch_warns_when_quota_cannot_cover_batch(self):
+        """主引擎时代每本书都扣额度：批次规模 > 剩余额度必须预警。
+
+        额度此前只被 print 出来、从不影响任何决策（注释还写着它是
+        「整本切不切 MinerU 的决策依据」，但代码里没有任何分支读它）。
+        """
+        import inspect
+        src = inspect.getsource(main.run_workflow)
+        self.assertIn("get_mineru_daily_files", src)
+        self.assertIn("改走本地逐页链", src,
+                      "额度不足时必须明确告知会降级本地链，而不是只打印一个数字")
+
+    def test_transient_cooldown_is_configurable(self):
+        """MinerU 作主引擎时熔断三键不生效（不进逐页状态机），
+        故瞬时冷却必须是自己的口，且真的被用上。"""
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+        e = MinerUCloudEngine(api_key="sk-test", transient_cooldown_sec=90.0)
+        e._mark_failure("server_error")
+        remaining = e._cooldown_until - time.time()
+        self.assertGreater(remaining, 60)
+        self.assertLess(remaining, 120)
+
+    def test_card_exposes_primary_only_knobs(self):
+        """切块页数与任务超时是主引擎最该调的参数，必须在卡片里可配，
+        不能只能改代码默认值。"""
+        import json
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                               "model_cards.json"), encoding="utf-8") as fh:
+            cards = json.load(fh)
+        card = next(c for c in cards["visual_cards"] if c["id"] == "mineru-ocr")
+        for key in ("chunk_pages", "task_timeout", "qpm", "max_concurrent"):
+            self.assertIn(key, card["extra"], f"mineru-ocr 卡缺 {key}")
+
+    def test_config_yaml_documents_mineru_primary_knobs(self):
+        """config.yaml 里 MinerU 段要有额度上限与瞬时冷却两个主引擎旋钮。"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        text = open(os.path.join(root, "config.yaml"), encoding="utf-8").read()
+        self.assertIn("daily_file_cap:", text)
+        self.assertIn("transient_cooldown_seconds:", text)
 
 
 if __name__ == "__main__":
