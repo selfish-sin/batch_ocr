@@ -92,7 +92,7 @@ class ResumeTransparencyTests(unittest.TestCase):
     def test_resume_logs_that_whole_book_is_reuploaded(self):
         """续跑时要明说「仍整本上传、按文件计费」，别让用户误以为只传剩余页。"""
         class _Engine:
-            def ocr_document(self, filepath, page_nums):
+            def ocr_document(self, filepath, page_nums, assets_dir=None):
                 return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru"}
 
         self.db.update_page_ocr(self.fid, 1, "done", text="x", engine="mineru")
@@ -113,7 +113,7 @@ class ResumeTransparencyTests(unittest.TestCase):
     def test_fresh_run_does_not_log_resume_notice(self):
         """首次识别不该出现续跑提示（processed_pages=0）。"""
         class _Engine:
-            def ocr_document(self, filepath, page_nums):
+            def ocr_document(self, filepath, page_nums, assets_dir=None):
                 return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru"}
 
         main._document_ocr_pages(

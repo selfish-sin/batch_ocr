@@ -359,7 +359,7 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
 
 
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
-                        render_dpi, total_pages, filename):
+                        render_dpi, total_pages, filename, output_dir=None):
     """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
 
     engine: 文档级引擎（MinerUCloudEngine，须有 ocr_document()）。
@@ -391,7 +391,11 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
             pages=f"0/{len(pnums)}", scan="整本上传解析中", conf="")
     logger.info("MinerU 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
                 filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
-    res = engine.ocr_document(filepath, sorted(pnums))
+    # 图片资产目录：内容寻址共享库 `<output_dir>/assets/images/<sha>.<ext>`——文件名就是
+    # 内容哈希，所有书共用一份，重复图天然去重。共享而非按 fid 分目录，是为了让
+    # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
+    assets_dir = os.path.join(output_dir, "assets") if output_dir else None
+    res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
     # 额度是按「提交份数」扣的，且**提交即扣**；usage 却缓冲在引擎内存里，
     # 原本要等整本识别阶段收尾才落库——这一本只要被中断/进程被杀，已经烧掉的
     # 份数在账上就完全不可见（2026-10-10 方剂学实测：文档级提交+重试至少 6 份，
@@ -443,7 +447,8 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
 
 
 def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
-                          render_dpi, total_pages, filename, used_engine):
+                          render_dpi, total_pages, filename, used_engine,
+                          output_dir=None):
     """整本走文档级引擎：成功页直接落库，剩余页退回逐页处理。
 
     返回 (剩余 pnums, 生效引擎名)。主引擎为文档级（2.5）与文档级兜底（2.6）共用。
@@ -451,6 +456,7 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
     doc_written = _document_ocr_pages(
         db, engine, fid, filepath, pnums, results_by_page,
         render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+        output_dir=output_dir,
     )
     if doc_written:
         used_engine = "mineru"
@@ -460,7 +466,8 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
 
 
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
-                                   render_dpi, total_pages, filename, used_engine):
+                                   render_dpi, total_pages, filename, used_engine,
+                                   output_dir=None):
     """逐页失败后，用文档级兜底引擎整批救援 error_pages。
 
     返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
@@ -473,6 +480,7 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
     rescued = _document_ocr_pages(
         db, ocr.document_fallback, fid, filepath, rescue_pages, results_by_page,
         render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+        output_dir=output_dir,
     )
     if rescued:
         used_engine = "mineru"
@@ -765,6 +773,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         db, ocr.primary, fid, filepath, pnums, results_by_page,
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
+                        output_dir=output_dir,
                     )
                 # ── 2.6) 文档级兜底（配置 mineru.fallback）：主引擎不健康时整本先走 MinerU ──
                 elif pnums and getattr(ocr, "document_fallback", None) is not None \
@@ -781,6 +790,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             db, ocr.document_fallback, fid, filepath, pnums, results_by_page,
                             render_dpi=render_dpi, total_pages=total_pages,
                             filename=filename, used_engine=used_engine,
+                            output_dir=output_dir,
                         )
 
                 rendered_pages = set()
@@ -1034,6 +1044,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     db, ocr, fid, filepath, error_pages, results_by_page,
                     render_dpi=render_dpi, total_pages=total_pages,
                     filename=filename, used_engine=used_engine,
+                    output_dir=output_dir,
                 )
 
             # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──

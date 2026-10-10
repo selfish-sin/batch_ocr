@@ -220,5 +220,66 @@ class XiaomiTableDialectTests(unittest.TestCase):
         self.assertEqual(self._clean(once), once)
 
 
+class OwnImageRefTests(unittest.TestCase):
+    """图片交付的清洗口径：**自己人要交付的图保留，别人的残留死链照旧清掉**。
+
+    R3/R3.5b 原本无条件删掉所有 markdown 图片语法与裸 `images/...` 路径——那是
+    「清死链」；现在 md 里会出现**真的会交付**的引用 `![](images/<sha256>.<ext>)`，
+    一刀切就会把图在成品里擦掉。判别靠形态：MinerU 的图片名就是内容哈希（64 位
+    十六进制），符合的是自有引用，其余仍是死链。
+    """
+
+    SHA = "a" * 64
+    OWN = f"images/{SHA}.jpg"
+
+    def test_own_ref_survives_cleaning(self):
+        md = f"前文\n\n![]({self.OWN})\n\n图 1-1 示意图\n\n后文"
+        out = clean_publish_markdown(md)
+        self.assertIn(f"![]({self.OWN})", out)
+        self.assertIn("后文", out)
+
+    def test_foreign_ref_dropped_without_empty_syntax(self):
+        """非哈希名的图片引用仍是死链：整条删掉，不能留下 `![]()` 壳子。"""
+        md = "前文\n\n![](images/not-a-hash.jpg)\n\n![](imgs/leftover.jpg)\n\n后文"
+        out = clean_publish_markdown(md)
+        self.assertNotIn("images/", out)
+        self.assertNotIn("![", out)
+        self.assertIn("前文", out)
+        self.assertIn("后文", out)
+
+    def test_bare_path_next_to_table_still_removed(self):
+        """解析成功的表旁边那张裸路径裁剪图不是引用语法，照旧当残留清掉。"""
+        out = clean_publish_markdown(REAL_TABLE_HTML)
+        self.assertNotIn("images/", out)
+
+    def test_cleaning_is_idempotent_with_own_ref(self):
+        md = f"前文\n\n![]({self.OWN})\n\n后文"
+        once = clean_publish_markdown(md)
+        self.assertEqual(clean_publish_markdown(once), once)
+
+    def test_strip_cloud_marks_keeps_own_ref(self):
+        """入库前清理与清洗层共用一份实现，否则引用总有一处被擦掉。"""
+        md = f"![]({self.OWN})\n\nimages/deadbeef.jpg\n\ncomplex_table"
+        out = _strip_mineru_marks(md)
+        self.assertIn(f"![]({self.OWN})", out)
+        self.assertNotIn("deadbeef", out)
+        self.assertNotIn("complex_table", out)
+
+    def test_own_image_names_filters_non_hash(self):
+        from core.text_utils import own_image_names
+        md = (f"![]({self.OWN})\n![](images/other.png)\n"
+              f"![]({self.OWN})")  # 重复只算一次
+        self.assertEqual(own_image_names(md), [self.OWN])
+
+    def test_rewrite_own_image_refs_drops_unresolved(self):
+        from core.text_utils import rewrite_own_image_refs
+        md = f"![图注]({self.OWN})\n\n![](images/{'b' * 64}.png)"
+        out = rewrite_own_image_refs(
+            md, lambda n: f"../Images/{n.split('/')[-1]}" if n == self.OWN else None)
+        self.assertIn(f"![](../Images/{self.SHA}.jpg)", out)
+        self.assertNotIn("b" * 64, out)
+        self.assertEqual(out.count("!["), 1, "找不到文件的引用必须整条删掉，不留空壳")
+
+
 if __name__ == "__main__":
     unittest.main()

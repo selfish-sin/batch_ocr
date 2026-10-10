@@ -126,11 +126,16 @@ class MinerUCloudEngine:
         return self._error_result("internal_error", "mineru_document_level_only",
                                   "MinerU 是文档级引擎，不走逐页 OCR")
 
-    def ocr_document(self, filepath: str, page_nums: list[int]) -> Dict:
+    def ocr_document(self, filepath: str, page_nums: list[int],
+                     assets_dir: str | None = None) -> Dict:
         """文档级 OCR：上传 PDF（只含需 OCR 的页，≤200/块）→ 按页 markdown。
 
         返回 {"ok": bool, "pages": {pn: md}, "errors": {pn: 错误}, "engine": "mineru"}。
         pages 里的 md 可能为空串（页无内容），调用方自行过滤。
+
+        assets_dir：图片资产目录（`<output_dir>/assets`，所有书共用的内容寻址库）。
+        给了就把云端返回的图片落到 <assets_dir>/images/ 下，页面 md 里留
+        `![](images/<sha>.jpg)` 引用；不给则只回文本（图不落盘，交付层会删引用）。
         """
         if not self.available:
             self._push_usage({"engine": "mineru", "model": self.model_version,
@@ -148,7 +153,7 @@ class MinerUCloudEngine:
         t0 = time.time()
         self.limiter.acquire()
         try:
-            pages, errors = self.client.parse_pdf(filepath, page_nums)
+            pages, errors = self.client.parse_pdf(filepath, page_nums, assets_dir=assets_dir)
             ok = bool(pages)
             elapsed = time.time() - t0
             # 本次实际提交了几份文件（多块/重试都会翻倍）。额度按份计费，

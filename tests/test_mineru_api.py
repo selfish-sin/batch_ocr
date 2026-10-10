@@ -1,15 +1,21 @@
 """MinerU 云客户端单元测试（不碰真实 API，全部本地/mock）。"""
 
+import base64
 import io
 import json
 import os
+import tempfile
 import time
 import unittest
 import zipfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from core.mineru_api import (MinerUApiError, MinerUCancelled, MinerUClient,
                              _build_chunk_pdf, _chunk_ranges, _parse_zip)
+
+# 1×1 透明 GIF：落盘/内嵌的测试要真图字节（_store_images 认魔数，epubcheck 认格式）
+TINY_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 
 API_KEY = "sk-test"
 
@@ -308,7 +314,7 @@ class ClientRequestFlowTests(unittest.TestCase):
         c = MinerUClient(api_key=API_KEY, chunk_pages=2, max_concurrent=2)
         barrier = threading.Barrier(2, timeout=5)
 
-        def fake_extract(pdf_path, chunk):
+        def fake_extract(pdf_path, chunk, assets_dir=None):
             # 两块都到达 barrier 才放行——串行执行必然超时炸掉，并行才会通过
             barrier.wait()
             _time.sleep(0.05)
@@ -329,7 +335,7 @@ class ClientRequestFlowTests(unittest.TestCase):
             pages, errors = c.parse_pdf("book.pdf", [1])
         self.assertEqual(pages, {1: "md1"})
         self.assertEqual(errors, {})
-        m.assert_called_once_with("book.pdf", [1])
+        m.assert_called_once_with("book.pdf", [1], None)
 
     def test_max_concurrent_wired_from_adapter(self):
         """engine 的 max_concurrent 必须透传到 client（之前只喂给空转的 limiter）。"""
@@ -753,6 +759,106 @@ class UploadTimeoutAndSplitTests(unittest.TestCase):
         self.assertEqual(pages, {1: "a", 2: ""})
         self.assertEqual(c._upload_file.call_count, 2)
         self.assertEqual(c._poll_batch.call_count, 1)
+
+
+class ImageDeliveryTests(unittest.TestCase):
+    """图片交付（引擎层）：块 → md 引用、按引用取字节、内容寻址落盘。
+
+    MinerU 的图片名就是内容 sha256，ZIP 内路径 `images/<sha>.<ext>`。md 里落成
+    `![](images/<sha>.<ext>)`，字节存到共享资产库 output/assets/images/。
+    两个坑：①解析成功的表云端也会附一张裁剪图，落盘等于重复内容 → 只取 md 里
+    真被引用的；②没解析出来的表块**只有图**，图能看、空页不能看 → 要落图。
+    """
+
+    SHA_A = "a" * 64
+    SHA_B = "b" * 64
+
+    def _zip_with_images(self, payload, images, name="content_list_v2.json"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(name, json.dumps(payload))
+            for path, blob in images.items():
+                zf.writestr(path, blob)
+        return buf.getvalue()
+
+    def test_image_block_yields_md_ref_with_caption(self):
+        zb = self._zip_with_images([[
+            {"type": "image",
+             "content": {"image_source": {"path": f"images/{self.SHA_A}.jpg"},
+                         "image_caption": [{"type": "text", "content": "图 1-1 示意图"}]}},
+        ]], {f"images/{self.SHA_A}.jpg": b"JPEGDATA"})
+        md = _parse_zip(zb)[0]
+        self.assertEqual(md, f"![](images/{self.SHA_A}.jpg)\n\n图 1-1 示意图")
+
+    def test_unparsed_table_with_crop_is_delivered_as_image(self):
+        """空表块 + 云端给了整页裁剪图 → 落图（图里有表，空页里什么都没有）。"""
+        zb = self._zip_with_images([[
+            {"type": "table",
+             "content": {"html": "", "image_source": {"path": f"images/{self.SHA_A}.jpg"}}},
+        ]], {f"images/{self.SHA_A}.jpg": b"JPEGDATA"})
+        self.assertEqual(_parse_zip(zb)[0], f"![](images/{self.SHA_A}.jpg)")
+
+    def test_unparsed_table_without_crop_stays_empty(self):
+        """空表块 + 空图路径（实测形态 `images/`）→ 仍落空串交逐页兜底。"""
+        zb = self._zip_with_images([[
+            {"type": "table", "content": {"html": "", "image_source": {"path": "images/"}}},
+        ]], {})
+        self.assertEqual(_parse_zip(zb)[0], "")
+
+    def test_only_referenced_images_are_extracted(self):
+        """只取 md 真引用到的图：未被引用的裁剪图不落盘（重复内容）。"""
+        from core.mineru_api import _parse_zip_with_images
+        zb = self._zip_with_images([[
+            {"type": "paragraph", "content": {"paragraph_content": [
+                {"type": "text", "content": "正文"}]}},
+            {"type": "image",
+             "content": {"image_source": {"path": f"images/{self.SHA_A}.jpg"}}},
+        ]], {f"images/{self.SHA_A}.jpg": b"AAA", f"images/{self.SHA_B}.jpg": b"BBB"})
+        md, images = _parse_zip_with_images(zb)
+        self.assertIn(f"images/{self.SHA_A}.jpg", md[0])
+        self.assertEqual(images, {0: {f"images/{self.SHA_A}.jpg": b"AAA"}})
+
+    def test_store_images_is_content_addressed_and_idempotent(self):
+        from core.mineru_api import _store_images
+        ref = f"images/{self.SHA_A}.gif"
+        with tempfile.TemporaryDirectory() as td:
+            first = _store_images(td, {0: {ref: TINY_GIF}})
+            second = _store_images(td, {0: {ref: TINY_GIF}})  # 同名同内容 → 跳过
+            self.assertEqual((first, second), (1, 0))
+            self.assertEqual((Path(td) / "images" / f"{self.SHA_A}.gif").read_bytes(),
+                             TINY_GIF)
+
+    def test_store_images_drops_non_image_bytes(self):
+        """坏图/非图片不落盘：落进去 epubcheck 会 PKG-021 把整本判失败。
+
+        引用因文件不存在在导出层被删掉，书照常交付——不能让一张坏图拖死交付线。
+        """
+        from core.mineru_api import _store_images
+        ref = f"images/{self.SHA_A}.jpg"
+        with tempfile.TemporaryDirectory() as td:
+            written = _store_images(td, {0: {ref: b"not an image at all"}})
+        self.assertEqual(written, 0)
+        self.assertFalse((Path(td) / "images" / f"{self.SHA_A}.jpg").exists())
+
+    def test_parse_pdf_threads_assets_dir_into_chunk(self):
+        """assets_dir 必须一路传到真正落地的地方，否则图只在内存里存在过。"""
+        c = MinerUClient(api_key=API_KEY)
+        assets = os.path.join("root", "out", "assets")
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch.object(c, "_request_upload_urls", return_value=("b1", "u1")), \
+             patch.object(c, "_upload_file"), patch.object(c, "_poll_batch",
+                               return_value={"full_zip_url": "z"}), \
+             patch.object(c, "_download_zip", return_value=b"ZIP"), \
+             patch("core.mineru_api._parse_zip_with_images",
+                   return_value=({0: "a"}, {0: {}})) as m, \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api._store_images") as store:
+            pages = c._extract_chunk("book.pdf", [1], assets_dir=assets)
+        self.assertEqual(pages, {1: "a"})
+        self.assertEqual(m.call_args.kwargs.get("expected_pages"), 1)
+        store.assert_called_once()
+        self.assertEqual(store.call_args.args[0], assets)
 
 
 if __name__ == "__main__":

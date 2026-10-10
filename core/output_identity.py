@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from contextlib import contextmanager
@@ -23,7 +24,9 @@ _PAGE_FIELDS = ("page_num", "ocr_status", "ocr_text", "ocr_md_text",
 # 重输出 820/824 直接报「已跳过（之前已完成）」，磁盘上仍是 &lt;fcel&gt; 乱码）。
 # 1: 初版（10-07 指纹缓存）
 # 2: 云端 HTML 表格与本地 <fcel> 表格方言统一转 markdown 表格（2026-10-10）
-OUTPUT_RULES_VERSION = 2
+# 3: 图片交付——R3 保留自有 images/<sha> 引用（清掉的是残留死链），
+#    MD 随附 images/ 目录、EPUB 内嵌 OEBPS/Images（2026-10-10）
+OUTPUT_RULES_VERSION = 3
 
 
 @contextmanager
@@ -140,7 +143,8 @@ class OutputTarget:
         # EPUB writes during rendering; stage it so a failed run cannot clobber a book.
         with tempfile.TemporaryDirectory(dir=self.meta_dir, prefix="render-") as staging:
             title = Path(options.file_path).stem if options.file_path else self.stem
-            result = generate(staging, title, pages, options, progress_cb)
+            result = generate(staging, title, pages, options, progress_cb,
+                              images_dir=str(self.root / "assets" / "images"))
             if not (result.get("report") or {}).get("chapters"):
                 raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
             # 逐格式独立落盘 + 独立记账：一个格式失败（如 EPUB 依赖缺失）不得
@@ -170,10 +174,33 @@ class OutputTarget:
                     entry["formats"][fmt] = {"fingerprint": self.fingerprint(pages),
                                              "sha256": hashlib.sha256(data).hexdigest()}
                 self._write_index(index)
+            if "md" in content:
+                # MD 里的 `![](images/<sha>.jpg)` 要能点开：把引用到的图片从资产目录
+                # （<out>/assets/images/，名字就是内容哈希，全部书共用一个目录不会撞名）
+                # 复制到 md 同级 images/ 下。EPUB 走内嵌，不经这里。
+                self._copy_md_images(content["md"].decode("utf-8", "replace"))
             out = {**result, **{fmt: str(self.path(fmt)) for fmt in content}}
             if failed:
                 out["failed_formats"] = failed
             return out
+
+    def _copy_md_images(self, md: str) -> None:
+        from core.text_utils import own_image_names
+        src_dir = self.root / "assets" / "images"
+        names = own_image_names(md)
+        if not names or not src_dir.is_dir():
+            return
+        dst_dir = self.root / _FORMATS["md"]
+        copied = 0
+        for name in names:
+            src, dst = src_dir / Path(name).name, dst_dir / Path(name)
+            if not src.is_file() or dst.is_file():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            copied += 1
+        if copied:
+            logger.info("MD 图片随附 %d 张 → %s", copied, dst_dir / "images")
 
 
 @contextmanager

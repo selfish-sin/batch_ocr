@@ -1,5 +1,6 @@
 """Real offline output generation, source ownership and cache regressions."""
 
+import base64
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,9 @@ import pytest
 from core.database import Database
 from core.output_identity import output_target
 from main import run_output, run_workflow
+
+# 1×1 透明 GIF：交付测试要真图字节（epubcheck 会校验图片文件本身，坏图 PKG-021）
+TINY_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 
 
 @pytest.fixture
@@ -81,6 +85,55 @@ def test_output_digest_and_changed_page_content_invalidate_cache(books):
     assert "Updated page body" in path.read_text(encoding="utf-8")
 
 
+def test_md_output_ships_images_sidecar_and_prunes_dead_refs(books):
+    """MD 交付：引用到的图随书复制到 md 同级 images/，指向不存在文件的引用被删掉。
+
+    图片资产库是**共享内容寻址**的 `<out>/assets/images/<sha>.<ext>`（所有书一份，
+    不按 fid 分目录）——交付层不必知道 fid 就能取图，续跑/重输出同理。
+    """
+    import zipfile
+
+    db, sources, out = books
+    source, fid = sources[0]
+    sha = "c" * 64
+    assets = Path(out) / "assets" / "images"
+    assets.mkdir(parents=True)
+    (assets / f"{sha}.gif").write_bytes(TINY_GIF)
+    missing = "d" * 64
+    db.update_page_ocr(
+        fid, 1, "done", engine="mineru",
+        text="正文",
+        md_text=(f"正文段落。\n\n![](images/{sha}.gif)\n\n图 1-1 示意图\n\n"
+                 f"![](images/{missing}.gif)"),
+    )
+    _, result = run_output(db, source, out, formats=["md", "epub"])
+
+    md_path = Path(result["md"])
+    md = md_path.read_text(encoding="utf-8")
+    assert f"![](images/{sha}.gif)" in md
+    assert missing not in md, "资产目录里没有的图不能留在成品里当死链"
+    sidecar = md_path.parent / "images" / f"{sha}.gif"
+    assert sidecar.read_bytes() == TINY_GIF
+
+    with zipfile.ZipFile(result["epub"]) as zf:
+        names = set(zf.namelist())
+        assert f"OEBPS/Images/{sha}.gif" in names
+        assert zf.read(f"OEBPS/Images/{sha}.gif") == TINY_GIF
+        opf = zf.read("OEBPS/content.opf").decode("utf-8")
+        assert f'Images/{sha}.gif' in opf, "内嵌图必须进 manifest，否则 epubcheck 报未声明资源"
+        text = "".join(
+            zf.read(n).decode("utf-8", "replace")
+            for n in names if n.startswith("OEBPS/Text/"))
+        assert f"../Images/{sha}.gif" in text, "章内引用要指向 EPUB 内相对路径"
+        assert missing not in text
+
+    # 内嵌图必须过 epubcheck 硬验收：manifest 漏声明会让它 RSC-007 直接判失败
+    from core.epub_validator import validate_epub
+    ok, message = validate_epub(result["epub"])
+    assert ok, f"内嵌图片的 EPUB 未过 epubcheck: {message}"
+
+
+
 def test_gui_reoutput_shares_cli_ownership(books):
     from gui import BatchOCRGUI
     db, sources, out = books
@@ -98,7 +151,7 @@ def test_gui_reoutput_shares_cli_ownership(books):
 def test_epub_is_staged_and_published_to_owned_name(books):
     db, sources, out = books
 
-    def fake_pack(chapters, filename, output_dir, *args):
+    def fake_pack(chapters, filename, output_dir, *args, **kwargs):
         path = Path(output_dir) / "epub" / f"{filename}.epub"
         path.parent.mkdir()
         path.write_bytes(chapters[0]["md"].encode("utf-8"))

@@ -32,7 +32,7 @@ class FakeDocEngine:
         self.ocr_image_calls = 0
         self._usage_log = []
 
-    def ocr_document(self, filepath, page_nums):
+    def ocr_document(self, filepath, page_nums, assets_dir=None):
         self.ocr_document_calls.append((filepath, list(page_nums)))
         return dict(self.doc_result)
 

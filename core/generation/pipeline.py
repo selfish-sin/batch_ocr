@@ -90,8 +90,11 @@ def _normalize_pages(pages: list) -> list:
 
 def generate(output_dir: str, filename: str, pages: list,
              options: "GenerateOptions | None" = None,
-             progress_cb=None) -> dict:
+             progress_cb=None, images_dir: str | None = None) -> dict:
     """唯一入口。pages: db 页面记录（含 ocr_status/ocr_md_text/...）。
+
+    images_dir：图片资产目录（output/assets/images）。渲染常发生在临时 staging 目录里，
+    资产目录不在 staging 下，必须显式传进来，否则 EPUB 图片全被判死链删掉。
 
     返回 {"md": str|None, "txt": str|None, "epub": str|None, "report": dict}。
     """
@@ -269,16 +272,21 @@ def generate(output_dir: str, filename: str, pages: list,
     t0 = time.time()
     # 每章 clean_publish_markdown 一次（幂等），MD/EPUB 共用——
     # 计划 T6「唯一出出口」：圈号脚注/点引线/元数据清洗对两种格式同时生效
-    from core.text_utils import clean_publish_markdown
+    from core.text_utils import clean_publish_markdown, resolve_own_image_refs
     for ch in assembled["chapters"]:
         ch["md"] = clean_publish_markdown(ch.get("md") or "")
     md_text = render_markdown(assembled["chapters"], book_title)
+    # 图片引用收口：资产目录里没有文件的引用整条删掉，MD 里不留点不开的死链
+    # （EPUB 侧 pack_epub 用同一套口径，前缀换成 ../Images/）。
+    if images_dir and "![" in md_text:
+        md_text, _ = resolve_own_image_refs(md_text, images_dir)
     txt_text = render_txt(assembled["chapters"], book_title)
     epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
     if options.epub:
         epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
                                          output_dir, options.epub_options,
-                                         options.cover_path)
+                                         options.cover_path,
+                                         images_dir=images_dir)
     report["epubcheck"] = epubcheck
     stages["render"] = {"ms": int((time.time() - t0) * 1000),
                         "epubcheck": epubcheck["pass"]}

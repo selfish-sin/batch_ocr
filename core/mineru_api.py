@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from core.generation.providers import build_retry_session, classify_llm_error
-from core.text_utils import CLOUD_IMG_PATH_RE, CLOUD_TABLE_MARK_RE
+from core.text_utils import MD_IMG_REF_RE, strip_cloud_marks
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +154,48 @@ def _table_body(b: dict) -> str:
     return ""
 
 
+# 图片引用：MinerU 的图片名就是内容哈希（sha256 十六进制），ZIP 内路径为 images/<名>.<ext>。
+# 只认这个形态（路径安全字符、无目录成分），既是防目录穿越，也用来把「我们自己要交付的
+# 图片」与正文里残留的死链/裸路径区分开（清洗层 R3 同款正则见 text_utils._OWN_IMG_REF_RE）。
+_IMG_NAME_RE = re.compile(r"^(?:\.\./)*images/([A-Za-z0-9._-]+\.[A-Za-z0-9]{2,5})$")
+
+
+def _image_path(b: dict) -> str:
+    """块引用的 ZIP 内图片路径（v1 `img_path` / v2 `content.image_source.path`）。
+
+    合法才返回，否则空串——实测「表格没解析出来」时云端给的正是空路径 `images/`，
+    照着拼就会得到一个不存在的文件名。
+    """
+    cand = b.get("img_path")
+    if not isinstance(cand, str) or not cand.strip():
+        content = b.get("content")
+        if isinstance(content, dict):
+            src = content.get("image_source")
+            cand = src.get("path") if isinstance(src, dict) else (
+                src if isinstance(src, str) else "")
+        elif isinstance(content, str):
+            cand = content
+    name = (cand or "").strip().replace("\\", "/").lstrip("/")
+    m = _IMG_NAME_RE.match(name)
+    return f"images/{m.group(1)}" if m else ""
+
+
+def _caption_text(b: dict) -> str:
+    """图片/表格说明文字（v1 顶层 image_caption，v2 在 content.image_caption）。"""
+    cap = b.get("image_caption")
+    if cap in (None, "", []):
+        content = b.get("content")
+        if isinstance(content, dict):
+            cap = content.get("image_caption")
+    if isinstance(cap, str):
+        return cap.strip()
+    if isinstance(cap, dict):
+        cap = [cap]
+    if isinstance(cap, list):
+        return " ".join(t for t in (_walk_text(x).strip() for x in cap) if t).strip()
+    return ""
+
+
 def _render_block(b: dict) -> str:
     """把 content_list 块渲染成 markdown 片段（与 MinerU full.md 的生成口径近似）。"""
     btype = b.get("type") or ""
@@ -165,7 +207,12 @@ def _render_block(b: dict) -> str:
         # MinerU 没解析出来的表：v1/v2 都是**空表块**（无 table_body、html 也空），
         # 这里必须落空串——落空串才会被当作「未返回」交逐页兜底重识别；一旦回退成
         # _walk_text，就会拼出 "table"/"images/simple_table" 这种假正文混进成品。
-        return _table_body(b)
+        body = _table_body(b)
+        if body:
+            return body
+        # 表没解析出来但云端给了整页表格图 → 收图（图能看，空页不能看）
+        ref = _image_path(b)
+        return f"![]({ref})" if ref else ""
     if btype == "equation":
         eq = _walk_text(b).strip()
         return f"$${eq}$$" if eq else ""
@@ -173,8 +220,11 @@ def _render_block(b: dict) -> str:
         code = _walk_text(b).strip()
         return f"```\n{code}\n```" if code else ""
     if btype == "image":
-        # 图片无法进 md 文本，保留说明文字占位
-        return (b.get("image_caption") or "").strip()
+        # 图片原先只留说明文字、图本身丢掉（成品里只剩一句图注）。
+        # 现在落成 markdown 图片引用：图随 assets 一起交付，md/epub 都能看到。
+        ref = _image_path(b)
+        cap = _caption_text(b)
+        return "\n\n".join(x for x in (f"![]({ref})" if ref else "", cap) if x)
     if btype == "list":
         items = b.get("list_items") or []
         if items:
@@ -290,6 +340,79 @@ def _parse_zip(zip_bytes: bytes, expected_pages: int | None = None) -> Dict[int,
     return {idx: _blocks_to_md(blks) for idx, blks in sorted(pages.items())}
 
 
+def _parse_zip_with_images(zip_bytes: bytes, expected_pages: int | None = None
+                           ) -> Tuple[Dict[int, str], Dict[int, Dict[str, bytes]]]:
+    """同 _parse_zip，另外把各页真正引用到的图片字节取出来。
+
+    → ({页 idx: md}, {页 idx: {ZIP 内路径: 字节}})
+    只取 md 里**确实被引用**的图片：解析成功的表云端也会附一张裁剪图，
+    正文已有表格 HTML，那张图就是重复内容，不必落盘。
+    """
+    md_by_idx = _parse_zip(zip_bytes, expected_pages=expected_pages)
+    wanted = {ref for md in md_by_idx.values() for ref in MD_IMG_REF_RE.findall(md)}
+    if not wanted:
+        return md_by_idx, {}
+    images: Dict[int, Dict[str, bytes]] = {}
+    with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        by_name = {n.replace("\\", "/"): n for n in zf.namelist()}
+        blobs = {}
+        for ref in sorted(wanted):
+            name = by_name.get(ref)
+            if name is None:
+                continue
+            try:
+                blobs[ref] = zf.read(name)
+            except Exception as e:  # 压缩包损坏/加密：缺图不是致命，引用由导出层兜底
+                logger.warning("MinerU 图片 %s 读取失败: %s", ref, e)
+    if not blobs:
+        return md_by_idx, {}
+    for idx, md in md_by_idx.items():
+        refs = {ref: blobs[ref] for ref in MD_IMG_REF_RE.findall(md) if ref in blobs}
+        if refs:
+            images[idx] = refs
+    return md_by_idx, images
+
+
+# 图片魔数：落盘前先认一遍。云端若给了坏图（或把非图片当图片引用），文件仍会进
+# EPUB，而 epubcheck 对坏图是 PKG-021 报错——0 错 0 警的硬交付线会被**一张坏图**
+# 整本拖死。坏图直接不落盘：引用因「文件不存在」在导出层被删掉，书照常交付。
+_IMG_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM")
+
+
+def _looks_like_image(blob: bytes) -> bool:
+    if blob.startswith(_IMG_MAGIC):
+        return True
+    return blob[:4] == b"RIFF" and blob[8:12] == b"WEBP"
+
+
+def _store_images(assets_dir: str, images: Dict[int, Dict[str, bytes]]) -> int:
+    """把图片按内容哈希名落到 <assets_dir>/images/ 下（同名=同内容，重复写直接跳过）。
+
+    文件名就是内容 sha256（云端给的），所以这里天然幂等、可并发、不会互相覆盖。
+    """
+    if not images:
+        return 0
+    out_dir = Path(assets_dir) / "images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    skipped = 0
+    for refs in images.values():
+        for ref, blob in refs.items():
+            if not _looks_like_image(blob):
+                skipped += 1
+                continue
+            target = out_dir / Path(ref).name
+            if target.is_file() and target.stat().st_size == len(blob):
+                continue
+            tmp = target.with_suffix(target.suffix + ".part")
+            tmp.write_bytes(blob)
+            os.replace(tmp, target)
+            written += 1
+    if skipped:
+        logger.warning("MinerU 返回 %d 张图片内容不是图片，已丢弃（引用在导出层删掉）", skipped)
+    return written
+
+
 # MinerU API 免费档偶发把水印横幅（"...... MinerU · API ......"）注入正文
 _WATERMARK_RE = re.compile(r"^[.\s·]*MinerU\s*·\s*API[.\s·]*$", re.IGNORECASE)
 
@@ -301,15 +424,12 @@ _WATERMARK_RE = re.compile(r"^[.\s·]*MinerU\s*·\s*API[.\s·]*$", re.IGNORECASE
 
 
 def _strip_mineru_marks(text: str) -> str:
-    """清掉 MinerU 自留的图片路径与表格/图占位标记（幂等）。"""
-    if not text:
-        return text
-    t = CLOUD_IMG_PATH_RE.sub("", text)
-    t = CLOUD_TABLE_MARK_RE.sub("", t)
-    # 图片路径常与正文粘连，清完会留下多余空行
-    t = re.sub(r"[ \t]{2,}\n", "\n", t)
-    t = re.sub(r"\n{3,}", "\n\n", t)
-    return t.strip()
+    """清掉 MinerU 自留的图片路径与表格/图占位标记（幂等）。
+
+    自有图片引用（`![](images/<sha256>.<ext>)`）保留——清洗层共用 text_utils 的实现，
+    两处口径必须一致，否则入库清一次、出库再清一次，图片引用总有一处会被擦掉。
+    """
+    return strip_cloud_marks(text)
 
 
 def _blocks_to_md(blocks: List[dict]) -> str:
@@ -416,7 +536,8 @@ class MinerUClient:
 
     # ---------- 主入口 ----------
 
-    def parse_pdf(self, pdf_path: str, page_nums: List[int]) -> Tuple[Dict[int, str], Dict[int, str]]:
+    def parse_pdf(self, pdf_path: str, page_nums: List[int],
+                  assets_dir: str | None = None) -> Tuple[Dict[int, str], Dict[int, str]]:
         """整 PDF 文档级 OCR。
 
         page_nums: 需要 OCR 的 1 基页码列表（文本层页不要传，省额度）。
@@ -463,7 +584,7 @@ class MinerUClient:
         if len(chunks) <= 1:
             for chunk in chunks:
                 try:
-                    _merge(chunk, self._extract_chunk(pdf_path, chunk), None)
+                    _merge(chunk, self._extract_chunk(pdf_path, chunk, assets_dir), None)
                 except Exception as e:
                     _merge(chunk, None, e)
             return pages, errors
@@ -473,7 +594,7 @@ class MinerUClient:
 
         def _run(chunk: List[int]):
             try:
-                return chunk, self._extract_chunk(pdf_path, chunk), None
+                return chunk, self._extract_chunk(pdf_path, chunk, assets_dir), None
             except Exception as e:
                 return chunk, None, e
 
@@ -508,7 +629,8 @@ class MinerUClient:
         return (30.0, min(self._UPLOAD_MAX_TIMEOUT,
                           max(self._UPLOAD_MIN_TIMEOUT, need)))
 
-    def _split_extract(self, pdf_path: str, chunk: List[int], why: str) -> Dict[int, str]:
+    def _split_extract(self, pdf_path: str, chunk: List[int], why: str,
+                       assets_dir: str | None = None) -> Dict[int, str]:
         """按页二分重切后分别解析：两侧各自 try，一边失败不连坐另一边。
 
         体积超限（200MB 硬上限）与「大块上传失败」都走这里。内层若已拿到部分
@@ -521,7 +643,7 @@ class MinerUClient:
         first_exc: Exception | None = None
         for half in (chunk[:mid], chunk[mid:]):
             try:
-                merged.update(self._extract_chunk(pdf_path, half))
+                merged.update(self._extract_chunk(pdf_path, half, assets_dir))
             except Exception as exc:  # noqa: BLE001 — 汇总后统一上抛
                 merged.update(dict(getattr(exc, "pages", None) or {}))
                 logger.error("MinerU 重切子块 %d-%d 失败: %s",
@@ -535,7 +657,8 @@ class MinerUClient:
                 getattr(first_exc, "error_type", "unknown"), merged)
         raise first_exc
 
-    def _extract_chunk(self, pdf_path: str, chunk: List[int]) -> Dict[int, str]:
+    def _extract_chunk(self, pdf_path: str, chunk: List[int],
+                       assets_dir: str | None = None) -> Dict[int, str]:
         tmp_path = _build_chunk_pdf(pdf_path, chunk)
         try:
             # ── 单文件 200MB 上限：上传前本地拦一道 ──
@@ -551,7 +674,7 @@ class MinerUClient:
                         "单文件 200MB 上限，该页无法走云端解析", "bad_request")
                 return self._split_extract(
                     pdf_path, chunk,
-                    f"导出 {size / 1048576:.0f}MB 超过单文件 200MB 上限")
+                    f"导出 {size / 1048576:.0f}MB 超过单文件 200MB 上限", assets_dir)
 
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
@@ -565,7 +688,16 @@ class MinerUClient:
                     self._upload_file(upload_url, tmp_path)
                     result = self._poll_batch(batch_id)
                     zip_bytes = self._download_zip(result["full_zip_url"])
-                    md_by_idx = _parse_zip(zip_bytes, expected_pages=len(chunk))
+                    md_by_idx, images_by_idx = _parse_zip_with_images(
+                        zip_bytes, expected_pages=len(chunk))
+                    # 图片落盘到共享资产库 output/assets/images/（文件名=内容哈希，
+                    # 所有书共用一份、天然去重）：页面 md 里留 `![](images/<sha>.jpg)`
+                    # 引用，导出层（md 同级 images/、epub OEBPS/Images/）从这里取文件。
+                    # 已存在同名文件（内容哈希名）直接跳过，重跑/续跑不会重复写。
+                    if assets_dir:
+                        n = _store_images(assets_dir, images_by_idx)
+                        if n:
+                            logger.info("MinerU 图片落盘 %d 张 → %s", n, assets_dir)
                     # 契约：0 基页 idx = 块内顺序。越界说明返回的页基准与
                     # 约定不符（1 基 / 块外页），照着映射会**整体错位一页**，
                     # 而且每页都有内容、质量门过得去 → 静默产出错书。

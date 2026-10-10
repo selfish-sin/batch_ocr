@@ -10,6 +10,7 @@ T6 渲染：MD(TOC) + EPUB3(pack_epub) + epubcheck
 from __future__ import annotations
 
 import hashlib
+import logging
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,8 +27,11 @@ from core.epub_generator import (
 from core.text_utils import (
     clean_publish_markdown,
     inject_heading_anchors_and_toc,
+    resolve_own_image_refs,
     strip_markdown,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def render_markdown(chapters: list[dict], book_title: str = "") -> str:
@@ -77,8 +81,14 @@ def render_txt(chapters: list[dict], book_title: str = "") -> str:
 
 def pack_epub(chapters: list[dict], filename: str, output_dir: str,
               options: "EpubOptions | None" = None,
-              cover_path: str | None = None) -> tuple[str, dict]:
+              cover_path: str | None = None,
+              images_dir: str | None = None) -> tuple[str, dict]:
     """把已切好的章打包为 EPUB3 + epubcheck 硬验收。
+
+    images_dir：图片资产目录（output/assets/images）。**必须显式传入**——交付是在
+    临时 staging 目录里渲染的（见 OutputTarget.generate），staging 下没有 assets/，
+    靠 output_dir 推出来的路径必然落空、图片会被当死链静默删光。不传则退回
+    `<output_dir>/assets/images`（仅直接调用/测试用）。
 
     返回 (文件绝对路径, {"pass": bool, "message": str})。
     """
@@ -101,10 +111,26 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
         chapters = [{"title": filename, "md": "", "level": 1, "front_matter": False}]
     _extract_sections(chapters)
 
+    # ── 图片：从资产目录取文件塞进 EPUB，并把章内引用改写成 EPUB 内相对路径 ──
+    # 图片名是内容哈希（云端给的），资产目录与 md 输出共用 output/assets/images/。
+    # 找不到文件的引用必须**整条删掉**：EPUB 里留死链 epubcheck 直接 RSC-007 报错。
+    image_dir = (images_dir if images_dir
+                 else str(Path(output_dir) / "assets" / "images"))
+    images: dict[str, bytes] = {}
+    for ch in chapters:
+        ch["md"], names = resolve_own_image_refs(
+            ch.get("md") or "", image_dir, prefix="../Images/")
+        for name in names:
+            if name not in images:
+                images[name] = (Path(image_dir) / Path(name).name).read_bytes()
+    if images:
+        logger.info("EPUB 内嵌图片 %d 张（%s）", len(images), filename)
+
     book_id = "urn:batch_ocr:" + hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     opf = _build_opf(book_id, filename, chapters, modified,
-                     cover_path=cover_path, rights=options.rights)
+                     cover_path=cover_path, rights=options.rights,
+                     image_names=sorted(images))
     nav = _build_nav(chapters)
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -116,6 +142,8 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
         if cover_path:
             ext = Path(cover_path).suffix.lower().lstrip(".")
             z.write(cover_path, f"OEBPS/Images/cover.{ext}")
+        for name, blob in images.items():
+            z.writestr(f"OEBPS/Images/{Path(name).name}", blob)
         for i, ch in enumerate(chapters):
             xhtml = _chapter_to_xhtml(
                 ch["title"], ch["md"], ch.get("level", 0),

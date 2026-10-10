@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from html import unescape as _html_unescape
+from pathlib import Path
 
 
 def fix_ocr_spacing(text: str) -> str:
@@ -624,7 +625,7 @@ _SOURCE_LINK_RE = re.compile(
 # R3 图片占位符/死链：![](page=N,bbox=[...]) 及一切 markdown 图片引用
 # （OCR 残留的 ![](images/xxx.jpg) 指向不存在的本地资源，epubcheck RSC-007 实测）
 _IMG_PLACEHOLDER_RE = re.compile(r"!\[\]\(page=[^\)]*\)")
-_ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(([^)]*)\)")
 # R3.5b 云端引擎（MinerU）的图片是**裸路径** `images/<hash>.jpg`，不是 markdown
 # 图片语法，上面两条清不掉 → 原样进正文就是一串乱码 hash（2026-10-10 中内科学实测）
 #
@@ -633,6 +634,103 @@ _ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 # 「排除式」字符类会把 `<table><tr><td>` 乃至后面中文一并吞掉——表格结构全毁。
 # 存疑时宁可少清几个字节，也不能吃正文。单点定义：mineru_api 入库前清理同一份。
 CLOUD_IMG_PATH_RE = re.compile(r"images/[A-Za-z0-9._/\-]*", re.IGNORECASE)
+# R3.5a **我们自己要交付的图片**引用：`![](images/<sha256>.<ext>)`。MinerU 给的图片名
+# 就是内容哈希（实测 64 位十六进制），落盘在 output/assets/images/（所有书共用的
+# 内容寻址库，见 main._document_ocr_pages），导出时随 md/epub 一起交付。
+# R3/R3.5b 是「清 **残留** 死链与裸路径」的规则，**不能连自己人一起清**：
+# 原先是无条件 `_ANY_MD_IMG_RE.sub("")` + 裸路径规则，图片引用刚生成就被擦掉，
+# 而且擦的顺序还会留下 `![]()`（先删整条语法？不——裸路径规则会钻进语法内部）。
+# 故：先把自有引用摘出来（占位），跑完 R3/R3.5b/c 再放回；落盘时再校验文件是否真的存在，
+# 缺失的引用在导出层删掉（epubcheck RSC-007 不能靠猜）。
+_OWN_IMG_REF_RE = re.compile(r"images/[0-9a-f]{32,64}\.(?:jpg|jpeg|png|webp|gif)", re.I)
+_OWN_IMG_HOLD_RE = re.compile(r"\x00img(\d+)\x00")
+# md 里的图片语法（alt 任意），捕获目标路径——入库收集（mineru_api 取字节）、
+# 导出重写（EPUB ../Images/ 改写、死链丢弃）共用这一份，避免两处口径漂移。
+MD_IMG_REF_RE = re.compile(r"!\[[^\]]*\]\((images/[A-Za-z0-9._-]+\.[A-Za-z0-9]{2,5})\)")
+
+
+def own_image_names(md: str) -> list[str]:
+    """md 里引用的自有图片文件名（去重保序；仅 images/<哈希>.<扩展> 形态）。"""
+    seen: list[str] = []
+    for name in MD_IMG_REF_RE.findall(md or ""):
+        if _OWN_IMG_REF_RE.fullmatch(name) and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def rewrite_own_image_refs(md: str, resolve) -> str:
+    """按 resolve(名字) → 新路径 | None 重写图片引用（None = 该引用整条删掉）。
+
+    导出层用它把 `images/x.jpg` 改写成 `../Images/x.jpg`（EPUB），
+    并把找不到文件的引用删掉——留着就是 epubcheck RSC-007 死链。
+    """
+    def _swap(m: re.Match) -> str:
+        name = m.group(1)
+        if not _OWN_IMG_REF_RE.fullmatch(name):
+            return m.group(0)
+        target = resolve(name)
+        return "" if target is None else f"![]({target})"
+
+    return MD_IMG_REF_RE.sub(_swap, md or "")
+
+
+def resolve_own_image_refs(md: str, images_dir, prefix: str = "") -> tuple[str, list[str]]:
+    """按资产目录里**真实存在**的文件收口图片引用：缺文件的引用整条删掉。
+
+    → (处理后的 md, 实际存在的图片名列表，去重保序)
+    MD 与 EPUB 共用这一套口径：成品里不能留指向不存在文件的图片链接
+    （MD 点不开、EPUB 直接 epubcheck RSC-007 报错）。prefix 是导出侧的目录前缀
+    （EPUB 章在 OEBPS/Text/ 下，要写 `../Images/`；MD 与 images/ 同级，留空）。
+    """
+    base = Path(images_dir) if images_dir else None
+    present: list[str] = []
+    for name in own_image_names(md or ""):
+        if base is not None and (base / Path(name).name).is_file():
+            present.append(name)
+
+    def _target(name: str) -> str:
+        # prefix 为空=与图片同目录，保留原路径；否则换成导出侧目录（EPUB 的 Images/）
+        return f"{prefix}{Path(name).name}" if prefix else name
+
+    resolved = rewrite_own_image_refs(
+        md or "", lambda n: _target(n) if n in present else None)
+    return resolved, present
+
+
+def _hold_own_image_refs(s: str):
+    """把自有图片引用换成占位符，返回 (处理后的文本, 引用列表)。"""
+    refs: list[str] = []
+
+    def _swap(m: re.Match) -> str:
+        ref = m.group(1)
+        if _OWN_IMG_REF_RE.fullmatch(ref):
+            refs.append(ref)
+            return f"\x00img{len(refs) - 1}\x00"
+        return ""  # 其它 markdown 图片引用一律当死链删掉
+
+    return _ANY_MD_IMG_RE.sub(_swap, s), refs
+
+
+def _release_own_image_refs(s: str, refs: list[str]) -> str:
+    return _OWN_IMG_HOLD_RE.sub(lambda m: f"![]({refs[int(m.group(1))]})", s)
+
+
+def strip_cloud_marks(text: str) -> str:
+    """清 MinerU 自留的裸图片路径与表格/图占位标记，**保留自有图片引用**（幂等）。
+
+    入库前（mineru_api）与清洗层共用同一份实现，避免两处口径漂移。
+    """
+    if not text:
+        return text
+    held, refs = _hold_own_image_refs(text)
+    held = CLOUD_IMG_PATH_RE.sub("", held)
+    held = CLOUD_TABLE_MARK_RE.sub("", held)
+    # 预留：先清标记，再放回引用——引用内部含有 `images/...`，必须最后还原
+    text = _release_own_image_refs(held, refs)
+    # 裸路径与正文常粘连，清完会留下多余空格/空行
+    text = re.sub(r"[ \t]{2,}\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 # R3.5c MinerU 在 content_list 里的表格占位标记（常与 </table> 粘连；
 # 也实测过 `images/simple_table` 这种被当成图片路径输出的形态）
 CLOUD_TABLE_MARK_RE = re.compile(r"(?:complex_table|simple_table)", re.IGNORECASE)
@@ -796,13 +894,15 @@ def clean_publish_markdown(md: str) -> str:
     # R2 来源链接
     s = _SOURCE_LINK_RE.sub("", s)
 
-    # R3 图片死链占位符 + 一切 markdown 图片引用（EPUB 不内嵌图片，全是死链）
+    # R3 图片死链占位符 + markdown 图片引用（**自有引用先摘出**，见 _hold_own_image_refs：
+    # 自有的 images/<sha256>.<ext> 是要交付的图片，其余 markdown 图一律当死链删）
     s = _IMG_PLACEHOLDER_RE.sub("", s)
-    s = _ANY_MD_IMG_RE.sub("", s)
+    s, _held_images = _hold_own_image_refs(s)
     # R3.5b/c 云端引擎的裸图片路径与表格占位标记（存量数据也要清，
     # 否则「从缓存重输出」出来的书里仍是一串乱码 hash）
     s = CLOUD_IMG_PATH_RE.sub("", s)
     s = CLOUD_TABLE_MARK_RE.sub("", s)
+    s = _release_own_image_refs(s, _held_images)
 
     # R3.5 HTML 表格 → markdown 表格。必须**先于 R4**：R4 只去标签不留结构，
     # 整张表会被拍扁成一行几千字、单元格首尾相接（2026-10-10 中内科学实测）。

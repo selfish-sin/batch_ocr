@@ -44,6 +44,12 @@ from core.text_utils import (
 logger = logging.getLogger(__name__)
 
 _XHTML_NS = "http://www.w3.org/1999/xhtml"
+# 图片扩展名 → manifest media-type（封面与正文内嵌图片共用一份，单点定义）
+_IMAGE_MEDIA_TYPES = {
+    "jpg": "image/jpeg", "jpeg": "image/jpeg",
+    "png": "image/png", "gif": "image/gif",
+    "webp": "image/webp", "svg": "image/svg+xml",
+}
 
 
 @dataclass
@@ -851,12 +857,15 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
 
 def _build_opf(book_id: str, title: str, chapters: list[dict],
                modified: str, cover_path: str | None = None,
-               rights: str = "OCR 识别生成，仅供学习参考") -> str:
-    """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章，spine 含全部章。
+               rights: str = "OCR 识别生成，仅供学习参考",
+               image_names: list[str] | None = None) -> str:
+    """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章（+ 图片），spine 含全部章。
 
     EPUB3 必填：version=3.0、dcterms:modified、nav(properties=nav)。
     全部章进 spine。
     cover_path：可选封面图（自动识别扩展名写 manifest + cover meta）。
+    image_names：正文内嵌图片（OEBPS/Images/ 下的文件名）——**必须逐个进 manifest**，
+                 否则 epubcheck 报 RSC-008（未被 manifest 引用的资源）/RSC-007（引用不存在的资源）。
     rights：版权声明，可配（通用材料覆盖默认 OCR 口径）。
     """
     manifest_items = [
@@ -866,14 +875,17 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     # 封面图（若有）：manifest + meta，阅读器首屏可见
     if cover_path:
         ext = Path(cover_path).suffix.lower().lstrip(".")
-        cover_mt = {
-            "jpg": "image/jpeg", "jpeg": "image/jpeg",
-            "png": "image/png", "gif": "image/gif",
-            "webp": "image/webp", "svg": "image/svg+xml",
-        }.get(ext, "image/jpeg")
+        cover_mt = _IMAGE_MEDIA_TYPES.get(ext, "image/jpeg")
         manifest_items.append(
             f'<item id="cover" href="Images/cover.{ext}" '
             f'media-type="{cover_mt}" properties="cover-image"/>'
+        )
+    for i, name in enumerate(image_names or []):
+        fname = Path(name).name
+        ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "jpg"
+        manifest_items.append(
+            f'<item id="img-{i}" href="Images/{fname}" '
+            f'media-type="{_IMAGE_MEDIA_TYPES.get(ext, "image/jpeg")}"/>'
         )
     for i in range(len(chapters)):
         manifest_items.append(
