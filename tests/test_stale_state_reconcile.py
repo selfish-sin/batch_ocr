@@ -14,6 +14,7 @@
 """
 
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -125,6 +126,58 @@ class UsageFlushIsolationTests(unittest.TestCase):
         written = main._flush_ocr_usage(db, ocr, fid=1)
 
         self.assertEqual(written, 0)
+
+
+class LegacyDbMigrationTests(unittest.TestCase):
+    """老输出目录下的库必须能打开。
+
+    原先 `CREATE INDEX ... ON usage_calls(run_id)` 写在 executescript 里：
+    老库只要缺 run_id 列就在建索引时当场抛 "no such column" → Database
+    打不开，**连迁移都没机会跑**。现改为迁移补列之后再按需建索引。
+    """
+
+    def _legacy_db(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "old.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, "
+                     "filename TEXT, status TEXT, total_pages INTEGER, "
+                     "processed_pages INTEGER, error_msg TEXT, created_at TEXT, "
+                     "updated_at TEXT)")
+        conn.execute("CREATE TABLE pages (id INTEGER PRIMARY KEY, file_id INTEGER, "
+                     "page_num INTEGER, ocr_status TEXT, ocr_text TEXT, "
+                     "ocr_engine TEXT, confidence REAL, UNIQUE(file_id, page_num))")
+        conn.execute("CREATE TABLE usage_calls (id INTEGER PRIMARY KEY, engine TEXT, "
+                     "model TEXT, stage TEXT, prompt_tokens INTEGER, "
+                     "completion_tokens INTEGER, total_tokens INTEGER, elapsed_sec REAL, "
+                     "status TEXT, error_type TEXT, created_at TEXT)")
+        conn.execute("INSERT INTO pages (file_id, page_num, ocr_status) "
+                     "VALUES (1, 1, 'error')")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_legacy_db_opens_and_migrates(self):
+        db = Database(self._legacy_db())
+
+        cols = {r[1] for r in db._exec("PRAGMA table_info(pages)").fetchall()}
+        self.assertIn("retry_count", cols)
+        ucols = {r[1] for r in db._exec("PRAGMA table_info(usage_calls)").fetchall()}
+        self.assertTrue({"run_id", "file_id", "extra"} <= ucols)
+
+    def test_page_retry_works_on_legacy_db(self):
+        """缺列的老库里页级重试不该抛 OperationalError。"""
+        db = Database(self._legacy_db())
+        db.increment_page_retry(1, 1)
+        self.assertEqual(db.get_page(1, 1)["retry_count"], 1)
+
+    def test_indexes_still_created_on_new_db(self):
+        tmp = tempfile.mkdtemp()
+        db = Database(os.path.join(tmp, "new.db"))
+        idx = {r[0] for r in
+               db._exec("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        self.assertIn("idx_usage_calls_run", idx)
+        self.assertIn("idx_usage_calls_engine", idx)
 
 
 if __name__ == "__main__":

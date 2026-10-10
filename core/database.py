@@ -30,7 +30,10 @@ class Database:
         self._exec("PRAGMA journal_mode=WAL")
         self._exec("PRAGMA busy_timeout=5000")
         self._create_tables()
-        # 迁移只在 __init__ 跑一次（_create_tables 内不再重复调用）
+        # 迁移在 __init__ 跑一次：先补列，再按补齐后的列建索引
+        # （索引写在 executescript 里会因老库缺列当场炸，迁移都没机会跑）
+        self._migrate_tables()
+        self._create_optional_indexes()
 
     def _exec(self, sql, params=None):
         """线程安全的写操作（Lock + execute，autocommit 自动提交）"""
@@ -113,7 +116,6 @@ class Database:
                 extra TEXT,                     -- JSON: batch_pages / fallback_from / no_token_info...
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
-            CREATE INDEX IF NOT EXISTS idx_usage_calls_run ON usage_calls(run_id);
             CREATE INDEX IF NOT EXISTS idx_usage_calls_engine ON usage_calls(engine);
 
             CREATE TABLE IF NOT EXISTS logs (
@@ -124,8 +126,8 @@ class Database:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        # 必须在锁外跑迁移：_migrate_tables 内部走 _exec 会再取同一把锁
-        self._migrate_tables()
+        # 迁移在 __init__ 里统一跑（_create_tables 内不重复调用）：
+        # 必须在锁外——_migrate_tables 内部走 _exec 会再取同一把锁
 
     def _migrate_tables(self):
         """给旧数据库补新增字段"""
@@ -139,16 +141,54 @@ class Database:
                 "proofread_text": "TEXT",
                 "translated_text": "TEXT",
                 "quality_score": "REAL",
-            }
+                # 页级重试路径直接 UPDATE 这一列，缺列会让老输出目录下的库
+                # 在重试时直接抛 OperationalError（10-10 排查）
+                "retry_count": "INTEGER DEFAULT 0",
+            },
+            "usage_calls": {
+                "run_id": "TEXT",
+                "file_id": "INTEGER",
+                "page_num": "INTEGER",
+                "extra": "TEXT",
+            },
+            "usage_runs": {
+                "status": "TEXT",
+                "started_at": "TEXT",
+                "finished_at": "TEXT",
+                "elapsed_sec": "REAL",
+                "cli_args": "TEXT",
+                "stages": "TEXT",
+            },
         }
 
         for table, columns in migrations.items():
             existing = {
                 row[1] for row in self._exec(f"PRAGMA table_info({table})").fetchall()
             }
+            if not existing:
+                continue  # 表不存在（老库缺表）→ 不 ALTER，等 CREATE TABLE 建全
             for column, col_type in columns.items():
                 if column not in existing:
                     self._exec(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+
+    def _create_optional_indexes(self):
+        """按「列确实存在」补建索引。
+
+        老输出目录下的库可能缺列（如 usage_calls.run_id），而 executescript 里
+        的 CREATE INDEX 会当场抛 "no such column" → 整个 Database 打不开，
+        连迁移都没机会跑（2026-10-10 实测）。故索引一律在迁移**之后**按需建。
+        """
+        wanted = {
+            "usage_calls": [("idx_usage_calls_run", "run_id")],
+        }
+        for table, specs in wanted.items():
+            existing = {
+                row[1] for row in self._exec(f"PRAGMA table_info({table})").fetchall()
+            }
+            for index_name, column in specs:
+                if column not in existing:
+                    continue
+                self._exec(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table}({column})")
 
     # ===== 环节状态管理 =====
 

@@ -2072,6 +2072,12 @@ def main():
 
     ensure_dir(args.output)
 
+    # 新批次不继承上一批残留的跳过信号：信号文件只判存在、不看新鲜度，
+    # 上一个进程若死在「写信号」与「读信号」之间（强杀/崩溃/托盘退出走
+    # os._exit 不清理），文件就留在原地 → **下一批第一本书被静默跳过**，
+    # 用户只会看到"这批怎么少了一本"。这里在开跑前无条件清一次。
+    _clear_skip_signal()
+
     # 预唤醒本地服务（PaddleOCR）；Rapid 无需预热
     _warmup_local_engines(ocr)
 

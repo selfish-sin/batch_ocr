@@ -197,6 +197,10 @@ python gui.py
 
 | 33 | **崩溃后状态不收敛 + 记账连坐（10-10 全链路排查）** | ① **processing 永不收敛**：文件状态机只往 done/error 推，全项目**没有任何一处把 processing 推回去**——进程被强杀/崩溃后那本书永远停在 processing，GUI 任务清单只认 done/error（永远显示「剩余」）、缓存面板只认 done（完全看不见），用户只能重新导入路径重跑（实测库中 10 本卡住，含 253MB 那本）。`usage_runs` 同理：`finish_run` 只在正常返回后调用，被 kill 就永远 running（25 条）。对策：`Database.reconcile_stale_processing()` 在批次启动时收口陈旧记录（GUI 走同一个 main.py 子进程，一次覆盖两条入口）。★**时间比较必须走 SQLite `datetime()`**：两列格式不一致（isoformat 的 `T` 分隔 vs 空格分隔），字符串直接比会因 `" "`<`"T"` 把**当天**记录全判成陈旧——正在跑的批次被立刻标 interrupted（我第一版就踩了，测试当场抓到）。② **记账写库失败连坐识别结果**：`_flush_ocr_usage` 无 try/except，且调用点在 `run_recognize` 的 try/except **之外**——一次 WAL 锁超时（`busy_timeout=5000` 抛 OperationalError）就让异常穿出去 → 文件标 error、输出环节不跑 → 几百页识别白干。对策：记账改旁路，失败只记日志。③ **`processed_pages` 重复计数**：救援链里 MinerU 补漏/主引擎重试/paddle→rapid 最后救援各对同一页再 `increment_processed` 一次，而它是裸 `+1` 不去重（实测 97 本 `processed_pages > total_pages`，最离谱 691/592）。续跑选页走 `get_done_pages` 不受影响，但 GUI 缓存面板直接显示这个数，任何按它判断「够不够」的新逻辑都会漏页。对策：识别收尾 `_sync_processed_pages` 按实际 done 页数收口。tests/test_stale_state_reconcile.py 锁 |
 
+| 34 | **老库缺列 = 连打开都打不开（10-10）** | `CREATE INDEX ... ON usage_calls(run_id)` 写在 `_create_tables` 的 executescript 里，而 `CREATE TABLE IF NOT EXISTS` 对已存在的表**不补列**——老输出目录下的库只要缺 `run_id`，建索引当场抛 `no such column` → `Database()` 初始化失败 → **迁移根本没机会跑**，页级重试的 `UPDATE pages SET retry_count` 同样会炸。对策：① `_migrate_tables` 补列覆盖 `pages.retry_count` 与 `usage_calls/usage_runs` 的记账列；② 索引从 executescript 挪到 `_create_optional_indexes()`，**迁移之后**按「列确实存在」建。另：**残留 `.skip_signal` 会让下一批第一本书被静默跳过**——信号文件只判存在、不看新鲜度，上个进程若死在「写信号」与「读信号」之间（强杀/托盘退出走 `os._exit` 不清理）文件就留在原地；现批次启动前无条件 `_clear_skip_signal()` 一次 |
+
+## 硬交付线（T5）
+
 四绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据 ④ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
 
 配套防线（假成品）：v2 无章可交（全页空白/被排除，report.chapters 空）时 render 只剩书名标题行——run_output 与 GUI「从缓存重输出」都拒写空壳并标 output error，不落 done。
