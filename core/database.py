@@ -9,9 +9,12 @@
 import sqlite3
 import os
 import json
+import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -301,6 +304,44 @@ class Database:
             (int(count or 0), datetime.now().isoformat(), file_id)
         )
 
+    def reconcile_stale_processing(self, max_age_sec=3600):
+        """把「崩在半路」的文件与运行记录收口（启动时调一次）。
+
+        文件状态机只把 status 推向 done/error，**没有任何一处把 processing 推回去**：
+        进程被强杀/崩溃后，那本书永远停在 processing——GUI 任务清单只认
+        done/error，它就永远显示「剩余」；缓存/重输出面板只认 done，它又看不见。
+        用户只能重新导入路径重跑。库里实测有 10 本卡住（含本次 253MB 那本）。
+
+        usage_runs 同理：finish_run 只在 run_workflow 正常返回后调用，
+        被 kill 就永远 running（实测 25 条）。
+
+        只动超过 max_age_sec 的陈旧记录，避免误伤正在跑的批次。
+        返回 (复位文件数, 标记中断的 run 数)。
+
+        ★时间比较必须走 SQLite 的 datetime()：两列的写入格式不一致
+        （files.updated_at / usage_runs.started_at 用 isoformat 的 "T" 分隔，
+        别的路径写的是空格分隔的 "%Y-%m-%d %H:%M:%S"），字符串直接比会因
+        " "(0x20) < "T"(0x54) 把**当天的**记录全判成陈旧——正在跑的批次
+        会被立刻标成 interrupted。
+        """
+        cutoff = (datetime.now() - timedelta(seconds=max_age_sec)).isoformat()
+        now = datetime.now().isoformat()
+        files_fixed = self._exec(
+            "UPDATE files SET status='pending', updated_at=? "
+            "WHERE status='processing' AND datetime(updated_at) < datetime(?)",
+            (now, cutoff)
+        ).rowcount
+        runs_fixed = self._exec(
+            "UPDATE usage_runs SET status='interrupted', finished_at=? "
+            "WHERE finished_at IS NULL AND datetime(started_at) < datetime(?)",
+            (now, cutoff)
+        ).rowcount
+        if files_fixed or runs_fixed:
+            logger.warning(
+                "收口陈旧状态：%d 个卡在 processing 的文件已复位为 pending，"
+                "%d 条未收尾的运行标记为 interrupted", files_fixed, runs_fixed)
+        return files_fixed, runs_fixed
+
     # ===== 页面操作 =====
 
     def add_page(self, file_id, page_num):
@@ -569,11 +610,16 @@ class Database:
         `extra.batch_pages` 是「这份文件有多少页」，不是计费单位，据此展示
         额度会与后台严重不符，故新增本方法作为展示口径的真源。
 
-        一条 usage = 一次任务提交（无论成败都可能已占用配额，按已用示警更安全，
-        与旧方法口径一致）。坏 extra 行不计入 COUNT。
+        一条 usage = 一次文档级调用，但**实际提交的份数 = `extra.chunks`**
+        （190 页切 2 块、或触发重试，都会提交多份文件）。计费单位是份，
+        所以按 SUM(chunks) 才是真口径；老行没有该字段，回落按 1 份计
+        （保守，宁多算不少算）。坏 extra 行 json_valid=0，同样回落 1。
         """
         row = self._exec(
-            "SELECT COUNT(*) AS files "
+            "SELECT COALESCE(SUM("
+            " CASE WHEN json_valid(extra) AND json_extract(extra,'$.chunks') IS NOT NULL"
+            "      THEN CAST(json_extract(extra,'$.chunks') AS INTEGER) ELSE 1 END"
+            "), 0) AS files "
             "FROM usage_calls "
             "WHERE engine='mineru' "
             "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",

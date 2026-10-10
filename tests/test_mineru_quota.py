@@ -121,6 +121,30 @@ class MineruDailyFilesTests(unittest.TestCase):
         self.assertIn("(day,)", src,
                       "必须恒绑定 1 个参数，不能传 None")
 
+    def test_multi_chunk_counts_each_submitted_file(self):
+        """一条 usage = 一次文档级调用，但内部可能提交多份（190 页切 2 块、
+        超 200MB 按体积二分切块、重试重传）——每份都扣额度，不能只按条数算。"""
+        _insert_call(self.db, "mineru",
+                     '{"batch_pages": 380, "chunks": 2}', "2026-08-27 10:00:00")
+        _insert_call(self.db, "mineru",
+                     '{"batch_pages": 112, "chunks": 2}', "2026-08-27 11:00:00")
+        _insert_call(self.db, "mineru",
+                     '{"batch_pages": 8, "chunks": 1}', "2026-08-27 12:00:00")
+
+        self.assertEqual(self.db.get_mineru_daily_files("2026-08-27"), 5,
+                         "2+2+1 份，而不是按 usage 条数算 3")
+
+    def test_legacy_row_without_chunks_counts_as_one(self):
+        """老行没有 chunks 字段（本次修复前写入的），回落 1 份而不是 0。"""
+        _insert_call(self.db, "mineru", '{"batch_pages": 190}', "2026-08-27 10:00:00")
+        self.assertEqual(self.db.get_mineru_daily_files("2026-08-27"), 1)
+
+    def test_broken_extra_counts_as_one_not_zero(self):
+        """坏 JSON 的行不能被 json_extract 炸掉，也不能算 0（保守计 1）。"""
+        _insert_call(self.db, "mineru", "{not-json", "2026-08-27 10:00:00")
+        _insert_call(self.db, "mineru", '{"chunks": 3}', "2026-08-27 11:00:00")
+        self.assertEqual(self.db.get_mineru_daily_files("2026-08-27"), 4)
+
 
 class MineruQuotaTextTests(unittest.TestCase):
     """文案口径：5000 份文件/天（2026-10-08 后台截图 + 真实调用实测更正）。"""

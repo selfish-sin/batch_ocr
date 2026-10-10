@@ -27,11 +27,21 @@ logger = logging.getLogger(__name__)
 # classify_llm_error / MinerUApiError 可能产出的全部 error_type。
 # 用来校验从 errors 文本解析出的类型是否可信（不在表内的一律按 unknown 处理，
 # 不让脏值污染熔断状态机）。
+# ★必须与 core/generation/providers.classify_llm_error 的产出对齐：
+# 曾漏掉 network_error/endpoint_error/sensitive_content，导致全失败路径把
+# 它们改写成 unknown → _mark_failure 命中不了任何分支 → 网络故障零冷却，
+# 每本书都白跑一次完整上传往返才失败（2026-10-10 排查）。
 _KNOWN_ERROR_TYPES = frozenset({
-    "auth_error", "bad_request", "internal_error", "invalid_response",
-    "missing_api_key", "quota_error", "rate_limited", "server_error",
-    "task_failed", "timeout", "unknown",
+    "auth_error", "bad_request", "cancelled", "endpoint_error", "internal_error",
+    "invalid_response", "missing_api_key", "network_error", "quota_error",
+    "rate_limited", "sensitive_content", "server_error", "task_failed",
+    "timeout", "unknown", "unknown_mineru_error",
 })
+
+# errors 里出现即视为「永久性/该止损」的类型：出现一个就必须熔断或冷却，
+# 不能因为「同批另有块成功了」就当没发生（否则额度打满/Key 失效要等到
+# 整本全灭才被发现，当天剩下的书本本白跑上传往返）。
+_STOP_TYPES = ("auth_error", "missing_api_key", "quota_error")
 
 
 def _seconds_until_next_local_midnight() -> float:
@@ -52,7 +62,7 @@ class MinerUCloudEngine:
     engine_id = "mineru"
 
     def __init__(self, api_key=None, model_version="vlm", chunk_pages=190,
-                 qpm=30, max_concurrent=2, task_timeout=1200):
+                 qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None):
         self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
         self.model_version = model_version or "vlm"
         self.client = MinerUClient(
@@ -61,6 +71,7 @@ class MinerUCloudEngine:
             chunk_pages=chunk_pages,
             task_timeout=task_timeout,
             max_concurrent=max_concurrent,
+            cancel_check=cancel_check,
         )
         self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
         self.requires_single_worker = True  # 上传/轮询/下载全程串行
@@ -121,7 +132,10 @@ class MinerUCloudEngine:
                               "total_tokens": None, "status": "error",
                               "error_type": self._fatal_error or "missing_api_key",
                               "page_num": None,
-                              "extra": {"reason": "engine_unavailable"}})
+                              # 一次 API 都没发（引擎不可用/额度冷却中），
+                              # 不该算进「已提交份数」，否则额度显示虚高。
+                              "extra": {"reason": "engine_unavailable",
+                                        "chunks": 0}})
             return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru"}
 
         t0 = time.time()
@@ -130,13 +144,21 @@ class MinerUCloudEngine:
             pages, errors = self.client.parse_pdf(filepath, page_nums)
             ok = bool(pages)
             elapsed = time.time() - t0
+            # 本次实际提交了几份文件（多块/重试都会翻倍）。额度按份计费，
+            # 缺这个数会让多块的书在额度显示里被少算。
+            chunks = max(1, int(getattr(self.client, "submissions_this_call", 1)))
             if ok:
+                # 部分成功也必须止损：只要 errors 里出现额度/鉴权类错误，
+                # 就说明该熔断的没熔断——原先只看 ok，止损要等整本全灭才生效。
+                for stop_type in self._stop_types_in(errors):
+                    self._mark_failure(stop_type)
                 self._push_usage({"engine": "mineru", "model": self.model_version,
                                   "stage": "recognize", "elapsed_sec": elapsed,
                                   "prompt_tokens": None, "completion_tokens": None,
                                   "total_tokens": None, "status": "ok",
                                   "error_type": None, "page_num": None,
                                   "extra": {"batch_pages": len(page_nums),
+                                            "chunks": chunks,
                                             "ok_pages": len(pages),
                                             "error_pages": len(errors)}})
             else:
@@ -156,6 +178,7 @@ class MinerUCloudEngine:
                                   "total_tokens": None, "status": "error",
                                   "error_type": etype, "page_num": None,
                                   "extra": {"batch_pages": len(page_nums),
+                                            "chunks": chunks,
                                             "ok_pages": 0,
                                             "error_pages": len(errors)}})
             return {"ok": ok, "pages": pages, "errors": errors, "engine": "mineru"}
@@ -184,6 +207,18 @@ class MinerUCloudEngine:
         finally:
             self.limiter.release()
 
+    def _stop_types_in(self, errors: Dict[int, str]):
+        """errors 里出现的、需要立刻熔断/冷却的错误类型（去重、保序）。
+
+        errors 的值形如 "<error_type>: <消息>"，取前缀即可——消息本身可能含冒号。
+        """
+        seen = []
+        for raw in (errors or {}).values():
+            etype = (raw or "").split(":", 1)[0].strip()
+            if etype in _STOP_TYPES and etype not in seen:
+                seen.append(etype)
+                yield etype
+
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
@@ -200,5 +235,15 @@ class MinerUCloudEngine:
                 "MinerU 额度已用尽（%s），暂停云端解析至次日零点，"
                 "当天剩余页改走本地逐页链", error_type)
         elif error_type in ("rate_limited", "server_error", "network_error",
-                            "timeout"):
+                            "timeout", "endpoint_error"):
             self._cooldown_until = time.time() + 30.0
+        elif error_type == "cancelled":
+            pass  # 用户主动中断，不是故障：既不冷却也不永久停摆
+        else:
+            # 兜底：未预期的类型（旧代码直接落这里 → 什么也不做，
+            # 等于「每本书都白跑一次完整上传往返才失败」）。
+            # 结构性问题（bad_request/invalid_response/task_failed）不该冷却
+            # ——冷却只会把「这本书过不了」误读成「引擎坏了」，连累后面的书；
+            # 但至少要留痕，不能静默。
+            logger.warning("MinerU 未预期的错误类型 %r，暂不冷却；"
+                           "如为基础设施故障请补进 _mark_failure 分支", error_type)

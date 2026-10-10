@@ -116,8 +116,34 @@ def _flush_ocr_usage(db, ocr, fid=None):
             "error_type": m.get("error_type"),
             "extra": m.get("extra"),
         })
-    db.add_usage_calls_batch(rows)
+    # ★记账写库失败绝不能连坐识别结果：本函数的调用点在 run_recognize 的
+    # try/except 之外，一次 WAL 写锁超时（busy_timeout=5000 抛 OperationalError）
+    # 就会让异常穿出去 → 文件被标 error、输出环节根本不跑 → 几百页识别白干。
+    # 记账是旁路，失败只记日志（2026-10-10 排查）。
+    try:
+        db.add_usage_calls_batch(rows)
+    except Exception as e:
+        logger.error("用量记账写库失败（不影响识别结果）: %s", e, exc_info=True)
+        return 0
     return len(rows)
+
+
+def _sync_processed_pages(db, fid):
+    """把 processed_pages 收口成「实际 done 页数」。
+
+    增量计数在救援链里会对同一页重复 +1（MinerU 补漏、主引擎重试、
+    paddle/rapid 最后救援各再 +1），`increment_processed` 又是裸 `+1` 不去重，
+    库里实测 97 本 processed_pages > total_pages（最离谱 691/592）。
+    续跑选页走 get_done_pages 不受影响，但 GUI 缓存面板直接显示这个数，
+    任何按它判断「够不够、跳过」的新逻辑都会漏页——识别收尾时统一收口。
+    """
+    try:
+        done = len(db.get_done_pages(fid))
+        db.set_processed_pages(fid, done)
+        return done
+    except Exception as e:
+        logger.warning("收口 processed_pages 失败: %s", e)
+        return None
 
 
 def _thread_local_ocr_router(base):
@@ -1030,6 +1056,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
         db.mark_stage(fid, "recognize", "error")
         db.add_log(fid, "ERROR", f"文本识别中断: {e}")
         _flush_ocr_usage(db, ocr, fid=fid)
+        _sync_processed_pages(db, fid)
         if _CURRENT_RUN_ID and total_pages:
             try:
                 db.update_run_pages(_CURRENT_RUN_ID, total_pages)
@@ -1039,6 +1066,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 "fatal_error": str(e)}
 
     _flush_ocr_usage(db, ocr, fid=fid)
+    _sync_processed_pages(db, fid)
     if _CURRENT_RUN_ID and total_pages:
         try:
             db.update_run_pages(_CURRENT_RUN_ID, total_pages)
@@ -1609,6 +1637,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     qpm=mineru_extra.get("qpm", 30),
                     max_concurrent=mineru_extra.get("max_concurrent", 2),
                     task_timeout=mineru_extra.get("task_timeout", 1200),
+                    # 文档级调用是一段长阻塞（正常几十分钟），逐页循环里的
+                    # 跳过检查够不着：接上「跳过/停止」探针，用户点了才能真中断。
+                    cancel_check=_skip_requested,
                 )
                 engine_map["mineru-ocr"] = ("mineru", mineru_engine)
             except Exception as exc:
@@ -2046,6 +2077,14 @@ def main():
 
     global _CURRENT_RUN_ID
     _CURRENT_RUN_ID = uuid.uuid4().hex[:12]
+    # 上一批崩在半路的书/运行先收口：文件状态机只往 done/error 推，
+    # 没人把 processing 推回去 → 那些书在任务清单里永远显示「剩余」，
+    # 在缓存面板里又完全看不见（后者只认 done）。GUI 也是走这个 main.py
+    # 子进程，所以这里收口两条入口一次覆盖。
+    try:
+        db.reconcile_stale_processing()
+    except Exception as e:
+        logger.warning("收口陈旧 processing 状态失败: %s", e)
     db.start_run(_CURRENT_RUN_ID,
                  cli_args={"input": args.input, "output": args.output,
                            "formats": args.formats,

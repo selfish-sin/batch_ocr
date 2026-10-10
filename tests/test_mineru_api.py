@@ -8,7 +8,7 @@ import unittest
 import zipfile
 from unittest.mock import MagicMock, patch
 
-from core.mineru_api import (MinerUApiError, MinerUClient,
+from core.mineru_api import (MinerUApiError, MinerUCancelled, MinerUClient,
                              _build_chunk_pdf, _chunk_ranges, _parse_zip)
 
 API_KEY = "sk-test"
@@ -332,6 +332,48 @@ class QuotaExhaustionBreakerTests(unittest.TestCase):
         self.assertGreater(remaining, 0)
         self.assertLess(remaining, 120, "瞬时故障只短暂冷却，不该按天锁")
 
+    def test_network_error_type_survives_whitelist(self):
+        """network_error 不能被白名单改写成 unknown——那会命中不了任何
+        冷却分支，等于「每本书都白跑一次完整上传往返才失败」（10-10 排查）。"""
+        from core.mineru_cloud_adapter import _KNOWN_ERROR_TYPES
+        for et in ("network_error", "endpoint_error", "sensitive_content",
+                   "unknown_mineru_error", "cancelled"):
+            self.assertIn(et, _KNOWN_ERROR_TYPES)
+
+    def test_partial_success_still_trips_quota_cooldown(self):
+        """多块书里有一块额度打满 → 必须立刻冷却，不能等整本全灭才发现。"""
+        e = self._engine()
+        e.client.parse_pdf = MagicMock(return_value=(
+            {1: "md"},
+            {2: "quota_error: 今日额度已用尽"},
+        ))
+        res = e.ocr_document("book.pdf", [1, 2])
+        self.assertTrue(res["ok"], "有一页成功仍算部分成功")
+        self.assertFalse(e.available, "同批出现 quota_error 必须立刻止损")
+
+    def test_partial_success_trips_auth_stop(self):
+        e = self._engine()
+        e.client.parse_pdf = MagicMock(return_value=(
+            {1: "md"}, {2: "auth_error: token 无效"},
+        ))
+        e.ocr_document("book.pdf", [1, 2])
+        self.assertEqual(e._fatal_error, "auth_error")
+
+    def test_unavailable_early_return_records_zero_submission(self):
+        """引擎不可用时一次 API 都没发，不能算进已用额度（虚高）。"""
+        e = self._engine()
+        e._mark_failure("auth_error")  # 触发 available=False
+        e.ocr_document("book.pdf", [1, 2])
+        usage = e.take_usage()
+        self.assertEqual(usage[0]["extra"]["chunks"], 0)
+
+    def test_cancel_does_not_cooldown(self):
+        """用户中断不是故障：不得冷却、不得永久停摆。"""
+        e = self._engine()
+        e._mark_failure("cancelled")
+        self.assertTrue(e.available)
+        self.assertIsNone(e._fatal_error)
+
 
 class ChunkSizeLimitTests(unittest.TestCase):
     """单文件 200MB 上限：上传前本地拦一道并自适应二分重切。
@@ -416,6 +458,117 @@ class ChunkSizeLimitTests(unittest.TestCase):
 
         self.assertEqual(pages, {1: "md", 2: ""})
         self.assertEqual(c._poll_batch.call_count, 1)
+
+    def test_submission_counter_tracks_chunks_and_retries(self):
+        """实际提交份数（含重试重传）要被数出来——计费按份，usage 按文档记一条。"""
+        c = self._client()
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        limit = 1024 * 1024 * 1024  # 放很大，强制走「按页数切块」路径
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(1024)), \
+             patch("core.mineru_api.MAX_FILE_BYTES", limit), \
+             patch("core.mineru_api._parse_zip", return_value={}), \
+             patch("core.mineru_api._safe_remove"):
+            c.parse_pdf("book.pdf", [1, 2, 3])  # chunk_pages 默认 190 → 单块
+        self.assertEqual(c.submissions_this_call, 1, "单块 = 1 份")
+
+        c2 = MinerUClient(api_key=API_KEY, chunk_pages=2)  # [1,2] / [3] 两块
+        c2._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c2._upload_file = MagicMock()
+        c2._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c2._download_zip = MagicMock(return_value=b"zip")
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(1024)), \
+             patch("core.mineru_api._parse_zip", return_value={}), \
+             patch("core.mineru_api._safe_remove"):
+            c2.parse_pdf("book.pdf", [1, 2, 3])
+        self.assertEqual(c2.submissions_this_call, 2, "两块 = 2 份，不是 1")
+
+
+class SplitResilienceTests(unittest.TestCase):
+    """体积二分重切的健壮性：一侧坏掉不能连坐另一侧。"""
+
+    def _client(self):
+        c = MinerUClient(api_key=API_KEY)
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._upload_file = MagicMock()
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        return c
+
+    def test_one_half_failing_keeps_other_half_pages(self):
+        """左半有个单页超限 → 抛错；右半完全合规，必须照样出结果。"""
+        c = self._client()
+
+        def _build(_pdf, chunk):
+            import tempfile
+            # 每页 2MB（[2] 特殊：单页就 4MB，必定超 3MB 上限）
+            huge = 4 * 1024 * 1024 if chunk == [2] else 2 * 1024 * 1024 * len(chunk)
+            fd, path = tempfile.mkstemp(suffix=".pdf")
+            os.write(fd, b"\0" * huge)
+            os.close(fd)
+            return path
+
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=_build), \
+             patch("core.mineru_api.MAX_FILE_BYTES", 3 * 1024 * 1024), \
+             patch("core.mineru_api._parse_zip", return_value={}), \
+             patch("core.mineru_api._safe_remove"):
+            pages, errors = c.parse_pdf("book.pdf", [1, 2, 3, 4])
+
+        self.assertEqual(sorted(pages), [1, 3, 4],
+                         "右半 [3,4] 与左半合规页 [1] 的结果必须保住")
+        self.assertEqual(sorted(errors), [2], "只有真正超限的那页记 error")
+        self.assertTrue(errors[2].startswith("bad_request:"))
+
+    def test_page_idx_missing_raises_instead_of_collapsing_to_page0(self):
+        """块缺 page_idx → 抛 invalid_response，不能全塌到第 0 页。
+
+        塌到 0 会让「第 1 页 = 整本书正文、其余页空串」，每页都有内容、
+        质量门还过得去 → 静默产出一本错位的书。
+        """
+        zip_bytes = _make_zip([{"type": "text", "text": "无页码的正文"}],
+                              name="content_list.json")
+        with self.assertRaises(MinerUApiError) as ctx:
+            _parse_zip(zip_bytes)
+        self.assertEqual(ctx.exception.error_type, "invalid_response")
+
+    def test_out_of_range_page_index_raises(self):
+        """返回的页基准是 1 基/块外页 → 抛错，别整体错位一页照发。"""
+        c = self._client()
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch("core.mineru_api._parse_zip", return_value={1: "a", 2: "b"}), \
+             patch("core.mineru_api._safe_remove"):
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk("book.pdf", [1, 2])
+        self.assertEqual(ctx.exception.error_type, "invalid_response")
+        self.assertIn("越界", str(ctx.exception))
+
+    def test_timeout_is_not_retried(self):
+        """轮询超时已等满 task_timeout，再重试就是单块 3×20 分钟且零进度。"""
+        c = self._client()
+        c._poll_batch = MagicMock(
+            side_effect=MinerUApiError("MinerU 任务轮询超时（1200s）", "timeout"))
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep"):
+            with self.assertRaises(MinerUApiError):
+                c._extract_chunk("book.pdf", [1])
+        self.assertEqual(c._poll_batch.call_count, 1, "超时不重试")
+
+    def test_cancel_check_aborts_polling(self):
+        """用户点「跳过/停止」→ 轮询中途中断，且类型为 cancelled 不重试。"""
+        c = MinerUClient(api_key=API_KEY, cancel_check=lambda: True)
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._upload_file = MagicMock()
+        c._session.get = MagicMock(return_value=MagicMock(status_code=200, json=lambda: {
+            "data": {"extract_result": [{"state": "running"}]}}))
+        with patch("core.mineru_api.time.sleep"):
+            with self.assertRaises(MinerUCancelled) as ctx:
+                c._poll_batch("b1")
+        self.assertEqual(ctx.exception.error_type, "cancelled")
 
 
 if __name__ == "__main__":

@@ -25,9 +25,10 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -50,6 +51,23 @@ class MinerUApiError(Exception):
         super().__init__(message)
         self.error_type = error_type
         self.error_code = error_code
+
+
+class ChunkPartialError(MinerUApiError):
+    """按体积二分重切后**部分**子块失败。
+
+    必带 pages：已成功的子块结果要保住，不能因为另一半里有个超限单页
+    就把这一侧全部判死（Python 先求值左侧，左边一抛右边根本不执行——
+    那样右半那些完全合规的页一次云端解析都没跑，整本书白退回逐页链）。
+    """
+
+    def __init__(self, message: str, error_type: str, pages: Dict[int, str]):
+        super().__init__(message, error_type)
+        self.pages = dict(pages or {})
+
+
+class MinerUCancelled(MinerUApiError):
+    """用户请求跳过/停止——不是故障，不得触发任何冷却或重试。"""
 
 
 def _status_error_type(status_code: int) -> str:
@@ -184,10 +202,21 @@ def _parse_zip(zip_bytes: bytes) -> Dict[int, str]:
             data = json.loads(zf.read(chosen))
         except Exception as e:
             raise MinerUApiError(f"content_list JSON 解析失败: {e}", "invalid_response")
+    total_blocks = 0
     pages: Dict[int, List[dict]] = {}
     for blk in _extract_blocks(data):
-        idx = _to_int(blk.get("page_idx")) or 0
+        total_blocks += 1
+        idx = _to_int(blk.get("page_idx"))
+        if idx is None:
+            continue
         pages.setdefault(idx, []).append(blk)
+    if total_blocks and not pages:
+        # 一个块的 page_idx 全都解析不出来：v1 扁平结构缺 page_idx / dict 键非数字。
+        # 原先 `or 0` 会把它们全塌到第 0 页 → 第 1 页吞掉整本书、其余页空串，
+        # 每一页都有内容、质量门还过得去，静默产出一本错位的书。
+        # 宁可整块退回逐页链，也不能交出一本内容错位的书。
+        raise MinerUApiError(
+            "content_list 的块均缺少可解析的 page_idx，无法确定页归属", "invalid_response")
     return {idx: _blocks_to_md(blks) for idx, blks in sorted(pages.items())}
 
 
@@ -269,7 +298,7 @@ class MinerUClient:
                  poll_interval: float = 2.0, poll_max_interval: float = 10.0,
                  task_timeout: float = TASK_TIMEOUT_SEC,
                  request_timeout: Tuple[float, float] = (10, 60),
-                 max_concurrent: int = 2):
+                 max_concurrent: int = 2, cancel_check=None):
         self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.model_version = model_version or "vlm"
@@ -281,6 +310,14 @@ class MinerUClient:
         # 块级并行度：>200 页的书切多块时，各块「上传+轮询」并行等待，
         # 不再串行叠加（单块失败语义不变，仍只记 errors 不中断）
         self.max_concurrent = max(1, int(max_concurrent or 1))
+        # 本次 parse_pdf 实际向上云端提交了几份文件（每块每重试各算 1 份）。
+        # 计费按「文件份数」而非「页」，而 usage 按文档记一条——不单独数出来，
+        # 多块的书会在额度显示里被少算（190 页切 2 块 = 2 份，账上只有 1）。
+        self._submission_lock = threading.Lock()
+        self.submissions_this_call = 0
+        # 用户「跳过/停止」探针（默认无）。轮询循环会调用它，让文档级的
+        # 长阻塞调用也能被中断——否则只能等整本跑完。
+        self._cancel_check = cancel_check
         self._session = build_retry_session()
 
     @property
@@ -305,6 +342,8 @@ class MinerUClient:
             raise MinerUApiError("MinerU API key 未配置", "missing_api_key")
         if not page_nums:
             return {}, {}
+        with self._submission_lock:
+            self.submissions_this_call = 0
         pages: Dict[int, str] = {}
         errors: Dict[int, str] = {}
         chunks = list(_chunk_ranges(sorted(page_nums), self.chunk_pages))
@@ -313,16 +352,23 @@ class MinerUClient:
             """主线程合并单块结果：块失败只记 errors，不影响其他块。"""
             if exc is None:
                 pages.update(got)
-            elif isinstance(exc, MinerUApiError):
+                return
+            # 二分重切的部分成功：先保住已成功的页，只给真正失败的页记 error
+            partial = dict(getattr(exc, "pages", None) or {})
+            if partial:
+                pages.update(partial)
+            if isinstance(exc, MinerUApiError):
                 logger.warning("MinerU 块失败 %s: %s", chunk, exc)
                 etype = exc.error_type or "unknown"
                 for pn in chunk:
-                    errors[pn] = f"{etype}: {exc}"
+                    if pn not in partial:
+                        errors[pn] = f"{etype}: {exc}"
             else:
                 logger.error("MinerU 块异常 %s: %s", chunk, exc,
                              exc_info=(type(exc), exc, exc.__traceback__))
                 for pn in chunk:
-                    errors[pn] = f"internal_error: {exc}"
+                    if pn not in partial:
+                        errors[pn] = f"internal_error: {exc}"
 
         if len(chunks) <= 1:
             for chunk in chunks:
@@ -342,10 +388,14 @@ class MinerUClient:
                 return chunk, None, e
 
         # requests.Session 发送线程安全；_build_chunk_pdf 各自独立临时文件；
-        # 结果统一由主线程合并，worker 之间无共享写
+        # 结果统一由主线程合并，worker 之间无共享写。
+        # 用 as_completed 而非 pool.map：map 按**输入顺序**产出，快块的结果
+        # 要等最慢那块结束才并进来——多块并行省时间的效果会被慢块吃掉，
+        # 表现上就是"整本卡住没有任何动静"。
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="mineru-chunk") as pool:
-            for chunk, got, exc in pool.map(_run, chunks):
+            for fut in as_completed([pool.submit(_run, c) for c in chunks]):
+                chunk, got, exc = fut.result()
                 _merge(chunk, got, exc)
         return pages, errors
 
@@ -369,8 +419,26 @@ class MinerUClient:
                 logger.warning(
                     "MinerU 块 %d-%d 导出 %.0fMB 超过单文件 200MB 上限，按页二分重切",
                     chunk[0], chunk[-1], size / 1048576)
-                return {**self._extract_chunk(pdf_path, chunk[:mid]),
-                        **self._extract_chunk(pdf_path, chunk[mid:])}
+                # 两侧各自 try：一边失败不能连坐另一边（见 ChunkPartialError）
+                merged: Dict[int, str] = {}
+                first_exc: Exception | None = None
+                for half in (chunk[:mid], chunk[mid:]):
+                    try:
+                        merged.update(self._extract_chunk(pdf_path, half))
+                    except Exception as exc:  # noqa: BLE001 — 汇总后统一上抛
+                        # 内层重切若已拿到部分成功页，一并保住（嵌套二分时
+                        # 不然会一级级丢：外层只看到异常，看不到内层的 pages）
+                        merged.update(dict(getattr(exc, "pages", None) or {}))
+                        logger.error("MinerU 重切子块 %d-%d 失败: %s",
+                                     half[0], half[-1], exc)
+                        first_exc = first_exc or exc
+                if first_exc is None:
+                    return merged
+                if merged:
+                    raise ChunkPartialError(
+                        f"{first_exc}（另一半已成功，页码见 pages）",
+                        getattr(first_exc, "error_type", "unknown"), merged)
+                raise first_exc
 
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
@@ -378,19 +446,37 @@ class MinerUClient:
             for attempt in range(3):
                 try:
                     batch_id, upload_url = self._request_upload_urls(name, data_id)
+                    # 提交即占用 1 份额度（含重试），记账要用这个数
+                    with self._submission_lock:
+                        self.submissions_this_call += 1
                     self._upload_file(upload_url, tmp_path)
                     result = self._poll_batch(batch_id)
                     zip_bytes = self._download_zip(result["full_zip_url"])
                     md_by_idx = _parse_zip(zip_bytes)
+                    # 契约：0 基页 idx = 块内顺序。越界说明返回的页基准与
+                    # 约定不符（1 基 / 块外页），照着映射会**整体错位一页**，
+                    # 而且每页都有内容、质量门过得去 → 静默产出错书。
+                    out_of_range = [k for k in md_by_idx if not 0 <= k < len(chunk)]
+                    if out_of_range:
+                        raise MinerUApiError(
+                            f"content_list 页码越界 {sorted(out_of_range)[:5]}"
+                            f"（块内共 {len(chunk)} 页），疑似 1 基或页基准不符",
+                            "invalid_response")
                     # 0 基页 idx（块内顺序）→ 原页码
                     return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
                 except MinerUApiError as e:
                     last_err = e
                     if e.error_type in ("auth_error", "missing_api_key",
-                                        "bad_request", "invalid_response"):
-                        raise  # 永久性错误，重试无意义
+                                        "bad_request", "invalid_response",
+                                        "cancelled"):
+                        raise  # 永久性错误/用户中断，重试无意义
                     if e.error_type == "task_failed" and not _is_transient_task_failure(e):
                         raise  # 云端确定性失败（如文件损坏），重试无意义
+                    if e.error_type == "timeout":
+                        # 已经把 task_timeout(默认 1200s)整段等完了，再重试
+                        # 就是把单块最坏耗时×3 ≈ 60 分钟，且期间零进度输出。
+                        # 云端要么在处理要么卡死，赌一把的代价远大于收益。
+                        raise
                     # 瞬时故障（云端抖动/"try again later"/429/5xx…）：
                     # 带退避重试（2s/4s/6s），别一次就把整块丢给逐页兜底
                     time.sleep(2 * (attempt + 1))
@@ -453,6 +539,18 @@ class MinerUClient:
         t0 = time.time()
         interval = self.poll_interval
         while time.time() - t0 < self.task_timeout:
+            # 文档级调用是一段无返回的长阻塞（正常几十秒~几十分钟），
+            # 逐页循环里的跳过检查在这里够不着——不接进来，用户点「跳过/停止」
+            # 后 GUI 会一直看着像卡死，直到这一本跑完才生效。
+            if self._cancel_check is not None:
+                try:
+                    if self._cancel_check():
+                        raise MinerUCancelled("用户请求跳过/停止，已中断云端解析",
+                                              "cancelled")
+                except MinerUCancelled:
+                    raise
+                except Exception:
+                    pass  # 取消探针本身出错不该影响解析
             try:
                 resp = self._session.get(url, headers=headers, timeout=self.request_timeout,
                                          proxies={"http": None, "https": None})
