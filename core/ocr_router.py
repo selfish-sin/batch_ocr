@@ -22,6 +22,69 @@ _KNOWN_OCR_CHARS = re.compile(
     r"\uff00-\uffef]"
 )
 
+# 「复读机」页：自回归 VL 模型退化，同一小段在单页里重复几十上百次，有时还带
+# 一个递增编号（「（105）试管体表面…（106）试管体表面…」）。这类页字符全合法、
+# 既有门槛（替换符/单字符刷屏/冷僻符号）一条都不触发，于是当正常页入库，成品里
+# 就是几千字车轱辘话——GLM 与 MinerU 云都有实例（见 tests/test_ocr_quality_gate.py）。
+#
+# 判据只用「同一 12 字窗的绝对出现次数」：全库 175683 页实测，合法页（含书目、
+# 索引、数字表格这类天然高重复的页）最高只到 13 次，而机器复读页从 20 次起跳，
+# 中间是空的——所以 20 次这条线两边各有余量。**不要**改用压缩比：数字多的正常页
+# （数字表、CIP 页）归一化后压缩比低到 2%，照样会误报（实测 322/276、104/694）。
+_REPEAT_WINDOW = 12            # 取 12 字滑窗
+_REPEAT_MIN_PAGE_CHARS = 600   # 太短的页不判（本身无重复空间）
+_REPEAT_MIN_COUNT = 20         # 同一窗口出现 20 次以上才算
+_REPEAT_MIN_COVERAGE = 0.10    # 且至少盖住正文一成（防长篇页里零散重复被误判）
+_REPEAT_MIN_LETTERS = 2        # 命中窗至少要含 2 个非数字字符（纯数字窗是页码/数字表）
+_REPEAT_PROBE = 20             # 只看最高频的前 20 个窗，够用且省时间
+# 噪声行：目录点引线、纯符号/数字/下划线行（**必须剔**，否则目录页与宽表格刷满误报）
+_REPEAT_NOISE_LINE_RE = re.compile(r"^[\s·.…．。\-—_=*+|/\\\d\u3000]+$")
+# 只留文字：标点/空白（目录引线、填空白点线）全丢——它们是排版痕迹不是正文复读
+_REPEAT_KEEP_RE = re.compile(
+    r"[^0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+# 数字归一化成 0：复读行常带递增编号，编号不同会让滑窗全部错位（「1. 2019年10月99日
+# 2. 2019年10月99日」不去数字时一个重复窗都凑不出来），归一化后才能对齐。
+_REPEAT_DIGIT_RE = re.compile(r"\d")
+
+
+def _repetition_body(text: str) -> str:
+    """剥噪声行、只留文字、数字归一化后的正文（复读机判据只看它）。"""
+    keep = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or _REPEAT_NOISE_LINE_RE.match(s):
+            continue
+        # 表格行整行剔除：rowspan 展开后同一格值本就重复，宽表格列名也会重复
+        low = s.lower()
+        if s.startswith("|") or "<td" in low or "<tr" in low:
+            continue
+        keep.append(s)
+    return _REPEAT_DIGIT_RE.sub("0", _REPEAT_KEEP_RE.sub("", "".join(keep)))
+
+
+def is_repetition_loop(text: str) -> bool:
+    """复读机页判定。真→该页视同识别失败，交给兜底链。
+
+    判定见上面常量注释：归一化正文里同一 12 字窗出现 ≥20 次、盖住正文 ≥10%、
+    且该窗含 ≥2 个非数字字符。全库 17.5 万页实测命中 14 页，逐页人工核对全部是
+    机器复读；合法页（书目/索引/数字表）最高 13 次，无一命中。
+    """
+    if not text or len(text) < _REPEAT_MIN_PAGE_CHARS:
+        return False
+    body = _repetition_body(text)
+    if len(body) < _REPEAT_MIN_PAGE_CHARS:
+        return False
+    counts = Counter(body[i:i + _REPEAT_WINDOW]
+                     for i in range(0, len(body) - _REPEAT_WINDOW + 1, 2))
+    for window, count in counts.most_common(_REPEAT_PROBE):
+        if count < _REPEAT_MIN_COUNT:
+            break
+        if sum(1 for ch in window if not ch.isdigit()) < _REPEAT_MIN_LETTERS:
+            continue
+        # 计数降序 → 这个窗不过覆盖线，后面的窗计数更低，必然也过不了
+        return count * _REPEAT_WINDOW >= _REPEAT_MIN_COVERAGE * len(body)
+    return False
+
 
 def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
     """保守的 OCR 文本质量检测：明显乱码 → (False, 原因)，正常 → (True, "")。
@@ -48,6 +111,9 @@ def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
     unknown = len(_KNOWN_OCR_CHARS.sub("", body))
     if unknown / len(body) > 0.15:
         return False, f"unknown_chars:{unknown}"
+    # 复读机页：字符全合法、上面几条拦不住，但整页是同几句话的车轱辘重复
+    if is_repetition_loop(text):
+        return False, "repetition_loop"
     if image is not None:
         # 截断/漏识别：页面文字密度中等偏高（正文页典型区间）却只输出十几个字符。
         # 区间刻意收窄——暗密度 <0.08 是真稀疏页（章题/扉页），>0.40 多为整页

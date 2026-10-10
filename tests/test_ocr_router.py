@@ -496,7 +496,111 @@ class OCREngineRouterTests(unittest.TestCase):
         ok, reason = assess_ocr_quality("这是开头一行。", image=object())
         self.assertTrue(ok, f"非图像对象不应误伤: {reason}")
 
-    def test_quality_gate_rejects_garbage_then_document_fallback(self):
+    # ── 复读机页（2026-10-10：整页复读同几句，字符全合法，上面几条门槛全拦不住）──
+
+    def test_repetition_loop_detected(self):
+        """真复读页必须拦下：全页合法汉字，只是同一句重复几百次。"""
+        from core.ocr_router import assess_ocr_quality, is_repetition_loop
+
+        # 带递增编号的中文复读（fid 449 抵抗的全球化 p33 GLM 实录形态）
+        looped = "".join(
+            f"（{i}）试管体表面有菌膜是细胞脱酒寡米类的政治社会凯识。" for i in range(300))
+        ok, reason = assess_ocr_quality(looped)
+        self.assertFalse(ok, "带编号的中文复读页未拦截")
+        self.assertEqual(reason, "repetition_loop")
+
+        # 复读单元比 12 字窗长（fid 619 布迪厄 关键概念 p275 MinerU 实录形态）：
+        # 窗口计数只有几十次、覆盖率也不高，但整页就是一个句子在换编号
+        long_unit = "Theorem 1.2. (A) " + "".join(
+            "Let \\( \\mathcal{O}(%d) \\) be the set of all finite fields, respectively. " % i
+            for i in range(80))
+        self.assertTrue(is_repetition_loop(long_unit), "复读单元长于滑窗时漏判")
+        self.assertFalse(assess_ocr_quality(long_unit)[0])
+
+    def test_repetition_loop_spares_legit_repetitive_pages(self):
+        """天然高重复的合法页不能误伤（全库实测合法页最高 13 次，判据线在 20 次）。"""
+        from core.ocr_router import (_repetition_body, assess_ocr_quality,
+                                     is_repetition_loop)
+
+        # 目录页：每行标题不同，只有点引线相同（引线必须被剔掉；标题长度与引线长度
+        # 按真实书页配比——引线太长会先被既有的「单字符刷屏」门槛拦下，那是另一条规则）
+        titles = ["绪论", "阴阳五行学说", "藏象学说", "气血津液与经络", "病因病机",
+                  "诊法概要", "八纲辨证", "气血津液辨证", "脏腑辨证", "卫气营血辨证",
+                  "三焦辨证", "经络辨证", "防治原则", "养生与康复", "中药基本知识",
+                  "方剂配伍", "内科常见病证", "妇科常见病证", "儿科常见病证", "针灸治疗"]
+        tails = ["概述", "考辨", "辑要", "述评", "发微", "钩玄", "纂要", "通释", "类编", "举隅"]
+        toc = "\n".join(
+            f"第{i + 1}章 {titles[i % 20]}{tails[i % 10]}与临床运用"
+            + "\u2009. . . . . ." + f" {i * 3}" for i in range(60))
+
+        table = ("| 证型 | 主症 | 治法 | 方药 |\n| --- | --- | --- | --- |\n"
+                 + "\n".join(f"| 风寒证{i} | 恶寒重 | 辛温解表 | 麻黄汤 |" for i in range(30)))
+        html_table = ("<table><tr><th>项目</th><th>数值</th></tr>"
+                      + "".join("<tr><td>甲</td><td>12</td></tr>" for _ in range(40))
+                      + "</table>")
+
+        # 书目页：连续条目共用同一丛书/出版社名（fid 116 重读马克思 p398 实录形态）
+        refs = "\n".join(
+            f"马克思18{60 + i}年{i % 12 + 1}月{i % 28 + 1}日致恩格斯，"
+            f"马克思恩格斯全集第{i + 20}卷，中文1版，北京：人民出版社，"
+            f"19{70 + i % 20}年，第{i + 3}页。" for i in range(14))
+
+        # 考试填空页：成排点线与纯标点行（原 153 页误报的主源）
+        exam = "\n".join(
+            f"{i}. 太阳蓄血证兼表证的治疗法是先攻其里后解其表，方用桃核承气汤加减"
+            f"\u2009. . . . . . . . . . . . . . . . . . . . . . . . . .\n"
+            f"{i}0. ，·，·，·，·，·，·，·，·，·，·，·，·，·，·，·，·" for i in range(1, 25))
+
+        # 纯数字表：数字行被「噪声行」规则整行剔除（数字流水天然高重复但不代表复读）
+        numbers = "\n".join(
+            " ".join(str((i * 7 + j) * 13 % 997) for j in range(12)) for i in range(30))
+
+        # 数字密集的正常页（会计/统计类）：数字多、文字少——用压缩比当判据会误报，
+        # 用窗口计数不会（窗口须含 ≥2 个非数字字符）
+        dense = "\n".join(
+            f"第{i + 1}条：期末余额 {i * 137 % 9000} 元，本期计提 {i * 29 % 700} 元，"
+            f"累计折旧 {i * 53 % 5000} 元，账面价值 {i * 91 % 3000} 元。"
+            for i in range(30))
+
+        prose = ("第一章 绪论\n中医基础理论是研究人体生理、病理以及疾病的诊断和防治"
+                 "等的一门学科，它是以中国古代哲学思想为基础，结合长期的医疗实践逐步"
+                 "形成并发展起来的医学理论体系。\n\n"
+                 "（一）整体观念\n整体就是统一性和完整性。中医学非常重视人体本身的"
+                 "统一性、完整性及其与自然界的相互关系，认为人体是一个有机整体。"
+                 "构成人体的各个组成部分之间，在结构上不可分割，在功能上相互协调、"
+                 "互为补充，在病理上则相互影响。\n\n"
+                 "（二）辨证论治\n辨证论治是中医认识疾病和治疗疾病的基本原则，是中医"
+                 "学的基本特点之一。证，是机体在疾病发展过程中的某一阶段的病理概括，"
+                 "反映了疾病发展过程中某一阶段的病理变化的本质。") * 3
+
+        # 表格页：整行剔除是判据的一部分（rowspan 展开后同格值本来就重复），
+        # 所以表格页的正文为空 → 天然放行；这里只锁「不误判」与「质量门放行」
+        for name, page in [("markdown 表格", table), ("HTML 表格", html_table),
+                           ("纯数字表", numbers)]:
+            self.assertFalse(is_repetition_loop(page), f"误判复读：{name}")
+            ok, reason = assess_ocr_quality(page)
+            self.assertTrue(ok, f"质量门误伤：{name} -> {reason}")
+
+        for name, page in [("目录页", toc), ("书目页", refs), ("考试填空页", exam),
+                           ("数字密集页", dense), ("正常正文", prose)]:
+            # 先确认样本真的过了长度门槛，否则测试会退化成「短页直接放行」的空断言
+            self.assertGreaterEqual(len(_repetition_body(page)), 600, f"{name} 样本太短")
+            self.assertFalse(is_repetition_loop(page), f"误判复读：{name}")
+            ok, reason = assess_ocr_quality(page)
+            self.assertTrue(ok, f"质量门误伤：{name} -> {reason}")
+
+        # 太短的页直接放行（无重复空间）
+        self.assertFalse(is_repetition_loop("（105）试管体表面有菌膜。"))
+
+        # 已知漏网：纯数字复读（时间戳流水「1. 2024-04-24 14:00:11」重复几十行）。
+        # 判据要求命中窗含 ≥2 个非数字字符，否则数字表会大批误报（实测 fid 322/276、
+        # 104/694 这类数字页窗口全是数字）。全库 17.5 万页里这类只有 1 页（fid 699
+        # p44），权衡后选择漏判——别为它把数字页全打成失败页。
+        stamps = "\n".join(f"{i}. 2024-04-24 14:00:11" for i in range(80))
+        self.assertFalse(is_repetition_loop(stamps), "若改判据请同步更新这条与 CONTEXT")
+
+
+
         """GLM 返回乱码文本（无报错）→ 有文档级兜底时交 MinerU 补漏，不直接掉 paddle。"""
         primary = FakeEngine({"text": "嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯", "confidence": 0.95})
         paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
