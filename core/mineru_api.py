@@ -427,6 +427,50 @@ class MinerUClient:
 
     # ---------- 单块流程 ----------
 
+    # 上传超时随体积放大。实测（2026-10-10 方剂学 160 页 / 354MB）二分出的两半
+    # 各约 180MB，都在 ~5.4 分钟后报 ('Connection aborted.',
+    # TimeoutError('The write operation timed out'))，整块被判死 → 160 页全退回
+    # 本地逐页慢爬。固定写超时对慢链路上的大文件必然白传，故按「≥128KB/s」估、
+    # 留 1.5 倍余量：下限 120s，上限 1800s。同时把实测速度打进日志（下次一眼定性）。
+    _UPLOAD_MIN_TIMEOUT = 120.0
+    _UPLOAD_MAX_TIMEOUT = 1800.0
+    _UPLOAD_ASSUMED_BPS = 128 * 1024
+    # 超过这个体积的块「上传失败」时直接二分重切，不原地再等一轮超时：
+    # 体积是瓶颈时切半最有效，原地重试只是把同一段等待重走一遍。
+    _SPLIT_ON_UPLOAD_FAIL_BYTES = 80 * 1024 * 1024
+
+    def _upload_timeout(self, size: int) -> Tuple[float, float]:
+        need = size / self._UPLOAD_ASSUMED_BPS * 1.5
+        return (30.0, min(self._UPLOAD_MAX_TIMEOUT,
+                          max(self._UPLOAD_MIN_TIMEOUT, need)))
+
+    def _split_extract(self, pdf_path: str, chunk: List[int], why: str) -> Dict[int, str]:
+        """按页二分重切后分别解析：两侧各自 try，一边失败不连坐另一边。
+
+        体积超限（200MB 硬上限）与「大块上传失败」都走这里。内层若已拿到部分
+        成功页要一并保住——嵌套二分时不然会一级级丢：外层只看到异常，
+        看不到内层的 pages。全部子块失败则原样上抛（由 parse_pdf 记 errors）。
+        """
+        mid = len(chunk) // 2
+        logger.warning("MinerU 块 %d-%d %s，按页二分重切", chunk[0], chunk[-1], why)
+        merged: Dict[int, str] = {}
+        first_exc: Exception | None = None
+        for half in (chunk[:mid], chunk[mid:]):
+            try:
+                merged.update(self._extract_chunk(pdf_path, half))
+            except Exception as exc:  # noqa: BLE001 — 汇总后统一上抛
+                merged.update(dict(getattr(exc, "pages", None) or {}))
+                logger.error("MinerU 重切子块 %d-%d 失败: %s",
+                             half[0], half[-1], exc)
+                first_exc = first_exc or exc
+        if first_exc is None:
+            return merged
+        if merged:
+            raise ChunkPartialError(
+                f"{first_exc}（另一半已成功，页码见 pages）",
+                getattr(first_exc, "error_type", "unknown"), merged)
+        raise first_exc
+
     def _extract_chunk(self, pdf_path: str, chunk: List[int]) -> Dict[int, str]:
         tmp_path = _build_chunk_pdf(pdf_path, chunk)
         try:
@@ -441,30 +485,9 @@ class MinerUClient:
                     raise MinerUApiError(
                         f"单页 {chunk[0]} 导出后 {size / 1048576:.0f}MB 超过 MinerU "
                         "单文件 200MB 上限，该页无法走云端解析", "bad_request")
-                mid = len(chunk) // 2
-                logger.warning(
-                    "MinerU 块 %d-%d 导出 %.0fMB 超过单文件 200MB 上限，按页二分重切",
-                    chunk[0], chunk[-1], size / 1048576)
-                # 两侧各自 try：一边失败不能连坐另一边（见 ChunkPartialError）
-                merged: Dict[int, str] = {}
-                first_exc: Exception | None = None
-                for half in (chunk[:mid], chunk[mid:]):
-                    try:
-                        merged.update(self._extract_chunk(pdf_path, half))
-                    except Exception as exc:  # noqa: BLE001 — 汇总后统一上抛
-                        # 内层重切若已拿到部分成功页，一并保住（嵌套二分时
-                        # 不然会一级级丢：外层只看到异常，看不到内层的 pages）
-                        merged.update(dict(getattr(exc, "pages", None) or {}))
-                        logger.error("MinerU 重切子块 %d-%d 失败: %s",
-                                     half[0], half[-1], exc)
-                        first_exc = first_exc or exc
-                if first_exc is None:
-                    return merged
-                if merged:
-                    raise ChunkPartialError(
-                        f"{first_exc}（另一半已成功，页码见 pages）",
-                        getattr(first_exc, "error_type", "unknown"), merged)
-                raise first_exc
+                return self._split_extract(
+                    pdf_path, chunk,
+                    f"导出 {size / 1048576:.0f}MB 超过单文件 200MB 上限")
 
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
@@ -503,6 +526,13 @@ class MinerUClient:
                         # 就是把单块最坏耗时×3 ≈ 60 分钟，且期间零进度输出。
                         # 云端要么在处理要么卡死，赌一把的代价远大于收益。
                         raise
+                    if (e.error_type == "network_error" and len(chunk) > 1
+                            and size > self._SPLIT_ON_UPLOAD_FAIL_BYTES):
+                        # 大块上传被掐断/写超时：原地再等一轮同体积超时没意义。
+                        # 切半把单次传输时长砍半（2026-10-10 方剂学实测：两半各
+                        # ~180MB 各等 ~5.4 分钟后整块判死，160 页全退逐页慢爬）
+                        return self._split_extract(
+                            pdf_path, chunk, "上传失败（链路中断/写超时）")
                     # 瞬时故障（云端抖动/"try again later"/429/5xx…）：
                     # 带退避重试（2s/4s/6s），别一次就把整块丢给逐页兜底
                     time.sleep(2 * (attempt + 1))
@@ -541,23 +571,39 @@ class MinerUClient:
         return batch_id, urls[0]
 
     def _upload_file(self, upload_url: str, path: str):
-        with open(path, "rb") as f:
-            data = f.read()
-        last_err = None
-        for attempt in range(3):
-            try:
-                resp = self._session.put(upload_url, data=data, timeout=(30, 600),
+        """PUT 到预签名链接（链接由 _request_upload_urls 现开，隔离性差）。
+
+        以**文件对象**流式发送：180MB 的块 `f.read()` 进内存在多块并行时会把
+        内存峰值顶到几百 MB；requests 对可 seek 的文件对象仍能算出
+        Content-Length，云端拿到的是同一份字节流。
+
+        写超时/连接被掐**不在本函数里原地重试**：预签名链接大概率已作废，
+        重试交给外层换新链接的循环（实测原地重试只是把同一段超时再等一遍，
+        3 次重试烧掉 ~5 分钟后整块照样判死）。这里只负责把「多大、等了多久」
+        如实写进错误与日志，下次一眼能定性是链路慢还是云端不收。
+        """
+        size = _file_size(path)
+        timeout = self._upload_timeout(size)
+        t0 = time.time()
+        try:
+            with open(path, "rb") as fh:
+                resp = self._session.put(upload_url, data=fh, timeout=timeout,
                                          proxies={"http": None, "https": None})
-                if resp.status_code < 300:
-                    return
-                last_err = MinerUApiError(
-                    f"上传失败 HTTP {resp.status_code}: {resp.text[:200]}",
-                    _status_error_type(resp.status_code))
-            except Exception as e:
-                last_err = MinerUApiError(
-                    str(e), classify_llm_error(exception=e, code_prefix="mineru")["error_type"])
-            time.sleep(2 * (attempt + 1))
-        raise last_err
+        except Exception as e:
+            raise MinerUApiError(
+                f"上传失败（{size / 1048576:.0f}MB，已等 {time.time() - t0:.0f}s，"
+                f"写超时上限 {timeout[1]:.0f}s）: {e}",
+                classify_llm_error(exception=e, code_prefix="mineru")["error_type"])
+        if resp.status_code >= 300:
+            err = classify_llm_error(resp.status_code, resp.text,
+                                     has_api_key=self.available, code_prefix="mineru")
+            raise MinerUApiError(
+                f"上传失败 HTTP {resp.status_code}: {resp.text[:200]}",
+                err["error_type"], err["error_code"])
+        elapsed = max(0.01, time.time() - t0)
+        logger.info("MinerU 上传完成 %s: %.0fMB / %.0fs（%.1fMB/s）",
+                    Path(path).name, size / 1048576, elapsed,
+                    (size / 1048576) / elapsed)
 
     def _poll_batch(self, batch_id: str) -> Dict:
         url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"

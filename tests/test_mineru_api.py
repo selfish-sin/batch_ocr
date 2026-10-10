@@ -571,5 +571,102 @@ class SplitResilienceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.error_type, "cancelled")
 
 
+class UploadTimeoutAndSplitTests(unittest.TestCase):
+    """2026-10-10 实测（27学霸笔记—方剂学 160 页 / 354MB → 二分两半各 ~180MB）：
+    固定写超时 (30, 600) 下两半都在 ~5.4 分钟后报
+    ``('Connection aborted.', TimeoutError('The write operation timed out'))``，
+    整块被判死 → 160 页全退回本地逐页慢爬（每页 ~7s 且带表格转义垃圾）。
+    """
+
+    def test_upload_timeout_grows_with_size_but_stays_bounded(self):
+        c = MinerUClient(api_key=API_KEY)
+        small = c._upload_timeout(1 * 1024 * 1024)
+        big = c._upload_timeout(180 * 1024 * 1024)
+        self.assertEqual(small[1], c._UPLOAD_MIN_TIMEOUT, "小文件给下限就够")
+        self.assertGreater(big[1], 600, "180MB 必须比原来固定的 600s 更宽")
+        self.assertLessEqual(big[1], c._UPLOAD_MAX_TIMEOUT, "再慢也要封顶")
+
+    def test_upload_streams_file_object_not_whole_bytes(self):
+        """180MB 读进内存在多块并行时会顶爆内存；文件对象仍带 Content-Length。"""
+        c = MinerUClient(api_key=API_KEY)
+        seen = {}
+
+        def _put(url, data=None, timeout=None, proxies=None):
+            seen["data"], seen["timeout"] = data, timeout
+            return MagicMock(status_code=200)
+
+        c._session.put = MagicMock(side_effect=_put)
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".pdf")
+        try:
+            os.write(fd, b"\0" * 4096)
+            os.close(fd)
+            c._upload_file("https://up/1", path)
+        finally:
+            os.unlink(path)
+        self.assertIsInstance(seen["data"], io.IOBase, "必须流式发送文件对象")
+        self.assertEqual(seen["timeout"], c._upload_timeout(4096))
+
+    def test_upload_failure_error_carries_size_and_elapsed(self):
+        """失败信息要能定性「链路慢」还是「云端不收」——带体积与等待时长。"""
+        c = MinerUClient(api_key=API_KEY)
+        c._session.put = MagicMock(side_effect=OSError("write timed out"))
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".pdf")
+        try:
+            os.write(fd, b"\0" * 4096)
+            os.close(fd)
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._upload_file("https://up/1", path)
+        finally:
+            os.unlink(path)
+        self.assertIn("0MB", str(ctx.exception))
+        self.assertIn("已等", str(ctx.exception))
+
+    def _client(self):
+        c = MinerUClient(api_key=API_KEY)
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        return c
+
+    def test_big_chunk_upload_failure_splits_instead_of_rewaiting(self):
+        """大块上传失败 → 切半，而不是把同一段超时再等一遍。"""
+        c = self._client()
+        c._upload_file = MagicMock(side_effect=[
+            MinerUApiError("上传失败（180MB，已等 1800s，写超时上限 1800s）: timed out",
+                           "network_error"),
+            MagicMock(), MagicMock(),
+        ])
+        size = 180 * 1024 * 1024  # 超过切分阈值、但在 200MB 硬上限内
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._file_size", return_value=size), \
+             patch("core.mineru_api._parse_zip", return_value={0: "a", 1: "b"}), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep"):
+            pages = c._extract_chunk("book.pdf", [1, 2, 3, 4])
+        self.assertEqual(sorted(pages), [1, 2, 3, 4], "两半的结果都要保住")
+        self.assertEqual(c._poll_batch.call_count, 2, "只重新解析两半，不重跑整块")
+        self.assertEqual(c._upload_file.call_count, 3, "整块 1 次 + 两半各 1 次")
+
+    def test_small_chunk_upload_failure_retries_same_size(self):
+        """小块（体积不是瓶颈）上传抖动照旧退避重试，不做无谓切分。"""
+        c = self._client()
+        c._upload_file = MagicMock(side_effect=[
+            MinerUApiError("上传失败（2MB，已等 120s）: connection reset",
+                           "network_error"),
+            MagicMock(),
+        ])
+        with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
+             patch("core.mineru_api._file_size", return_value=2 * 1024 * 1024), \
+             patch("core.mineru_api._parse_zip", return_value={0: "a"}), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep"):
+            pages = c._extract_chunk("book.pdf", [1, 2])
+        self.assertEqual(pages, {1: "a", 2: ""})
+        self.assertEqual(c._upload_file.call_count, 2)
+        self.assertEqual(c._poll_batch.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
