@@ -1,6 +1,10 @@
 """run_recognize 文档级 OCR 分支测试（FakeEngine，不碰真实 OCR/MinerU）。"""
 
+import contextlib
+import io
+import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -465,6 +469,101 @@ class PermanentErrorNoRetryTests(unittest.TestCase):
         self._run(router, max_retries=2)
 
         self.assertEqual(engine.ocr_image_calls, 9, "瞬时错误应每页重试满 3 次")
+
+
+class DocDegradeAndAccountingTests(unittest.TestCase):
+    """主引擎降级事件 + 云端额度「消费即落账」（2026-10-10 实跑教训）。
+
+    方剂学 160 页：云端块上传写超时 → 整本退回本地逐页链（每页 ~7s），
+    用户只看到「跑得特别慢」不知道为什么；且那一本烧掉的云端份数因为进程
+    被中途终止，在 usage_calls 里一条都没有 → 额度显示凭空少一截。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def _run(self, engine):
+        """跑一遍 run_recognize，返回 (fid, ocr_degraded 事件列表)。"""
+        pdf = os.path.join(self.tmp, "book.pdf")
+        buf = io.StringIO()
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=3), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2, 3}, "scanned_or_image_pdf", 0.0, {})), \
+             patch("main.pdf_to_images",
+                   return_value=iter([(1, _img()), (2, _img()), (3, _img())])), \
+             patch("main._is_blank_page", return_value=False), \
+             patch("main.is_low_quality_image", return_value=False), \
+             contextlib.redirect_stdout(buf):
+            fid, _text, _stats = main.run_recognize(
+                self.db, _make_router(engine), pdf, self.tmp, max_retries=0)
+        events = [json.loads(m.group(1)) for m in
+                  re.finditer(r"\[EVENT\]\s+(\{.*\})", buf.getvalue())]
+        return fid, [e for e in events if e.get("event") == "ocr_degraded"]
+
+    def test_total_cloud_failure_emits_degrade_event(self):
+        engine = FakeDocEngine({
+            "ok": False, "pages": {},
+            "errors": {1: "network_error: 上传失败（180MB，已等 1800s）: write timed out",
+                       2: "network_error: 上传失败（180MB，已等 1800s）: write timed out",
+                       3: "network_error: 上传失败（180MB，已等 1800s）: write timed out"},
+            "engine": "mineru"})
+        _fid, evs = self._run(engine)
+        self.assertEqual(len(evs), 1, "整本云端解析 0 成功必须发降级事件")
+        self.assertFalse(evs[0]["permanent"], "网络故障不是「必须人工处理」")
+        self.assertIn("逐页链", evs[0]["reason"])
+
+    def test_permanent_error_is_flagged_permanent(self):
+        """额度/Key/鉴权 → permanent=True，GUI 据此弹「需要你处理」。"""
+        engine = FakeDocEngine({"ok": False, "pages": {},
+                                "errors": {1: "quota_error: 额度已用尽"},
+                                "error_type": "quota_error", "engine": "mineru"})
+        _fid, evs = self._run(engine)
+        self.assertEqual(len(evs), 1)
+        self.assertTrue(evs[0]["permanent"])
+
+    def test_success_emits_no_event(self):
+        engine = FakeDocEngine({"ok": True,
+                                "pages": {1: "内容一", 2: "内容二", 3: "内容三"},
+                                "errors": {}, "engine": "mineru"})
+        _fid, evs = self._run(engine)
+        self.assertEqual(evs, [], "正常成功不该打扰用户")
+
+    def test_partial_page_failure_does_not_alert(self):
+        """只掉几页（其余页成功）不算降级，不弹通知——避免天天误报。"""
+        self.assertIsNone(main._doc_degrade_reason({"ok": True}, {}, {1, 2, 3}, 3))
+
+    def test_usage_written_right_after_cloud_call(self):
+        """云端调用一返回就落账：此后即便整本被中断，份数也留在账上。"""
+        self.db.start_run("test-run-id")
+        main._CURRENT_RUN_ID = "test-run-id"
+        engine = FakeDocEngine({"ok": True,
+                                "pages": {1: "内容一", 2: "内容二", 3: "内容三"},
+                                "errors": {}, "engine": "mineru"})
+        engine._usage_log = [{"engine": "mineru", "model": "vlm", "stage": "recognize",
+                              "elapsed_sec": 1.0, "status": "ok", "page_num": None,
+                              "extra": {"batch_pages": 3, "chunks": 2}}]
+        fid, _evs = self._run(engine)
+        rows = list(self.db.conn.execute(
+            "SELECT extra FROM usage_calls WHERE file_id=?", (fid,)))
+        self.assertEqual(len(rows), 1, "云端提交份数必须落到 usage_calls")
+        self.assertIn("chunks", rows[0]["extra"])
+
+    def test_usage_not_double_counted_by_router(self):
+        """落账点提前后，路由收尾再 drain 不得把同一条记两遍。"""
+        self.db.start_run("test-run-id")
+        main._CURRENT_RUN_ID = "test-run-id"
+        engine = FakeDocEngine({"ok": True,
+                                "pages": {1: "内容一", 2: "内容二", 3: "内容三"},
+                                "errors": {}, "engine": "mineru"})
+        engine._usage_log = [{"engine": "mineru", "model": "vlm", "stage": "recognize",
+                              "elapsed_sec": 1.0, "status": "ok", "page_num": None,
+                              "extra": {"batch_pages": 3}}]
+        fid, _evs = self._run(engine)
+        n = self.db.conn.execute(
+            "SELECT count(*) c FROM usage_calls WHERE file_id=?", (fid,)).fetchone()["c"]
+        self.assertEqual(n, 1)
 
 
 if __name__ == "__main__":

@@ -1888,6 +1888,9 @@ class BatchOCRGUI:
 
     # ─── 任务清单 ───────────────────────────────────────────
     _SPINNER_STEPS = 8              # 运行中转圈：sync 图标每帧旋转 45°
+    # 进度静默时的心跳节奏（单位：10s 的 tick 数）→ 约 30s / 60s / 120s / 240s。
+    # 原先是每 10s 一行、连刷 6 次后消失，屏幕上全是重复噪音。
+    _HEARTBEAT_TICKS = {3, 6, 12, 24}
     _STATUS_ICON = {
         "pending": ("ring", T.MUTED),
         "running": ("sync", "#1677ff"),
@@ -2161,6 +2164,7 @@ class BatchOCRGUI:
 
         self._append_log(f"环节：{' → '.join(stages)}\n", "info")
         self._append_log(f"命令：{' '.join(cmd)}\n\n", "info")
+        self._current_stage = ""
 
         env = os.environ.copy(); env["PYTHONIOENCODING"] = "utf-8"
         try:
@@ -2202,11 +2206,21 @@ class BatchOCRGUI:
                     stall_count += 1
                     if self.process.poll() is not None:
                         break
-                    if stall_count <= 6:
-                        ctx = self._current_file or "引擎"
-                        pg = f" · {self._current_page}" if self._current_page else ""
-                        self._append_log(
-                            f"  ⏳ 等待响应 {stall_count*10}s（{ctx}{pg}）\n", "dim")
+                    # 心跳：说明**在等什么**、等多久了，而不是刷一个没有信息量的
+                    # 秒数。间隔按 30/60/120s 拉长（原先每 10s 一行、连刷 6 次，
+                    # 屏幕上全是重复噪音，却看不出是正常的云端长阻塞）。
+                    if stall_count in _HEARTBEAT_TICKS:
+                        waited = stall_count * 10
+                        if self._current_stage == "云端解析":
+                            self._append_log(
+                                f"  ⏳ 云端解析中，已等待 {waited // 60} 分 {waited % 60} 秒"
+                                f"（{self._current_file or '当前书籍'}）"
+                                f"——整本上传后由云端处理，这段静默属正常\n", "dim")
+                        else:
+                            ctx = self._current_file or "引擎"
+                            pg = f" · {self._current_page}" if self._current_page else ""
+                            self._append_log(
+                                f"  ⏳ 仍在处理 {ctx}{pg}（已等待 {waited} 秒）\n", "dim")
                     continue
 
                 stall_count = 0
@@ -2280,6 +2294,12 @@ class BatchOCRGUI:
         # ── 任务清单状态更新 ──
         fname = data.get("file", "")
         stage = data.get("stage", "")
+        # 记住当前环节：心跳要据此区分「云端长阻塞」与「逐页处理」，
+        # 否则只能刷出一个没有信息量的秒数（2026-10-10 用户反馈）
+        self._current_stage = stage
+        self._current_file = fname or self._current_file
+        if stage == "完成":
+            self._refresh_quota_line()  # 每本完成即刷新当日额度，别等整批结束
         if fname and self._task_items:
             if stage == "开始":
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "running"))
@@ -2298,12 +2318,16 @@ class BatchOCRGUI:
                                 self._update_task_progress(f, p))
 
         stage = data.get("stage", "")
-        mapping = {"文本识别": "recognize", "文档生成": "output"}
+        # 云端解析 = 文档级引擎（MinerU）的整本上传阶段，仍属「文本识别」环节
+        mapping = {"文本识别": "recognize", "文档生成": "output",
+                   "云端解析": "recognize"}
         key = mapping.get(stage)
         if key and key in self.stage_labels:
             pages = data.get("pages", "")
-            self.root.after(0, lambda k=key, p=pages:
-                self.stage_labels[k].set(p if p else "进行中"))
+            label = (f"云端解析中 {pages}" if stage == "云端解析"
+                     else (pages if pages else "进行中"))
+            self.root.after(0, lambda k=key, t=label:
+                            self.stage_labels[k].set(t))
             self.root.after(0, lambda k=key:
                 self._inline_icon(self.stage_icons[k], "sync", T.ACCENT))
 
@@ -2437,6 +2461,19 @@ class BatchOCRGUI:
                 self._notify("must_act", "需要你处理",
                              f"结构分析引擎：{reason}，已改用兜底切章。"
                              "处理后重新生成即可恢复。")
+        elif name == "ocr_degraded":
+            # 主引擎（MinerU 云）降级：兜底时代降级无所谓，主引擎时代等于交付
+            # 质量与速度换档（云端解析不成就退回本地逐页链），必须让用户看得见。
+            reason = str(ev.get("reason") or "未知原因")
+            base = os.path.basename(str(ev.get("file", ""))) or "当前书"
+            self._append_log(f"  ⚠ 主引擎降级：{base} → {reason}\n", "warning")
+            if ev.get("permanent"):
+                # Key 失效/额度打满/鉴权失败：重试无意义，必须人工处理
+                self._notify("must_act", "主引擎需要你处理",
+                             f"{reason[:100]}。本批次已改用本地引擎兜底，"
+                             "成品质量与速度都会下降，处理后重跑可恢复。")
+            else:
+                self._notify("book_review", f"{base} 云端解析降级", reason[:120])
         elif name == "recognition_incomplete":
             base = os.path.basename(str(ev.get("file", "")))
             self._append_log(

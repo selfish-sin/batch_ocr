@@ -329,6 +329,35 @@ def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
     return text_by_page, ocr_pages, reason, text_ratio, text_fallback
 
 
+def _emit_event(**payload) -> None:
+    """发一条 [EVENT] 行（F1 协议，gui._handle_event 消费）。通知失败不影响识别。"""
+    try:
+        print(f"[EVENT] {_json.dumps(payload, ensure_ascii=False)}", flush=True)
+    except Exception:
+        pass
+
+
+def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
+    """文档级云端解析的降级原因（None = 正常，不必打扰用户）。
+
+    优先报永久性错误（Key/额度/鉴权——重试无意义，必须人工处理）；没有永久
+    错误但整本 0 成功时也要报：MinerU 作主引擎，云端解析失败等于这一本退回
+    本地逐页链，速度与质量都换了档（2026-10-10 方剂学：上传写超时 → 160 页
+    全退逐页慢爬，用户只看到「跑得特别慢」而不知道为什么）。
+    """
+    etype = str(res.get("error_type") or "").split(":", 1)[0].strip()
+    if etype in _PERMANENT_ERROR_TYPES:
+        return f"{etype}: {res.get('error') or ''}".strip(), True
+    for raw in (errors or {}).values():
+        et = str(raw).split(":", 1)[0].strip()
+        if et in _PERMANENT_ERROR_TYPES:
+            return f"{et}（部分页失败）", True
+    if requested and not written:
+        first = next(iter((errors or {}).values()), "") or res.get("error") or ""
+        return f"整本云端解析未出结果，已退回逐页链：{str(first)[:160]}", False
+    return None
+
+
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename):
     """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
@@ -353,7 +382,22 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                f"但云端按文件计费、不按剩余页数）")
         logger.warning("%s: %s", filename, msg)
         db.add_log(fid, "INFO", msg)
+    # 云端解析是一段**无输出**的长阻塞（正常几分钟到大半小时），期间 GUI 收不到
+    # 任何状态行，只能靠「等待响应 Ns」心跳——而那个心跳既说不出在干什么，
+    # 也不带任何有用信息。这里先把「在干什么、大概多久」讲清楚，
+    # GUI 据此显示「云端解析中」而不是干等（2026-10-10 用户反馈）。
+    _est = max(1, round(len(pnums) / 3))  # 实测约 3 页/秒（vlm），仅作量级提示
+    _status(file=filename, stage="云端解析", engine="mineru",
+            pages=f"0/{len(pnums)}", scan="整本上传解析中", conf="")
+    logger.info("MinerU 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
+                filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
     res = engine.ocr_document(filepath, sorted(pnums))
+    # 额度是按「提交份数」扣的，且**提交即扣**；usage 却缓冲在引擎内存里，
+    # 原本要等整本识别阶段收尾才落库——这一本只要被中断/进程被杀，已经烧掉的
+    # 份数在账上就完全不可见（2026-10-10 方剂学实测：文档级提交+重试至少 6 份，
+    # usage_calls 里 0 条）。故紧贴消费处落账一次（引擎自己的 take_usage 排空，
+    # 路由后续再 drain 不会重复）。
+    _flush_ocr_usage(db, engine, fid)
     pages = res.get("pages") or {}
     errors = res.get("errors") or {}
     written: set = set()
@@ -375,6 +419,15 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         written.add(pn)
     if errors:
         logger.warning("MinerU 部分页失败: %s", {k: str(v)[:80] for k, v in errors.items()})
+    # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
+    # MinerU 作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
+    degrade = _doc_degrade_reason(res, errors, written, len(pnums))
+    if degrade:
+        reason, permanent = degrade
+        logger.warning("%s: 云端解析降级 → %s", filename, reason)
+        db.add_log(fid, "WARN", f"云端解析降级：{reason}")
+        _emit_event(event="ocr_degraded", engine="mineru", file=filename,
+                    reason=reason[:200], permanent=permanent)
     if written:
         # 文件日志与 db 同口径：MinerU 成功时静默曾导致「看不到它干活」被误判不可用（09-05）
         logger.info("MinerU 文档级 OCR: 成功 %d 页，失败 %d 页", len(written), len(errors))
