@@ -697,5 +697,54 @@ class PreheatLocalServersTests(unittest.TestCase):
         eng.ensure_server.assert_called_once()
 
 
+class DocumentLevelPrimaryTests(unittest.TestCase):
+    """文档级主引擎（MinerU 云）没有逐页接口，逐页路径不得调用它。
+
+    2026-10-10 实测：逐页循环每页调一次 MinerU.ocr_image → 恒 internal_error →
+    连续 5 次推爆熔断 → 30s→60s 冷却空转，整本几百页卡在半开试探里。
+    """
+
+    class _DocEngine(FakeEngine):
+        document_level = True
+        per_page_supported = False  # MinerUCloudEngine 的真实契约：只有整文档接口
+
+        def ocr_image(self, _image):
+            self.calls += 1
+            return {"text": "", "confidence": 0, "words": [], "engine": "mineru",
+                    "error": "MinerU 是文档级引擎，不走逐页 OCR",
+                    "error_type": "internal_error"}
+
+    def test_per_page_path_skips_document_level_primary(self):
+        primary = self._DocEngine({})
+        paddle = FakeEngine({"text": "paddle result", "confidence": 0.9})
+        rapid = FakeEngine({"text": "rapid result", "confidence": 0.7})
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="mineru",
+            fallback_engines=[("paddleocr", paddle)], rapid_engine=rapid,
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(primary.calls, 0, "文档级主引擎不该被逐页调用")
+        self.assertEqual(result["text"], "paddle result")
+        self.assertEqual(result["fallback_error_type"], "document_level_only")
+
+    def test_skips_never_trip_circuit_breaker(self):
+        """整本几百页逐页调用不得推爆熔断（熔断只统计真实引擎故障）。"""
+        primary = self._DocEngine({})
+        paddle = FakeEngine({"text": "paddle result", "confidence": 0.9})
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="mineru",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        for _ in range(30):
+            router.ocr_image(object())
+
+        self.assertEqual(router._cb_fail_count, 0)
+        self.assertEqual(router._cb_open_count, 0)
+        self.assertEqual(paddle.calls, 30)
+
+
 if __name__ == "__main__":
     unittest.main()

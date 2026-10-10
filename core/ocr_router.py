@@ -342,6 +342,18 @@ class OCREngineRouter:
         """主引擎是否为文档级（整文档进、按页出），run_recognize 据此走文档分支。"""
         return bool(getattr(self.primary, "document_level", False))
 
+    @property
+    def _primary_has_per_page(self) -> bool:
+        """主引擎是否提供可用的逐页接口。
+
+        文档级引擎（MinerU 云）只有 ocr_document：它的 ocr_image 只是占位，
+        恒返回 internal_error。逐页循环若照样去调，每页一次假失败会把熔断
+        计数推爆，然后 30s→60s 冷却空转，整本几百页卡在半开试探里
+        （2026-10-10 实测）。故默认「有」，由引擎显式声明 per_page_supported=False
+        来豁免——不靠 document_level 推断：文档级 ≠ 不能逐页（测试替身即反例）。
+        """
+        return bool(getattr(self.primary, "per_page_supported", True))
+
     def get_recommended_dpi(self, total_pages: int) -> int:
         """Return the render DPI preferred by the selected primary engine.
 
@@ -518,20 +530,30 @@ class OCREngineRouter:
         # closed: 正常运行，连续失败计数
         # open:   跳过主引擎，直接走 fallback，等待冷却
         # half_open: 冷却结束，只放行 1 个试探请求
-        skip_primary = False
+        #
+        # 文档级主引擎（MinerU 云）没有逐页接口：ocr_image 恒返回 internal_error，
+        # 逐页路径再调它就是纯粹的假故障——连续 5 次就把熔断推爆，然后 30s→60s
+        # 冷却空转，整本几百页全在「跳过主引擎/半开试探」里打转（2026-10-10 实测）。
+        # 文档级主引擎只该由 run_recognize 的文档分支调，逐页一律直接走 fallback 链。
+        # 主引擎没逐页接口时（如 MinerU 云的 ocr_image 只是占位）：逐页路径直接
+        # 走 fallback 链。硬调它得到的是恒定的假失败，会把熔断计数推爆并陷入
+        # 30s→60s 冷却空转（2026-10-10 实测）。此时不碰熔断状态机——结构上
+        # 没这个接口不是引擎故障。
+        skip_primary = not self._primary_has_per_page
         half_open_probe = False
-        with self._cb_lock:
-            if self._cb_half_open:
-                skip_primary = True
-            elif self._cb_open_until > 0 and time.monotonic() < self._cb_open_until:
-                skip_primary = True
-            elif self._cb_open_until > 0 and time.monotonic() >= self._cb_open_until:
-                # 冷却期结束 → 进入半开状态：允许一次试探
-                self._cb_open_until = 0.0
-                self._cb_half_open = True
-                half_open_probe = True
-                logger.info(
-                    "OCR 熔断半开: engine=%s 冷却结束，放行一次试探", primary_id)
+        if not skip_primary:
+            with self._cb_lock:
+                if self._cb_half_open:
+                    skip_primary = True
+                elif self._cb_open_until > 0 and time.monotonic() < self._cb_open_until:
+                    skip_primary = True
+                elif self._cb_open_until > 0 and time.monotonic() >= self._cb_open_until:
+                    # 冷却期结束 → 进入半开状态：允许一次试探
+                    self._cb_open_until = 0.0
+                    self._cb_half_open = True
+                    half_open_probe = True
+                    logger.info(
+                        "OCR 熔断半开: engine=%s 冷却结束，放行一次试探", primary_id)
 
         if not skip_primary:
             primary_started = time.monotonic()
@@ -628,7 +650,7 @@ class OCREngineRouter:
                     "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
                 }
         else:
-            # 熔断中，构造一个跳过结果
+            # 熔断中 / 文档级主引擎，构造一个跳过结果
             if self.document_fallback is not None:
                 # 有文档级兜底：不试本地 fallback（避免 paddle 慢爬），
                 # 返回标记交给 run_recognize 的整本文档级救援
@@ -641,15 +663,28 @@ class OCREngineRouter:
                     "error_type": "document_fallback_needed",
                     "elapsed_sec": 0.0,
                 }
-            primary_result = {
-                "text": "",
-                "confidence": 0,
-                "words": [],
-                "engine": primary_id,
-                "error": f"circuit_breaker_open (连续失败{self._cb_fail_count}次)",
-                "error_type": "circuit_breaker",
-                "elapsed_sec": 0.0,
-            }
+            if not self._primary_has_per_page:
+                # 主引擎没逐页接口被跳过：不是熔断，别记成 circuit_breaker，
+                # 否则用量/诊断里会把「结构上就没这个接口」误读成引擎故障
+                primary_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": "per_page_unsupported: 主引擎无逐页接口，逐页路径跳过",
+                    "error_type": "document_level_only",
+                    "elapsed_sec": 0.0,
+                }
+            else:
+                primary_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": f"circuit_breaker_open (连续失败{self._cb_fail_count}次)",
+                    "error_type": "circuit_breaker",
+                    "elapsed_sec": 0.0,
+                }
 
         last_result = primary_result
         failed_engine = primary_id

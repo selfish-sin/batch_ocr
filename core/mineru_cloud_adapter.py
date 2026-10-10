@@ -65,6 +65,10 @@ class MinerUCloudEngine:
         self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
         self.requires_single_worker = True  # 上传/轮询/下载全程串行
         self.document_level = True          # run_recognize 走文档级分支
+        # 明确声明「没有逐页接口」：路由逐页路径据此直接跳过本引擎。
+        # ocr_image 只是占位（恒返回 internal_error），若被逐页循环真调起来，
+        # 每页一次假失败会把熔断计数推爆，然后 30s→60s 冷却空转整本（2026-10-10 实测）。
+        self.per_page_supported = False
         # 连续非重试失败后的冷却（照 GLM 429 冷却模式，避免硬刷无意义重试）
         self._fatal_error = None
         self._cooldown_until = 0.0

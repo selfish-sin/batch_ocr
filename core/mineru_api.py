@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://mineru.net"
 DEFAULT_CHUNK_PAGES = 190  # API 单文件 ≤200 页，留余量
 TASK_TIMEOUT_SEC = 1200    # 单块任务轮询上限（vlm 大块可能较慢）
+MAX_FILE_BYTES = 200 * 1024 * 1024  # API 单文件 ≤200MB，云端硬拒（file size exceeds limit）
 
 
 class MinerUApiError(Exception):
@@ -234,6 +235,13 @@ def _safe_remove(path):
         pass
 
 
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def _chunk_ranges(page_nums: List[int], chunk_size: int):
     for i in range(0, len(page_nums), chunk_size):
         yield page_nums[i:i + chunk_size]
@@ -346,6 +354,24 @@ class MinerUClient:
     def _extract_chunk(self, pdf_path: str, chunk: List[int]) -> Dict[int, str]:
         tmp_path = _build_chunk_pdf(pdf_path, chunk)
         try:
+            # ── 单文件 200MB 上限：上传前本地拦一道 ──
+            # 云端对超限文件是硬拒（task_failed: file size exceeds limit (200MB)），
+            # 白跑一次上传往返不说，整本会被判死。实测 253MB/112 页的高清扫描书
+            # 就是这么整本 0 成功的。所以导出后先量体积，超了就按页数二分重切。
+            size = _file_size(tmp_path)
+            if size > MAX_FILE_BYTES:
+                if len(chunk) == 1:
+                    # 单页就超限，二分也没用：明确报出来，交逐页本地链兜底
+                    raise MinerUApiError(
+                        f"单页 {chunk[0]} 导出后 {size / 1048576:.0f}MB 超过 MinerU "
+                        "单文件 200MB 上限，该页无法走云端解析", "bad_request")
+                mid = len(chunk) // 2
+                logger.warning(
+                    "MinerU 块 %d-%d 导出 %.0fMB 超过单文件 200MB 上限，按页二分重切",
+                    chunk[0], chunk[-1], size / 1048576)
+                return {**self._extract_chunk(pdf_path, chunk[:mid]),
+                        **self._extract_chunk(pdf_path, chunk[mid:])}
+
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
             last_err = None

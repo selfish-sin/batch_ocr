@@ -48,6 +48,8 @@ Fallback（逐页）：`xiaomi-ocr → paddleocr → rapid-ocr`（默认；**Min
   - 不能用永久熔断：额度按自然日重置，永久停摆会让次日也不干活（与 `auth_error` 的区别）。
 - **错误类型传递链**（同批修复）：`parse_pdf` 把块级异常写进 `errors` 时曾用 `unknown` 兜底非 `MinerUApiError`，且适配器用 `split(":")[0]` 取类型——而真实消息常含冒号（「上传失败 HTTP 429: rate limited」）会切出垃圾值，两者叠加导致 `quota_error` 永远到不了 `_mark_failure`。现改为：API 层保留真实 `error_type` 前缀（非 API 异常标 `internal_error`），适配器用 `split(":", 1)[0]` + `_KNOWN_ERROR_TYPES` 白名单校验后取用。
 - **`config ocr.engines.mineru.fallback` 当前无实际作用**：MinerU 作主引擎时代码置 `document_fallback=None`（不自我兜底）。已在 config.yaml 加注释说明，仅为将来切回逐页主引擎时保留。
+- **单文件 200MB 上限按体积自适应切块**（10-10 修复）：原先只按**页数**切（190 页/块），**不看体积**——云端对超限文件是硬拒（`task_failed: file size exceeds limit (200MB)`），白跑一次上传往返不说，整本直接判死。实测 253.8MB/112 页的高清扫描书整本 0 成功。现 `MinerUClient._extract_chunk` 在**上传前**量导出体积（`MAX_FILE_BYTES=200MB`），超了就**按页二分重切**（必要时递归到单页）；单页仍超限则明确报 `bad_request` 交逐页本地链兜底。同书实测：整块 253.8MB → 自动切成 123.7MB + 130.1MB 两块，112 页全覆盖、页码映射不错位。**别再把它当「按页数够了」的事**——扫描件页均体积方差极大，只能按体积切。
+- **文档级引擎不得进逐页调用路径**（10-10 修复）：MinerU 的 `ocr_image` 只是占位（恒返回 `internal_error`「不走逐页 OCR」）。原先 router `ocr_image` 照调不误 → 文档级整本失败后，逐页循环每页一次**假失败** → 连续 5 次推爆熔断 → 30s→60s 冷却空转，整本几百页卡在「跳过主引擎/半开试探」里打转（日志刷屏 `from=mineru to=xiaomi error_type=circuit_breaker`）。现由引擎显式声明 `per_page_supported=False`（MinerUCloudEngine 已加），router 逐页路径据此直接跳过主引擎、**且不计入熔断**（结构上没这接口 ≠ 引擎故障），错误类型记 `document_level_only`。**不靠 `document_level` 推断**：文档级 ≠ 不能逐页（测试替身即反例），所以是独立标志位。
 
 
 

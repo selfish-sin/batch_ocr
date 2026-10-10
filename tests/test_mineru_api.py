@@ -333,5 +333,90 @@ class QuotaExhaustionBreakerTests(unittest.TestCase):
         self.assertLess(remaining, 120, "瞬时故障只短暂冷却，不该按天锁")
 
 
+class ChunkSizeLimitTests(unittest.TestCase):
+    """单文件 200MB 上限：上传前本地拦一道并自适应二分重切。
+
+    2026-10-10 实测：253MB/112 页的高清扫描书被云端硬拒
+    （task_failed: file size exceeds limit (200MB)），整本 0 成功。
+    """
+
+    def _client(self):
+        c = MinerUClient(api_key=API_KEY)
+        c._session.post = MagicMock(return_value=MagicMock(
+            status_code=200, json=lambda: {
+                "data": {"batch_id": "b", "file_urls": ["https://up/1"]}}))
+        c._upload_file = MagicMock()
+        return c
+
+    @staticmethod
+    def _fake_build(page_bytes):
+        """每页 page_bytes 的假 chunk PDF（真落盘，让体积检查走真实 os.path.getsize）。"""
+        def _build(_pdf, chunk):
+            import tempfile
+            fd, path = tempfile.mkstemp(suffix=".pdf")
+            os.write(fd, b"\0" * (len(chunk) * page_bytes))
+            os.close(fd)
+            return path
+        return _build
+
+    def test_oversized_chunk_splits_by_pages_before_upload(self):
+        """整块超 200MB → 按页二分重切，两半各自解析，页码映射不错位。"""
+        c = self._client()
+        bases = iter([[1], [3]])
+
+        def _poll(_batch_id):
+            base = next(bases)[0]
+            return {"full_zip_url": f"https://z/{base}"}
+
+        c._poll_batch = MagicMock(side_effect=_poll)
+        c._download_zip = MagicMock(side_effect=lambda url: url.encode())
+        limit = 3 * 1024 * 1024  # 每页 1MB → 4 页=4MB 超限，2 页=2MB 合规
+
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(limit // 3)), \
+             patch("core.mineru_api.MAX_FILE_BYTES", limit), \
+             patch("core.mineru_api._parse_zip",
+                   side_effect=lambda z: {i: f"md-{z.decode()}-{i}" for i in range(2)}), \
+             patch("core.mineru_api._safe_remove"):
+            pages = c._extract_chunk("book.pdf", [1, 2, 3, 4])
+
+        self.assertEqual(pages, {
+            1: "md-https://z/1-0", 2: "md-https://z/1-1",
+            3: "md-https://z/3-0", 4: "md-https://z/3-1",
+        })
+        self.assertEqual(c._poll_batch.call_count, 2)
+
+    def test_single_page_over_limit_fails_fast_without_upload(self):
+        """单页就超限：二分无解，直接报永久性错误，不白跑上传往返。"""
+        c = self._client()
+        limit = 1 * 1024 * 1024
+
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(limit * 2)), \
+             patch("core.mineru_api.MAX_FILE_BYTES", limit), \
+             patch("core.mineru_api._safe_remove"):
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk("book.pdf", [7])
+
+        self.assertEqual(ctx.exception.error_type, "bad_request")
+        self.assertIn("200MB", str(ctx.exception))
+        c._upload_file.assert_not_called()
+        c._session.post.assert_not_called()
+
+    def test_under_limit_chunk_uploads_unchanged(self):
+        """不超限就走原路径，不做多余切分。"""
+        c = self._client()
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        limit = 4 * 1024 * 1024
+
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(limit // 8)), \
+             patch("core.mineru_api.MAX_FILE_BYTES", limit), \
+             patch("core.mineru_api._parse_zip", return_value={0: "md"}), \
+             patch("core.mineru_api._safe_remove"):
+            pages = c._extract_chunk("book.pdf", [1, 2])
+
+        self.assertEqual(pages, {1: "md", 2: ""})
+        self.assertEqual(c._poll_batch.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
