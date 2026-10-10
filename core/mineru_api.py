@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from core.generation.providers import build_retry_session, classify_llm_error
+from core.text_utils import CLOUD_IMG_PATH_RE, CLOUD_TABLE_MARK_RE
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +229,24 @@ def _parse_zip(zip_bytes: bytes) -> Dict[int, str]:
 # MinerU API 免费档偶发把水印横幅（"...... MinerU · API ......"）注入正文
 _WATERMARK_RE = re.compile(r"^[.\s·]*MinerU\s*·\s*API[.\s·]*$", re.IGNORECASE)
 
+# MinerU 正文里的自留标记（实测 2026-10-10 中内科学）：图片是**裸路径**（不是
+# markdown 的 ![](x) 语法，R3 的死链规则清不掉），表格标记是它在 content_list
+# 里的占位串。两者原样透传都会变成正文里的乱码行，必须在入库前清掉。
+# 正则与清洗层共用一份（core.text_utils 单点定义）：字符类限定为路径安全字符，
+# 实测路径与 `<table>`/中文标点**粘连**，用排除式字符类会连表格标签一起吞掉。
+
+
+def _strip_mineru_marks(text: str) -> str:
+    """清掉 MinerU 自留的图片路径与表格/图占位标记（幂等）。"""
+    if not text:
+        return text
+    t = CLOUD_IMG_PATH_RE.sub("", text)
+    t = CLOUD_TABLE_MARK_RE.sub("", t)
+    # 图片路径常与正文粘连，清完会留下多余空行
+    t = re.sub(r"[ \t]{2,}\n", "\n", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
 
 def _blocks_to_md(blocks: List[dict]) -> str:
     parts = []
@@ -237,7 +256,9 @@ def _blocks_to_md(blocks: List[dict]) -> str:
             parts.append(md)
     joined = "\n\n".join(parts).strip()
     lines = [ln for ln in joined.splitlines() if not _WATERMARK_RE.match(ln.strip())]
-    return "\n".join(lines).strip()
+    # 图片裸路径/表格占位标记在入库前清掉——它们对读者零信息量，
+    # 却会在正文里变成一堆乱码行（R3 的 markdown 死链规则清不掉裸路径）。
+    return _strip_mineru_marks("\n".join(lines).strip())
 
 
 def _build_chunk_pdf(pdf_path: str, page_nums: List[int]) -> str:

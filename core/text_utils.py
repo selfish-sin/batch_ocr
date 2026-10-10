@@ -625,6 +625,17 @@ _SOURCE_LINK_RE = re.compile(
 # （OCR 残留的 ![](images/xxx.jpg) 指向不存在的本地资源，epubcheck RSC-007 实测）
 _IMG_PLACEHOLDER_RE = re.compile(r"!\[\]\(page=[^\)]*\)")
 _ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+# R3.5b 云端引擎（MinerU）的图片是**裸路径** `images/<hash>.jpg`，不是 markdown
+# 图片语法，上面两条清不掉 → 原样进正文就是一串乱码 hash（2026-10-10 中内科学实测）
+#
+# 字符类只收路径安全字符（字母/数字/._/-）：实测路径后面**紧跟** `<table>` 或
+# 中文标点（`images/<hash>.jpg<table>`、`…jpg，见图`），用 `[^\s)\]]*` 这类
+# 「排除式」字符类会把 `<table><tr><td>` 乃至后面中文一并吞掉——表格结构全毁。
+# 存疑时宁可少清几个字节，也不能吃正文。单点定义：mineru_api 入库前清理同一份。
+CLOUD_IMG_PATH_RE = re.compile(r"images/[A-Za-z0-9._/\-]*", re.IGNORECASE)
+# R3.5c MinerU 在 content_list 里的表格占位标记（常与 </table> 粘连；
+# 也实测过 `images/simple_table` 这种被当成图片路径输出的形态）
+CLOUD_TABLE_MARK_RE = re.compile(r"(?:complex_table|simple_table)", re.IGNORECASE)
 # R4 HTML 标签：<div ...>...</div> 等 —— 去标签留内容（成对块级标签）。
 # 含表格族/img/a：OCR 残片里的 <a href="p1">、<img width>、<caption> 等错位标签
 # 会让 epubcheck RSC-005/007 报错（K3 温病学/回归实跑踩过）
@@ -755,6 +766,8 @@ def clean_publish_markdown(md: str) -> str:
       R1 删源文件元数据 JSON 块 + 前导英文说明
       R2 删来源链接行（annas.blog.org 等）
       R3 删图片占位符死链 ![](page=N,bbox=[...])
+      R3.5 HTML 表格 → markdown 表格（**必须先于 R4**：否则去标签会把整张表
+          拍扁成一行几千字，单元格首尾相接完全不可读）
       R4 去块级/内联 HTML 标签留内容（含 sub/sup 等 OCR 常用残片）
       R5 删目录点引线+页码（保留标题）
       R6 $\textcircled{N}$ → [^N] 脚注引用
@@ -784,6 +797,14 @@ def clean_publish_markdown(md: str) -> str:
     # R3 图片死链占位符 + 一切 markdown 图片引用（EPUB 不内嵌图片，全是死链）
     s = _IMG_PLACEHOLDER_RE.sub("", s)
     s = _ANY_MD_IMG_RE.sub("", s)
+    # R3.5b/c 云端引擎的裸图片路径与表格占位标记（存量数据也要清，
+    # 否则「从缓存重输出」出来的书里仍是一串乱码 hash）
+    s = CLOUD_IMG_PATH_RE.sub("", s)
+    s = CLOUD_TABLE_MARK_RE.sub("", s)
+
+    # R3.5 HTML 表格 → markdown 表格。必须**先于 R4**：R4 只去标签不留结构，
+    # 整张表会被拍扁成一行几千字、单元格首尾相接（2026-10-10 中内科学实测）。
+    s = html_table_to_markdown(s)
 
     # R4 HTML 块标签（去标签留内容）
     s = _HTML_BLOCK_TAG_RE.sub("", s)
@@ -838,6 +859,134 @@ def clean_publish_markdown(md: str) -> str:
     # 收尾：压掉清洗产生的连续空行（>2 连续空行压成 2）
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip() + "\n" if s.strip() else ""
+
+
+# ── HTML 表格 → Markdown 表格 ──────────────────────────────
+# MinerU 云（文档级主引擎）返回的正文里带**完整 HTML 表格**（方剂对照表等）。
+# 若直接交给 R4 去标签，整张表会被拍扁成一行几千字、所有单元格首尾相接——
+# 内容一个字不丢，但完全不可读（2026-10-10 中内科学实测）。
+# 故在剥标签**之前**先把表格转成 markdown 表格：md/txt/EPUB 三处都可读。
+_HTML_TABLE_RE = re.compile(r"<table\b[^>]*>(.*?)</table>", re.S | re.I)
+_HTML_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
+_HTML_CELL_RE = re.compile(r"<t[dh]\b([^>]*)>(.*?)</t[dh]>", re.S | re.I)
+_HTML_TAG_ANY_RE = re.compile(r"<[^>\n]{1,200}>")
+# 合并单元格声明；上限是防畸形数据（rowspan="9999"）把网格撑爆内存
+_CELL_SPAN_RE = re.compile(r"\b(rowspan|colspan)\s*=\s*[\"']?\s*(\d+)", re.I)
+_MAX_ROWSPAN, _MAX_COLSPAN = 64, 32
+# 表格规模上限：超过就认输交回原 HTML 走 R4 去标签，别产出几百列的天书
+_MAX_TABLE_ROWS, _MAX_TABLE_COLS = 500, 24
+
+
+def _cell_text(inner: str) -> str:
+    """单元格内文本：去标签、还原实体、压空白、竖线转义。"""
+    t = _HTML_TAG_ANY_RE.sub("", inner)
+    t = _html_unescape(t)
+    t = re.sub(r"[\r\n\t]+", " ", t).strip()
+    t = re.sub(r"\s{2,}", " ", t)
+    return t.replace("|", "\\|")
+
+
+def _cell_span(attrs: str) -> tuple[int, int]:
+    rowspan = colspan = 1
+    for name, raw in _CELL_SPAN_RE.findall(attrs or ""):
+        try:
+            n = int(raw)
+        except ValueError:
+            continue
+        if name.lower() == "rowspan":
+            rowspan = max(1, min(n, _MAX_ROWSPAN))
+        else:
+            colspan = max(1, min(n, _MAX_COLSPAN))
+    return rowspan, colspan
+
+
+def _expand_rows(rows: list[list[tuple[str, int, int]]]) -> list[list[str]]:
+    """把带 rowspan/colspan 的单元格展开成矩形网格（markdown 没有合并语法）。
+
+    实测形态（27学霸笔记—中医内科学）：表头「代表方」colspan=2，每章首行的
+    「病名/分类」rowspan=8。若按 <td> 出现顺序直接拼接，第 2 行起的「证型」
+    会顶到「病名」列上——整张表的列全部左移，读出来的病证对应关系是错的。
+
+    展开口径：
+      - rowspan **向下重复**填满：只留首行的话，TXT 这类纯文本格式里后续行
+        就丢了所属分类（病名跨 8 行，读者只剩证型，等于内容缺失）；
+      - colspan 的值留在起始列、后续列空着：只影响横向排版，不丢归属。
+    """
+    grid: list[list[str]] = []
+    pending: dict[int, tuple[str, int]] = {}  # 列 → (文本, 还需独占的行数)
+    for cells in rows:
+        row: list[str] = []
+        col = 0
+        i = 0
+        while i < len(cells) or col in pending:
+            if col in pending:
+                text, left = pending[col]
+                row.append(text)
+                if left > 1:
+                    pending[col] = (text, left - 1)
+                else:
+                    del pending[col]
+                col += 1
+                continue
+            text, rs, cs = cells[i]
+            i += 1
+            row.append(text)
+            if rs > 1:
+                pending[col] = (text, rs - 1)
+            col += 1
+            for _ in range(cs - 1):
+                row.append("")
+                col += 1
+        # 右侧还有跨行格子没走到（本行更短）：补空位并递减，保住矩形
+        for c in sorted(pending):
+            if c >= len(row):
+                row.extend([""] * (c - len(row) + 1))
+                text, left = pending[c]
+                row[c] = text
+                if left > 1:
+                    pending[c] = (text, left - 1)
+                else:
+                    del pending[c]
+        grid.append(row)
+    return grid
+
+
+def html_table_to_markdown(s: str) -> str:
+    """把 HTML 表格转成 markdown 表格；非表格内容原样透传。
+
+    rowspan/colspan 按 _expand_rows 展开成矩形（markdown 无合并语法）：
+    内容仍然一行一行可读、列位置与表头对齐，远好过被拍扁成一行。
+    结构太怪（列数<2、规模超限）的表格原样返回，交给后续去标签流程。
+    """
+    if not s or "<table" not in s.lower():
+        return s
+
+    def _one(match: "re.Match[str]") -> str:
+        body = match.group(1)
+        rows: list[list[tuple[str, int, int]]] = []
+        for tr in _HTML_TR_RE.finditer(body):
+            cells = [
+                (_cell_text(m.group(2)), *_cell_span(m.group(1)))
+                for m in _HTML_CELL_RE.finditer(tr.group(1))
+            ]
+            # 整行全空才丢（空单元格要保留占位，否则该行后面所有列左移错位）
+            if any(c[0] for c in cells):
+                rows.append(cells)
+        if not rows or len(rows) > _MAX_TABLE_ROWS:
+            return match.group(0)
+        grid = _expand_rows(rows)
+        width = max(len(r) for r in grid)
+        if width < 2 or width > _MAX_TABLE_COLS:
+            return match.group(0)
+        grid = [r + [""] * (width - len(r)) for r in grid]
+        out = ["| " + " | ".join(grid[0]) + " |",
+               "|" + "|".join([" --- "] * width) + "|"]
+        out += ["| " + " | ".join(r) + " |" for r in grid[1:]]
+        # 前后强制换行：表格常紧贴在正文/图片路径后面（实测 MinerU 的
+        # `images/xxx.jpg<table>…`），不换行会让表头粘在上一段末尾。
+        return "\n" + "\n".join(out) + "\n"
+
+    return _HTML_TABLE_RE.sub(_one, s)
 
 
 # ── TXT 输出专用：纯文本去语法 ──
