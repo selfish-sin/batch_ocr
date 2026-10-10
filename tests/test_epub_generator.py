@@ -687,5 +687,43 @@ class TableCaptionTests(unittest.TestCase):
         self.assertNotIn('<thead>', out)
 
 
+class MarkdownTableStructureTests(unittest.TestCase):
+    """markdown 库**自己**产出的 <thead>/<tbody> 不得被再包一层 tbody。
+
+    2026-10-10 实测（27学霸笔记—中医内科学，epubcheck 288 errors）：MinerU
+    换主引擎后正文首次出现大量 markdown 表格，后处理把
+    `<table><thead>…</thead><tbody>…</tbody></table>` 又包了一个 tbody →
+    `<table><tbody><thead>…` —— thead 落进 tbody，RSC-005 直接爆表。
+    以前表格总被拍扁成纯文本，这条路径从没被走到过。
+    """
+
+    def _xhtml(self, md):
+        import markdown
+        from core.epub_generator import _postprocess_semantic_xhtml
+        html = markdown.markdown(md, output_format="xhtml5",
+                                 extensions=["tables"])
+        return _postprocess_semantic_xhtml(html)
+
+    MD_TABLE = ("| 证型 | 治法 |\n| --- | --- |\n"
+                "| 外寒内饮 | 温肺散寒 |\n| 痰浊壅肺 | 化痰降气 |\n")
+
+    def test_no_nested_tbody(self):
+        out = self._xhtml(self.MD_TABLE)
+        self.assertNotIn("<table><tbody>\n<thead>", out, "thead 不能在 tbody 里")
+        self.assertEqual(out.count("<tbody>"), 1, "只应有一层 tbody")
+        self.assertEqual(out.count("</tbody>"), 1)
+
+    def test_header_row_survives(self):
+        out = self._xhtml(self.MD_TABLE)
+        self.assertIn("<thead>", out)
+        self.assertIn("<th>证型</th>", out)
+        self.assertEqual(out.count("<tr>"), 3, "表头 + 2 数据行")
+
+    def test_all_rows_stay_in_one_table(self):
+        out = self._xhtml(self.MD_TABLE)
+        self.assertIn("<td>痰浊壅肺</td>", out)
+        self.assertEqual(out.count("<table>"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

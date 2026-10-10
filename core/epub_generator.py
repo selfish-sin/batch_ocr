@@ -705,6 +705,12 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
         caption = caption_m.group(1) if caption_m else ''
         if caption:
             table_content = table_content[caption_m.end():].lstrip()
+        # markdown 的 tables 扩展（xhtml5）**已经**产出规范 <thead>/<tbody>。
+        # 再包一层 tbody 会得到 `<table><tbody><thead>…</thead><tbody>…`，
+        # thead 落在 tbody 里 → epubcheck RSC-005（27学霸笔记—中医内科学实测
+        # 288 条错误）。已有表结构就只把 caption 归位，其余原样透传。
+        if '<thead>' in table_content or '<tbody>' in table_content:
+            return f'<table>{caption}{table_content}</table>'
         # 拆分 tr
         trs = re.findall(r'<tr>(.*?)</tr>', table_content, re.S)
         thead = ''
