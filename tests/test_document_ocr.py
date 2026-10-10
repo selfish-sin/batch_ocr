@@ -534,6 +534,21 @@ class DocDegradeAndAccountingTests(unittest.TestCase):
         """只掉几页（其余页成功）不算降级，不弹通知——避免天天误报。"""
         self.assertIsNone(main._doc_degrade_reason({"ok": True}, {}, {1, 2, 3}, 3))
 
+    def test_shortfall_pages_reported_separately_from_failures(self):
+        """云端「没返回」的页要与「显式失败」分开报。
+
+        820（中医基础理论）实跑：93 页请求回来 83 页，日志只写
+        「成功 83 页，失败 0 页」——剩下 10 页静默转本地逐页链，一本里混进
+        两种引擎的排版风格，用户看日志会以为整本都是云端解析的。
+        """
+        engine = FakeDocEngine({"ok": True, "pages": {1: "内容一"},
+                                "errors": {}, "engine": "mineru"})
+        with self.assertLogs("main", level="INFO") as cap:
+            self._run(engine)
+        joined = "\n".join(cap.output)
+        self.assertIn("成功 1 页", joined)
+        self.assertIn("未返回 2 页（转逐页兜底）", joined)
+
     def test_usage_written_right_after_cloud_call(self):
         """云端调用一返回就落账：此后即便整本被中断，份数也留在账上。"""
         self.db.start_run("test-run-id")
