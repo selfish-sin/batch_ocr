@@ -400,9 +400,11 @@ class BatchOCRGUI:
         self.ocr_workers_var = tk.IntVar(value=2)       # 页面级 OCR 并发（随 OCR 卡片联动）
         self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
         self.out_md_var = tk.BooleanVar(value=True)
-        # EPUB 默认关闭：章节 XHTML 校验不通过时会整章降级为纯文本、
-        # 丢掉表格/加粗等格式，默认产物收敛为 MD + TXT，需要 EPUB 时手动勾选
-        self.out_epub_var = tk.BooleanVar(value=False)
+        # EPUB 默认勾选（2026-10-10 起，恢复默认产出）：原先因「章节 XHTML 不合法
+        # → 整章降级为纯文本、丢格式」而默认关闭；表格 thead 重复包裹（epubcheck
+        # RSC-005 ×288）修复后做过语料级复核——58/58 本 epubcheck 0 错 0 警，
+        # 故与 MD/TXT 并列默认产出；不需要时手动取消勾选。
+        self.out_epub_var = tk.BooleanVar(value=True)
         self.out_txt_var = tk.BooleanVar(value=True)
 
         self.running = False
@@ -3390,8 +3392,8 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         ).pack(side="left")
-        # 与主流程默认对齐：重输出默认也只勾 MD + TXT
-        self.ro_epub_var = tk.BooleanVar(value=False)
+        # 与主流程默认对齐：重输出默认也勾 MD + TXT + EPUB
+        self.ro_epub_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             fmt_row, text="EPUB", variable=self.ro_epub_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
