@@ -84,6 +84,93 @@ class ParseZipTests(unittest.TestCase):
         with self.assertRaises(MinerUApiError):
             _parse_zip(buf.getvalue())
 
+    # ── MinerU 没解析出来的表格页：必须落空串（交逐页兜底），不能拼出假正文 ──
+
+    def test_empty_table_block_yields_empty_not_garbage(self):
+        """空表块的正文是空串，不是 'images/simple_table' / 'table' 这种字段拼接物。
+
+        实测（fid 824 方剂学、822 中医内科学）：扫描版表格页 MinerU 会返回
+        **没有任何正文**的表块（v2: html 为空、image_source.path 只有 "images/"；
+        v1: 无 table_body）。原先递归遍历所有 value，把这些结构字段拼成了页面正文，
+        4~19 个字符又太短、绕过质量门，于是整页表格内容静默丢失。
+        """
+        v2 = _make_zip([[
+            {"type": "table", "bbox": [88, 116, 902, 905], "content": {
+                "image_source": {"path": "images/"}, "table_caption": [], "table_footnote": [],
+                "html": "", "table_type": "simple_table", "table_nest_level": 1}},
+            {"type": "page_number", "content": {"page_number_content": [
+                {"type": "text", "content": "315"}]}},
+        ]])
+        self.assertEqual(_parse_zip(v2), {0: ""})  # 空 → 调用方视同未返回，走逐页兜底
+
+        v1 = _make_zip([
+            {"type": "table", "page_idx": 0, "img_path": "",
+             "table_caption": [], "table_footnote": [], "bbox": [1, 2, 3, 4]},
+        ], name="content_list.json")
+        self.assertEqual(_parse_zip(v1), {0: ""})
+
+    def test_parsed_table_not_prefixed_with_image_path(self):
+        """解析成功的表：正文就是表格 HTML，不带 image_source 的裸路径前缀。"""
+        zip_bytes = _make_zip([[
+            {"type": "table", "content": {
+                "image_source": {"path": "images/0254004b.jpg"},
+                "table_caption": [], "table_footnote": [],
+                "html": "<table><tr><td>清热剂</td></tr></table>"}},
+        ]])
+        self.assertEqual(_parse_zip(zip_bytes)[0], "<table><tr><td>清热剂</td></tr></table>")
+
+    def test_page_aside_text_is_furniture(self):
+        """v2 的 page_aside_text（侧栏「第四部分」）是版式噪声，不该变成页面正文。"""
+        zip_bytes = _make_zip([[
+            {"type": "page_aside_text", "content": {"page_aside_text_content": [
+                {"type": "text", "content": "第四部分"}]}},
+            {"type": "table", "content": {"image_source": {"path": "images/"}, "html": ""}},
+        ]])
+        self.assertEqual(_parse_zip(zip_bytes), {0: ""})
+
+        v1_aside = _make_zip([
+            {"type": "aside_text", "page_idx": 0, "text": "第四部分"},
+        ], name="content_list.json")
+        self.assertEqual(_parse_zip(v1_aside), {0: ""})
+
+    # ── v2 页号是位置推出来的：页数对不上就必须改走 v1，不能整体错位 ──
+
+    def _both_lists_zip(self):
+        """同一个 ZIP 同时含 v2（少一页）与 v1（三页，块自带 page_idx）。"""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("x_content_list_v2.json", json.dumps([
+                [{"type": "paragraph", "content": {"paragraph_content": [
+                    {"type": "text", "content": "v2 第一页"}]}}],
+                [{"type": "paragraph", "content": {"paragraph_content": [
+                    {"type": "text", "content": "v2 第二页"}]}}],
+            ]))
+            zf.writestr("x_content_list.json", json.dumps([
+                {"type": "text", "page_idx": 0, "text": "v1 第一页"},
+                {"type": "text", "page_idx": 1, "text": "v1 第二页"},
+                {"type": "text", "page_idx": 2, "text": "v1 第三页"},
+            ]))
+        return buf.getvalue()
+
+    def test_v2_page_count_mismatch_prefers_v1(self):
+        zip_bytes = self._both_lists_zip()
+        pages = _parse_zip(zip_bytes, expected_pages=3)
+        self.assertEqual(pages, {0: "v1 第一页", 1: "v1 第二页", 2: "v1 第三页"})
+
+    def test_v2_page_count_match_keeps_v2(self):
+        zip_bytes = self._both_lists_zip()
+        self.assertEqual(_parse_zip(zip_bytes, expected_pages=2)[0], "v2 第一页")
+
+    def test_v2_page_count_mismatch_without_v1_raises(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("x_content_list_v2.json", json.dumps([
+                [{"type": "paragraph", "content": {"paragraph_content": [
+                    {"type": "text", "content": "只有一页"}]}}],
+            ]))
+        with self.assertRaises(MinerUApiError):
+            _parse_zip(buf.getvalue(), expected_pages=3)
+
 
 class ChunkTests(unittest.TestCase):
     def test_chunk_ranges(self):
@@ -417,7 +504,7 @@ class ChunkSizeLimitTests(unittest.TestCase):
         with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(limit // 3)), \
              patch("core.mineru_api.MAX_FILE_BYTES", limit), \
              patch("core.mineru_api._parse_zip",
-                   side_effect=lambda z: {i: f"md-{z.decode()}-{i}" for i in range(2)}), \
+                   side_effect=lambda z, **kw: {i: f"md-{z.decode()}-{i}" for i in range(2)}), \
              patch("core.mineru_api._safe_remove"):
             pages = c._extract_chunk("book.pdf", [1, 2, 3, 4])
 

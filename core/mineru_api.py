@@ -91,12 +91,34 @@ def _is_block(b: dict) -> bool:
     return bool(b.get("type"))
 
 
-# 页眉/页脚/页码：与 OCR 提示词一致（忽略），MinerU 自己的 full.md 也丢弃它们
-_FURNITURE_TYPES = {"header", "page_header", "page_footer", "page_number"}
+# 页眉/页脚/页码/侧栏：与 OCR 提示词一致（忽略），MinerU 自己的 full.md 也丢弃它们。
+# v1（content_list.json）与 v2（content_list_v2.json）用词不同，两套名字都要认——
+# 漏一个 `page_aside_text` 的后果不是「多几个字」：整页只剩这个侧栏标签时（表格页
+# MinerU 没解析出来，实测 824 全本 187 页），页面文本就成了 4 个字的「第四部分」，
+# 字数太少还绕过质量门当正常页入库，那一页的表格内容**静默丢失**。
+_FURNITURE_TYPES = {
+    "header", "footer", "page_number", "aside_text",          # v1
+    "page_header", "page_footer", "page_aside_text",           # v2
+}
+
+
+# 结构字段：递归取字时必须跳过。原先无脑遍历所有 value，于是
+#   · 空表块 {image_source:{path:"images/"}, html:"", table_type:"simple_table"}
+#     → 拼出 "images/simple_table" 当正文（实测库里就有这串）；
+#   · v1 空表块 {img_path:"", type:"table"} → 拼出 "table"；
+#   · 正常表块还会把图片绝对路径拼在 HTML 前面，逼得清洗层再加规则去擦。
+_NON_TEXT_KEYS = frozenset((
+    "type", "bbox", "page_idx", "page_no", "index", "label", "score", "angle",
+    "img_path", "image_path", "image_source", "page_size",
+    "table_type", "table_nest_level", "table_caption", "table_footnote",
+))
 
 
 def _walk_text(node) -> str:
-    """从任意 content 嵌套结构里递归提取文本（v2 的 content.paragraph_content[...] 等）。"""
+    """从任意 content 嵌套结构里递归提取文本（v2 的 content.paragraph_content[...] 等）。
+
+    只认文字字段：结构字段（页/坐标/图片路径/表类型）一律不取，见 _NON_TEXT_KEYS。
+    """
     if isinstance(node, str):
         return node
     if isinstance(node, list):
@@ -107,11 +129,28 @@ def _walk_text(node) -> str:
         if "content" in node:
             return _walk_text(node["content"])
         for key in ("paragraph_content", "list_content", "table_content",
-                    "page_header_content", "page_footer_content", "page_number_content"):
+                    "page_header_content", "page_footer_content", "page_number_content",
+                    "page_aside_text_content", "image_caption"):
             if key in node:
                 return _walk_text(node[key])
-        parts = [t for t in (_walk_text(v) for v in node.values()) if t]
+        parts = [t for t in (_walk_text(v) for k, v in node.items()
+                             if k not in _NON_TEXT_KEYS) if t]
         return "".join(parts)
+    return ""
+
+
+def _table_body(b: dict) -> str:
+    """表块正文：v1 在 table_body，v2 嵌在 content.html。都没有 → 空（该页交兜底）。"""
+    body = b.get("table_body")
+    if isinstance(body, str) and body.strip():
+        return body.strip()
+    content = b.get("content")
+    if isinstance(content, dict):
+        html = content.get("html")
+        if isinstance(html, str) and html.strip():
+            return html.strip()
+    elif isinstance(content, str) and content.strip():
+        return content.strip()
     return ""
 
 
@@ -123,8 +162,10 @@ def _render_block(b: dict) -> str:
     if btype == "paragraph":
         return _walk_text(b).strip()
     if btype == "table":
-        body = b.get("table_body")
-        return body.strip() if isinstance(body, str) else _walk_text(b).strip()
+        # MinerU 没解析出来的表：v1/v2 都是**空表块**（无 table_body、html 也空），
+        # 这里必须落空串——落空串才会被当作「未返回」交逐页兜底重识别；一旦回退成
+        # _walk_text，就会拼出 "table"/"images/simple_table" 这种假正文混进成品。
+        return _table_body(b)
     if btype == "equation":
         eq = _walk_text(b).strip()
         return f"$${eq}$$" if eq else ""
@@ -185,29 +226,52 @@ def _extract_blocks(container) -> List[dict]:
     return blocks
 
 
-def _parse_zip(zip_bytes: bytes) -> Dict[int, str]:
-    """从结果 ZIP 提取 {0 基 page_idx: markdown}。多级防御，未知结构抛错。"""
+def _v2_page_groups(data):
+    """v2 的「每页一个块列表」形态 → 返回那个顶层列表；不是这个形态返回 None。"""
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        return data
+    return None
+
+
+def _parse_zip(zip_bytes: bytes, expected_pages: int | None = None) -> Dict[int, str]:
+    """从结果 ZIP 提取 {0 基 page_idx: markdown}。多级防御，未知结构抛错。
+
+    expected_pages：本次上传的页数。**v2 的页号是位置推出来的**（顶层一个列表=一页，
+    页序即 page_idx），只要云端少给一页，后面所有页的内容就会整体前移、贴到错误的
+    页号上——每页都有内容、质量门也过得去，静默产出一本错位的书。所以传了
+    expected_pages 且 v2 页数对不上时，改用 v1（每块自带 page_idx，不靠位置），
+    v1 也不可用就抛错交兜底，绝不按错位的位置关系交付。
+    """
     with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
         names = [n.lower() for n in zf.namelist()]
-        chosen = None
-        for n in zf.namelist():
-            low = n.lower()
-            if low.endswith(".json") and "content_list_v2" in low:
-                chosen = n
-                break
-        if chosen is None:
-            for n in zf.namelist():
-                low = n.lower()
-                if low.endswith(".json") and "content_list" in low:
-                    chosen = n
-                    break
-        if chosen is None:
+        entries = [n for n in zf.namelist() if n.lower().endswith(".json")]
+        v2 = next((n for n in entries if "content_list_v2" in n.lower()), None)
+        v1 = next((n for n in entries if "content_list" in n.lower()
+                   and "v2" not in n.lower()), None)
+        if v2 is None and v1 is None:
             raise MinerUApiError(
                 f"结果 ZIP 缺少 content_list 文件（有: {names[:8]}）", "invalid_response")
-        try:
-            data = json.loads(zf.read(chosen))
-        except Exception as e:
-            raise MinerUApiError(f"content_list JSON 解析失败: {e}", "invalid_response")
+
+        def _load(name):
+            try:
+                return json.loads(zf.read(name))
+            except Exception as e:
+                raise MinerUApiError(f"content_list JSON 解析失败: {e}", "invalid_response")
+
+        data = _load(v2) if v2 else None
+        if expected_pages is not None and v2 is not None and _v2_page_groups(data) is not None:
+            groups = _v2_page_groups(data)
+            if len(groups) != expected_pages:
+                if v1 is None:
+                    raise MinerUApiError(
+                        f"content_list_v2 页数 {len(groups)} 与上传页数 {expected_pages} "
+                        "不符且无 v1 可用，页码无法确定", "invalid_response")
+                logger.warning(
+                    "content_list_v2 页数 %d 与上传页数 %d 不符，改用 v1（块自带 page_idx）",
+                    len(groups), expected_pages)
+                data = _load(v1)
+        if data is None:
+            data = _load(v1)
     total_blocks = 0
     pages: Dict[int, List[dict]] = {}
     for blk in _extract_blocks(data):
@@ -501,7 +565,7 @@ class MinerUClient:
                     self._upload_file(upload_url, tmp_path)
                     result = self._poll_batch(batch_id)
                     zip_bytes = self._download_zip(result["full_zip_url"])
-                    md_by_idx = _parse_zip(zip_bytes)
+                    md_by_idx = _parse_zip(zip_bytes, expected_pages=len(chunk))
                     # 契约：0 基页 idx = 块内顺序。越界说明返回的页基准与
                     # 约定不符（1 基 / 块外页），照着映射会**整体错位一页**，
                     # 而且每页都有内容、质量门过得去 → 静默产出错书。
