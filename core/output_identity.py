@@ -17,6 +17,14 @@ _FORMATS = {"md": "markdown", "txt": "txt", "epub": "epub"}
 _PAGE_FIELDS = ("page_num", "ocr_status", "ocr_text", "ocr_md_text",
                 "ocr_words_json", "ocr_engine", "error_msg")
 
+# 输出规则版本：**改动会影响成品内容时 +1**（清洗规则、渲染模板、分章与守恒口径等）。
+# 进指纹参与缓存判定——否则页文本没变、指纹照样命中，「从缓存重输出」交给用户的
+# 还是旧规则产出的旧成品，修了清洗也到不了已有书（2026-10-10 表格修复实测：
+# 重输出 820/824 直接报「已跳过（之前已完成）」，磁盘上仍是 &lt;fcel&gt; 乱码）。
+# 1: 初版（10-07 指纹缓存）
+# 2: 云端 HTML 表格与本地 <fcel> 表格方言统一转 markdown 表格（2026-10-10）
+OUTPUT_RULES_VERSION = 2
+
 
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
@@ -109,8 +117,9 @@ class OutputTarget:
 
     @staticmethod
     def fingerprint(pages: list[dict[str, Any]]) -> str:
-        payload = [{key: page.get(key) for key in _PAGE_FIELDS}
-                   for page in sorted(pages, key=lambda p: p.get("page_num", 0))]
+        payload = {"rules": OUTPUT_RULES_VERSION,
+                   "pages": [{key: page.get(key) for key in _PAGE_FIELDS}
+                             for page in sorted(pages, key=lambda p: p.get("page_num", 0))]}
         return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def cached(self, pages: list[dict[str, Any]], formats: list[str]) -> bool:

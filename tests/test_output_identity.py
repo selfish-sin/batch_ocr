@@ -160,3 +160,32 @@ def test_same_source_concurrent_generations_have_consistent_cache(books):
         results = list(pool.map(lambda _: run_output(db, sources[0][0], out)[1], range(2)))
     assert results[0]["md"] == results[1]["md"]
     assert sum(result.get("status") == "skipped" for result in results) == 1
+
+
+def test_fingerprint_carries_output_rules_version(books):
+    """清洗/渲染规则版本必须参与指纹，改了规则就得让缓存失效。
+
+    2026-10-10 实测：表格清洗规则修好了，重输出 820/824 却直接报
+    「已跳过（之前已完成）」——页文本没变、指纹照样命中，磁盘上留给用户的
+    还是旧规则产出的 `&lt;fcel&gt;` 乱码。规则变更必须体现在指纹里。
+    """
+    from core import output_identity as oi
+
+    pages = [{"page_num": 1, "ocr_status": "done", "ocr_text": "正文", "ocr_md_text": "正文"}]
+    base = oi.OutputTarget.fingerprint(pages)
+    assert oi.OutputTarget.fingerprint(list(reversed(pages))) == base, "页序不影响指纹"
+    with patch.object(oi, "OUTPUT_RULES_VERSION", oi.OUTPUT_RULES_VERSION + 1):
+        assert oi.OutputTarget.fingerprint(pages) != base, "规则版本变了指纹必须变"
+
+
+def test_rules_version_changes_invalidate_cache(books):
+    """规则版本一变，即便页文本与成品都没动，也不得命中缓存。"""
+    from core import output_identity as oi
+
+    db, sources, out = books
+    source, fid = sources[0]
+    first = run_output(db, source, out, force=True)[1]
+    assert first.get("md")
+    assert run_output(db, source, out)[1].get("status") == "skipped", "同规则下应命中缓存"
+    with patch.object(oi, "OUTPUT_RULES_VERSION", oi.OUTPUT_RULES_VERSION + 1):
+        assert run_output(db, source, out)[1].get("status") != "skipped", "换规则必须重生成"
