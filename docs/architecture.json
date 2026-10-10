@@ -7,7 +7,7 @@
     "quality_profile": "showcase",
     "viewBox": [
       1380,
-      550
+      580
     ],
     "views": [
       {
@@ -18,6 +18,7 @@
           "scanner",
           "router",
           "mineru",
+          "xiaomi",
           "paddle",
           "rapid",
           "db"
@@ -34,7 +35,7 @@
           "epubcheck",
           "outputs"
         ],
-        "note": "六阶段生成、LLM 级联质检门与硬交付线"
+        "note": "六阶段生成、LLM 级联质检门与四绿硬交付线"
       }
     ]
   },
@@ -46,7 +47,7 @@
       "sublabel": "gui.py · main.py",
       "pos": [
         40,
-        20
+        24
       ],
       "size": [
         180,
@@ -60,7 +61,7 @@
       "sublabel": "输入扫描 · 多路径 \\| 分隔",
       "pos": [
         290,
-        20
+        24
       ],
       "size": [
         190,
@@ -74,7 +75,7 @@
       "sublabel": "主引擎 / 兜底链编排",
       "pos": [
         600,
-        8
+        12
       ],
       "size": [
         210,
@@ -103,39 +104,54 @@
       "sublabel": "文档级主引擎 · 5000 份文件/天",
       "pos": [
         950,
-        104
+        26
       ],
       "size": [
         180,
-        60
+        56
       ]
+    },
+    {
+      "id": "xiaomi",
+      "type": "backend",
+      "label": "Xiaomi-OCR-0",
+      "sublabel": "本地 llama.cpp · 兜底首选",
+      "pos": [
+        950,
+        118
+      ],
+      "size": [
+        180,
+        56
+      ],
+      "tag": "本地 GPU"
     },
     {
       "id": "paddle",
       "type": "backend",
       "label": "PaddleOCR",
-      "sublabel": "常驻 worker · 默认",
+      "sublabel": "常驻 worker · 懒启动",
       "pos": [
         950,
-        196
+        210
       ],
       "size": [
         180,
-        60
+        56
       ]
     },
     {
       "id": "rapid",
       "type": "backend",
       "label": "RapidOCR",
-      "sublabel": "进程内 ONNX · 兜底",
+      "sublabel": "进程内 ONNX · 最后兜底",
       "pos": [
         950,
-        272
+        302
       ],
       "size": [
         180,
-        60
+        56
       ]
     },
     {
@@ -145,7 +161,7 @@
       "sublabel": "六阶段 · outline 缓存 6h TTL",
       "pos": [
         600,
-        320
+        330
       ],
       "size": [
         230,
@@ -156,10 +172,10 @@
       "id": "llmcascade",
       "type": "cloud",
       "label": "LLM 多层级联",
-      "sublabel": "glm-5.2 → v4-flash → OpenCode",
+      "sublabel": "glm-5.2 → v4-flash → 纪元律动",
       "pos": [
         1160,
-        300
+        310
       ],
       "size": [
         190,
@@ -173,7 +189,7 @@
       "sublabel": "markdown / epub / txt",
       "pos": [
         600,
-        470
+        486
       ],
       "size": [
         190,
@@ -184,10 +200,10 @@
       "id": "epubcheck",
       "type": "security",
       "label": "epubcheck 硬交付线",
-      "sublabel": "0 错 0 警 · 三绿=pass",
+      "sublabel": "0 错 0 警 · 四绿=pass",
       "pos": [
         976,
-        470
+        486
       ],
       "size": [
         190,
@@ -200,8 +216,17 @@
       "kind": "region",
       "label": "云端 OCR（key 仅存 .env）",
       "wraps": [
-        "glm",
         "mineru"
+      ],
+      "pad": 12
+    },
+    {
+      "kind": "region",
+      "label": "本地兜底链（逐页 · 依次回落）",
+      "wraps": [
+        "xiaomi",
+        "paddle",
+        "rapid"
       ],
       "pad": 12
     },
@@ -226,7 +251,7 @@
       "id": "c-dispatch",
       "from": "scanner",
       "to": "router",
-      "label": "逐页任务"
+      "label": "派发识别"
     },
     {
       "id": "c-register",
@@ -245,20 +270,29 @@
       "label": "整本上传解析",
       "labelAt": [
         845,
-        78
+        44
+      ]
+    },
+    {
+      "id": "c-xiaomi",
+      "from": "router",
+      "to": "xiaomi",
+      "label": "失败页回落",
+      "labelAt": [
+        845,
+        128
       ]
     },
     {
       "id": "c-paddle",
-      "from": "router",
+      "from": "xiaomi",
       "to": "paddle",
-      "fromSide": "bottom"
+      "variant": "dashed"
     },
     {
       "id": "c-rapid",
-      "from": "router",
+      "from": "paddle",
       "to": "rapid",
-      "fromSide": "bottom",
       "variant": "dashed"
     },
     {
@@ -278,7 +312,11 @@
       "id": "c-cascade",
       "from": "pipeline",
       "to": "llmcascade",
-      "label": "结构恢复"
+      "label": "结构恢复",
+      "labelAt": [
+        1136,
+        372
+      ]
     },
     {
       "id": "c-epub",
@@ -287,7 +325,7 @@
       "label": "EPUB3",
       "labelAt": [
         923,
-        445
+        461
       ],
       "fromSide": "bottom",
       "toSide": "top"
@@ -299,7 +337,7 @@
       "label": "MD/TXT/EPUB3",
       "labelAt": [
         715,
-        460
+        476
       ],
       "variant": "emphasis",
       "fromSide": "bottom",
@@ -309,7 +347,7 @@
       "id": "c-verdict",
       "from": "epubcheck",
       "to": "outputs",
-      "label": "三绿=pass",
+      "label": "四绿=pass",
       "variant": "security"
     }
   ],
@@ -319,8 +357,8 @@
       "title": "OCR 引擎链",
       "items": [
         "主引擎 MinerU 云（文档级）：整本 PDF 上传解析，按页回填 markdown",
-        "单文件 ≤200MB 且 ≤200 页：超 200MB 按体积二分重切（每块各计 1 份）",
-        "额度按文件份数计（5000 份/天），不是按页；打满即冷却到次日零点",
+        "单文件 ≤200MB 且 ≤200 页：超体积按体积二分重切，上传超时按体积自适应（120–1800s）",
+        "额度按文件份数计（5000 份/天），云端调用返回即落账；打满冷却到次日零点",
         "失败页回落本地逐页链：xiaomi-ocr → paddleocr → rapid-ocr"
       ]
     },
@@ -329,17 +367,17 @@
       "title": "生成管线（六阶段）",
       "items": [
         "collect → page_polish → evidence → llm_structure → assemble → render",
-        "确定性质检门不过带反馈重试 ≤2，仍不过降级出书",
-        "outline 缓存：正常条目永久有效，降级条目 6h TTL"
+        "清洗唯一出口 clean_publish_markdown：云端 HTML 表格 → markdown 表格（R3.5，先于去标签）",
+        "确定性质量门不过带反馈重试 ≤2；outline 缓存正常永久有效、降级 6h TTL"
       ]
     },
     {
       "dot": "rose",
       "title": "硬交付线",
       "items": [
-        "三绿 = epubcheck 0错0警 + 守恒 ≥95% + structure_mode 有依据",
-        "任一不达标标「需复核」，不假装成品",
-        "LLM 全败兜底：GLM 页标题切章 → 整本一章"
+        "四绿 = epubcheck 0错0警 + 守恒 ≥95% + structure_mode 有依据 + 识别完整",
+        "任一不达标标「需复核」，不假装成品；一个格式失败不连坐其他格式",
+        "LLM 全败兜底：引擎页标题切章 → 整本一章"
       ]
     }
   ]
