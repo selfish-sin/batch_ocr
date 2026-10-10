@@ -768,6 +768,8 @@ def clean_publish_markdown(md: str) -> str:
       R3 删图片占位符死链 ![](page=N,bbox=[...])
       R3.5 HTML 表格 → markdown 表格（**必须先于 R4**：否则去标签会把整张表
           拍扁成一行几千字，单元格首尾相接完全不可读）
+      R3.6 本地引擎的扁平表格方言（`<fcel>`/`<lcel>`/`<nl>`）→ markdown 表格
+          （也必须先于 R12 转义，否则只剩 `&lt;fcel&gt;` 可认）
       R4 去块级/内联 HTML 标签留内容（含 sub/sup 等 OCR 常用残片）
       R5 删目录点引线+页码（保留标题）
       R6 $\textcircled{N}$ → [^N] 脚注引用
@@ -805,6 +807,10 @@ def clean_publish_markdown(md: str) -> str:
     # R3.5 HTML 表格 → markdown 表格。必须**先于 R4**：R4 只去标签不留结构，
     # 整张表会被拍扁成一行几千字、单元格首尾相接（2026-10-10 中内科学实测）。
     s = html_table_to_markdown(s)
+
+    # R3.6 本地引擎的扁平表格方言（<fcel>/<lcel>/<nl>）→ markdown 表格。
+    # 同样必须先于 R12：转义后再清就只能看到 &lt;fcel&gt; 了（存量页正是这种）。
+    s = xiaomi_table_to_markdown(s)
 
     # R4 HTML 块标签（去标签留内容）
     s = _HTML_BLOCK_TAG_RE.sub("", s)
@@ -987,6 +993,97 @@ def html_table_to_markdown(s: str) -> str:
         return "\n" + "\n".join(out) + "\n"
 
     return _HTML_TABLE_RE.sub(_one, s)
+
+
+# ── R3.6 本地 VL 引擎（Xiaomi-OCR-0）的表格方言 ──
+# 它不是 markdown 表格也不是 HTML 表格，而是一串**扁平标记**：`<fcel>` 起一个
+# 单元格（filled cell）、`<lcel>`/`<ucel>`/`<ecel>` 是空单元格占位、`<nl>` 是行结束。
+# 实测 27学霸笔记（中医基础理论 112 页 / 方剂学 160 页）本地兜底页整页如此：
+# `&lt;fcel&gt;基本概念&lt;fcel&gt;阴阳的特性&lt;fcel&gt;…&lt;lcel&gt;&lt;nl&gt;`。
+# 不清的话：MD 里原样印 `&lt;fcel&gt;`（一串实体码），TXT 里还原成 `<fcel>`——
+# 比乱码还难读，而这几页恰恰又是 MinerU 没返回、本地兜底接手的那部分。
+#
+# 空单元格三种标记的**精确语义未见于文档**，按实测位置全部当「空单元格占位」：
+# 即使判读有偏，代价也只是某行多一两个空格列（行尾空列会被裁掉），不会丢字。
+#
+# 处理目标与 R3.5 一致：**统一成 markdown 表格**（MinerU 的 HTML 表格也走这条
+# 出口），这样一本书里两种引擎的页面排版风格才对得上。
+#
+# 两种形态都要认：adapter 现场清洗时是字面 `<fcel>`；而**存量页**在 R12 转义后
+# 落库成 `&lt;fcel&gt;`，之后「从缓存重输出」只能见到转义形态。
+_XIAOMI_TABLE_TOKEN_RE = re.compile(
+    r"(?:&lt;|<)/?(fcel|lcel|ucel|ecel|nl)(?:&gt;|>)", re.IGNORECASE)
+_XIAOMI_EMPTY_CELL_TOKENS = frozenset(("lcel", "ucel", "ecel"))
+
+
+def xiaomi_table_to_markdown(s: str) -> str:
+    """本地引擎的扁平表格方言 → markdown 表格；无标记时原样返回。幂等。
+
+    `fcel` = 新单元格开始，`lcel/ucel/ecel` = 空单元格占位（保留占位以免后续列
+    左移），`nl` = 换行/行结束。行内不足的列补空、整行全空丢弃；列数 <2 或规模
+    超限时退回纯文本行（不假装成表格）。
+    """
+    if not s or not _XIAOMI_TABLE_TOKEN_RE.search(s):
+        return s
+
+    out: list[str] = []
+    rows: list[list[str]] = []
+
+    def _flush() -> None:
+        nonlocal rows
+        if not rows:
+            return
+        grid = [r for r in rows if any(c.strip() for c in r)]
+        width = max((len(r) for r in grid), default=0)
+        if grid and 2 <= width <= _MAX_TABLE_COLS and len(grid) <= _MAX_TABLE_ROWS:
+            grid = [r + [""] * (width - len(r)) for r in grid]
+            block = ["| " + " | ".join(grid[0]) + " |",
+                     "|" + "|".join([" --- "] * width) + "|"]
+            block += ["| " + " | ".join(r) + " |" for r in grid[1:]]
+            out.append("\n".join(block))
+        else:
+            # 单列/超限：按纯文本一行一行放回，别把正文塞进假表格
+            out.extend(" ".join(c for c in r if c.strip()) for r in grid)
+        rows = []
+
+    def _close_row(row: list[str]) -> None:
+        while row and row[-1] == "":
+            row.pop()          # 行尾空占位去掉（否则每行都多一列）
+        if row:
+            rows.append(row)
+
+    for line in s.splitlines():
+        if not _XIAOMI_TABLE_TOKEN_RE.search(line):
+            _flush()
+            out.append(line)
+            continue
+        row: list[str] = []
+        buf: list[str] = []
+        pos = 0
+        for m in _XIAOMI_TABLE_TOKEN_RE.finditer(line):
+            buf.append(line[pos:m.start()])
+            pos = m.end()
+            tok = m.group(1).lower()
+            if tok == "nl":
+                cell = "".join(buf).strip()
+                buf = []
+                if cell or row:
+                    row.append(cell)
+                _close_row(row)
+                row = []
+                continue
+            cell = "".join(buf).strip()
+            buf = []
+            if cell or row:    # 行首的空单元格是标记自带的前导分隔，丢掉
+                row.append(cell)
+            if tok in _XIAOMI_EMPTY_CELL_TOKENS:
+                row.append("")
+        tail = "".join(buf).strip()
+        if tail:
+            row.append(tail)
+        _close_row(row)
+    _flush()
+    return "\n".join(out)
 
 
 # ── TXT 输出专用：纯文本去语法 ──

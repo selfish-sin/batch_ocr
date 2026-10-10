@@ -159,5 +159,66 @@ class HeartbeatCadenceTests(unittest.TestCase):
         self.assertIn("云端解析", src)
 
 
+class XiaomiTableDialectTests(unittest.TestCase):
+    """本地引擎（Xiaomi-OCR-0）的扁平表格方言 → markdown 表格（R3.6）。
+
+    实测 27学霸笔记—中医基础理论 / 方剂学：MinerU 没返回的页由本地兜底接手，
+    整页是 `&lt;fcel&gt;基本概念&lt;fcel&gt;阴阳的特性&lt;fcel&gt;…&lt;lcel&gt;&lt;nl&gt;`
+    这种实体码，MD 里原样印出来、TXT 里印成 `<fcel>`——用户看到的就是乱码。
+    """
+
+    # 字面形态（adapter 现场清洗时见到的）
+    RAW = ("<fcel>基本概念<fcel>阴阳的特性<nl>"
+           "<fcel>阴阳学说<fcel>对立制约<lcel><nl>")
+    # 存量形态（R12 转义后落库，从缓存重输出只能见到这种）
+    ESCAPED = ("&lt;fcel&gt;基本概念&lt;fcel&gt;阴阳的特性&lt;nl&gt;"
+               "&lt;fcel&gt;阴阳学说&lt;fcel&gt;对立制约&lt;lcel&gt;&lt;nl&gt;")
+
+    def _clean(self, text):
+        return clean_publish_markdown(text)
+
+    def test_literal_form_becomes_markdown_table(self):
+        out = self._clean(self.RAW)
+        self.assertNotIn("<fcel>", out)
+        self.assertNotIn("<nl>", out)
+        rows = [l for l in out.splitlines() if l.strip().startswith("|")]
+        self.assertEqual(len(rows), 3, "表头 + 分隔行 + 1 行数据")
+        self.assertIn("| 基本概念 | 阴阳的特性 |", rows[0])
+        self.assertIn("| 阴阳学说 | 对立制约 |", rows[2])
+
+    def test_escaped_legacy_form_also_converted(self):
+        """存量页是 &lt;fcel&gt;：不清的话「从缓存重输出」还是乱码。"""
+        out = self._clean(self.ESCAPED)
+        self.assertNotIn("&lt;fcel&gt;", out)
+        self.assertNotIn("fcel", out)
+        self.assertIn("| 基本概念 | 阴阳的特性 |", out)
+
+    def test_both_forms_give_same_table(self):
+        self.assertEqual(self._clean(self.RAW), self._clean(self.ESCAPED))
+
+    def test_empty_cell_keeps_column_position(self):
+        """空单元格占位要保留：否则该行后面的列整体左移、内容对错栏。"""
+        out = self._clean("<fcel>a<fcel>b<lcel><nl><fcel>c<fcel>d<fcel>e<nl>")
+        rows = [l for l in out.splitlines() if l.strip().startswith("|")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0].count("|"), rows[2].count("|"),
+                         "各行竖线数必须一致（markdown 表格必须等宽）")
+
+    def test_single_column_falls_back_to_text(self):
+        """只有一列时不假装成表格（否则正文被塞进无意义的一列表）。"""
+        out = self._clean("<fcel>第一段<nl><fcel>第二段<nl>")
+        self.assertNotIn("| --- |", out)
+        self.assertIn("第一段", out)
+        self.assertIn("第二段", out)
+
+    def test_plain_text_without_tokens_untouched(self):
+        plain = "普通正文，没有任何标记。\n第二行。"
+        self.assertEqual(self._clean(plain).rstrip("\n"), plain)
+
+    def test_idempotent(self):
+        once = self._clean(self.ESCAPED)
+        self.assertEqual(self._clean(once), once)
+
+
 if __name__ == "__main__":
     unittest.main()
