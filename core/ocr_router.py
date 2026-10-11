@@ -241,6 +241,10 @@ class OCREngineRouter:
         self._cb_threshold = cb_failure_threshold
         self._cb_cooldown_sec = cb_cooldown_sec
         self._cb_cooldown_cap = cb_cooldown_cap
+        # 「主引擎不提供逐页接口」只说一次：逐页路径每页都会撞上同一个结构性事实，
+        # 每次都打一行会把真正的错误刷没（2026-10-11：162 页刷 162 行同样的字）
+        self._per_page_skip_logged = False
+        self._fallback_only_logged = set()
         self._cb_open_count = 0      # 熔断器累计打开次数（成功试探后归零）
         # 主引擎冷却/熔断时，run_recognize 等待恢复的上限（超过直接走文档级兜底）
         self.document_fallback_wait_seconds = document_fallback_wait_seconds
@@ -580,6 +584,9 @@ class OCREngineRouter:
 
     def ocr_image(self, image: Any) -> dict[str, Any]:
         """Recognize one image using the primary and ordered fallback engines."""
+        # 主引擎是否「结构上就没有逐页接口」——只有构造占位结果那条分支会置 True，
+        # 其余路径（真调用成功/失败/熔断中）都是 False，即真降级，照常记账打日志。
+        primary_structural_skip = False
         if self.primary is None:
             return {
                 "text": "",
@@ -717,6 +724,7 @@ class OCREngineRouter:
                 }
         else:
             # 熔断中 / 文档级主引擎，构造一个跳过结果
+            primary_structural_skip = not self._primary_has_per_page
             if self.document_fallback is not None:
                 # 有文档级兜底：不试本地 fallback（避免 paddle 慢爬），
                 # 返回标记交给 run_recognize 的整本文档级救援
@@ -729,15 +737,16 @@ class OCREngineRouter:
                     "error_type": "document_fallback_needed",
                     "elapsed_sec": 0.0,
                 }
-            if not self._primary_has_per_page:
-                # 主引擎没逐页接口被跳过：不是熔断，别记成 circuit_breaker，
-                # 否则用量/诊断里会把「结构上就没这个接口」误读成引擎故障
+            if primary_structural_skip:
+                # 主引擎没有逐页接口：这不是熔断、也不是「降级」——它压根没被调用过。
+                # error_type 留 document_level_only，让调用方仍能认出这是结构问题；
+                # error 用结构化 id，中文说明只出现在那唯一一条 info 日志里。
                 primary_result = {
                     "text": "",
                     "confidence": 0,
                     "words": [],
                     "engine": primary_id,
-                    "error": "per_page_unsupported: 主引擎无逐页接口，逐页路径跳过",
+                    "error": "primary_no_per_page_interface",
                     "error_type": "document_level_only",
                     "elapsed_sec": 0.0,
                 }
@@ -753,19 +762,31 @@ class OCREngineRouter:
                 }
 
         last_result = primary_result
-        failed_engine = primary_id
+        # 结构跳过不是降级：来源留空 → main._fb 不记「降级」账，
+        # 否则每页多一条 db WARNING 和一条失败页记录，几百页全是并不存在的故障。
+        failed_engine = None if primary_structural_skip else primary_id
         for fallback_id, fallback_engine in self._fallbacks:
             if not self._engine_routable(fallback_engine):
                 continue
             error = last_result.get("error") or "empty_ocr_text"
             error_type = last_result.get("error_type") or "empty_response"
-            logger.info(
-                "OCR fallback: from=%s to=%s error_type=%s error=%s",
-                failed_engine,
-                fallback_id,
-                error_type,
-                (error[:120] if isinstance(error, str) else error),
-            )
+            if primary_structural_skip:
+                # 每页念同一句话只会淹没真正的错误，说一次即可（后续进 debug）
+                if not self._per_page_skip_logged:
+                    self._per_page_skip_logged = True
+                    logger.info(
+                        "逐页识别由兜底引擎 %s 承担：主引擎 %s 只支持整本解析，不提供逐页接口",
+                        fallback_id, primary_id)
+                else:
+                    logger.debug("逐页路径：跳过主引擎 %s，改用 %s", primary_id, fallback_id)
+            else:
+                logger.info(
+                    "OCR fallback: from=%s to=%s error_type=%s error=%s",
+                    failed_engine,
+                    fallback_id,
+                    error_type,
+                    (error[:120] if isinstance(error, str) else error),
+                )
             fallback_started = time.monotonic()
             fallback_result = self._call_engine(fallback_engine, fallback_id, image)
             elapsed = float(
@@ -832,7 +853,12 @@ class OCREngineRouter:
                 continue
             error = (last_result or {}).get("error") or "document_rescue_empty"
             error_type = (last_result or {}).get("error_type") or "empty_response"
-            logger.info("OCR fallback-only: to=%s（文档级补漏后剩余页）", fallback_id)
+            # 同上：补漏后的逐页兜底每次都会走到，逐页刷同一句只会淹没真错误
+            if fallback_id in self._fallback_only_logged:
+                logger.debug("逐页兜底：继续用 %s", fallback_id)
+            else:
+                self._fallback_only_logged.add(fallback_id)
+                logger.info("逐页兜底识别：%s（文档级补漏后剩余的页）", fallback_id)
             fallback_started = time.monotonic()
             fallback_result = self._call_engine(fallback_engine, fallback_id, image)
             elapsed = float(

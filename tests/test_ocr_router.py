@@ -849,6 +849,58 @@ class DocumentLevelPrimaryTests(unittest.TestCase):
         self.assertEqual(router._cb_open_count, 0)
         self.assertEqual(paddle.calls, 30)
 
+    def test_structural_skip_logged_once_and_never_blames_primary(self):
+        """结构性跳过：整批只说一次，且不得记成「从主引擎降级」。
+
+        2026-11 实测：逐页路径每页打一行
+        「OCR fallback: from=mineru to=xiaomi error_type=document_level_only
+          error=per_page_unsupported: 主引擎无逐页接口，逐页路径跳过」——
+        162 页刷 162 行，且**谎报**降级来源（mineru 压根没被调用过）。
+        main._fb 见到 fallback_from 就记账，于是几百页凭空多出并不存在的
+        「降级」记录，用量/诊断里会被误读成 MinerU 故障。
+        """
+        primary = self._DocEngine({})
+        paddle = FakeEngine({"text": "paddle result", "confidence": 0.9})
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="mineru",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        with self.assertLogs("core.ocr_router", level="INFO") as cap:
+            results = [router.ocr_image(object()) for _ in range(5)]
+
+        self.assertEqual(primary.calls, 0, "主引擎没有逐页接口，不该被调用")
+        self.assertEqual(paddle.calls, 5, "五页都该由兜底引擎识别")
+        self.assertIsNone(results[0]["fallback_from"], "结构性跳过不是降级，来源应为空")
+        self.assertEqual(results[0]["fallback_error_type"], "document_level_only")
+        lines = [r.getMessage() for r in cap.records]
+        self.assertEqual(len([l for l in lines if "只支持整本解析" in l]), 1,
+                         "整批只应说明一次，不该逐页重复")
+        self.assertEqual([l for l in lines if "per_page_unsupported" in l], [])
+        self.assertEqual([l for l in lines if "fallback: from=mineru" in l], [],
+                         "不得谎报降级来源")
+
+    def test_real_fallback_still_logged_per_page(self):
+        """真降级（主引擎被调用后失败）必须照常逐页打 info，别被一起消音。"""
+        primary = FakeEngine({"text": "", "confidence": 0,
+                              "error": "network_error: boom",
+                              "error_type": "network_error"})
+        paddle = FakeEngine({"text": "paddle result", "confidence": 0.9})
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="mineru",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+
+        with self.assertLogs("core.ocr_router", level="INFO") as cap:
+            results = [router.ocr_image(object()) for _ in range(3)]
+
+        self.assertEqual(primary.calls, 3)
+        self.assertEqual(results[0]["fallback_from"], "mineru", "真降级要照实记来源")
+        lines = [r.getMessage() for r in cap.records]
+        self.assertEqual(
+            len([l for l in lines if "OCR fallback: from=mineru to=paddleocr" in l]), 3,
+            "真降级必须逐页可见")
+
 
 if __name__ == "__main__":
     unittest.main()
