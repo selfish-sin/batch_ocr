@@ -2185,10 +2185,14 @@ class BatchOCRGUI:
             output_queue = queue.Queue()
 
             def _reader():
+                # 抽干到 EOF 是这里唯一安全的退出条件，**不能**因为 self.running
+                # 变 False 就 break：GUI 监控循环一旦因任何异常结束（哪怕只是一行
+                # 显示代码抛错）并置 running=False，管道就没人抽了——子进程写 stdout
+                # 会被写满的管道永久卡死，书还在跑、额度还在烧，却再也写不出结果
+                # （2026-10-11 实测：心跳分支 NameError → 整批 6 本书变僵尸进程）。
+                # 这里不排空 queue 只是日志行的堆积（每本几十~几百行），可接受。
                 try:
                     for line in self.process.stdout:
-                        if not self.running:
-                            break
                         output_queue.put(line)
                 except Exception:
                     pass
@@ -2211,7 +2215,7 @@ class BatchOCRGUI:
                     # 心跳：说明**在等什么**、等多久了，而不是刷一个没有信息量的
                     # 秒数。间隔按 30/60/120s 拉长（原先每 10s 一行、连刷 6 次，
                     # 屏幕上全是重复噪音，却看不出是正常的云端长阻塞）。
-                    if stall_count in _HEARTBEAT_TICKS:
+                    if stall_count in self._HEARTBEAT_TICKS:
                         waited = stall_count * 10
                         if self._current_stage == "云端解析":
                             self._append_log(
