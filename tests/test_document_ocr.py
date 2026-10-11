@@ -85,7 +85,11 @@ class DocumentOcrBranchTests(unittest.TestCase):
         })
         fid, stats = self._run_recognize(engine)
 
-        self.assertEqual(engine.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        pdf = os.path.join(self.tmp, "book.pdf")
+        # 云端整本只回页 1/3；页 2 未返回 → 第二级补投只投这一页（2026-11-11 机制）
+        self.assertEqual(engine.ocr_document_calls[0], (pdf, [1, 2, 3]))
+        self.assertEqual(engine.ocr_document_calls[1], (pdf, [2]),
+                         "补投只投整本没返回的页")
         self.assertEqual(engine.ocr_image_calls, 1, "空页应走逐页兜底")
 
         p1 = self.db.get_page(fid, 1)
@@ -303,7 +307,9 @@ class DocumentFallbackTests(unittest.TestCase):
                                  document_fallback=doc_fb)
         fid, stats = _run_recognize_with(self.db, router, self.tmp)
 
-        self.assertEqual(doc_fb.ocr_document_calls, [(os.path.join(self.tmp, "book.pdf"), [1, 2, 3])])
+        self.assertEqual(doc_fb.ocr_document_calls[0], (os.path.join(self.tmp, "book.pdf"), [1, 2, 3]))
+        # 第二级补投：页 2/3 未返回 → 单独再投一次（2026-11-11 机制）
+        self.assertEqual(doc_fb.ocr_document_calls[1], (os.path.join(self.tmp, "book.pdf"), [2, 3]))
         self.assertEqual(paddle.calls, 2, "MinerU 漏的 2 页应走 paddle 补漏")
         p1 = self.db.get_page(fid, 1)
         p2 = self.db.get_page(fid, 2)
@@ -579,6 +585,135 @@ class DocDegradeAndAccountingTests(unittest.TestCase):
         n = self.db.conn.execute(
             "SELECT count(*) c FROM usage_calls WHERE file_id=?", (fid,)).fetchone()["c"]
         self.assertEqual(n, 1)
+
+
+class MinerUResubmitTests(unittest.TestCase):
+    """第二级补投：整本没返回的页打包重投（2026-11-11 实测后新增）。
+
+    实测依据：云端对**整页表格**在块大时集体吐空壳——中医内科学 162 页的块
+    里 43 页没返回（43/43 都是表）；同样这 43 页按 94MB 小块重投拿回 39%，
+    内容更全（保留 rowspan/colspan）。更小的块对跨页续页无效，故只有这一级。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def _body(self, tag):
+        # 每页内容互不相同但都足够长：太短过不了质量门，太雷同会被复读机检测拦
+        return (f"{tag}：这一段用于测试云端补投的正文内容，讲述中医理论与临床要点。" * 4)
+
+    def _prepare(self, n_pages=4):
+        pdf = os.path.join(self.tmp, "book.pdf")
+        fid = self.db.add_file(pdf)["id"]
+        for pn in range(1, n_pages + 1):
+            self.db.add_page(fid, pn)
+        return fid, pdf, set(range(1, n_pages + 1))
+
+    def _run(self, engine, fid, pdf, pnums):
+        return main._document_ocr_pages(
+            self.db, engine, fid, pdf, pnums, {}, render_dpi=150,
+            total_pages=len(pnums), filename="book.pdf")
+
+    def test_missing_pages_are_resubmitted(self):
+        class SeqEngine(FakeDocEngine):
+            def __init__(self, first, second):
+                super().__init__({})
+                self._seq = [first, second]
+
+            def ocr_document(self, filepath, page_nums, assets_dir=None):
+                self.ocr_document_calls.append(list(page_nums))
+                r = self._seq[min(len(self.ocr_document_calls) - 1, len(self._seq) - 1)]
+                return {"ok": bool(r.get("pages")), "pages": dict(r.get("pages") or {}),
+                        "errors": {}, "engine": "mineru"}
+
+        fid, pdf, pnums = self._prepare()
+        # 第一遍：表格页（3、4）空壳；第二遍补投把它们拿回来
+        engine = SeqEngine(
+            {"pages": {1: self._body("页1"), 2: self._body("页2")}},
+            {"pages": {3: self._body("页3"), 4: self._body("页4")}},
+        )
+
+        written = self._run(engine, fid, pdf, pnums)
+
+        self.assertEqual(len(engine.ocr_document_calls), 2, "应当补投一次")
+        self.assertEqual(engine.ocr_document_calls[0], [1, 2, 3, 4], "第一次整本")
+        self.assertEqual(engine.ocr_document_calls[1], [3, 4], "补投只投没返回的页")
+        self.assertEqual(written, {1, 2, 3, 4})
+        for pn in (3, 4):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "mineru")
+
+    def test_resubmit_can_be_disabled(self):
+        class SeqEngine(FakeDocEngine):
+            def ocr_document(self, filepath, page_nums, assets_dir=None):
+                self.ocr_document_calls.append(list(page_nums))
+                return {"ok": True, "pages": {1: self.body, 2: self.body},
+                        "errors": {}, "engine": "mineru"}
+
+        fid, pdf, pnums = self._prepare()
+        engine = SeqEngine({})
+        engine.body = self._body("页1")
+
+        with patch("main._mineru_resubmit_cfg", return_value=(False, 64)):
+            written = self._run(engine, fid, pdf, pnums)
+
+        self.assertEqual(len(engine.ocr_document_calls), 1, "关闭后不该补投")
+        self.assertEqual(written, {1, 2})
+
+    def test_resubmit_failure_is_not_fatal(self):
+        """补投是优化不是必需：云端再挂也不能让这一本出不来书。"""
+
+        class BoomEngine(FakeDocEngine):
+            def ocr_document(self, filepath, page_nums, assets_dir=None):
+                self.ocr_document_calls.append(list(page_nums))
+                if len(self.ocr_document_calls) >= 2:
+                    raise RuntimeError("cloud down")
+                return {"ok": True, "pages": {1: "占位"}, "errors": {}, "engine": "mineru"}
+
+        fid, pdf, pnums = self._prepare()
+        engine = BoomEngine({})
+
+        written = self._run(engine, fid, pdf, pnums)   # 不抛异常即达标
+
+        self.assertEqual(written, {1}, "补投失败只影响未返回的页，已写的页要保住")
+        self.assertEqual(len(engine.ocr_document_calls), 2)
+
+
+class CloudMergeDedupTests(unittest.TestCase):
+    """跨页表格被云端合并进表头页后，本地再认一遍必须被识别为重复并省略。
+
+    2026-11-11 实测：云端第 17 页吐 12398 字（跨 17~23 页的整张表），
+    本地对同页只认出约 1200 字。两份都落库 = 成品里同一张表出现两次。
+    """
+
+    def _cloud_page(self, *parts):
+        return (1, "".join(parts))
+
+    def test_detects_page_merged_into_earlier_cloud_page(self):
+        part_a = "第一节 感冒 " + "风寒束表则恶寒重发热轻无汗鼻塞流清涕。" * 5
+        part_b = "第二节 咳嗽 " + "风寒袭肺则咳嗽声重痰白稀薄兼恶寒。" * 5
+        part_c = "第三节 哮病 " + "发作期以喉中哮鸣有声呼吸急促困难为特征。" * 5
+        cloud = self._cloud_page(part_a, part_b, part_c)
+
+        # 本地对「续页」只认出自己的那一段
+        local = part_b
+        self.assertEqual(main._covered_by_cloud_page(local, [cloud]), 1)
+
+    def test_different_content_is_not_deduped(self):
+        part_a = "第一节 感冒 " + "风寒束表则恶寒重发热轻无汗鼻塞流清涕。" * 5
+        cloud = self._cloud_page(part_a)
+        other = "第二节 咳嗽 " + "风寒袭肺则咳嗽声重痰白稀薄兼恶寒。" * 5
+        self.assertIsNone(main._covered_by_cloud_page(other, [cloud]))
+
+    def test_short_text_never_deduped(self):
+        """表头碎片容易撞：短文本一律不判，宁可留重复也不丢内容。"""
+        cloud = self._cloud_page("病名 分类 证型 治法 代表方")
+        self.assertIsNone(main._covered_by_cloud_page("病名", [cloud]))
+
+    def test_shorter_cloud_page_never_dedupes(self):
+        """云端页更短 → 它不可能覆盖本地这页（本地可能更全）。"""
+        text = "第一节 感冒 " + "风寒束表则恶寒重发热轻无汗鼻塞流清涕。" * 5
+        self.assertIsNone(main._covered_by_cloud_page(text, [(1, "感冒")]))
 
 
 if __name__ == "__main__":
