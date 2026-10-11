@@ -86,10 +86,8 @@ class DocumentOcrBranchTests(unittest.TestCase):
         fid, stats = self._run_recognize(engine)
 
         pdf = os.path.join(self.tmp, "book.pdf")
-        # 云端整本只回页 1/3；页 2 未返回 → 第二级补投只投这一页（2026-11-11 机制）
-        self.assertEqual(engine.ocr_document_calls[0], (pdf, [1, 2, 3]))
-        self.assertEqual(engine.ocr_document_calls[1], (pdf, [2]),
-                         "补投只投整本没返回的页")
+        # 云端整本只回页 1/3；页 2 未返回。补投默认关闭 → 只有这一次调用
+        self.assertEqual(engine.ocr_document_calls, [(pdf, [1, 2, 3])])
         self.assertEqual(engine.ocr_image_calls, 1, "空页应走逐页兜底")
 
         p1 = self.db.get_page(fid, 1)
@@ -307,9 +305,9 @@ class DocumentFallbackTests(unittest.TestCase):
                                  document_fallback=doc_fb)
         fid, stats = _run_recognize_with(self.db, router, self.tmp)
 
-        self.assertEqual(doc_fb.ocr_document_calls[0], (os.path.join(self.tmp, "book.pdf"), [1, 2, 3]))
-        # 第二级补投：页 2/3 未返回 → 单独再投一次（2026-11-11 机制）
-        self.assertEqual(doc_fb.ocr_document_calls[1], (os.path.join(self.tmp, "book.pdf"), [2, 3]))
+        pdf = os.path.join(self.tmp, "book.pdf")
+        # 补投默认关闭 → 云端只被调一次；页 2/3 仍漏，由 paddle 逐页补
+        self.assertEqual(doc_fb.ocr_document_calls, [(pdf, [1, 2, 3])])
         self.assertEqual(paddle.calls, 2, "MinerU 漏的 2 页应走 paddle 补漏")
         p1 = self.db.get_page(fid, 1)
         p2 = self.db.get_page(fid, 2)
@@ -634,7 +632,9 @@ class MinerUResubmitTests(unittest.TestCase):
             {"pages": {3: self._body("页3"), 4: self._body("页4")}},
         )
 
-        written = self._run(engine, fid, pdf, pnums)
+        # 补投默认关闭（收益方差大，见 _mineru_resubmit_cfg），这里显式打开来测它
+        with patch("main._mineru_resubmit_cfg", return_value=(True, 64)):
+            written = self._run(engine, fid, pdf, pnums)
 
         self.assertEqual(len(engine.ocr_document_calls), 2, "应当补投一次")
         self.assertEqual(engine.ocr_document_calls[0], [1, 2, 3, 4], "第一次整本")
@@ -642,6 +642,16 @@ class MinerUResubmitTests(unittest.TestCase):
         self.assertEqual(written, {1, 2, 3, 4})
         for pn in (3, 4):
             self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "mineru")
+
+    def test_resubmit_is_off_by_default(self):
+        """补投默认关闭。
+
+        表格页在书里是少数（实测 19%~49%），为它让每本书都多提交 1~2 份 +
+        约 3 分钟不划算——而收益事前无法判断（内科学 39%、方剂学 2.5%）。
+        """
+        enabled, chunk = main._mineru_resubmit_cfg()
+        self.assertFalse(enabled, "补投默认应为关")
+        self.assertGreaterEqual(chunk, 1)
 
     def test_resubmit_can_be_disabled(self):
         class SeqEngine(FakeDocEngine):
@@ -673,7 +683,9 @@ class MinerUResubmitTests(unittest.TestCase):
         fid, pdf, pnums = self._prepare()
         engine = BoomEngine({})
 
-        written = self._run(engine, fid, pdf, pnums)   # 不抛异常即达标
+        # 补投默认关闭，这里显式打开来验证「补投挂了也不能影响出书」
+        with patch("main._mineru_resubmit_cfg", return_value=(True, 64)):
+            written = self._run(engine, fid, pdf, pnums)   # 不抛异常即达标
 
         self.assertEqual(written, {1}, "补投失败只影响未返回的页，已写的页要保住")
         self.assertEqual(len(engine.ocr_document_calls), 2)

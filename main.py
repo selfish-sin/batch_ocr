@@ -1586,24 +1586,24 @@ def _mineru_daily_cap():
 
 
 def _mineru_resubmit_cfg():
-    """MinerU「未返回页补投」配置：(是否开启, 补投块大小)。
+    """MinerU「未返回页补投」配置：(是否开启, 补投块大小)。**默认关闭**。
 
-    为什么要有第二级补投（2026-11-11 实测）：云端对**整页表格**在块大时
-    集体吐空壳——中医内科学 162 页/354MB 的块里 43 页没返回（全是表），
-    而同样这 43 页按 94MB 的小块重投能拿回 39%，内容还更全（保留
-    rowspan/colspan，本地引擎拍平且串列）。更小的块对跨页表格的续页无效
-    （实测 13 页/块只再拿回 8/26，续页内容其实已被相邻表头页合并带走），
-    所以只有这一级，块默认 64 页。
+    为什么默认关：它是为救云端吐空壳的**整页表格**才存在的，而收益事前无法
+    判断、代价却是每本书都付（1~2 份额度 + 约 3 分钟）。2026-11-11 端到端实测：
+    内科学 43 页未返回拿回 17（39%），方剂学 79 页未返回只拿回 2（**2.5%**）——
+    同一套机制在两本书上差 15 倍。表格页本就是书里的少数，为它让全部书付成本
+    不划算。留着开关，遇到表格特别多的批量手动开（表头与内容同页的「单页表」
+    才吃得到收益；跨页长表的续页云端本来就给不出）。
     """
     try:
         cfg = _load_config()
         node = (((cfg.get("ocr") or {}).get("engines") or {})
                 .get("mineru") or {})
-        enabled = node.get("resubmit_missing", True)
+        enabled = node.get("resubmit_missing", False)
         chunk = int(node.get("resubmit_chunk_pages", 64) or 64)
         return bool(enabled), max(1, chunk)
     except Exception:
-        return True, 64
+        return False, 64
 
 
 def _load_config():
@@ -1617,10 +1617,10 @@ def _load_config():
                 "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
                 "mineru": {"enabled": True, "fallback": True,
                           "daily_file_cap": 5000,
-                          # 未返回页补投（第二级）：云端在块大时对整页表格集体吐空壳，
-                          # 把没返回的页按小块再投一次。实测 162 页块漏 43 页 →
-                          # 43 页小块拿回 39%（见 _mineru_resubmit_cfg）
-                          "resubmit_missing": True,
+                          # 未返回页补投（第二级）：云端在块大时对整页表格集体吐空壳，把没返回的页
+                          # 按小块再投一次。**默认关闭**（收益方差极大：内科学 39%、
+                          # 方剂学 2.5%，事前无法判断），见 _mineru_resubmit_cfg
+                          "resubmit_missing": False,
                           "resubmit_chunk_pages": 64,
                           "transient_cooldown_seconds": 30},  # 云端文档级（需 MINERU_API_KEY；兜底位时接主引擎失败页，主引擎位时每本计 1 份起）
                 "fallback_order": ["xiaomi-ocr", "paddleocr", "rapid-ocr"],
