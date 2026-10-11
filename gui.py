@@ -391,7 +391,6 @@ class BatchOCRGUI:
         # 变量
         self.input_var = tk.StringVar()
         self.output_var = tk.StringVar(value=os.path.abspath("output"))
-        self.mode_var = tk.StringVar(value="full")
         self.recognize_var = tk.BooleanVar(value=True)
         self.output_var_stage = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=False)
@@ -985,21 +984,6 @@ class BatchOCRGUI:
         m = self.tab_main
         m.configure(bg=T.BG)
 
-        # 工作模式
-        body = self._section(m, "工作模式", icon="sliders")
-        body.configure(bg=T.SURFACE)
-        for text, val in (
-            ("标准流程（推荐）— 识别 → 文档生成", "full"),
-            ("自定义 — 自选环节与参数", "custom"),
-        ):
-            tk.Radiobutton(
-                body, text=text, variable=self.mode_var, value=val,
-                command=self._on_mode_change,
-                bg=T.SURFACE, fg=T.INK, activebackground=T.SURFACE,
-                activeforeground=T.INK, selectcolor=T.SURFACE,
-                font=self._font(10), anchor="w",
-            ).pack(fill="x", pady=2)
-
         # 导入 / 输出
         body = self._section(m, "文件", icon="folder")
         r1 = tk.Frame(body, bg=T.SURFACE); r1.pack(fill="x", pady=(0, 5))
@@ -1029,8 +1013,12 @@ class BatchOCRGUI:
         # 处理流程
         body = self._section(m, "处理流程", icon="flow")
         self.lbl_flow = tk.Label(
-            body, text="", bg=T.SURFACE, fg=T.INK_SOFT,
-            font=self._font(10), justify="left", anchor="w",
+            body,
+            text="勾选本次要执行的环节。默认「文本识别 → 文档生成」就是完整出书流程；\n"
+                 "只想重新生成书稿（识别结果还在库里）就取消[文本识别]；\n"
+                 "PDF 明明能复制文字、却仍要强制走 OCR，才勾[强制 OCR]。",
+            bg=T.SURFACE, fg=T.INK_SOFT,
+            font=self._font(9), justify="left", anchor="w",
         )
         self.lbl_flow.pack(anchor="w")
         self.custom_stage_frame = tk.Frame(body, bg=T.SURFACE)
@@ -1050,6 +1038,13 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
+        # 三个勾选框常驻：原先「标准流程 / 自定义」两个模式只是同一组开关的
+        # 两种显隐——差别只有「能不能只跑一半」，却让人每次都要先想「我现在在哪个
+        # 模式」，而且「强制 OCR」在标准模式下还藏着看不见。合并后默认即全流程。
+        self.custom_stage_frame.pack(fill="x", pady=(6, 0))
+        self.cb_recognize.pack(side="left", padx=(0, 14))
+        self.cb_output.pack(side="left", padx=(0, 14))
+        self.cb_force_ocr.pack(side="left")
 
         # 输出与并发
         body = self._section(m, "输出与并发", icon="download")
@@ -1318,21 +1313,9 @@ class BatchOCRGUI:
                 self._log_icon_tag = "icon"
 
         self._bind_log_wheel()
-        self._on_mode_change()
         # 初始状态：MinerU 剩余额度读一次 + 结果面板首刷
         self._refresh_quota_line()
         self._refresh_result_panel()
-
-    def _on_mode_change(self):
-        if self.mode_var.get() == "full":
-            self.custom_stage_frame.pack_forget()
-            self.lbl_flow.config(text="标准流程：识别 → 文档生成")
-        else:
-            self.custom_stage_frame.pack(fill="x", pady=(8, 0))
-            self.cb_force_ocr.pack(side="left", padx=(0, 12))
-            self.cb_recognize.pack(side="left", padx=(0, 12))
-            self.cb_output.pack(side="left", padx=(0, 12))
-            self.lbl_flow.config(text="自定义：勾选要执行的环节")
 
     # ═══════════════════════════════════════════════════════
     #  拖拽导入栏
@@ -2079,14 +2062,10 @@ class BatchOCRGUI:
 
     def _run_process(self):
         main_py = os.path.join(os.path.dirname(__file__), "main.py")
-        mode_is_full = (self.mode_var.get() == "full")
 
-        if mode_is_full:
-            stages = ["recognize", "output"]
-        else:
-            stages = []
-            if self.recognize_var.get(): stages.append("recognize")
-            if self.output_var_stage.get(): stages.append("output")
+        stages = []
+        if self.recognize_var.get(): stages.append("recognize")
+        if self.output_var_stage.get(): stages.append("output")
         if not stages:
             self.root.after(0, lambda: messagebox.showerror("错误", "请至少选择一个环节"))
             self.root.after(0, lambda: self._finish(""))
@@ -2104,7 +2083,7 @@ class BatchOCRGUI:
             formats = ["md"]
             self.out_md_var.set(True)
 
-        if not mode_is_full and formats and "output" not in stages:
+        if formats and "output" not in stages:
             self.root.after(0, lambda: messagebox.showwarning(
                 "提示",
                 "已勾选输出格式但未启用[文档生成]环节，输出文件将不会生成。\n\n"
@@ -2205,6 +2184,7 @@ class BatchOCRGUI:
             stall_count = 0
             self._current_file = ""
             self._current_page = ""
+            display_errors = 0
             while self.running:
                 try:
                     line = output_queue.get(timeout=10)
@@ -2215,34 +2195,52 @@ class BatchOCRGUI:
                     # 心跳：说明**在等什么**、等多久了，而不是刷一个没有信息量的
                     # 秒数。间隔按 30/60/120s 拉长（原先每 10s 一行、连刷 6 次，
                     # 屏幕上全是重复噪音，却看不出是正常的云端长阻塞）。
+                    # 心跳是纯显示，它崩了同样不许终止整批监控（见下方同源注释）。
                     if stall_count in self._HEARTBEAT_TICKS:
-                        waited = stall_count * 10
-                        if self._current_stage == "云端解析":
-                            self._append_log(
-                                f"  ⏳ 云端解析中，已等待 {waited // 60} 分 {waited % 60} 秒"
-                                f"（{self._current_file or '当前书籍'}）"
-                                f"——整本上传后由云端处理，这段静默属正常\n", "dim")
-                        else:
-                            ctx = self._current_file or "引擎"
-                            pg = f" · {self._current_page}" if self._current_page else ""
-                            self._append_log(
-                                f"  ⏳ 仍在处理 {ctx}{pg}（已等待 {waited} 秒）\n", "dim")
+                        try:
+                            waited = stall_count * 10
+                            if self._current_stage == "云端解析":
+                                self._append_log(
+                                    f"  ⏳ 云端解析中，已等待 {waited // 60} 分 {waited % 60} 秒"
+                                    f"（{self._current_file or '当前书籍'}）"
+                                    f"——整本上传后由云端处理，这段静默属正常\n", "dim")
+                            else:
+                                ctx = self._current_file or "引擎"
+                                pg = f" · {self._current_page}" if self._current_page else ""
+                                self._append_log(
+                                    f"  ⏳ 仍在处理 {ctx}{pg}（已等待 {waited} 秒）\n", "dim")
+                        except Exception:
+                            display_errors += 1
                     continue
 
                 stall_count = 0
                 if line is None:
                     break
 
-                self._parse_status(line)
-                self._render_log_line(line)
+                # ── 显示逻辑一律不许影响批处理 ──
+                # 这两行只是把子进程输出画到界面上。任何一行解析/渲染失败，都只该
+                # 丢掉那一行的显示，不该终止监控循环——原先它们与监控同处一个 try，
+                # 一次 NameError（心跳分支的 _HEARTBEAT_TICKS 漏写 self.）就让整批
+                # 6 本书判「启动失败」：进度全丢、子进程仍在后台跑、额度继续烧，
+                # 用户只看到「卡住」（2026-10-11 事故）。
+                for _show in (self._parse_status, self._render_log_line):
+                    try:
+                        _show(line)
+                    except Exception:
+                        display_errors += 1
 
             # 用户主动停止时，stop() 已调用 _finish("已停止") 并置 self.process=None；
             # 必须在 wait() 之前检查，否则 NoneType.wait() 抛异常 → except 误触自动续跑。
             if getattr(self, "_stop_requested", False):
                 return
 
+            if display_errors:
+                self._append_log(
+                    f"\n⚠ 有 {display_errors} 行日志未能显示（处理本身不受影响）\n",
+                    "warning")
+
             code = self.process.wait()
-            self._add_history("完成" if code == 0 else f"错误({code})")
+            self._add_history("完成" if code == 0 else f"错误({code})", stages)
             self._v2_batch_summary()
             if code == 0:
                 self._append_log("\n✅ 处理完成！\n", "success")
@@ -3105,11 +3103,26 @@ class BatchOCRGUI:
                 json.dump(self.history[-self.HISTORY_MAX_KEEP:], f, ensure_ascii=False, indent=2)
         except Exception: pass
 
-    def _add_history(self, status):
+    @staticmethod
+    def _entry_stages(entry):
+        """历史条目 → 本次环节列表。兼容 2026-10-11 之前只存 mode 的旧记录：
+        旧记录没有环节明细，一律还原成默认全流程，绝不还原成「一个都没勾」
+        ——那会让「重新处理」一点就报「请至少选择一个环节」。"""
+        st = entry.get("stages")
+        if isinstance(st, list) and st:
+            return list(st)
+        return ["recognize", "output"]
+
+    @staticmethod
+    def _stages_label(stages):
+        names = {"recognize": "识别", "output": "生成"}
+        return " + ".join(names.get(s, s) for s in stages)
+
+    def _add_history(self, status, stages=None):
         self.history.append({
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "input": self.input_var.get(), "output": self.output_var.get(),
-            "mode": self.mode_var.get(), "pages": 0, "status": status})
+            "stages": list(stages or []), "pages": 0, "status": status})
         self._save_history()
         self.root.after(0, self._history_refresh)
 
@@ -3119,7 +3132,8 @@ class BatchOCRGUI:
         for e in reversed(self.history[-self.HISTORY_MAX_KEEP:]):
             self.history_tree.insert("", "end", values=(
                 e.get("time", ""), os.path.basename(e.get("input", "")),
-                e.get("mode", ""), e.get("pages", ""), e.get("status", "")))
+                self._stages_label(self._entry_stages(e)),
+                e.get("pages", ""), e.get("status", "")))
 
     def _history_rerun(self):
         sel = self.history_tree.selection()
@@ -3127,7 +3141,9 @@ class BatchOCRGUI:
         e = list(reversed(self.history[-self.HISTORY_MAX_KEEP:]))[self.history_tree.index(sel[0])]
         self.input_var.set(e.get("input", "")); self.output_var.set(e.get("output", ""))
         self._refresh_file_list()
-        self.mode_var.set(e.get("mode", "full")); self._on_mode_change()
+        st = self._entry_stages(e)
+        self.recognize_var.set("recognize" in st)
+        self.output_var_stage.set("output" in st)
         self.notebook.select(0)
 
     def _history_clear(self):
@@ -4802,7 +4818,12 @@ class BatchOCRGUI:
                         self._inline_icon(status_label, icon, color)
                 except tk.TclError:
                     pass
-            self.root.after(0, _apply)
+            # after() 从后台线程调用，窗口已销毁时抛 RuntimeError（非 TclError）——
+            # 退出瞬间这条探测线程还在飞，不挡住就会往 stderr 刷一段无意义栈。
+            try:
+                self.root.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
         threading.Thread(target=_probe, daemon=True, name="local-server-status").start()
 
     def _local_server_engine(self, card):
