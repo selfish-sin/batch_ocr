@@ -358,47 +358,6 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
     return None
 
 
-def _cloud_page_index(db, fid):
-    """本文件已落库的云端（mineru）页 → [(页码, 文本)]，按长度降序。
-
-    供本地逐页结果去重：云端会把跨页的整张表合并进那张表的开头页
-    （2026-11-11 实测第 17 页吐 12398 字，而本地对同页只认出约 1200 字）。
-    """
-    try:
-        rows = db.get_done_pages(fid)
-    except Exception:
-        return []
-    out = []
-    for p in rows or []:
-        if (p.get("ocr_engine") or "") != "mineru":
-            continue
-        t = p.get("ocr_text") or ""
-        if len(t) >= 80:
-            out.append((p.get("page_num"), t))
-    out.sort(key=lambda x: len(x[1]), reverse=True)   # 本地页只可能被更长的云端页覆盖
-    return out
-
-
-def _covered_by_cloud_page(text, cloud_index):
-    """本地页内容是否已被某个云端页整段覆盖。命中返回该云端页码，否则 None。
-
-    判据取三段探针（首/中/尾各 60 字）命中 ≥2 段，且云端页不更短——宁可漏判
-    重复（成品里多一张表），不可错判丢内容（那一段就真没了）。
-    短于 80 字不判：表头碎片容易撞。
-    """
-    t = (text or "").strip()
-    if len(t) < 80 or not cloud_index:
-        return None
-    n = len(t)
-    probes = (t[:60], t[max(0, n // 2 - 30):n // 2 + 30], t[-60:])
-    for pn, ct in cloud_index:
-        if len(ct) < n:
-            continue
-        if sum(1 for p in probes if p and p in ct) >= 2:
-            return pn
-    return None
-
-
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, output_dir=None):
     """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
@@ -463,56 +422,6 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         db.increment_processed(fid)
         written.add(pn)
 
-    # ── 第二级：未返回页打包补投（2026-11-11 实测后新增）──
-    # 云端对**整页表格**在块大时会集体吐空壳：中医内科学 162 页/354MB 的块里
-    # 43 页没返回（实测 43/43 都是表格页），而同样这 43 页按 94MB 的小块重投
-    # 能拿回 39%，内容还明显更全（保留 rowspan/colspan；本地引擎拍平成管道表
-    # 且跨页处串列），耗时 1.7 分钟 vs 本地逐页 13 分钟。
-    # **没有第三级**：更小的块对跨页表格的续页无效（实测 13 页/块只再拿回 8/26）——
-    # 续页内容其实已被相邻的表头页合并带走（云端一页能吐 1.2 万字），不是丢了。
-    resubmit_enabled, resubmit_chunk = _mineru_resubmit_cfg()
-    missing = sorted(p for p in pnums if p not in written and p not in errors)
-    resubmitted = 0
-    if resubmit_enabled and missing:
-        t_sub = time.time()
-        client = getattr(engine, "client", None)
-        orig_chunk = getattr(client, "chunk_pages", None) if client is not None else None
-        try:
-            if client is not None:
-                client.chunk_pages = (min(orig_chunk, resubmit_chunk)
-                                      if orig_chunk else resubmit_chunk)
-            logger.info("MinerU 补投 %d 页未返回内容（块 %d 页）",
-                        len(missing), resubmit_chunk)
-            res2 = engine.ocr_document(filepath, missing, assets_dir=assets_dir)
-            # 提交即计份（额度），usage 缓冲在引擎内存里——紧贴消费处落账，
-            # 否则这次补投烧掉的份数在账上完全不可见（同第一级的教训）
-            _flush_ocr_usage(db, engine, fid)
-            pages2 = res2.get("pages") or {}
-            for pn in missing:
-                md = (pages2.get(pn) or "").strip()
-                if not md:
-                    continue
-                ok, reason = assess_ocr_quality(md)
-                if not ok:
-                    logger.warning("MinerU 补投页 %d 质检不过(%s)", pn, reason)
-                    continue
-                db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
-                                   confidence=0.95, engine="mineru", words=[],
-                                   error_msg=None)
-                results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
-                                       "engine": "mineru"}
-                db.increment_processed(fid)
-                written.add(pn)
-                resubmitted += 1
-        except Exception as exc:   # 补投是优化不是必需：失败就安静退回本地兜底
-            logger.warning("MinerU 补投失败（不影响出书，继续走本地兜底）: %s", exc)
-        finally:
-            if client is not None and orig_chunk:
-                client.chunk_pages = orig_chunk
-        if resubmitted:
-            logger.info("MinerU 补投：%d/%d 页拿回内容（%.0fs）",
-                        resubmitted, len(missing), time.time() - t_sub)
-
     if errors:
         logger.warning("MinerU 部分页失败: %s", {k: str(v)[:80] for k, v in errors.items()})
     # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
@@ -530,10 +439,9 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         # 一本里就混进了两种引擎的排版风格——不写出来用户只看到「成功 N 页」会以为全云端。
         missing = len(pnums) - len(written) - len(errors)
         tail = f"，未返回 {missing} 页（转逐页兜底）" if missing > 0 else ""
-        sub = f"，其中补投拿回 {resubmitted} 页" if resubmitted else ""
-        logger.info("MinerU 文档级 OCR: 成功 %d 页%s，失败 %d 页%s", len(written), sub, len(errors), tail)
+        logger.info("MinerU 文档级 OCR: 成功 %d 页，失败 %d 页%s", len(written), len(errors), tail)
         db.add_log(fid, "INFO",
-                   f"MinerU 文档级 OCR: 成功 {len(written)} 页{sub}，失败 {len(errors)} 页{tail}")
+                   f"MinerU 文档级 OCR: 成功 {len(written)} 页，失败 {len(errors)} 页{tail}")
         _status(file=filename, pages=f"{len(written)}/{total_pages}", stage="文本识别",
                 engine="mineru", dpi=render_dpi)
     return written
@@ -841,9 +749,6 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 )
 
             # ── 2) 需要 OCR 的页 ──
-            # dup_merged 提到块外初始化：整本都有文本层时下面这段不执行，
-            # 而收尾的汇总日志无条件引用它（否则 NameError）
-            dup_merged: list[tuple[int, int]] = []
             if ocr_needed:
                 if reprocess:
                     pnums = set(ocr_needed)
@@ -890,9 +795,6 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         )
 
                 rendered_pages = set()
-                # 云端页索引：给随后的本地结果去重（跨页表格会被云端合并进一页，
-                # 本地再认一遍就是同一张表的第二遍）
-                cloud_index = _cloud_page_index(db, fid)
                 ocr_lock = threading.Lock()
                 completed_ocr = 0
                 ocr_workers = (
@@ -1048,23 +950,6 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 completed_ocr += 1
                                 pn = r["page_num"]
                                 if r.get("ok"):
-                                    if cloud_index and (r.get("engine") or "") != "mineru":
-                                        dup_of = _covered_by_cloud_page(
-                                            r.get("text") or "", cloud_index)
-                                        if dup_of:
-                                            # 这页的内容已被云端并进第 dup_of 页，
-                                            # 落库就会在成品里出现两张一样的表
-                                            dup_merged.append((pn, dup_of))
-                                            db.update_page_ocr(
-                                                fid, pn, "done", text="", md_text="",
-                                                confidence=1.0, engine="cloud_merged",
-                                                words=[],
-                                                error_msg=f"内容已并入云端第{dup_of}页，不重复落库")
-                                            results_by_page[pn] = {
-                                                "page_num": pn, "text": "", "ok": True,
-                                                "engine": "cloud_merged"}
-                                            used_engine = "mineru"
-                                            continue
                                     db.update_page_ocr(
                                         fid, pn, "done",
                                         text=r.get("text") or "",
@@ -1266,11 +1151,6 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
 
     _flush_ocr_usage(db, ocr, fid=fid)
     _sync_processed_pages(db, fid)
-    if dup_merged:
-        logger.info("本地结果与云端重复已省略 %d 页（云端把跨页表格合并进了表头页）",
-                    len(dup_merged))
-        db.add_log(fid, "INFO",
-                   f"{len(dup_merged)} 页内容与云端合并页重复，未重复落库")
     if _CURRENT_RUN_ID and total_pages:
         try:
             db.update_run_pages(_CURRENT_RUN_ID, total_pages)
@@ -1585,27 +1465,6 @@ def _mineru_daily_cap():
         return DAILY_FILE_CAP
 
 
-def _mineru_resubmit_cfg():
-    """MinerU「未返回页补投」配置：(是否开启, 补投块大小)。**默认关闭**。
-
-    为什么默认关：它是为救云端吐空壳的**整页表格**才存在的，而收益事前无法
-    判断、代价却是每本书都付（1~2 份额度 + 约 3 分钟）。2026-11-11 端到端实测：
-    内科学 43 页未返回拿回 17（39%），方剂学 79 页未返回只拿回 2（**2.5%**）——
-    同一套机制在两本书上差 15 倍。表格页本就是书里的少数，为它让全部书付成本
-    不划算。留着开关，遇到表格特别多的批量手动开（表头与内容同页的「单页表」
-    才吃得到收益；跨页长表的续页云端本来就给不出）。
-    """
-    try:
-        cfg = _load_config()
-        node = (((cfg.get("ocr") or {}).get("engines") or {})
-                .get("mineru") or {})
-        enabled = node.get("resubmit_missing", False)
-        chunk = int(node.get("resubmit_chunk_pages", 64) or 64)
-        return bool(enabled), max(1, chunk)
-    except Exception:
-        return False, 64
-
-
 def _load_config():
     """加载 config.yaml —— 系统行为参数。"""
     cfg_path = os.path.join(os.path.dirname(__file__), "config.yaml")
@@ -1617,11 +1476,6 @@ def _load_config():
                 "paddleocr": {"enabled": True},  # 中层默认：经典 PP-OCR，非 VL
                 "mineru": {"enabled": True, "fallback": True,
                           "daily_file_cap": 5000,
-                          # 未返回页补投（第二级）：云端在块大时对整页表格集体吐空壳，把没返回的页
-                          # 按小块再投一次。**默认关闭**（收益方差极大：内科学 39%、
-                          # 方剂学 2.5%，事前无法判断），见 _mineru_resubmit_cfg
-                          "resubmit_missing": False,
-                          "resubmit_chunk_pages": 64,
                           "transient_cooldown_seconds": 30},  # 云端文档级（需 MINERU_API_KEY；兜底位时接主引擎失败页，主引擎位时每本计 1 份起）
                 "fallback_order": ["xiaomi-ocr", "paddleocr", "rapid-ocr"],
             },
