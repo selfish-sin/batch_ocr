@@ -1275,6 +1275,9 @@ class BatchOCRGUI:
         self._task_items = {}   # filename -> {"label": widget, "status": str}
         self._task_order = []   # 文件名顺序
         self._spinner_id = None
+        # 失败原因档案 filename -> [原因…]（按时间序，首条＝根因，坑点 52）
+        self._file_reasons = {}
+        self._reason_tip = None
         self._spinner_frame = 0
 
         # 右栏：批次完成结果（计数 / 交付判定 / 需复核明细 / 未成功 / MinerU 剩余额度）
