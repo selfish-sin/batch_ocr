@@ -167,12 +167,113 @@ def format_review_lines(review_books, limit=5):
     return lines
 
 
-def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=None):
+# ── 失败原因归因（坑点 51）──────────────────────────────────
+# 用户原话：「尽量把所有的失败原因都标注上，之前往往就是日志前面出现的
+# 错误」——末梢那句「文本识别异常: <某异常>」是**症状**不是病根，病根在更早
+# 的行里（分块上传失败 / 额度打满 / 文件打不开 / 鉴权失败）。所以这里按
+# **时间序全量留存**、不去重成「最后一条」：展示时第一条＝最早那条＝根因。
+#
+# 三路归因合并到同一份档案，缺一路就会漏：
+#   ① 运行期日志的 ERROR/WARNING 行（最早、最全，含子进程里的引擎告警）
+#   ② main.py 的 [STATUS] reason=（结构化权威，失败那一刻发）
+#   ③ 结算时从 DB 只读拉 error_msg（覆盖部分页失败等 GUI 没见到行的路径）
+_FAIL_ADVICE = (
+    ("页数为 0", "文件没下载完——等下载完成再重新导入"),
+    ("下载还没下完", "文件没下载完——等下载完成再重新导入"),
+    ("尾部结束标记", "PDF 尾部缺失，下载未完成——重新下载"),
+    ("%%EOF", "PDF 尾部缺失，下载未完成——重新下载"),
+    ("残缺", "文件残缺——重新下载"),
+    ("打不开", "文件可能已损坏或格式不支持——换文件或重新下载"),
+    ("encrypted", "PDF 已加密——先解密再导入"),
+    ("加密", "PDF 已加密——先解密再导入"),
+    ("额度", "MinerU 今日额度用尽——可改走本地引擎或明天再跑"),
+    ("quota", "MinerU 今日额度用尽——可改走本地引擎或明天再跑"),
+    ("401", "API Key 鉴权失败——去「模型」页检查 Key"),
+    ("鉴权", "API Key 鉴权失败——去「模型」页检查 Key"),
+    ("块失败", "云端分块解析失败——重跑该书"),
+    ("上传", "上传失败（多为网络或体积）——重跑该书"),
+    ("超时", "超时——重跑该书"),
+    ("磁盘", "磁盘/IO 问题——检查剩余空间后重跑"),
+    ("不存在", "源文件已被移动或删除——重新导入"),
+    ("No such file", "源文件已被移动或删除——重新导入"),
+)
+
+
+# 日志模块的行首是「MM-DD HH:MM:SS [LEVEL] logger: 消息」，日期段可选
+# （有的调用方只打时间）。旧正则只匹配纯时间戳，实际从未命中——归因里
+# 就带着整段时间戳噪音，界面上的「去时间戳」也等于没做。
+_LOG_PREFIX_RE = re.compile(
+    r'^(?:\d{2}-\d{2}\s+)?\d{2}:\d{2}:\d{2}\s+'
+    r'\[(?:WARNING|ERROR|INFO|CRITICAL)\]\s+\S+:\s*')
+
+
+def _strip_log_prefix(line: str) -> str:
+    """去掉「日期 时间 [级别] logger: 」前缀，只留人话消息。"""
+    return _LOG_PREFIX_RE.sub('', line or '').rstrip()
+
+
+def fail_advice(reason: str) -> str:
+    """失败原因 → 一句话处理建议；无匹配返回空串（不显示箭头）。"""
+    for key, adv in _FAIL_ADVICE:
+        if key in (reason or ""):
+            return adv
+    return ""
+
+
+def record_file_reason(store, filename, reason, limit=8):
+    """把一条原因归到文件名下（去重保序、封顶），返回该文件的原因列表。
+
+    保序是刻意的：最早出现的那条是根因。若同名不同文件，调用方须先按
+    basename 对齐（本项目任务清单就是以 basename 为主键）。
+    """
+    if not filename:
+        return []
+    r = re.sub(r"\s+", " ", str(reason or "")).strip()
+    if not r:
+        return store.get(filename, [])
+    lst = store.setdefault(filename, [])
+    if r not in lst:
+        lst.append(r)
+        del lst[limit:]
+    return lst
+
+
+def format_failed_lines(failed, reasons=None, limit=6):
+    """未成功书目 → 展示行（结算页）：文件名 + 全部已知原因 + 处理建议。
+
+    与 format_review_lines 同构：主行是书名，缩进行是原因，命中建议表时
+    跟一个箭头。**没有原因也要出一行**并显式写「原因未捕获」——静默不写
+    等于回到「用户不知道发生了什么」的老问题。
+    """
+    reasons = reasons or {}
+    failed = list(failed or [])
+    lines = []
+    for name, _status in failed[:limit]:
+        rs = reasons.get(name) or []
+        lines.append(f"· {name[:46]}" + (f"（{len(rs)} 条原因）" if len(rs) > 1 else ""))
+        if not rs:
+            lines.append("    · 原因未捕获（见日志区红色行）")
+            continue
+        for r in rs[:3]:
+            adv = fail_advice(r)
+            lines.append(f"    · {r[:150]}" + (f"  → {adv}" if adv else ""))
+        if len(rs) > 3:
+            lines.append(f"    · …另有 {len(rs) - 3} 条，见日志")
+    extra = len(failed) - limit
+    if extra > 0:
+        lines.append(f"…共 {len(failed)} 本未成功，另有 {extra} 本未列出")
+    return lines
+
+
+def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=None, reasons=None):
     """整批完成时的结算快照——结算弹窗与「完成记录」入口共用同一份数据。
 
     任务清单随下一批 start() 重建（_init_task_items 清空 _task_items），
     弹窗若直接引用 live 状态，重开完成记录时失败清单/重试路径会被新批次
     冲掉，必须浅拷贝定格。task_statuses 为 [(文件名, 状态)]（按清单顺序）。
+
+    reasons: {文件名: [原因…]}，按时间序（最早的＝根因）。可空——旧调用方
+    不传时快照结构不变。
     """
     return {
         "time": when or time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -181,6 +282,7 @@ def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=Non
         "failed": [(name, status) for name, status in task_statuses
                    if status in ("error", "skipped")],
         "paths": dict(task_paths),
+        "reasons": {k: list(v) for k, v in (reasons or {}).items()},
     }
 
 # ── 任务清单状态纯函数（_recount_task_header / 结算页共用，可离线单测）─────
@@ -1992,6 +2094,8 @@ class BatchOCRGUI:
             w.destroy()
         self._task_items = {}
         self._task_order = []
+        # 失败原因档案随批次重置：上一批的原因不该挂到这一批的书上
+        self._file_reasons = {}
         self._stop_spinner()
 
         paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
@@ -2020,22 +2124,82 @@ class BatchOCRGUI:
         self._recount_task_header()
         self._refresh_file_list()
 
-    def _update_task_status(self, filename, status):
-        """更新单文件状态并刷新进度。"""
+    def _update_task_status(self, filename, status, reason=None):
+        """更新单文件状态并刷新进度。
+
+        reason 非空时归入该书的失败原因档案（坑点 51）。失败行直接把
+        **首条**原因贴在行尾——首条即最早那条＝根因，全量在 tooltip 里。
+        """
         item = self._task_items.get(filename)
         if not item:
             return
         item["status"] = status
+        if reason:
+            record_file_reason(self._file_reasons, filename, reason)
+        rs = self._file_reasons.get(filename) or []
         self._set_task_icon(item, status)
         fg = T.INK_SOFT if status in ("done", "running") else T.MUTED
         item["name"].config(fg=fg)
         if status != "pending" and item.get("rm_btn"):
             item["rm_btn"].config(image="", text="", cursor="")
 
+        prog = item.get("progress")
+        if prog is not None and rs and status in ("error", "skipped"):
+            first = rs[0]
+            prog.config(text=(first[:26] + "…") if len(first) > 26 else first,
+                        fg=T.DANGER)
+            # 全量原因挂悬浮提示：行内只放首条，长文本会把整行撑变形
+            for w in (item.get("row"), item.get("name"), prog):
+                if w is None:
+                    continue
+                w.bind("<Enter>", lambda e, f=filename: self._show_reason_tip(f))
+                w.bind("<Leave>", lambda e: self._hide_reason_tip())
+
         if status == "running":
             self._start_spinner()
 
         self._recount_task_header()
+
+    def _hide_reason_tip(self):
+        """关掉悬浮原因提示（不 grab，鼠标一移开即消失）。"""
+        tip = getattr(self, "_reason_tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
+            self._reason_tip = None
+
+    def _show_reason_tip(self, filename):
+        """悬浮任务行 → 显示该书全部已知失败原因（含处理建议）。
+
+        刻意不用 messagebox：那会 grab 住输入，鼠标还停在列表上时整个
+        应用对键盘无响应（坑点 21 同族：模态框劫持）。这里用无 grab 的
+        Toplevel，鼠标移开即销毁。
+        """
+        rs = self._file_reasons.get(filename) or []
+        if not rs:
+            return
+        self._hide_reason_tip()
+        lines = [f"失败原因 · {filename}"]
+        for i, r in enumerate(rs, 1):
+            lines.append(f"{i}. {r}")
+            adv = fail_advice(r)
+            if adv:
+                lines.append(f"    → {adv}")
+        tip = tk.Toplevel(self.root)
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tk.Label(tip, text="\n".join(lines), justify="left", anchor="w",
+                 bg="#2b2b2b", fg="#f0f0f0", padx=10, pady=6,
+                 font=self._font(8), wraplength=460).pack()
+        try:
+            x = self.root.winfo_pointerx() + 12
+            y = self.root.winfo_pointery() + 18
+            tip.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
+        self._reason_tip = tip
 
     def _update_task_progress(self, filename, pages):
         """更新单行的页级进度文字（如 120/320）。"""
@@ -2339,6 +2503,20 @@ class BatchOCRGUI:
             cmd.append("--force-ocr")
         return cmd
 
+    def _note_failure_reason(self, reason):
+        """把一条运行期错误/告警归到「当前正在处理的那本书」（坑点 51）。
+
+        日志行本身不带文件名，靠 _current_file 归因——多 worker 并发时该
+        字段是最近一次 [STATUS] 的 file，个别行可能归错书，因此这里只是
+        **兜底补录**：真正的权威原因走 [STATUS] reason= 与 DB error_msg，
+        三路合并去重后才展示，不会因为某一处归错就给出错误结论。
+        """
+        fname = getattr(self, "_current_file", "") or ""
+        if not fname:
+            return
+        store = self.__dict__.setdefault("_file_reasons", {})
+        record_file_reason(store, fname, reason)
+
     def _parse_status(self, line):
         m = re.match(r'\[STATUS\]\s+(\{.+\})', line)
         if not m: return
@@ -2355,14 +2533,18 @@ class BatchOCRGUI:
         if stage == "完成":
             self._refresh_quota_line()  # 每本完成即刷新当日额度，别等整批结束
         if fname and self._task_items:
+            # reason= 是 main.py 在失败那一刻给的权威原因（人话短因）
+            reason = data.get("reason", "") or ""
             if stage == "开始":
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "running"))
             elif stage == "完成":
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "done"))
             elif stage == "失败":
-                self.root.after(0, lambda f=fname: self._update_task_status(f, "error"))
+                self.root.after(0, lambda f=fname, r=reason:
+                                self._update_task_status(f, "error", reason=r))
             elif stage == "跳过":
-                self.root.after(0, lambda f=fname: self._update_task_status(f, "skipped"))
+                self.root.after(0, lambda f=fname, r=reason:
+                                self._update_task_status(f, "skipped", reason=r))
 
         # 每行页级进度（预检/文本识别事件自带 file + pages="x/y"，多文件并发各行独立）
         if fname and self._task_items:
@@ -2693,17 +2875,51 @@ class BatchOCRGUI:
             self._restore_window()
 
         # 未成功（失败+跳过）行：重试入口。路径取自任务清单而非 input_var。
+        # reasons 一起定格：重开「完成记录」也要看得到原因
+        self._merge_db_failure_reasons()
         self._last_settlement = settlement_snapshot(
             [(n, self._task_items[n]["status"]) for n in self._task_order],
             {n: self._task_items[n]["path"] for n in self._task_order},
             getattr(self, "_v2_stats", None),
             getattr(self, "_review_books", None) or [],
+            reasons=getattr(self, "_file_reasons", None),
         )
         if getattr(self, "btn_record", None):
             self.btn_record.configure(state="normal")
         self._refresh_quota_line()
         self._refresh_result_panel()
         self._open_settlement_window(self._last_settlement)
+
+    def _merge_db_failure_reasons(self):
+        """第三路归因：结算前从 DB 只读拉未成功文件的 error_msg 补进档案。
+
+        为什么必须有这一路：「部分页失败」这类路径 GUI 全程收不到对应日志
+        行，只有 DB 记得原因；缺它就会出现「结算页写着原因未捕获」。
+        只读连接（mode=ro）不碰 WAL 写锁，失败静默保持原状（同
+        _sync_task_items_with_db 的口径：读不到不是阻断项）。
+        """
+        store = self.__dict__.setdefault("_file_reasons", {})
+        rows = [(n, v["path"]) for n, v in self._task_items.items()
+                if v["status"] in ("error", "skipped")]
+        if not rows:
+            return
+        try:
+            import sqlite3
+            db_path = os.path.join(self.output_var.get(), "batch_ocr.db")
+            if not os.path.isfile(db_path):
+                return
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                for name, path in rows:
+                    r = con.execute(
+                        "SELECT error_msg FROM files WHERE path=?",
+                        (path,)).fetchone()
+                    if r and r[0]:
+                        record_file_reason(store, name, r[0])
+            finally:
+                con.close()
+        except Exception as e:
+            logger.warning("补拉 DB 失败原因失败（不阻断结算）: %s", e)
 
     def _reopen_last_settlement(self):
         """「完成记录」按钮：重开上批结算页（快照定格，与新批次互不影响）。"""
@@ -2789,12 +3005,16 @@ class BatchOCRGUI:
                 anchor="w", compound="left")
             fail_head.pack(anchor="w", padx=pad)
             self._inline_icon(fail_head, "error", T.DANGER)
-            for n in failed[:6]:
-                tk.Label(w, text=f"  · {n[:46]}", bg=T.SURFACE, fg=T.INK_SOFT,
-                         font=self._font(8), anchor="w").pack(anchor="w", padx=pad)
-            if len(failed) > 6:
-                tk.Label(w, text=f"  …共 {len(failed)} 本", bg=T.SURFACE, fg=T.MUTED,
-                         font=self._font(8), anchor="w").pack(anchor="w", padx=pad)
+            # 失败原因直接列在这里：用户不必再翻日志区去找（坑点 51）
+            for line in format_failed_lines(snap["failed"],
+                                            snap.get("reasons") or {}):
+                is_head = not line.startswith(" ")
+                tk.Label(w, text=line, bg=T.SURFACE,
+                         fg=T.INK if is_head else T.INK_SOFT,
+                         font=self._font(9, bold=True) if is_head else self._font(8),
+                         anchor="w", justify="left",
+                         wraplength=470).pack(anchor="w", padx=pad,
+                                              pady=(2, 0) if is_head else (0, 0))
 
         btns = tk.Frame(w, bg=T.SURFACE)
         btns.pack(fill="x", padx=pad, pady=(12, 14))
@@ -2972,16 +3192,18 @@ class BatchOCRGUI:
         # WARNING 行（适配器告警：空响应、网络错误、降级等）
         if "[WARNING]" in line or "WARNING" in line:
             # 提取核心信息，去掉时间戳和logger前缀
-            msg = re.sub(r'^\d{2}:\d{2}:\d{2}\s+\[WARNING\]\s+\S+:\s*', '', line).rstrip()
+            msg = _strip_log_prefix(line)
             if not msg:
                 msg = line.rstrip()
+            self._note_failure_reason(msg)
             self._append_log(f"  ⚠ {msg}\n", "warning")
             return
 
         # ERROR / FATAL
         if "[ERROR]" in line or "FATAL" in line or "❌" in line:
-            msg = re.sub(r'^\d{2}:\d{2}:\d{2}\s+\[ERROR\]\s+\S+:\s*', '', line).rstrip()
-            self._append_log(f"  ✖ {msg or line.rstrip()}\n", "error")
+            msg = _strip_log_prefix(line) or line.rstrip()
+            self._note_failure_reason(msg)
+            self._append_log(f"  ✖ {msg}\n", "error")
             return
 
         # 引擎初始化/配置信息

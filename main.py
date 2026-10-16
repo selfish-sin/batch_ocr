@@ -1,7 +1,7 @@
 """批量 OCR 处理系统 — OCR 识别与 Markdown 输出。"""
 
 import hashlib
-import os, sys, time, logging, argparse, json as _json, threading, uuid
+import os, sys, time, logging, argparse, json as _json, threading, uuid, re
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from typing import Any
@@ -57,6 +57,47 @@ def _status(**kw):
         # 08-23 实测 18 本书因这里抛 [Errno 22] 被 _safe_do 误标 error，
         # 书本身已处理完。状态上报失败不影响识别，吞掉继续。
         pass
+
+
+def _fail_reason(*parts, limit=200) -> str:
+    """失败原因压成一行人话短因（GUI 任务行/结算页直接展示，坑点 51）。
+
+    只取第一行、剥掉内部前缀、截断到 limit：界面上一行 200 字已经够看，
+    全量细节留在日志区。**调用方要尽量传病根**（fatal_error / error_msg /
+    页清单）而不是「文本识别异常: <某异常>」这种末梢症状——后者解释不了
+    为什么坏，用户看完还是不知道该做什么。
+    """
+    out = ""
+    for p in parts:
+        if p is None:
+            continue
+        s = str(p).strip()
+        if s:
+            out = f"{out}；{s}" if out else s
+    if not out:
+        return ""
+    s = out.splitlines()[0]
+    s = re.sub(r"^(run_recognize|run_output|uncaught)\s*[:：]\s*", "", s)
+    return s[:limit]
+
+
+def _page_hint(pages, head=5) -> str:
+    """页码清单 → 短提示（1-5、8、10-12、…共 88 页），避免几百页刷屏。"""
+    pages = sorted(set(int(p) for p in pages))
+    if not pages:
+        return ""
+    runs, start, prev = [], pages[0], pages[0]
+    for p in pages[1:]:
+        if p == prev + 1:
+            prev = p
+            continue
+        runs.append((start, prev))
+        start = prev = p
+    runs.append((start, prev))
+    head_txt = "、".join(str(a) if a == b else f"{a}-{b}" for a, b in runs[:head])
+    if len(runs) > head:
+        head_txt += f"…共 {len(pages)} 页"
+    return head_txt
 
 
 # v2 六阶段的 GUI 显示名（F4 契约）
@@ -1378,6 +1419,10 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     break
                 if stats.get("errors"):
                     fr["partial"] = True
+                    ep = sorted(int(p) for p in stats["errors"])
+                    fr["partial_reason"] = _fail_reason(
+                        f"识别未完成 {len(ep)} 页"
+                        f"（第 {_page_hint(ep)} 页），原因见日志区红色行")
             elif st == "output":
                 _, res = run_output(db, fp, output_dir, force=force,
                                     formats=formats)
@@ -1386,7 +1431,13 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     fr["error"] = res["error"]
         batch_idx = f"{files.index(fp)+1}/{len(files)}"
         if fr.get("error"):
-            _status(file=Path(fp).name, stage="失败", batch=batch_idx)
+            _status(file=Path(fp).name, stage="失败", batch=batch_idx,
+                    reason=_fail_reason(fr["error"]))
+        elif fr.get("partial"):
+            # 部分页失败在 DB 里同样是 error，界面也标红——但必须带上原因，
+            # 否则用户只看到一行红字不知道缺了哪几页（坑点 51）
+            _status(file=Path(fp).name, stage="失败", batch=batch_idx,
+                    reason=fr.get("partial_reason") or "部分页识别未完成")
         elif not fr.get("skipped"):
             _status(file=Path(fp).name, stage="完成", batch=batch_idx)
         return {"file": fp, **fr}
@@ -1411,7 +1462,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     db.add_log(fr["id"], "ERROR", f"批量隔离：未捕获异常 {e}")
             except Exception:
                 logger.exception("Also failed to record book failure in DB: %s", fp)
-            _status(file=Path(fp).name, stage="失败", batch=batch_idx)
+            _status(file=Path(fp).name, stage="失败", batch=batch_idx,
+                    reason=_fail_reason(f"未捕获异常：{e}"))
             return {"file": fp, "error": f"uncaught: {e}"}
 
     if workers <= 1:
