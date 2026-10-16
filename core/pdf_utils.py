@@ -4,12 +4,17 @@ PDF处理模块
 """
 
 import logging
+import os
 from pathlib import Path
 from typing import List, Generator, Tuple
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# 导入期体检读尾部的字节数：PDF 规范把 %%EOF 放在文件末尾，正常文件
+# 末尾几 KB 内必有。给 4KB 是为了容忍尾部追加的元数据/增量更新。
+_PRECHECK_TAIL_BYTES = 4096
 
 
 def get_pdf_page_count(pdf_path: str) -> int:
@@ -29,6 +34,50 @@ def get_pdf_page_count(pdf_path: str) -> int:
             raise fitz.FileDataError(
                 f"PDF 页数为 0（文件残缺或损坏？）: {pdf_path}")
         return doc.page_count
+
+
+def precheck_pdf(pdf_path: str) -> tuple:
+    """PDF 导入期体检 → (是否放行, 拦下时的人话原因)。
+
+    给 GUI「拖入/选择文件」那一刻用：只读元数据 + 尾部标记，毫秒级
+    （实测 152MB 完整书 0.002s、31.8MB 残缺件 0.04s），把「下载没下完
+    就拖进来」挡在提交之前——否则要等子进程跑到一半才炸，用户在界面上
+    只看到一行红字日志，看不出是自己拖了个半成品（坑点 51）。
+
+    只拦**必然跑不出成品**的三种：空文件 / 读不出或 0 页 / 尾部缺 %%EOF。
+    与 get_pdf_page_count 的分工：那个 0 页时**抛异常**（运行期 error 口径，
+    防线③），这里要的是「能不能进列表」的判断 + 原因，不能拿异常当返回值。
+
+    体检自身出错（PyMuPDF 异常/权限/特殊加密 PDF）一律 warning 后放行：
+    体检的职责是提示，不能自己变成新的拦截面——误判挡住好书比不体检更糟。
+    """
+    try:
+        if os.path.splitext(pdf_path)[1].lower() != ".pdf":
+            return True, ""  # 图片等非 PDF 不归它管
+        size = os.path.getsize(pdf_path)
+        if size == 0:
+            return False, "文件是空的（0 字节）"
+
+        import fitz  # PyMuPDF
+        try:
+            with fitz.open(pdf_path) as doc:
+                pages = doc.page_count
+        except Exception as e:
+            return False, f"PDF 打不开：{type(e).__name__}: {e}"
+        if pages <= 0:
+            return False, "PDF 读出 0 页——多半是下载还没下完，等下完再拖进来"
+
+        with open(pdf_path, "rb") as f:
+            f.seek(max(0, size - _PRECHECK_TAIL_BYTES))
+            tail = f.read()
+        if b"%%EOF" not in tail:
+            return False, (f"PDF 缺尾部结束标记（读到 {pages} 页 / "
+                           f"{size / 1048576:.0f}MB）——多半是下载还没下完，"
+                           "等下完再拖进来")
+        return True, ""
+    except Exception as e:
+        logger.warning("PDF 导入期体检异常，放行交给运行期处理: %s (%s)", pdf_path, e)
+        return True, ""
 
 
 def extract_pdf_text_pages(pdf_path: str, min_chars: int = 20) -> list:

@@ -2,6 +2,9 @@
 """
 import os, sys, json, subprocess, threading, time, re
 from core.mineru_api import DAILY_FILE_CAP
+# 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 51）。
+# 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
+from core.pdf_utils import precheck_pdf
 
 # Windows 下隐藏控制台黑窗口：必须在任何 heavy import 之前执行，
 # 否则启动阶段（导入 tkinterdnd2 等）黑窗会一直可见。start.bat 一闪即退后，
@@ -1610,6 +1613,27 @@ class BatchOCRGUI:
             return
         self._append_files(files, source="drop")
 
+    def _precheck_import(self, paths):
+        """导入期体检 → (放行的路径列表, [(完整路径, 原因)])。
+
+        只拦必然跑不出成品的文件（空/0 页/缺 %%EOF）；体检自身出错一律放行，
+        契约见 core.pdf_utils.precheck_pdf——误判挡住好书比不体检更糟。
+        拦下列表给的是**完整路径**（不是文件名）：用户选「仍要导入」时
+        要原样放回，不能再靠文件名回查——同目录重名文件会回查串号。
+        """
+        good, bad = [], []
+        for p in paths:
+            try:
+                ok, reason = precheck_pdf(p)
+            except Exception as e:
+                logger.warning("导入期体检调用失败，放行: %s (%s)", p, e)
+                ok, reason = True, ""
+            if ok:
+                good.append(p)
+            else:
+                bad.append((p, reason))
+        return good, bad
+
     def _append_files(self, files, source="dialog"):
         """追加文件到导入列表（去重），同步 input_var 和文件列表 UI。"""
         VALID_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
@@ -1637,7 +1661,34 @@ class BatchOCRGUI:
             added.append(norm)
 
         if added:
+            # 导入期体检：下载没下完的 PDF 当场拦下并说清原因（坑点 51）。
+            # 不拦的话用户只能看到日志里一句「文本识别异常」，界面全程无感。
+            added, bad = self._precheck_import(added)
+            if bad:
+                force = messagebox.askyesno(
+                    "有文件可能没下载完",
+                    "以下文件看起来没下载完，导入后大概率跑不出成品：\n\n"
+                    + "\n".join(f"· {os.path.basename(p)}\n    {r}"
+                                for p, r in bad[:5])
+                    + (f"\n…另有 {len(bad) - 5} 个" if len(bad) > 5 else "")
+                    + "\n\n是「下载还没下完」的话，等下完再拖进来。\n"
+                      "确定仍要导入吗？（选「否」＝丢弃这些文件）",
+                    default="no")
+                if force:
+                    added = added + [p for p, _ in bad]
+                else:
+                    skipped += len(bad)
+                    self._update_status(
+                        f"拦下 {len(bad)} 个疑似未下载完的文件"
+                        "（等下载完成再导入）")
+                    logger.info("导入期拦下未下载完文件 %d 个: %s",
+                                len(bad), [os.path.basename(p) for p, _ in bad])
+
+        if added:
             all_paths = list(existing)
+            for p in added:
+                if p not in all_paths:
+                    all_paths.append(p)
             self.input_var.set("|".join(all_paths))
             msg = f"已导入 {len(all_paths)} 个文件（新增 {len(added)}）"
             if skipped:
@@ -1652,9 +1703,8 @@ class BatchOCRGUI:
                 for p in added:
                     self._add_task_row(os.path.basename(p), p)
                 self._recount_task_header()
-        elif skipped:
+        elif skipped and not bad:
             self._update_status(f"跳过 {skipped} 个不支持的文件类型")
-
     def _clear_files(self):
         self.input_var.set("")
         self._refresh_file_list()
