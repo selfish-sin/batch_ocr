@@ -44,7 +44,7 @@ from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
-from core.utils import setup_logging, ensure_dir, Timer
+from core.utils import setup_logging, ensure_dir, Timer, page_hint
 
 logger = logging.getLogger(__name__)
 
@@ -79,25 +79,6 @@ def _fail_reason(*parts, limit=200) -> str:
     s = out.splitlines()[0]
     s = re.sub(r"^(run_recognize|run_output|uncaught)\s*[:：]\s*", "", s)
     return s[:limit]
-
-
-def _page_hint(pages, head=5) -> str:
-    """页码清单 → 短提示（1-5、8、10-12、…共 88 页），避免几百页刷屏。"""
-    pages = sorted(set(int(p) for p in pages))
-    if not pages:
-        return ""
-    runs, start, prev = [], pages[0], pages[0]
-    for p in pages[1:]:
-        if p == prev + 1:
-            prev = p
-            continue
-        runs.append((start, prev))
-        start = prev = p
-    runs.append((start, prev))
-    head_txt = "、".join(str(a) if a == b else f"{a}-{b}" for a, b in runs[:head])
-    if len(runs) > head:
-        head_txt += f"…共 {len(pages)} 页"
-    return head_txt
 
 
 # v2 六阶段的 GUI 显示名（F4 契约）
@@ -1422,7 +1403,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     ep = sorted(int(p) for p in stats["errors"])
                     fr["partial_reason"] = _fail_reason(
                         f"识别未完成 {len(ep)} 页"
-                        f"（第 {_page_hint(ep)} 页），原因见日志区红色行")
+                        f"（第 {page_hint(ep)} 页），原因见日志区红色行")
             elif st == "output":
                 _, res = run_output(db, fp, output_dir, force=force,
                                     formats=formats)

@@ -2,9 +2,34 @@
 工具函数
 """
 
+import re
 import time
 import logging
 from pathlib import Path
+
+
+def page_hint(pages, head=5) -> str:
+    """页码清单 → 短提示（1-3、7、10-12、…共 88 页），避免几百页刷屏。
+
+    连续页码算「一段」不按页数截断——800 页连成一段要显示 1-800，
+    按页数截断反而把「缺了 1~800 页」这种最坏情况显示成「缺 1~5 页」。
+    两侧共用（GUI 失败原因展示 / main.py 部分失败上报），口径必须一致。
+    """
+    pages = sorted(set(int(p) for p in pages or []))
+    if not pages:
+        return ""
+    runs, start, prev = [], pages[0], pages[0]
+    for p in pages[1:]:
+        if p == prev + 1:
+            prev = p
+            continue
+        runs.append((start, prev))
+        start = prev = p
+    runs.append((start, prev))
+    text = "、".join(str(a) if a == b else f"{a}-{b}" for a, b in runs[:head])
+    if len(runs) > head:
+        text += f"…共 {len(pages)} 页"
+    return text
 
 
 def setup_logging(level="INFO", log_file=None):

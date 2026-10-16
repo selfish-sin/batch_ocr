@@ -11,9 +11,10 @@
 import unittest
 
 import gui
-from gui import (fail_advice, format_failed_lines, record_file_reason,
-                 settlement_snapshot)
-from main import _fail_reason, _page_hint
+from core.utils import page_hint
+from gui import (fail_advice, format_failed_lines, normalize_reason,
+                 record_file_reason, settlement_snapshot)
+from main import _fail_reason
 
 
 class RecordFileReasonTests(unittest.TestCase):
@@ -144,12 +145,47 @@ class MainReasonHelperTests(unittest.TestCase):
         self.assertEqual(_fail_reason(None, ""), "")
 
     def test_page_hint_ranges(self):
-        self.assertEqual(_page_hint([1, 2, 3, 7]), "1-3、7")
-        self.assertEqual(_page_hint([]), "")
+        self.assertEqual(page_hint([1, 2, 3, 7]), "1-3、7")
+        self.assertEqual(page_hint([]), "")
         # 连续页码算「一段」，不按页数截断：800 页连成一段要显示 1-800
-        self.assertEqual(_page_hint(list(range(1, 801))), "1-800")
+        self.assertEqual(page_hint(list(range(1, 801))), "1-800")
         # 段数超上限才折叠（隔页分布才是碎段场景）
-        self.assertIn("共", _page_hint(list(range(1, 40, 2))))
+        self.assertIn("共", page_hint(list(range(1, 40, 2))))
+
+
+class NormalizeReasonTests(unittest.TestCase):
+    """DB 原始失败串 → 人话。样本全部取自真实库 35 本失败的 error_msg。"""
+
+    def test_failed_pages_becomes_plain_chinese(self):
+        got = normalize_reason("recognize failed pages: [242, 340]")
+        self.assertEqual(got, "识别未完成 2 页（第 242、340 页）")
+
+    def test_failed_pages_contiguous_runs(self):
+        got = normalize_reason("recognize failed pages: [2, 3, 4, 5]")
+        self.assertIn("2-5", got)
+
+    def test_stage_prefix_translated(self):
+        got = normalize_reason("run_output: pipeline: assemble_blocks: page_blocks 为空")
+        self.assertTrue(got.endswith("（出书阶段）"), got)
+
+    def test_uncaught_translated(self):
+        self.assertTrue(
+            normalize_reason("uncaught: [Errno 22] Invalid argument").endswith("（未捕获）"))
+
+    def test_real_world_samples_all_get_advice(self):
+        """真实库里出现过的失败串，每一个都要能落到建议上。"""
+        samples = [
+            "recognize failed pages: [242, 340]",
+            "uncaught: [Errno 22] Invalid argument",
+            "uncaught: 'NoneType' object is not subscriptable",
+            "run_output: pipeline: No module named 'markdown'",
+            "run_output: pipeline: assemble_blocks: page_blocks 为空——上游识别 0 页或结果未落库，拒绝空组装",
+            "run_recognize: PDF 页数为 0（文件残缺或损坏？）: C:/x.pdf",
+            "run_recognize: Failed to open file 'C:/y.pdf' as type pdf.",
+        ]
+        for s in samples:
+            r = normalize_reason(s)
+            self.assertTrue(fail_advice(r), f"无建议：{s} → {r}")
 
 
 class GuiRenderedLineTests(unittest.TestCase):

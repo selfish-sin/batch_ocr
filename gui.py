@@ -5,6 +5,7 @@ from core.mineru_api import DAILY_FILE_CAP
 # 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 51）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
+from core.utils import page_hint
 
 # Windows 下隐藏控制台黑窗口：必须在任何 heavy import 之前执行，
 # 否则启动阶段（导入 tkinterdnd2 等）黑窗会一直可见。start.bat 一闪即退后，
@@ -178,12 +179,15 @@ def format_review_lines(review_books, limit=5):
 #   ② main.py 的 [STATUS] reason=（结构化权威，失败那一刻发）
 #   ③ 结算时从 DB 只读拉 error_msg（覆盖部分页失败等 GUI 没见到行的路径）
 _FAIL_ADVICE = (
+    ("识别未完成", "部分页识别失败——重跑该书；反复失败查引擎或额度"),
+    ("recognize failed pages", "部分页识别失败——重跑该书"),
     ("页数为 0", "文件没下载完——等下载完成再重新导入"),
     ("下载还没下完", "文件没下载完——等下载完成再重新导入"),
     ("尾部结束标记", "PDF 尾部缺失，下载未完成——重新下载"),
     ("%%EOF", "PDF 尾部缺失，下载未完成——重新下载"),
     ("残缺", "文件残缺——重新下载"),
     ("打不开", "文件可能已损坏或格式不支持——换文件或重新下载"),
+    ("Failed to open file", "源文件打不开——可能已移动、删除或下载未完成"),
     ("encrypted", "PDF 已加密——先解密再导入"),
     ("加密", "PDF 已加密——先解密再导入"),
     ("额度", "MinerU 今日额度用尽——可改走本地引擎或明天再跑"),
@@ -193,10 +197,38 @@ _FAIL_ADVICE = (
     ("块失败", "云端分块解析失败——重跑该书"),
     ("上传", "上传失败（多为网络或体积）——重跑该书"),
     ("超时", "超时——重跑该书"),
+    ("timeout", "超时——重跑该书"),
+    ("[Errno 22]", "子进程输出通道断开（多为 GUI 被关/管道破裂）——重跑该书"),
+    ("Invalid argument", "子进程输出通道断开——重跑该书"),
+    ("No module named", "运行环境缺依赖——装上依赖后重跑"),
+    ("page_blocks 为空", "上游 0 页或结果未落库——查该书识别日志与源文件"),
+    ("NoneType", "代码内部空指针——查日志区该书的第一条错误行"),
     ("磁盘", "磁盘/IO 问题——检查剩余空间后重跑"),
     ("不存在", "源文件已被移动或删除——重新导入"),
     ("No such file", "源文件已被移动或删除——重新导入"),
 )
+
+
+def normalize_reason(reason: str) -> str:
+    """DB/日志里的原始失败串 → 人话一行。
+
+    为什么要这一步：`error_msg` 存的是给机器看的串，真实库 35 本失败里
+    最常见的一条是 `recognize failed pages: [242, 340]`——用户看不懂这是
+    「缺了 242 和 340 两页」，也匹配不到任何建议。原始串仍留在 DB 里，
+    这里只做展示层改写，不改数据。
+    """
+    r = (reason or "").strip()
+    m = re.match(r"^recognize failed pages:\s*\[([\d,\s]+)\]", r)
+    if m:
+        pages = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        if pages:
+            return f"识别未完成 {len(pages)} 页（第 {page_hint(pages)} 页）"
+    m = re.match(r"^(run_recognize|run_output|uncaught)\s*[:：]\s*(.+)$", r, re.S)
+    if m:
+        stage = {"run_recognize": "识别阶段", "run_output": "出书阶段",
+                 "uncaught": "未捕获"}[m.group(1)]
+        return f"{m.group(2).strip()}（{stage}）"
+    return r
 
 
 # 日志模块的行首是「MM-DD HH:MM:SS [LEVEL] logger: 消息」，日期段可选
@@ -228,7 +260,7 @@ def record_file_reason(store, filename, reason, limit=8):
     """
     if not filename:
         return []
-    r = re.sub(r"\s+", " ", str(reason or "")).strip()
+    r = re.sub(r"\s+", " ", normalize_reason(reason)).strip()
     if not r:
         return store.get(filename, [])
     lst = store.setdefault(filename, [])
