@@ -105,6 +105,15 @@ db 页记录
 - **书名归一**（`core/generation/title.py`）：`resolve_book_title(filename, llm_title)` 定书内显示书名——① 结构恢复 ④ 的 LLM 本就要求输出 `book_title`（此前被丢弃，现透传并随 outline 缓存持久化，零额外调用）；② 规则清洗去下载站/格式/ISBN/编号/副本序号噪音，保留「第X版」「卷（2）」；③ 原名兜底，绝不出空书名。校验：LLM 书名须过 `is_sane_title`，且**丢了版本信息**（清洗版包含它）时不采信。只影响 dc:title/封面/md·txt 兜底标题/`report["book_title"]`，**输出文件名与 book id 仍按源文件名**（归属稳定）。
 - **封面**（`core/generation/cover.py` + pipeline `_resolve_cover`）：定档=显式 `cover_path` > 源文件同名图（`书.pdf`→`书.jpg/.png`，**不认泛化 `cover.*`**，避免同目录多书串封面）> 按书名自动生成 > 无。自动封面 1200×1800 JPEG，古典配色按书名哈希（同书可复现）、书名自动字号/折行（括号组不劈、末行不出孤字），缓存于 `<output>/assets/covers/`（内容寻址，版式改动 +1 `COVER_VERSION` 失效）。无 CJK 字体/渲染异常一律返回 None（BATCH_OCR_COVER_FONT 可指定字体），绝不连坐出书；`EpubOptions.auto_cover=False` 可关。报告记 `report["cover"]={mode,path}`。
 
+### output 目录布局（产物根 = CLI/GUI 的 `--output`）
+
+- 成品：`markdown/{name}.md`（同目录 `images/` 是它引用的图片副本，移走即缺图）、`epub/{name}.epub`（含自动封面）、`txt/{name}.txt`
+- 资产：`assets/images`（内容哈希共享库，md/epub 的图源）、`assets/covers`（自动封面缓存）
+- 状态：`batch_ocr.db`(+wal/shm，GUI/CLI 共用，**动之前先退出程序**)、`structure_cache/`(LLM 大纲缓存)、`usage/`(用量记账)、`.output-ownership/`(归属索引 + 每源一个 lock，锁靠 msvcrt 字节锁、占位文件可清)
+- 人工：`_custom/`（`校对版/` `纯净版/` `cleaned/` 手工整理稿）、`quality_audit/`（审计留档，docs 引用）
+- 可删：`__pycache__`、`.output-ownership/*.lock` 中 ≥7 天未动的；禁删：`markdown/images`（md 的图）、`assets/images`（导出源）、`batch_ocr.db`
+- 根目录 `_README.txt` 是同一份口径的本地副本（`output/` 被 .gitignore，不进 Git）
+
 ## 关键文件
 
 | 文件 | 作用（何时读） |

@@ -48,6 +48,8 @@ PROTECTED_OUTPUT_SUBDIRS = (
     "output/structure_cache",
     "output/.output-ownership",
     "output/logs",
+    "output/_custom",        # 人工整理稿（校对版/纯净版/cleaned），工具不读不写
+    "output/quality_audit",  # 质量审计留档，docs 里有引用
 )
 
 # 下划线前缀 = 疑似历史备份/调试残留。空目录也归这里，**不自动判定为无用**。
