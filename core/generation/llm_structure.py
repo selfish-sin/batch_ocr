@@ -23,6 +23,8 @@ SYSTEM_PROMPT = """你是专业的书籍结构分析引擎。你的任务是分�
 - outline 只要卷/章两级：level 1=部件(卷/篇)，level 2=章；不要输出节/小节条目
   （全书 outline 控制在 60 条以内，宁缺勿滥）
 - page_hint 是该标题可能出现的页码（1-based，按给出材料的页码），不确定填 null
+- book_title 输出这本书**规范的书名**：去掉下载站名、文件格式、编号、副本序号等噪音，
+  保留「第X版」「卷/册」等信息；材料里明确写着书名（版权页/扉页/目录页眉）时以材料为准
 - 如果这本书没有明确的章节结构（如小说、散文、书信集），outline 返回空数组 []，
   这是完全合法的答案，不要硬凑
 - 输出严格的 JSON，不加任何解释文字、不用 markdown 围栏"""
@@ -203,7 +205,9 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
     """跑 ④ 阶段：cascade 重出 + 质检门带反馈重试回路。
 
     返回：
-    - ok=True: outline/mode/toc_pages/front_matter_end_hint/back_matter_start_hint/llm_calls
+    - ok=True: outline/mode/toc_pages/front_matter_end_hint/back_matter_start_hint/
+      llm_calls/book_title（LLM 给的规范书名，零额外调用的副产物；校验在
+      core/generation/title.py，此处只透传）
     - ok=False: error=error_type 或 "quality_gate_exhausted"（pipeline 决定降级）
     - gate_forced=True：质检门误杀放行（LLM 坚持无章节但证据矛盾，按 no_chapters 放行不阻断）
     """
@@ -232,7 +236,7 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
             return {"ok": False, "outline": [], "mode": None, "toc_pages": [],
                     "front_matter_end_hint": None, "back_matter_start_hint": None,
                     "llm_calls": llm_calls, "error": result.get("error_type"),
-                    "gate_forced": False}
+                    "book_title": None, "gate_forced": False}
 
         outline = result.get("outline")
         if not isinstance(outline, list):
@@ -255,7 +259,8 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
                     "toc_pages": toc_pages,
                     "front_matter_end_hint": result.get("front_matter_end_hint"),
                     "back_matter_start_hint": result.get("back_matter_start_hint"),
-                    "llm_calls": llm_calls, "error": None, "gate_forced": False}
+                    "llm_calls": llm_calls, "error": None,
+                    "book_title": result.get("book_title"), "gate_forced": False}
 
         if outline:
             all_empty = False
@@ -271,10 +276,12 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
         # 质检门误杀防护（计划 §10）：LLM 坚持无章节，放行不阻断，标 gate_forced
         return {"ok": True, "outline": [], "mode": "no_chapters", "toc_pages": [],
                 "front_matter_end_hint": None, "back_matter_start_hint": None,
-                "llm_calls": llm_calls, "error": None, "gate_forced": True}
+                "llm_calls": llm_calls, "error": None,
+                "book_title": result.get("book_title"), "gate_forced": True}
     return {"ok": False, "outline": [], "mode": None, "toc_pages": [],
             "front_matter_end_hint": None, "back_matter_start_hint": None,
-            "llm_calls": llm_calls, "error": "quality_gate_exhausted", "gate_forced": False}
+            "llm_calls": llm_calls, "error": "quality_gate_exhausted",
+            "book_title": result.get("book_title"), "gate_forced": False}
 
 
 def extract_glm_headings(pages: list[dict]) -> list[dict]:

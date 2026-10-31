@@ -82,13 +82,19 @@ def render_txt(chapters: list[dict], book_title: str = "") -> str:
 def pack_epub(chapters: list[dict], filename: str, output_dir: str,
               options: "EpubOptions | None" = None,
               cover_path: str | None = None,
-              images_dir: str | None = None) -> tuple[str, dict]:
+              images_dir: str | None = None, *,
+              book_title: str | None = None,
+              creator: str | None = None) -> tuple[str, dict]:
     """把已切好的章打包为 EPUB3 + epubcheck 硬验收。
 
     images_dir：图片资产目录（output/assets/images）。**必须显式传入**——交付是在
     临时 staging 目录里渲染的（见 OutputTarget.generate），staging 下没有 assets/，
     靠 output_dir 推出来的路径必然落空、图片会被当死链静默删光。不传则退回
     `<output_dir>/assets/images`（仅直接调用/测试用）。
+
+    book_title：书内显示书名（dc:title / book id 之外的元数据）。缺省退回 filename；
+    归一后的书名只影响元数据，**输出文件名与 book id 始终按 filename**（归属稳定）。
+    creator：作者，缺省（None）从书名逗号后缀推断；显式传 "" 表示确实没有作者。
 
     返回 (文件绝对路径, {"pass": bool, "message": str})。
     """
@@ -128,9 +134,9 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
 
     book_id = "urn:batch_ocr:" + hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    opf = _build_opf(book_id, filename, chapters, modified,
+    opf = _build_opf(book_id, book_title or filename, chapters, modified,
                      cover_path=cover_path, rights=options.rights,
-                     image_names=sorted(images))
+                     image_names=sorted(images), creator=creator)
     nav = _build_nav(chapters)
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:

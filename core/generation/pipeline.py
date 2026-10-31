@@ -10,8 +10,10 @@ progress_cb 协议（供 GUI/CLI 消费）：
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from core.epub_generator import EpubOptions
 from core.generation.assemble import assemble_blocks, delivery_verdict
@@ -27,6 +29,8 @@ from core.generation.polish import (
 from core.generation.providers import LLMCascade, load_struct_layers
 from core.generation.render import pack_epub, render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
+
+logger = logging.getLogger(__name__)
 
 
 class GenerateOptions:
@@ -50,6 +54,33 @@ class GenerateOptions:
         self.epub_options = epub_options or EpubOptions()
         self.cover_path = cover_path
         self.save_report_path = save_report_path
+
+
+def _resolve_cover(title: str, author: str, options: GenerateOptions,
+                   output_dir: str, images_dir: str | None,
+                   chapters: int) -> tuple[str | None, str]:
+    """定封面：显式传入 > 源文件同名图 > 按书名自动生成 > 无。
+
+    title/author 用**归一后的书内书名**（见 title.resolve_book_title），不用原始文件名。
+    自动生成的封面与图片资产同库（<output>/assets/covers/），内容寻址命名，
+    重复输出同一本书直接复用；生成失败只是没封面，不影响出书。
+    返回 (封面路径|None, 来源说明) 供 report 记账。
+    """
+    if options.cover_path:
+        return options.cover_path, "explicit"
+    if options.file_path:
+        from core.generation.cover import find_sibling_cover
+        found = find_sibling_cover(options.file_path)
+        if found:
+            return found, "source_file"
+    if not options.epub_options.auto_cover:
+        return None, "none"
+    from core.generation.cover import generate_cover
+    kicker = f"OCR 精校 · 全 {chapters} 章" if chapters > 1 else "OCR 精校 · 电子书"
+    cache_dir = (Path(images_dir).parent / "covers" if images_dir
+                 else Path(output_dir) / "assets" / "covers")
+    path = generate_cover(title, cache_dir, author=author, kicker=kicker)
+    return (path, "generated") if path else (None, "none")
 
 
 def _emit(progress_cb, payload: dict) -> None:
@@ -114,6 +145,7 @@ def generate(output_dir: str, filename: str, pages: list,
         "chapters": [],
         "recognition": {"pending_pages": 0, "error_pages": 0},
         "epubcheck": {"pass": True, "message": ""},
+        "cover": {"mode": "none", "path": None},
     }
 
     # ── ① collect ──
@@ -154,13 +186,18 @@ def generate(output_dir: str, filename: str, pages: list,
 
     # ── ④ llm_structure（含缓存）──
     t0 = time.time()
-    book_title = filename
+    # 书名先用规则清洗版：喂给 LLM 的提示就不带下载站/格式噪音，
+    # LLM 顺带产出的规范书名在 ④ 之后合并（零额外调用，见 title.resolve_book_title）
+    from core.generation.title import resolve_book_title
+    title_info = resolve_book_title(filename)
+    book_title = title_info["title"]
     ran_llm = False          # 本轮是否真的调过 LLM（决定要不要写缓存）
     structure = {
         "outline": [], "mode": None, "toc_pages": [],
         "loose_toc_pages": list(evidence["toc_pages"]),
         "front_matter_end_hint": None, "back_matter_start_hint": None,
         "cache_hit": False, "llm_calls": [], "gate_forced": False,
+        "llm_book_title": None,
     }
     if options.structure == "none":
         # 显式跳过 ④：直接走降级切章
@@ -178,6 +215,7 @@ def generate(output_dir: str, filename: str, pages: list,
                 "front_matter_end_hint": cached.get("front_matter_end_hint"),
                 "back_matter_start_hint": cached.get("back_matter_start_hint"),
                 "gate_forced": bool(cached.get("gate_forced")),
+                "llm_book_title": cached.get("llm_book_title"),
                 "_restored_degradation": cached.get("degradation"),
                 "cache_hit": True,
             })
@@ -194,6 +232,8 @@ def generate(output_dir: str, filename: str, pages: list,
                 structure.update({
                     "llm_calls": rec_struct.get("llm_calls") or [],
                     "gate_forced": bool(rec_struct.get("gate_forced")),
+                    # LLM 顺带产出的规范书名（成功/降级都留着，校验在 title 模块）
+                    "llm_book_title": rec_struct.get("book_title"),
                 })
                 if rec_struct.get("ok"):
                     structure.update({
@@ -216,6 +256,13 @@ def generate(output_dir: str, filename: str, pages: list,
     _emit(progress_cb, {"type": "stage", "stage": "llm",
                         "cache_hit": structure["cache_hit"],
                         "calls": len(structure["llm_calls"])})
+
+    # ── 书名定稿：LLM 书名（④ 副产物，零额外调用）优先，规则清洗版兜底 ──
+    title_info = resolve_book_title(filename, structure.get("llm_book_title"))
+    book_title = title_info["title"]
+    report["book_title"] = title_info
+    if title_info["source"] == "llm":
+        logger.info("书名归一：%s → %s（LLM）", filename, book_title)
 
     # 结构模式判定（含降级）与 degradation 记账
     mode = structure.get("mode")
@@ -240,6 +287,7 @@ def generate(output_dir: str, filename: str, pages: list,
     if ran_llm:
         save_outline_cache(options.cache_dir, cache_key, {
             "book": book_title, "content_hash": cache_key,
+            "llm_book_title": structure.get("llm_book_title"),
             "outline": structure["outline"],
             "structure_mode": mode,
             "toc_pages": structure["toc_pages"],
@@ -282,11 +330,19 @@ def generate(output_dir: str, filename: str, pages: list,
         md_text, _ = resolve_own_image_refs(md_text, images_dir)
     txt_text = render_txt(assembled["chapters"], book_title)
     epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
+    cover_path, cover_mode = None, "none"
     if options.epub:
+        cover_path, cover_mode = _resolve_cover(
+            book_title, title_info["author"], options, output_dir, images_dir,
+            len(assembled["chapters"]))
+        # filename 决定输出路径与 book id（归属稳定），book_title 只进元数据
         epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
                                          output_dir, options.epub_options,
-                                         options.cover_path,
-                                         images_dir=images_dir)
+                                         cover_path, images_dir=images_dir,
+                                         book_title=book_title,
+                                         creator=title_info["author"])
+    report["cover"] = {"mode": cover_mode,
+                       "path": str(cover_path) if cover_path else None}
     report["epubcheck"] = epubcheck
     stages["render"] = {"ms": int((time.time() - t0) * 1000),
                         "epubcheck": epubcheck["pass"]}

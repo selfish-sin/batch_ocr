@@ -69,6 +69,9 @@ class EpubOptions:
     rights: str = "OCR 识别生成，仅供学习参考"
     # v2 管线：结构恢复方式（"llm" 默认走 ④；"none" 跳过 LLM 直接降级切章）
     structure: str = "llm"
+    # 未提供封面图时按书名自动生成封面（core/generation/cover.py）。
+    # 关掉即回到「无封面」的旧行为。
+    auto_cover: bool = True
 
 
 # ─── 通用语义化 CSS ───
@@ -855,10 +858,24 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
     )
 
 
+def split_title_author(title: str) -> tuple[str, str]:
+    """拆书名/作者：文件名常是「书名,作者」或「书名（第X版）人卫十四五 作者」。
+
+    作者口径沿用旧行为——只认最后一个逗号后的短片段（≤20 字），
+    其余情况整串当书名。EPUB 元数据与自动封面共用这一份判断。
+    """
+    if "," in title:
+        head, tail = title.rsplit(",", 1)
+        if len(tail.strip()) <= 20 and tail.strip():
+            return head.strip(), tail.strip()
+    return title, ""
+
+
 def _build_opf(book_id: str, title: str, chapters: list[dict],
                modified: str, cover_path: str | None = None,
                rights: str = "OCR 识别生成，仅供学习参考",
-               image_names: list[str] | None = None) -> str:
+               image_names: list[str] | None = None,
+               creator: str | None = None) -> str:
     """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章（+ 图片），spine 含全部章。
 
     EPUB3 必填：version=3.0、dcterms:modified、nav(properties=nav)。
@@ -867,6 +884,8 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     image_names：正文内嵌图片（OEBPS/Images/ 下的文件名）——**必须逐个进 manifest**，
                  否则 epubcheck 报 RSC-008（未被 manifest 引用的资源）/RSC-007（引用不存在的资源）。
     rights：版权声明，可配（通用材料覆盖默认 OCR 口径）。
+    creator：作者；None 表示「从书名逗号后缀推断」，显式 "" 表示确实没有作者
+             （书名已被归一成不含作者的干净书名时必须显式传）。
     """
     manifest_items = [
         '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
@@ -897,19 +916,14 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
         f'<itemref idref="chap-{i}"/>' for i in range(len(chapters))
     )
 
-    # 从 title 中提取作者（文件名中通常含作者名）
-    # 格式：「书名（第X版）人卫十四五 作者1,作者2」
-    creator = ""
-    if "," in title:
-        # 尝试提取作者：最后一个逗号后的内容
-        parts = title.rsplit(",", 1)
-        if len(parts) == 2 and len(parts[1].strip()) <= 20:
-            creator = parts[1].strip()
-
-    # 清理书名（去掉作者部分）
-    clean_title = title
-    if creator:
-        clean_title = title.rsplit(",", 1)[0].strip()
+    # 书名列里通常夹带作者（「书名（第X版）人卫十四五 作者1,作者2」）：
+    # 拆法与自动封面共用 split_title_author 一份判断。
+    # creator 显式传入（含 ""）时以调用方为准——书名已被 title 模块归一、
+    # 不再带作者后缀，此时不能再从书名里猜。
+    clean_title, derived_creator = split_title_author(title)
+    if creator is None:
+        creator = derived_creator
+    creator = creator.strip()
 
     meta_extra = ""
     if creator:

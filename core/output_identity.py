@@ -26,7 +26,10 @@ _PAGE_FIELDS = ("page_num", "ocr_status", "ocr_text", "ocr_md_text",
 # 2: 云端 HTML 表格与本地 <fcel> 表格方言统一转 markdown 表格（2026-10-10）
 # 3: 图片交付——R3 保留自有 images/<sha> 引用（清掉的是残留死链），
 #    MD 随附 images/ 目录、EPUB 内嵌 OEBPS/Images（2026-10-10）
-OUTPUT_RULES_VERSION = 3
+# 4: EPUB 自动封面（无封面图时按书名生成并进 OEBPS/Images/cover.jpg）
+#    + 书名归一（dc:title 用清洗/LLM 书名）——旧成品既没封面也是脏书名，
+#    不 +1 会一直「已跳过」拿不到新成品（2026-10-31）
+OUTPUT_RULES_VERSION = 4
 
 
 @contextmanager

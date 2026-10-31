@@ -102,6 +102,8 @@ db 页记录
 - 切片语义：下一章锚点页的 [0,锚点行) 归前一章（锚点在行 0 时整页属下一章）。
 - 守恒口径：分母 = 非错误、非空白、非目录页（宽松 ∪ LLM toc_pages）、非图表占位页的字符数；<95% 先把被跳过页追加进相邻章重算 → 仍不足尾章收编 → 仍 <95% 标「需复核」但照常出书。
 - 无 outline：GLM 页 level≤2 标题切章（norm 去重）；再无 → 整本一章。
+- **书名归一**（`core/generation/title.py`）：`resolve_book_title(filename, llm_title)` 定书内显示书名——① 结构恢复 ④ 的 LLM 本就要求输出 `book_title`（此前被丢弃，现透传并随 outline 缓存持久化，零额外调用）；② 规则清洗去下载站/格式/ISBN/编号/副本序号噪音，保留「第X版」「卷（2）」；③ 原名兜底，绝不出空书名。校验：LLM 书名须过 `is_sane_title`，且**丢了版本信息**（清洗版包含它）时不采信。只影响 dc:title/封面/md·txt 兜底标题/`report["book_title"]`，**输出文件名与 book id 仍按源文件名**（归属稳定）。
+- **封面**（`core/generation/cover.py` + pipeline `_resolve_cover`）：定档=显式 `cover_path` > 源文件同名图（`书.pdf`→`书.jpg/.png`，**不认泛化 `cover.*`**，避免同目录多书串封面）> 按书名自动生成 > 无。自动封面 1200×1800 JPEG，古典配色按书名哈希（同书可复现）、书名自动字号/折行（括号组不劈、末行不出孤字），缓存于 `<output>/assets/covers/`（内容寻址，版式改动 +1 `COVER_VERSION` 失效）。无 CJK 字体/渲染异常一律返回 None（BATCH_OCR_COVER_FONT 可指定字体），绝不连坐出书；`EpubOptions.auto_cover=False` 可关。报告记 `report["cover"]={mode,path}`。
 
 ## 关键文件
 
@@ -114,6 +116,8 @@ db 页记录
 | `core/generation/assemble.py` | 锚点切章 + 守恒 + delivery_verdict（硬交付线） |
 | `core/generation/polish.py` | 逐页规整 + outline 缓存（compute_cache_key/load/save） |
 | `core/generation/render.py` | render_markdown + render_txt + pack_epub + epubcheck 硬验收（render_txt 直出纯文本，不经 TOC/锚点）。pack_epub 内嵌图片到 OEBPS/Images 并逐个写 manifest、章内引用改写 `../Images/`；**images_dir 必须显式传入**（交付在 staging 临时目录里渲染，靠 output_dir 推路径必然落空，坑点 47） |
+| `core/generation/cover.py` | 自动封面 generate_cover/find_sibling_cover（版式、配色、折行禁则、缓存；改封面样式或排查「为什么没封面」时读） |
+| `core/generation/title.py` | 书名归一 clean_book_title/is_sane_title/resolve_book_title（改书名清洗规则、LLM 书名采信口径、排查「书名还是脏的」时读） |
 | `core/text_utils.py` | words_to_markdown / clean_publish_markdown（**R1-R13 唯一清洗出口**；R3.5 `html_table_to_markdown`、R3.6 `xiaomi_table_to_markdown`、R3.5b/c 云端裸路径与占位标记）；**自有图片引用**（`images/<sha>`，坑点 46）：R3 先摘引用占位再放回、`own_image_names`/`rewrite_own_image_refs`/`resolve_own_image_refs`（按资产目录收口，MD 与 EPUB 共用一份口径）/ inject_heading_anchors_and_toc / strip_markdown（TXT 去语法，纯文本输出专用）/ is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/output_identity.py` | OutputTarget/output_target：CLI/GUI 成品归属、命名、锁、暂存发布及指纹缓存（改同名输出、缓存/并发生成/重输出时读）。**改清洗/渲染规则必须 +1 `OUTPUT_RULES_VERSION`**（进指纹，否则规则修了已有书重输出仍报「已跳过」，见坑点 43） |
