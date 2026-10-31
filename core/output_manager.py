@@ -71,8 +71,9 @@ def save_markdown_output(output_dir: str, filename: str, pages: list) -> str:
     """
     # 延迟导入避免环：pipeline ① collect 复用本模块 _collect_page_blocks
     from core.generation.pipeline import GenerateOptions, generate
+    from core.output_identity import format_dir
 
-    out_dir = Path(output_dir) / "markdown"
+    out_dir = format_dir(output_dir, "md")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}.md"
 
@@ -89,7 +90,9 @@ def save_txt_output(output_dir: str, filename: str, pages: list) -> str:
     """
     from core.generation.pipeline import GenerateOptions, generate
 
-    out_dir = Path(output_dir) / "txt"
+    from core.output_identity import format_dir
+
+    out_dir = format_dir(output_dir, "txt")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}.txt"
 

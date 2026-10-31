@@ -40,7 +40,8 @@ PROTECTED_PREFIXES = (
 
 # output/ 下的正式产物目录（与可删的测试残留区分开）
 PROTECTED_OUTPUT_SUBDIRS = (
-    "output/markdown",
+    "output/books",      # 成品：books/{markdown,txt,epub}
+    "output/markdown",   # 旧布局，迁移遗留时同样受保护
     "output/epub",
     "output/txt",
     "output/usage",

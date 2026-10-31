@@ -1042,7 +1042,7 @@ _CONTAINER_XML = (
 def save_epub_output(output_dir: str, filename: str, pages: list,
                      options: "EpubOptions | None" = None,
                      cover_path: str | None = None) -> str:
-    """生成 EPUB 电子书。输出 output/epub/{filename}.epub。
+    """生成 EPUB 电子书。输出 output/books/epub/{filename}.epub。
 
     v2 起（.zcode/plans/v2-refactor-final.md T10）：保留旧签名，内部改走
     core.generation.pipeline（结构恢复 + 锚点切章 + 硬交付线），GUI 零改动。

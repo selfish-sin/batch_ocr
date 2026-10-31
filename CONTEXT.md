@@ -107,7 +107,7 @@ db 页记录
 
 ### output 目录布局（产物根 = CLI/GUI 的 `--output`）
 
-- 成品：`markdown/{name}.md`（同目录 `images/` 是它引用的图片副本，移走即缺图）、`epub/{name}.epub`（含自动封面）、`txt/{name}.txt`
+- 成品：`books/markdown/{name}.md`（同目录 `images/` 是它引用的图片副本，移走即缺图）、`books/epub/{name}.epub`（含自动封面）、`books/txt/{name}.txt`；旧布局 `{markdown,epub,txt}/` 首次调用 `output_target()` 时自动迁移（同名不覆盖）
 - 资产：`assets/images`（内容哈希共享库，md/epub 的图源）、`assets/covers`（自动封面缓存）
 - 状态：`batch_ocr.db`(+wal/shm，GUI/CLI 共用，**动之前先退出程序**)、`structure_cache/`(LLM 大纲缓存)、`usage/`(用量记账)、`.output-ownership/`(归属索引 + 每源一个 lock，锁靠 msvcrt 字节锁、占位文件可清)
 - 人工：`_custom/`（`校对版/` `纯净版/` `cleaned/` 手工整理稿）、`quality_audit/`（审计留档，docs 引用）
@@ -175,7 +175,7 @@ python main.py --input ./pdfs --output ./output --repair-blank   # 0.98 阈值�
 python gui.py
 ```
 
-`--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/markdown/{name}.md`、`output/epub/{name}.epub`、`output/txt/{name}.txt`。
+`--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/books/markdown/{name}.md`、`output/books/epub/{name}.epub`、`output/books/txt/{name}.txt`（旧布局由 `output_identity.migrate_legacy_layout` 自动迁移）。
 `--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--force-ocr` 强制硬识别。报告落盘当前由 `GenerateOptions.save_report_path` 控制，CLI 没有 `--save-report` 参数。
 
 ## 坑点表（都有回归用例锁定，改相关代码前先看测试）

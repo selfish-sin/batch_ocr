@@ -3492,11 +3492,13 @@ class BatchOCRGUI:
             for r in files:
                 existing = []
                 out_dir = self.output_var.get() or os.path.abspath("output")
-                md_path = os.path.join(out_dir, "markdown", f"{r.get('filename', '')}.md")
-                if os.path.exists(md_path):
+                # 成品统一在 <out>/books/{markdown,txt,epub}/；旧布局先就地迁移
+                from core.output_identity import book_path, migrate_legacy_layout
+                migrate_legacy_layout(out_dir)
+                stem = r.get("filename", "")
+                if book_path(out_dir, stem, "md").exists():
                     existing.append("md")
-                txt_path = os.path.join(out_dir, "txt", f"{r.get('filename', '')}.txt")
-                if os.path.exists(txt_path):
+                if book_path(out_dir, stem, "txt").exists():
                     existing.append("txt")
                 self.cache_tree.insert("", "end", iid=str(r["id"]), values=(
                     r.get("filename", "")[:60],

@@ -15,8 +15,69 @@ logger = logging.getLogger(__name__)
 
 
 _FORMATS = {"md": "markdown", "txt": "txt", "epub": "epub"}
+# 成品统一收在 <output>/books/ 下（2026-10-31）：根目录只剩 assets/、状态目录与日志，
+# 交付物一眼可见。旧布局 <output>/{markdown,txt,epub} 由 migrate_legacy_layout 迁移。
+BOOKS_DIR = "books"
 _PAGE_FIELDS = ("page_num", "ocr_status", "ocr_text", "ocr_md_text",
                 "ocr_words_json", "ocr_engine", "error_msg")
+
+
+def books_dir(output_dir: str | Path) -> Path:
+    return Path(output_dir) / BOOKS_DIR
+
+
+def format_dir(output_dir: str | Path, fmt: str) -> Path:
+    """某格式成品的目录：<output>/books/{markdown,txt,epub}。"""
+    return books_dir(output_dir) / _FORMATS[fmt]
+
+
+def book_path(output_dir: str | Path, stem: str, fmt: str) -> Path:
+    return format_dir(output_dir, fmt) / f"{stem}.{fmt}"
+
+
+def _move_merge(src: Path, dst: Path) -> int:
+    """可恢复式搬移：逐项合并，同名目标一律跳过（绝不覆盖已有成品）。"""
+    if src.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+        moved = sum(_move_merge(child, dst / child.name) for child in list(src.iterdir()))
+        try:
+            src.rmdir()
+        except OSError:
+            logger.warning("旧输出目录非空，保留待人工处理: %s", src)
+        return moved
+    if dst.exists():
+        logger.warning("迁移跳过同名项（不覆盖）: %s", dst)
+        return 0
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    return 1
+
+
+_MIGRATED_ROOTS: set[str] = set()
+
+
+def migrate_legacy_layout(output_dir: str | Path) -> int:
+    """旧布局 <output>/{markdown,txt,epub} → <output>/books/…（幂等）。
+
+    返回搬移的条目数。同名目标不覆盖（占名机制会另取名，旧文件留着可查）；
+    同一进程内每个根只扫一次——GUI 每次输出都会过 output_target，不必重复扫盘。
+    """
+    root = Path(output_dir)
+    key = os.path.normcase(str(root))
+    if key in _MIGRATED_ROOTS:
+        return 0
+    _MIGRATED_ROOTS.add(key)
+    if not root.is_dir():
+        return 0
+    moved = 0
+    for dirname in _FORMATS.values():
+        old = root / dirname
+        if old.is_dir():
+            moved += _move_merge(old, root / BOOKS_DIR / dirname)
+    if moved:
+        logger.info("输出目录迁移到 %s/：%d 项（旧布局 %s/{markdown,txt,epub}）",
+                    BOOKS_DIR, moved, root.name)
+    return moved
 
 # 输出规则版本：**改动会影响成品内容时 +1**（清洗规则、渲染模板、分章与守恒口径等）。
 # 进指纹参与缓存判定——否则页文本没变、指纹照样命中，「从缓存重输出」交给用户的
@@ -116,7 +177,7 @@ class OutputTarget:
         _atomic_write(self.index_path, json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8"))
 
     def _path(self, stem: str, fmt: str) -> Path:
-        return self.root / _FORMATS[fmt] / f"{stem}.{fmt}"
+        return book_path(self.root, stem, fmt)
 
     def path(self, fmt: str) -> Path:
         return self._path(self.stem, fmt)
@@ -193,7 +254,7 @@ class OutputTarget:
         names = own_image_names(md)
         if not names or not src_dir.is_dir():
             return
-        dst_dir = self.root / _FORMATS["md"]
+        dst_dir = format_dir(self.root, "md")
         copied = 0
         for name in names:
             src, dst = src_dir / Path(name).name, dst_dir / Path(name)
@@ -208,6 +269,7 @@ class OutputTarget:
 
 @contextmanager
 def output_target(output_dir: str, source: str, preferred: str | None = None) -> Iterator[OutputTarget]:
+    migrate_legacy_layout(output_dir)
     identity = os.path.normcase(str(Path(source).resolve()))
     lock_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     with _file_lock(Path(output_dir) / ".output-ownership" / f"{lock_id}.lock"):

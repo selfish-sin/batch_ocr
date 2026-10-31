@@ -99,7 +99,9 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
     返回 (文件绝对路径, {"pass": bool, "message": str})。
     """
     options = options or EpubOptions()
-    out_dir = Path(output_dir) / "epub"
+    from core.output_identity import format_dir
+
+    out_dir = format_dir(output_dir, "epub")
     out_dir.mkdir(parents=True, exist_ok=True)
     # 文件名封顶 60 字符：z-library 式超长书名 + 深层输出目录会撞 Windows 260 路径上限，
     # python 写得出但 epubcheck(java) 打不开（回归实测 File not found）。

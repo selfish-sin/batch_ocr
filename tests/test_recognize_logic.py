@@ -331,7 +331,7 @@ class EmptyShellOutputGuardTests(unittest.TestCase):
                 _, res = run_output(db, fake, tmp, force=True, output_name="a")
             self.assertIn("error", res)
             self.assertIn("无有效内容", res["error"])
-            self.assertFalse((Path(tmp) / "markdown" / "a.md").exists())
+            self.assertFalse((Path(tmp) / "books" / "markdown" / "a.md").exists())
             self.assertFalse(db.is_stage_done(fid, "output"))
             db.close()
 

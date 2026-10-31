@@ -59,6 +59,7 @@ def test_same_batch_names_remain_stable_in_later_single_batch(books):
 
 
 def test_legacy_unowned_output_is_preserved(books):
+    """旧布局的同名成品不被覆盖：迁移到 books/ 后仍原样保留，新输出另取名。"""
     db, sources, out = books
     old = Path(out) / "markdown" / "book.md"
     old.parent.mkdir(parents=True)
@@ -66,8 +67,42 @@ def test_legacy_unowned_output_is_preserved(books):
     db.mark_stage(sources[0][1], "output", "done")
     _, result = run_output(db, sources[0][0], out)
     assert result.get("status") != "skipped"
-    assert Path(result["md"]) != old
-    assert old.read_text(encoding="utf-8") == "Existing unrelated book"
+    migrated = Path(out) / "books" / "markdown" / "book.md"
+    assert Path(result["md"]) != migrated
+    assert migrated.read_text(encoding="utf-8") == "Existing unrelated book"
+    assert not old.exists(), "旧布局目录应已迁空"
+
+
+def test_books_layout_groups_deliverables(books):
+    """成品统一落在 <out>/books/{markdown,txt,epub}/，根目录不再有散落格式目录。"""
+    db, sources, out = books
+    _, result = run_output(db, sources[0][0], out, formats=["md", "txt"])
+    for fmt, path in (("md", result["md"]), ("txt", result["txt"])):
+        assert Path(path).parent == Path(out) / "books" / {"md": "markdown",
+                                                           "txt": "txt"}[fmt]
+    assert not (Path(out) / "markdown").exists()
+    assert not (Path(out) / "txt").exists()
+
+
+def test_migrate_legacy_layout_merges_and_keeps_conflicts(tmp_path):
+    from core.output_identity import migrate_legacy_layout
+
+    out = Path(tmp_path)
+    legacy_md = out / "markdown"
+    legacy_md.mkdir(parents=True)
+    (legacy_md / "a.md").write_text("old a", encoding="utf-8")
+    (legacy_md / "images").mkdir()
+    (legacy_md / "images" / "sha.jpg").write_bytes(b"jpg")
+    # 目标处已有同名成品 → 迁移必须跳过、不覆盖
+    (out / "books" / "markdown").mkdir(parents=True)
+    (out / "books" / "markdown" / "a.md").write_text("new a", encoding="utf-8")
+
+    migrate_legacy_layout(out)
+
+    assert (out / "books" / "markdown" / "a.md").read_text(encoding="utf-8") == "new a"
+    assert (out / "books" / "markdown" / "images" / "sha.jpg").read_bytes() == b"jpg"
+    assert (legacy_md / "a.md").is_file(), "同名冲突项留在旧目录待人工判断"
+    assert migrate_legacy_layout(out) == 0, "同进程内重复调用应为空操作"
 
 
 def test_output_digest_and_changed_page_content_invalidate_cache(books):
