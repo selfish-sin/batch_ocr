@@ -24,6 +24,10 @@ test_output/
 test_output2/
 *.log
 
+# 本机运行状态：任务输出区 + GUI 输入历史（属用户资产，不入库，清理时也不删）
+_jobs/
+.gui_history.json
+
 # 打包产物
 build/
 dist/
