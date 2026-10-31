@@ -3489,12 +3489,12 @@ class BatchOCRGUI:
             if not files:
                 self.ro_status_var.set("缓存中无已完成文件")
                 return
+            from core.output_identity import book_path, migrate_legacy_layout
+            out_dir = self.output_var.get() or os.path.abspath("output")
+            # 成品统一在 <out>/books/{markdown,txt,epub}/；旧布局先就地迁移（进程内只扫一次）
+            migrate_legacy_layout(out_dir)
             for r in files:
                 existing = []
-                out_dir = self.output_var.get() or os.path.abspath("output")
-                # 成品统一在 <out>/books/{markdown,txt,epub}/；旧布局先就地迁移
-                from core.output_identity import book_path, migrate_legacy_layout
-                migrate_legacy_layout(out_dir)
                 stem = r.get("filename", "")
                 if book_path(out_dir, stem, "md").exists():
                     existing.append("md")
