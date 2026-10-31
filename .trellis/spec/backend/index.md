@@ -20,6 +20,7 @@ This directory contains guidelines for batch_ocr backend development. These file
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | Filled |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels, secrets | Filled |
 | [Runtime Regression Contracts](./runtime-regression-contracts.md) | Current CLI/Tkinter PDF fallback, output ownership, completion checks, shared worker state and cold startup | Verified 2026-10-07 |
+| [Cleanup & Deletion Policy](./cleanup-policy.md) | 「什么可以删」的三级分类与四道闸门；配套只读扫描器 `scripts/cleanup_scan.py` | Filled 2026-10-11 |
 
 ---
 
@@ -34,6 +35,7 @@ Before writing any code in the backend:
 5. Read `design.md` for architecture context
 6. Check `implement.md` for current phase tasks
 7. For current CLI/Tkinter recognition, maintenance and output changes, read `runtime-regression-contracts.md`
+8. Before deleting any file/directory, read `cleanup-policy.md` (run `scripts/cleanup_scan.py` first)
 
 ---
 

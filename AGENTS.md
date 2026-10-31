@@ -46,6 +46,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 - **改动前习惯**：用 codegraph 或全局搜索确认没有重复实现，再动手。常量 / 配置单点定义，跨层改动先理清数据流（见 `CONTEXT.md` 第 4、6 节）。
 - **数据库约定**：SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。
 - **错误处理**：OCR / AI 引擎返回带 `error_type`（如 `missing_api_key` / `cooldown` / `network_error` / `sensitive_content`），不要裸抛异常，让 router 走兜底。
+- **删除任何文件/目录前**：先跑 `scripts\cleanup_scan.py`（只读，不删），并读 `.trellis/spec/backend/cleanup-policy.md`。判定靠证据不靠命名——**git 已跟踪的、代码有引用的、mtime 是今天的，一律不删**；`vendor/`、`output/` 正式产物、`_jobs/`、`tools/` 是保护区。拿不准就问用户，不自决。只走可恢复删除。
 
 ## CONTEXT.md 维护（强制）
 

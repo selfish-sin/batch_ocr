@@ -35,9 +35,11 @@ tools/epubcheck/*.zip
 tools/epubcheck/*.jar
 
 # 诊断脚本产物（生成的 epub/md，不入库）
-.zcode/tmp/diag_out/
-.zcode/tmp/e2e_in/
-.zcode/tmp/e2e_out/
+.zcode/tmp/
+
+# 注意：.zcode/tmp/ 下已有 3 个脚本入库（k3_run.py / link_diag.py / wenbing_diag.py），
+# 已跟踪文件不受本规则影响，仍会正常入库与更新。
+# 清理口径见 .trellis/spec/backend/cleanup-policy.md
 
 # vendor：本地模型与推理运行时（体积大，绝不入 git；重建方式见 docs/CUDA_ENV.md）
 vendor/
