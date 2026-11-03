@@ -9,6 +9,9 @@
   A 古籍竖排（宣纸 + 纸纹 + 双线框 + 竖排书名/作者列）
   B 现代大字（深色渐变 + 首字大水印 + 横排大标题 + 暗色光晕）
   C 分栏式（左深色竖排栏 + 右侧宣纸留白）
+- D AI 插画（可选增强）：SenseNova U1.5-Lite 生成纯背景，PIL 叠字；失败/超时/无 Key
+  一律退回程序化模板。背景 PNG 按 title+author 哈希缓存，重跑只重新叠字零成本。
+  `BATCH_OCR_COVER_AI=0` 可整体关掉（离线/不想烧额度时用）。
 - 底行统一「约 N 万字 · 全 M 章」，缺一项只显另一项，都缺显「电子书」。
 - 全图不出现「精校」字样、不盖印章、不加 batch_ocr 注脚（用户明示）。
 - 字体：霞鹜文楷（无 Bold，用 PIL stroke_width 伪粗），可用 BATCH_OCR_COVER_FONT /
@@ -19,6 +22,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import logging
@@ -27,6 +31,8 @@ import re
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+
+from core.env_loader import load_env
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +117,21 @@ _TOKEN_RE = re.compile(
     rf"（[^（）]{{1,12}}）|\([^()]{{1,12}}\)|《[^《》]{{1,20}}》"
     rf"|[A-Za-z0-9][A-Za-z0-9'’.\-]*|[{_CJK}]|[^\s{_CJK}]")
 
+# AI 背景（SenseNova U1.5-Lite，免费档 1500 次/5h）
+_AI_API = "https://token.sensenova.cn/v1/images/generations"
+_AI_MODEL = "sensenova-u1.5-lite"
+_AI_SIZE = "1024x1536"          # 原生 2:3 书封比例
+# 读超时 90s：demo 遇过 180s×2 的长读超时，超过这个等待就该退回程序化模板
+_AI_TIMEOUT = (10, 90)
+_AI_STYLE = (
+    "极简书籍封面背景插画，纯背景，不含任何文字、字母、数字、水印、印章，"
+    "低饱和古典配色，大量留白，竖版构图，画面满铺到边缘，四周无留白边框"
+)
+# 不把书名塞进 prompt：模型见到书名文本容易把字画进图里（文字必须全由 PIL 排）
+_AI_SCENE = "水墨山水与薄雾，远山与水面平远构图，蓝灰单色，纸本质感"
+
 _TOP_LABEL = "电子书"
+_ENV_READY = False
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -505,6 +525,110 @@ def _cover_split(title: str, author: str, meta: str):
     return Image.alpha_composite(img, layer).convert("RGB")
 
 
+def _ai_scrim(img, color: tuple[int, int, int]):
+    """上浅下深的同色压暗层，保证白色标题在插画上也压得住。"""
+    from PIL import Image
+    w, h = img.size
+    alpha = Image.new("L", (1, h))
+    px = alpha.load()
+    t0, m0, b0 = 150, 40, 185
+    for y in range(h):
+        t = y / max(1, h - 1)
+        v = (t0 + (m0 - t0) * (t / 0.35) if t < 0.35
+             else m0 + (b0 - m0) * ((t - 0.35) / 0.65))
+        px[0, y] = int(v)
+    layer = Image.new("RGBA", (w, h), color + (255,))
+    layer.putalpha(alpha.resize((w, h)))
+    return Image.alpha_composite(img.convert("RGBA"), layer)
+
+
+def _cover_ai(title: str, author: str, meta: str, png: bytes):
+    """版式 D：AI 插画背景 + 现代大字叠字（底部实色信息带压平台水印）。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    top, _, accent, _ = _palette(title)
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    scale = max(COVER_W / img.width, COVER_H / img.height)
+    img = img.resize((int(img.width * scale) + 1, int(img.height * scale) + 1),
+                     Image.LANCZOS)
+    left = (img.width - COVER_W) // 2
+    upper = (img.height - COVER_H) // 2
+    img = img.crop((left, upper, left + COVER_W, upper + COVER_H))
+    img = _ai_scrim(img, top)
+
+    # 底部信息带：纯实色，彻底压住免费档右下角「日日新」水印 + 承载底行文字
+    band_top = COVER_H - 210
+    band = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(band)
+    bd.rectangle([0, band_top, COVER_W, COVER_H], fill=top + (255,))
+    bd.rectangle([0, band_top, COVER_W, band_top + 3], fill=accent + (230,))
+    img = Image.alpha_composite(img, band)
+
+    layer = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    ink = (242, 237, 226)
+
+    _spaced_text(d, COVER_W / 2, 214, "AI 插画 · 电子书",
+                 _load_font(30, bold=False), accent + (220,), 0.5)
+
+    raw = re.sub(r"\s+", " ", title).strip()
+    fitted = _fit_title_sized(raw, _HERO_SIZES, _HERO_MAX_WIDTH, _TITLE_MAX_LINES,
+                              _HERO_MAX_HEIGHT, _HERO_LINE_SPACING, _wrap_title_smart)
+    if fitted is None:
+        return None
+    font, lines, line_h = fitted
+    block_h = len(lines) * line_h
+    center = int(COVER_H * 0.44)
+
+    y = center - block_h // 2 + line_h // 2
+    halo = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(halo)
+    for line in lines:
+        hd.text((COVER_W / 2, y), line, font=font, anchor="mm",
+                fill=(8, 6, 4, 150),
+                stroke_width=max(3, font.size // 34), stroke_fill=(8, 6, 4, 150))
+        y += line_h
+    img = Image.alpha_composite(img, halo.filter(ImageFilter.GaussianBlur(10)))
+
+    y = center - block_h // 2 + line_h // 2
+    for line in lines:
+        d.text((COVER_W / 2, y), line, font=font, anchor="mm",
+               fill=(248, 244, 234),
+               stroke_width=max(2, font.size // 48), stroke_fill=(248, 244, 234))
+        y += line_h
+
+    rule_y = center + block_h // 2 + 58
+    d.rectangle([COVER_W / 2 - 72, rule_y, COVER_W / 2 + 72, rule_y + 3],
+                fill=accent + (230,))
+    if author:
+        _spaced_text(d, COVER_W / 2, rule_y + 158, author,
+                     _load_font(38, bold=False), ink + (205,), 0.4)
+    _spaced_text(d, COVER_W / 2, COVER_H - 105, meta,
+                 _load_font(28, bold=False), ink + (165,), 0.4)
+
+    return Image.alpha_composite(img, layer).convert("RGB")
+
+
+def _env_ready() -> None:
+    """把项目根 .env 读进 os.environ（幂等，一次进程一次）。"""
+    global _ENV_READY
+    if _ENV_READY:
+        return
+    _ENV_READY = True
+    try:
+        load_env()
+    except Exception as exc:  # .env 缺失/坏行不影响出书
+        logger.debug("封面：读取 .env 失败，AI 增强不可用：%s", exc)
+
+
+def _ai_api_key() -> str:
+    """AI 生图 Key：BATCH_OCR_COVER_AI=0 时整体关闭，Key 只从 env/.env 取。"""
+    flag = os.environ.get("BATCH_OCR_COVER_AI", "1").strip().lower()
+    if flag in {"0", "false", "off", "no"}:
+        return ""
+    _env_ready()
+    return (os.environ.get("SENSENOVA_API_KEY") or "").strip()
+
+
 def _write_atomic(path: Path, blob: bytes) -> None:
     """临时文件 + os.replace：并发出书不会读到半个文件。"""
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=path.suffix + ".tmp")
@@ -517,16 +641,58 @@ def _write_atomic(path: Path, blob: bytes) -> None:
             os.unlink(tmp)
 
 
+def _ai_background(title: str, author: str, cache_dir: str | Path) -> bytes | None:
+    """取 AI 背景 PNG（先查缓存）；无 Key/超时/接口异常一律返回 None。"""
+    key = _ai_api_key()
+    if not key:
+        return None
+    try:
+        bg_dir = Path(cache_dir) / "bg"
+        cached = bg_dir / (hashlib.sha1(
+            f"{title}|{author}".encode("utf-8")).hexdigest() + ".png")
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached.read_bytes()
+
+        import requests  # 懒加载：不用 AI 路线时零依赖成本
+        resp = requests.post(
+            _AI_API,
+            json={"model": _AI_MODEL, "prompt": f"{_AI_STYLE}：{_AI_SCENE}",
+                  "size": _AI_SIZE, "response_format": "b64_json"},
+            headers={"Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json"},
+            timeout=_AI_TIMEOUT)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        blob = base64.b64decode(resp.json()["data"][0]["b64_json"])
+        bg_dir.mkdir(parents=True, exist_ok=True)  # 只在真有图可写时才建目录
+        _write_atomic(cached, blob)
+        logger.info("封面：AI 背景已缓存 bg=%s size=%dKB", cached.name,
+                    len(blob) // 1024)
+        return blob
+    except Exception as exc:  # 免费档偶发长读超时：不重试，直接退程序化
+        logger.warning("封面：AI 背景不可用，改用程序化模板（%s）", exc)
+        return None
+
+
 def _render_cover(title: str, author: str, chapters: int | None,
-                  words_wan: int | None):
-    """渲染封面图（三模板按书名哈希分配）；无字体返回 None。"""
+                  words_wan: int | None, cache_dir: str | Path):
+    """渲染封面图（AI 优先，失败/无 Key 退程序化三模板）；无字体返回 None。"""
     if _font_file(True) is None and _font_file(False) is None:
         return None
     meta = _meta_line(chapters, words_wan)
-    idx = _template_index(title)
-    builder = (_cover_classic, _cover_modern, _cover_split)[idx]
-    logger.debug("封面：程序化模板 template=%d title=%s", idx, title)
-    img = builder(title, author, meta)
+    img = None
+    bg = _ai_background(title, author, cache_dir)
+    if bg:
+        try:
+            img = _cover_ai(title, author, meta, bg)
+        except Exception as exc:
+            logger.warning("封面：AI 背景合成失败，改用程序化模板（%s）", exc)
+            img = None
+    if img is None:
+        idx = _template_index(title)
+        builder = (_cover_classic, _cover_modern, _cover_split)[idx]
+        logger.debug("封面：程序化模板 template=%d title=%s", idx, title)
+        img = builder(title, author, meta)
     if img is None:
         return None
     buf = io.BytesIO()
@@ -574,7 +740,7 @@ def generate_cover(book_title: str, cache_dir: str | Path, *,
         out = (out_dir / f"cover-v{COVER_VERSION}-{digest}.jpg").resolve()
         if out.is_file() and out.stat().st_size > 0:
             return str(out)
-        blob = _render_cover(title, author, chapters, words_wan)
+        blob = _render_cover(title, author, chapters, words_wan, out_dir)
         if not blob:
             logger.info("封面跳过：本机找不到可用中文字体（可设 BATCH_OCR_COVER_FONT）")
             return None

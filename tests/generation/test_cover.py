@@ -5,9 +5,12 @@
 2. 书名/作者/章数/字数不同 → 不同缓存名，同书 → 同一张（可复现）；
 3. 找不到中文字体或渲染失败 → 返回 None，绝不抛错连坐出书；
 4. 管线三档封面来源：显式传入 > 源目录同名图 > 自动生成，可一键关闭；
-5. 封面脚本里不得出现「精校」字样（用户明示名不副实）。
+5. AI 背景是可选增强：无 Key 不发请求、接口炸了退程序化、成功则 bg 落盘且复用；
+6. 封面脚本里不得出现「精校」字样（用户明示名不副实）。
 """
 
+import base64
+import io
 import os
 import tempfile
 import unittest
@@ -32,6 +35,30 @@ def _pages():
         {"page_num": 2, "ocr_status": "done",
          "ocr_md_text": "## 第二章 承\n\n更多内容。", "ocr_text": ""},
     ]
+
+
+def _fake_jpeg(w: int, h: int) -> bytes:
+    """内存造一张真 JPEG（接口成功响应的替身）。"""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (48, 56, 66)).save(buf, "JPEG", quality=80)
+    return buf.getvalue()
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: dict, text: str = ""):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+
+def _ai_env():
+    """在测试里显式打开 AI 路线并给一个假 Key（不读真实 .env）。"""
+    return patch.dict(os.environ, {"SENSENOVA_API_KEY": "test-key",
+                                   "BATCH_OCR_COVER_AI": "1"})
 
 
 class CoverImageTests(unittest.TestCase):
@@ -127,6 +154,82 @@ class CoverMetaLineTests(unittest.TestCase):
                     if isinstance(n, ast.Constant) and isinstance(n.value, str)]
         offenders = [s for s in literals if s not in docs and "精校" in s]
         self.assertFalse(offenders, f"封面文字里出现了「精校」：{offenders}")
+
+
+class CoverAiTests(unittest.TestCase):
+    def test_no_key_never_touches_network(self):
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cover_mod, "_env_ready", lambda: None), \
+                    patch.dict(os.environ, {"SENSENOVA_API_KEY": "",
+                                            "BATCH_OCR_COVER_AI": "1"}), \
+                    patch("requests.post") as post:
+                path = generate_cover("无 Key 的书", tmp, chapters=3)
+            post.assert_not_called()
+            self.assertIsNotNone(path)
+            self.assertFalse((Path(tmp) / "bg").exists(), "没走 AI 就不该建 bg 缓存")
+
+    def test_ai_disabled_by_env_flag(self):
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cover_mod, "_env_ready", lambda: None), \
+                    patch.dict(os.environ, {"SENSENOVA_API_KEY": "test-key",
+                                            "BATCH_OCR_COVER_AI": "0"}), \
+                    patch("requests.post") as post:
+                path = generate_cover("关掉 AI 的书", tmp)
+            post.assert_not_called()
+            self.assertIsNotNone(path)
+
+    def test_ai_failure_falls_back_to_procedural(self):
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cover_mod, "_env_ready", lambda: None), _ai_env(), \
+                    patch("requests.post",
+                          side_effect=RuntimeError("read timeout")):
+                path = generate_cover("接口炸了", tmp, chapters=2)
+            self.assertIsNotNone(path)
+            with Image.open(path) as im:
+                self.assertEqual(im.size, (COVER_W, COVER_H))
+            self.assertFalse((Path(tmp) / "bg").exists())
+
+    def test_ai_success_renders_ai_cover_and_caches_bg(self):
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        from PIL import Image
+        bg = _fake_jpeg(1024, 1536)
+        resp = _FakeResponse(200, {"data": [{"b64_json": base64.b64encode(bg).decode()}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cover_mod, "_env_ready", lambda: None), _ai_env(), \
+                    patch("requests.post", return_value=resp) as post:
+                path = generate_cover("AI 封面书", tmp, author="某作者", chapters=5,
+                                      words_wan=12)
+                self.assertEqual(post.call_count, 1)
+                cached = list((Path(tmp) / "bg").glob("*.png"))
+                self.assertEqual(len(cached), 1, "bg 背景应落盘复用")
+                self.assertEqual(cached[0].read_bytes(), bg)
+                with Image.open(path) as im:
+                    self.assertEqual(im.size, (COVER_W, COVER_H))
+                    self.assertEqual(im.format, "JPEG")
+                # 换章数 → 另一张封面，但背景命中缓存，不再请求接口
+                other = generate_cover("AI 封面书", tmp, author="某作者", chapters=6,
+                                       words_wan=12)
+                self.assertNotEqual(path, other)
+                self.assertEqual(post.call_count, 1, "bg 缓存命中时不得重复请求")
+
+    def test_ai_non_200_falls_back(self):
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        resp = _FakeResponse(500, {}, text="boom")
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cover_mod, "_env_ready", lambda: None), _ai_env(), \
+                    patch("requests.post", return_value=resp):
+                path = generate_cover("五百错误书", tmp)
+            self.assertIsNotNone(path)
+            self.assertFalse((Path(tmp) / "bg").exists())
 
 
 class CoverTypographyTests(unittest.TestCase):
