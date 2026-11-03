@@ -58,12 +58,13 @@ class GenerateOptions:
 
 def _resolve_cover(title: str, author: str, options: GenerateOptions,
                    output_dir: str, images_dir: str | None,
-                   chapters: int) -> tuple[str | None, str]:
+                   chapters: int, words_wan: int | None = None) -> tuple[str | None, str]:
     """定封面：显式传入 > 源文件同名图 > 按书名自动生成 > 无。
 
     title/author 用**归一后的书内书名**（见 title.resolve_book_title），不用原始文件名。
     自动生成的封面与图片资产同库（<output>/assets/covers/），内容寻址命名，
     重复输出同一本书直接复用；生成失败只是没封面，不影响出书。
+    chapters/words_wan 只进封面底行「约 N 万字 · 全 M 章」与缓存摘要。
     返回 (封面路径|None, 来源说明) 供 report 记账。
     """
     if options.cover_path:
@@ -76,10 +77,10 @@ def _resolve_cover(title: str, author: str, options: GenerateOptions,
     if not options.epub_options.auto_cover:
         return None, "none"
     from core.generation.cover import generate_cover
-    kicker = f"OCR 精校 · 全 {chapters} 章" if chapters > 1 else "OCR 精校 · 电子书"
     cache_dir = (Path(images_dir).parent / "covers" if images_dir
                  else Path(output_dir) / "assets" / "covers")
-    path = generate_cover(title, cache_dir, author=author, kicker=kicker)
+    path = generate_cover(title, cache_dir, author=author,
+                          chapters=chapters, words_wan=words_wan)
     return (path, "generated") if path else (None, "none")
 
 
@@ -332,9 +333,11 @@ def generate(output_dir: str, filename: str, pages: list,
     epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
     cover_path, cover_mode = None, "none"
     if options.epub:
+        # 字数口径 = OCR 全文字符数（TXT 纯文本）；不足 5000 字 round 成 0 → 不显
+        words_wan = round(len(txt_text) / 10000) or None
         cover_path, cover_mode = _resolve_cover(
             book_title, title_info["author"], options, output_dir, images_dir,
-            len(assembled["chapters"]))
+            len(assembled["chapters"]), words_wan)
         # filename 决定输出路径与 book id（归属稳定），book_title 只进元数据
         epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
                                          output_dir, options.epub_options,

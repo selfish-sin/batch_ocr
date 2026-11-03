@@ -1,16 +1,18 @@
 """自动封面回归：没有封面图时按书名生成可复现的封面并进 EPUB。
 
-锁住四件事：
+锁住这些事：
 1. 生成物是 1200×1800 JPEG，同名缓存复用（不重复渲染、不产生一堆文件）；
-2. 书名/顶栏不同 → 不同缓存名，同书 → 同一张（可复现）；
+2. 书名/作者/章数/字数不同 → 不同缓存名，同书 → 同一张（可复现）；
 3. 找不到中文字体或渲染失败 → 返回 None，绝不抛错连坐出书；
-4. 管线三档封面来源：显式传入 > 源目录 cover.* > 自动生成，可一键关闭。
+4. 管线三档封面来源：显式传入 > 源目录同名图 > 自动生成，可一键关闭；
+5. 封面脚本里不得出现「精校」字样（用户明示名不副实）。
 """
 
 import os
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 from core.epub_generator import EpubOptions
@@ -50,9 +52,11 @@ class CoverImageTests(unittest.TestCase):
         if not _has_font():
             self.skipTest("本机无中文字体")
         with tempfile.TemporaryDirectory() as tmp:
-            first = generate_cover("百年孤独", tmp, author="马尔克斯")
+            first = generate_cover("百年孤独", tmp, author="马尔克斯",
+                                   chapters=20, words_wan=30)
             mtime = os.stat(first).st_mtime_ns
-            second = generate_cover("百年孤独", tmp, author="马尔克斯")
+            second = generate_cover("百年孤独", tmp, author="马尔克斯",
+                                    chapters=20, words_wan=30)
             self.assertEqual(first, second, "同一本书必须复用同一张封面")
             self.assertEqual(mtime, os.stat(second).st_mtime_ns, "命中缓存不应重渲染")
             self.assertEqual(len(os.listdir(tmp)), 1, "缓存目录不应堆积临时文件")
@@ -65,6 +69,22 @@ class CoverImageTests(unittest.TestCase):
             b = generate_cover("药理学", tmp)
             self.assertNotEqual(a, b)
             self.assertEqual(len(os.listdir(tmp)), 2)
+
+    def test_chapters_and_words_change_cache_identity(self):
+        """底行文字进缓存摘要：章数/字数变了就是另一张封面。"""
+        if not _has_font():
+            self.skipTest("本机无中文字体")
+        with tempfile.TemporaryDirectory() as tmp:
+            a = generate_cover("小王子", tmp, author="圣埃克苏佩里",
+                               chapters=9, words_wan=18)
+            b = generate_cover("小王子", tmp, author="圣埃克苏佩里",
+                               chapters=10, words_wan=18)
+            c = generate_cover("小王子", tmp, author="圣埃克苏佩里",
+                               chapters=9, words_wan=19)
+            self.assertNotEqual(a, b)
+            self.assertNotEqual(a, c)
+            self.assertEqual(a, generate_cover("小王子", tmp, author="圣埃克苏佩里",
+                                               chapters=9, words_wan=18))
 
     def test_no_cjk_font_degrades_to_none(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +99,34 @@ class CoverImageTests(unittest.TestCase):
             with open(blocker, "w", encoding="utf-8") as f:
                 f.write("x")
             self.assertIsNone(generate_cover("坏目录书", blocker))
+
+
+class CoverMetaLineTests(unittest.TestCase):
+    def test_meta_line_variants(self):
+        self.assertEqual(cover_mod._meta_line(9, 18), "约 18 万字 · 全 9 章")
+        self.assertEqual(cover_mod._meta_line(9, None), "全 9 章")
+        self.assertEqual(cover_mod._meta_line(None, 18), "约 18 万字")
+        self.assertEqual(cover_mod._meta_line(None, None), "电子书")
+
+    def test_no_jingjiao_wording_in_cover(self):
+        """「精校」名不副实（用户明示）：实现里的文字字面量不得再出现这个说法。
+
+        只扫**非 docstring 的字符串常量**——注释/文档里解释「为什么不写」是允许的，
+        真正会画到封面上的字面量才算数。
+        """
+        import ast
+        tree = ast.parse(Path(cover_mod.__file__).read_text(encoding="utf-8"))
+        docs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+                text = ast.get_docstring(node, clean=False)
+                if text:
+                    docs.add(text)
+        literals = [n.value for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        offenders = [s for s in literals if s not in docs and "精校" in s]
+        self.assertFalse(offenders, f"封面文字里出现了「精校」：{offenders}")
 
 
 class CoverTypographyTests(unittest.TestCase):
@@ -103,6 +151,16 @@ class CoverTypographyTests(unittest.TestCase):
 
     def test_markdown_noise_stripped(self):
         self.assertEqual(cover_mod._normalize_title("##  **书名**  `x`"), "书名 x")
+
+    def test_vertical_comma_becomes_middle_dot(self):
+        self.assertEqual(cover_mod._vclean("身份、城市与记忆"), "身份·城市与记忆")
+        self.assertEqual(cover_mod._vclean("梅洛-庞蒂"), "梅洛庞蒂")
+
+    def test_vertical_lone_last_column_balanced(self):
+        """竖排末列孤字 → ceil 均分（7+1 → 4+4）。"""
+        cols = cover_mod._vcolumns("法哲学原理黑格", 134, 1220, 1.3)
+        self.assertEqual("".join(cols), "法哲学原理黑格")
+        self.assertNotEqual(len(cols[-1]), 1, f"末列不应只剩一个字：{cols}")
 
 
 class PipelineCoverTests(unittest.TestCase):

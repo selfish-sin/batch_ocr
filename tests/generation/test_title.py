@@ -169,7 +169,10 @@ class PipelineTitleTests(unittest.TestCase):
                           self._opts(structure="none"))
         self.assertEqual(result["report"]["cover"]["mode"], "generated")
         covers = os.path.join(self.tmp, "assets", "covers")
-        expected = generate_cover("围城", covers)
+        # 封面缓存摘要含章数/字数（底行文字），复现期望路径要带同一组参数
+        expected = generate_cover("围城", covers,
+                                  chapters=len(result["report"]["chapters"]),
+                                  words_wan=round(len(result["txt"]) / 10000) or None)
         self.assertEqual(os.path.normcase(result["report"]["cover"]["path"]),
                          os.path.normcase(expected))
 

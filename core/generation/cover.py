@@ -1,15 +1,18 @@
-"""EPUB 自动封面：没有封面图时，按书名生成一张可复现的简体书封。
+"""EPUB 自动封面 v2：没有封面图时，按书名生成一张可复现的书封。
 
-设计取向（"书卷气"，不抢正文）：
-- 尺寸 1200×1800（2:3），JPEG q88 + progressive：各阅读器缩略图裁剪比例一致，
-  文件通常 100~250KB，不会让 EPUB 体积翻倍。
-- 配色：6 组低饱和古典色（黛青/赭石/松绿/绛紫/墨灰/绛赭），按书名哈希取色——
-  同一本书永远同一张封面（可复现、可缓存），不同书之间有区分度。
-- 版式：竖向渐变底 + 书名首字大字水印 + 双线细边框 + 顶部小字（OCR 精校·全 N 章）
-  + 中部书名（自动换行、自动字号，最多 4 行）+ 金色短横线 + 作者 + 底部注脚。
-- 字体：只用系统里能画中文的字体（微软雅黑/思源黑体/Noto CJK/PingFang…
-  可用 BATCH_OCR_COVER_FONT / _BOLD 环境变量指定）。找不到 CJK 字体就**返回 None**，
-  绝不用 PIL 默认位图字体画中文（会变成方块，比没有封面更糟）。
+设计取向（2026-11-04 风格 demo 逐轮拍板后并入，视觉基准 `_jobs/cover_demo/out/`）：
+
+- 尺寸 1200×1800（2:3）JPEG q90 progressive：各阅读器缩略图裁剪比例一致。
+- 配色：8 组高对比深底（近白墨 #f9f5ea + 亮金强调，对比度 ≥8:1），按书名哈希取色；
+  纸面版式（古籍 / 分栏右半）墨色 #241f18。
+- 版式 A/B/C 按书名哈希分配（同书永远同一张）：
+  A 古籍竖排（宣纸 + 纸纹 + 双线框 + 竖排书名/作者列）
+  B 现代大字（深色渐变 + 首字大水印 + 横排大标题 + 暗色光晕）
+  C 分栏式（左深色竖排栏 + 右侧宣纸留白）
+- 底行统一「约 N 万字 · 全 M 章」，缺一项只显另一项，都缺显「电子书」。
+- 全图不出现「精校」字样、不盖印章、不加 batch_ocr 注脚（用户明示）。
+- 字体：霞鹜文楷（无 Bold，用 PIL stroke_width 伪粗），可用 BATCH_OCR_COVER_FONT /
+  _BOLD 覆盖。找不到 CJK 字体就**返回 None**，绝不用 PIL 默认位图字体画中文。
 
 封面是增强项：任何异常都吞掉并返回 None，不能连坐正文/EPUB 交付。
 """
@@ -17,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import os
 import re
@@ -28,39 +32,49 @@ logger = logging.getLogger(__name__)
 
 COVER_W, COVER_H = 1200, 1800
 # 版式变更时 +1：旧缓存按文件名版本号自然失效，不用手动清目录
-COVER_VERSION = 1
+COVER_VERSION = 2
 
-_TITLE_MAX_WIDTH = 840       # 书名可用宽度（左右各留 180px 安全边）
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# 随项目分发的霞鹜文楷（OFL 可分发），机器本地资产：output/ 已 gitignore
+_BUNDLED_FONT = _PROJECT_ROOT / "output" / "assets" / "fonts" / "LXGWWenKai-Regular.ttf"
+
+# 横排大标题（B/AI）：152px 起档，可用 900×700
+_HERO_SIZES = (152, 140, 128, 118, 108, 98, 88, 78, 68)
+_HERO_MAX_WIDTH = 900
+_HERO_MAX_HEIGHT = 700
+_HERO_LINE_SPACING = 1.34
+
+# 通用折行参数（v1 契约：_fit_title/_wrap_title/_TITLE_MAX_LINES 保留给调用方与测试）
+_TITLE_MAX_WIDTH = 840
 _TITLE_MAX_LINES = 4
-_TITLE_MAX_HEIGHT = 640      # 书名块最高；超了降字号，仍超则截断加省略号
+_TITLE_MAX_HEIGHT = 640
 _TITLE_SIZES = (136, 126, 116, 106, 96, 86, 76, 66, 56)
 _LINE_SPACING = 1.34
 
-# 每组：(渐变上, 渐变下, 强调色(金/浅褐), 文字色)
+# 每组：(渐变上, 渐变下, 强调色(金/浅褐), 文字色) —— v2 高对比，墨色近白
 _PALETTES = (
-    ("#1f2b36", "#37505f", "#c9a86a", "#f4efe4"),  # 黛青
-    ("#3a2a20", "#6a4a33", "#d8b183", "#f7efe2"),  # 赭石
-    ("#1e3029", "#356052", "#c3a878", "#f2ecdf"),  # 松绿
-    ("#2b2133", "#4a3559", "#cbb07a", "#f3eee4"),  # 绛紫
-    ("#232326", "#3b3b42", "#bda76e", "#f2f0ea"),  # 墨灰
-    ("#341f21", "#5f3234", "#d6b78c", "#f7ece1"),  # 绛赭
+    ("#141c28", "#2c3e50", "#e2bd7a", "#f9f5ea"),  # 玄青 · 鎏金
+    ("#181c22", "#2e3440", "#c9b978", "#f6f3ec"),  # 墨绀 · 黄铜
+    ("#13221b", "#2c4238", "#d8b183", "#f7f3e8"),  # 松烟 · 琥珀
+    ("#1e1526", "#3a2a4d", "#cbb07a", "#f6f1e9"),  # 绛紫 · 金
+    ("#17171a", "#2b2b30", "#d4af6a", "#f7f5ef"),  # 玄黑 · 亮金
+    ("#241610", "#4a2e1c", "#e0b06a", "#f8f2e6"),  # 赭石 · 琥珀
+    ("#251014", "#4d1f26", "#e2b78a", "#f9f2e8"),  # 胭脂 · 暖金
+    ("#0f2028", "#204d5e", "#9fd0c5", "#f7f6f0"),  # 黛蓝 · 月白
 )
 
-# 中文字体候选：只取「能画中文」的，跨平台各给几条常见路径
+# 纸面版式（A/C 右半）：宣纸底 + 墨色字
+_PAPER_TOP, _PAPER_BOT = (240, 232, 216), (227, 215, 190)
+_PAPER_INK = (36, 31, 24)          # #241f18
+_GOLD_PAPER = (154, 123, 69)
+_INK_NEAR_WHITE = (249, 245, 234)  # #f9f5ea
+
+# 中文字体候选：env 优先 > 随项目的霞鹜文楷 > 系统楷体/雅黑…
 _FONT_CANDIDATES = {
-    "bold": (
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\Dengb.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ),
     "regular": (
+        str(_BUNDLED_FONT),
+        r"C:\Windows\Fonts\STKAITI.TTF",
+        r"C:\Windows\Fonts\simkai.ttf",
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\Deng.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
@@ -72,6 +86,20 @@ _FONT_CANDIDATES = {
         "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
         "/usr/share/fonts/truetype/arphic/uming.ttc",
     ),
+    # 霞鹜文楷没有 Bold：伪粗靠 stroke_width，这里仍给同文件兜底
+    "bold": (
+        str(_BUNDLED_FONT),
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\Dengb.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ),
 }
 
 # 行首禁则 / 行尾禁则（中文排印基本规则，避免「，」起行、「（」收行）
@@ -82,6 +110,8 @@ _CJK = r"\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef"
 _TOKEN_RE = re.compile(
     rf"（[^（）]{{1,12}}）|\([^()]{{1,12}}\)|《[^《》]{{1,20}}》"
     rf"|[A-Za-z0-9][A-Za-z0-9'’.\-]*|[{_CJK}]|[^\s{_CJK}]")
+
+_TOP_LABEL = "电子书"
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -111,7 +141,7 @@ def _font_file(bold: bool) -> str | None:
 
 
 @lru_cache(maxsize=32)
-def _load_font(size: int, bold: bool):
+def _load_font(size: int, bold: bool = False):
     path = _font_file(bold)
     if not path:
         return None
@@ -122,9 +152,17 @@ def _load_font(size: int, bold: bool):
         return None
 
 
+def _palette_index(seed: str) -> int:
+    return int(hashlib.sha256((seed + "|palette").encode("utf-8")).hexdigest()[:8], 16) \
+        % len(_PALETTES)
+
+
+def _template_index(seed: str) -> int:
+    return int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8], 16) % 3
+
+
 def _palette(seed: str) -> tuple[tuple[int, int, int], ...]:
-    idx = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8], 16) % len(_PALETTES)
-    top, bottom, accent, ink = _PALETTES[idx]
+    top, bottom, accent, ink = _PALETTES[_palette_index(seed)]
     return _rgb(top), _rgb(bottom), _rgb(accent), _rgb(ink)
 
 
@@ -137,6 +175,26 @@ def _gradient(w: int, h: int, top: tuple[int, int, int],
         t = y / max(1, h - 1)
         px[0, y] = tuple(int(round(a + (b - a) * t)) for a, b in zip(top, bottom))
     return strip.resize((w, h), Image.BILINEAR)
+
+
+def _vignette(img, floor: int, dark: tuple[int, int, int]):
+    """柔和暗角：中心亮、四角压暗，避免整张纯渐变的塑料感。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    w, h = img.size
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).ellipse(
+        [-w * 0.22, -h * 0.18, w * 1.22, h * 1.18], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(160))
+    return Image.composite(img, Image.new("RGB", (w, h), dark),
+                           mask.point(lambda v: floor + v * (255 - floor) // 255))
+
+
+def _grain(img, alpha: float):
+    """纸面颗粒噪点，压掉渐变的数码光滑感。"""
+    from PIL import Image
+    noise = Image.effect_noise(img.size, 26)
+    noise = Image.merge("RGB", (noise, noise, noise))
+    return Image.blend(img, noise, alpha)
 
 
 def _wrap(text: str, font, max_width: int) -> list[str]:
@@ -185,30 +243,65 @@ def _wrap_title(text: str, font, max_width: int) -> list[str]:
     return best
 
 
-def _fit_title(text: str) -> tuple[object, list[str], int] | None:
-    """自动字号 + 折行：返回 (font, lines, line_height)。"""
-    for size in _TITLE_SIZES:
+def _wrap_title_smart(text: str, font, max_width: int,
+                      max_lines: int = _TITLE_MAX_LINES) -> list[str]:
+    """顿号优先断行：「身份、城市与记忆」在顿号后断，不把「城市」劈成两半。"""
+    if "、" in text:
+        segs = re.split(r"(?<=[、])", text)  # 顿号留在前段行尾
+        lines: list[str] = []
+        cur = ""
+        for seg in segs:
+            cand = cur + seg
+            if not cur or font.getlength(cand) <= max_width:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = seg
+        if cur:
+            lines.append(cur)
+        if len(lines) <= max_lines and all(
+                font.getlength(ln) <= max_width for ln in lines):
+            return lines
+    return _wrap_title(text, font, max_width)
+
+
+def _fit_title_sized(text: str, sizes: tuple[int, ...], max_width: int,
+                     max_lines: int, max_height: int, line_spacing: float,
+                     wrap_fn=None) -> tuple[object, list[str], int] | None:
+    """自动字号 + 折行：返回 (font, lines, line_height)；无字体返回 None。"""
+    wrap = wrap_fn or _wrap_title
+    picked = None
+    for size in sizes:
         font = _load_font(size, bold=True) or _load_font(size, bold=False)
         if font is None:
             return None
-        line_h = int(size * _LINE_SPACING)
-        lines = _wrap_title(text, font, _TITLE_MAX_WIDTH)
-        if len(lines) <= _TITLE_MAX_LINES and len(lines) * line_h <= _TITLE_MAX_HEIGHT:
-            return font, lines, line_h
+        line_h = int(size * line_spacing)
+        lines = wrap(text, font, max_width)
+        if len(lines) <= max_lines and len(lines) * line_h <= max_height:
+            picked = (font, lines, line_h)
+            break
+    if picked is not None:
+        return picked
     # 最小字号仍放不下 → 截断加省略号（保证封面不被书名挤爆）
-    size = _TITLE_SIZES[-1]
+    size = sizes[-1]
     font = _load_font(size, bold=True) or _load_font(size, bold=False)
     if font is None:
         return None
-    line_h = int(size * _LINE_SPACING)
-    lines = _wrap_title(text, font, _TITLE_MAX_WIDTH)
-    if len(lines) > _TITLE_MAX_LINES:
-        lines = lines[:_TITLE_MAX_LINES]
+    line_h = int(size * line_spacing)
+    lines = wrap(text, font, max_width)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
         tail = lines[-1]
-        while tail and font.getlength(tail + "…") > _TITLE_MAX_WIDTH:
+        while tail and font.getlength(tail + "…") > max_width:
             tail = tail[:-1]
         lines[-1] = (tail or lines[-1][:1]) + "…"
     return font, lines, line_h
+
+
+def _fit_title(text: str) -> tuple[object, list[str], int] | None:
+    """v1 兼容入口：通用折行参数下的自动字号。"""
+    return _fit_title_sized(text, _TITLE_SIZES, _TITLE_MAX_WIDTH,
+                            _TITLE_MAX_LINES, _TITLE_MAX_HEIGHT, _LINE_SPACING)
 
 
 def _normalize_title(title: str) -> str:
@@ -217,76 +310,227 @@ def _normalize_title(title: str) -> str:
     return text or "未命名"
 
 
-def _cover_bytes(title: str, kicker: str, author: str) -> bytes | None:
-    """渲染整张封面到内存 JPEG 字节。"""
-    try:
-        from PIL import Image, ImageDraw, ImageFilter, ImageOps
-    except Exception:
-        return None
-    if _font_file(False) is None and _font_file(True) is None:
-        return None
+def _meta_line(chapters: int | None, words_wan: int | None) -> str:
+    """底行统一口径：约 N 万字 · 全 M 章；缺一项只显另一项，都缺显「电子书」。"""
+    parts: list[str] = []
+    if words_wan:
+        parts.append(f"约 {words_wan} 万字")
+    if chapters:
+        parts.append(f"全 {chapters} 章")
+    return " · ".join(parts) or _TOP_LABEL
 
-    w, h = COVER_W, COVER_H
-    top, bottom, accent, ink = _palette(title)
-    img = _gradient(w, h, top, bottom)
 
-    # 柔和暗角：中心亮、四角压暗，避免整张纯渐变的塑料感
-    mask = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(mask).ellipse(
-        [-w * 0.22, -h * 0.18, w * 1.22, h * 1.18], fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(160))
-    img = Image.composite(img, Image.new("RGB", (w, h), (0, 0, 0)),
-                          mask.point(lambda v: 110 + v * 145 // 255))
+def _spaced_text(d, cx: float, y: float, text: str, font,
+                 fill: tuple[int, ...], spacing: float = 0.32) -> None:
+    """水平字距拉开的小字（顶栏/作者/底行），居中于 cx。"""
+    if font is None or not text:
+        return
+    sp = int(font.size * spacing)
+    widths = [d.textlength(ch, font=font) for ch in text]
+    total = sum(widths) + sp * (len(text) - 1)
+    x = cx - total / 2
+    for ch, w in zip(text, widths):
+        d.text((x + w / 2, y), ch, font=font, anchor="mm", fill=fill)
+        x += w + sp
 
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+def _vtext(d, cx: float, y0: float, text: str, font,
+           fill: tuple[int, ...], step: float = 1.3, stroke: int = 0) -> float:
+    """竖排一列（CJK 逐字下叠，空白字符只留半个字距），返回列底 y。"""
+    y = y0
+    for ch in text:
+        if ch.isspace():
+            y += font.size * 0.55
+            continue
+        d.text((cx, y), ch, font=font, anchor="mm", fill=fill,
+               stroke_width=stroke, stroke_fill=fill)
+        y += font.size * step
+    return y
+
+
+def _vclean(s: str) -> str:
+    """竖排前清洗：顿号/逗号/冒号→间隔号（「、」排「·」），去掉连字符和空白。"""
+    s = re.sub(r"[、，：]", "·", s)
+    s = re.sub(r"[\s—－–-]+", "", s)
+    return s
+
+
+def _vcolumns(text: str, size: int, max_height: int, step: float,
+              min_chars: int = 4) -> list[str]:
+    """竖排分列；末列孤字按 ceil 均分重排（7+1 → 4+4）。"""
+    per = max(min_chars, int(max_height / (size * step)))
+    cols = [text[i:i + per] for i in range(0, len(text), per)]
+    if len(cols) > 1 and len(cols[-1]) == 1:
+        per = -(-len(text) // len(cols))
+        cols = [text[i:i + per] for i in range(0, len(text), per)]
+    return cols
+
+
+def _cover_classic(title: str, author: str, meta: str):
+    """版式 A：古籍竖排（宣纸 + 纸纹 + 双线框 + 竖排书名）。"""
+    from PIL import Image, ImageDraw
+    img = _grain(_vignette(_gradient(COVER_W, COVER_H, _PAPER_TOP, _PAPER_BOT),
+                           165, (70, 58, 40)), 0.055).convert("RGBA")
+    layer = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
 
-    # 双线细边框
-    d.rectangle([70, 70, w - 70, h - 70], outline=accent + (105,), width=2)
-    d.rectangle([86, 86, w - 86, h - 86], outline=accent + (55,), width=1)
+    # 双线框（外粗内细，墨色）
+    d.rectangle([64, 64, COVER_W - 64, COVER_H - 64],
+                outline=_PAPER_INK + (160,), width=3)
+    d.rectangle([82, 82, COVER_W - 82, COVER_H - 82],
+                outline=_PAPER_INK + (70,), width=1)
 
-    small = _load_font(30, bold=False)
+    text = _vclean(title)
+    size = 134 if len(text) <= 6 else 118
+    font = _load_font(size, bold=False)
+    if font is None:
+        return None
+    cols = _vcolumns(text, size, COVER_H - 580, 1.3)
+    x = COVER_W - 232
+    for col in cols:
+        _vtext(d, x, 300, col, font, _PAPER_INK + (255,), 1.3, stroke=2)
+        x -= 180
+    leftmost = max(300, x + 170)
 
-    # 顶部小字 + 菱形引导符
-    if small is not None and kicker:
-        d.text((w // 2, 232), kicker, font=small, anchor="mm",
-               fill=accent + (215,))
-        d.polygon([(w // 2, 292), (w // 2 + 9, 301),
-                   (w // 2, 310), (w // 2 - 9, 301)], fill=accent + (150,))
+    # 作者：书名左侧一列小字（生产无丛书/副题数据，作者直接挨着书名列）
+    if author:
+        _vtext(d, max(60, leftmost - 148), 326, _vclean(author),
+               _load_font(42, bold=False), _PAPER_INK + (175,), 1.32)
 
-    # 中部书名
-    fitted = _fit_title(title)
+    # 底行章数/字数
+    _spaced_text(d, COVER_W / 2, COVER_H - 116, meta,
+                 _load_font(28, bold=False), _PAPER_INK + (160,), 0.4)
+
+    return Image.alpha_composite(img, layer).convert("RGB")
+
+
+def _cover_modern(title: str, author: str, meta: str):
+    """版式 B：现代大字（深色渐变 + 首字水印 + 横排大标题 + 暗色光晕）。"""
+    from PIL import Image, ImageDraw, ImageFilter
+    top, bottom, accent, ink = _palette(title)
+    img = _grain(_vignette(_gradient(COVER_W, COVER_H, top, bottom),
+                           110, (0, 0, 0)), 0.04).convert("RGBA")
+    layer = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    # 首字大水印
+    wm = next((c for c in title if "\u4e00" <= c <= "\u9fff"), None)
+    if wm:
+        d.text((int(COVER_W * 0.63), int(COVER_H * 0.40)), wm,
+               font=_load_font(760, bold=False), anchor="mm", fill=ink + (22,))
+
+    d.rectangle([56, 56, COVER_W - 56, COVER_H - 56],
+                outline=accent + (80,), width=1)
+    _spaced_text(d, COVER_W / 2, 214, _TOP_LABEL,
+                 _load_font(30, bold=False), accent + (215,), 0.5)
+
+    # 书名：152px 起档自动降号 + 顿号优先折行（霞鹜文楷无粗字重 → 描边伪粗）
+    raw = re.sub(r"\s+", " ", title).strip()
+    fitted = _fit_title_sized(raw, _HERO_SIZES, _HERO_MAX_WIDTH, _TITLE_MAX_LINES,
+                              _HERO_MAX_HEIGHT, _HERO_LINE_SPACING, _wrap_title_smart)
     if fitted is None:
         return None
     font, lines, line_h = fitted
     block_h = len(lines) * line_h
-    center_y = int(h * 0.45)
-    y = center_y - block_h // 2 + line_h // 2
+    center = int(COVER_H * 0.44)
+
+    y = center - block_h // 2 + line_h // 2
+    halo = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(halo)
     for line in lines:
-        d.text((w // 2, y), line, font=font, anchor="mm", fill=ink + (255,))
+        hd.text((COVER_W / 2, y), line, font=font, anchor="mm",
+                fill=(8, 6, 4, 150),
+                stroke_width=max(3, font.size // 34), stroke_fill=(8, 6, 4, 150))
+        y += line_h
+    img = Image.alpha_composite(img, halo.filter(ImageFilter.GaussianBlur(10)))
+
+    y = center - block_h // 2 + line_h // 2
+    for line in lines:
+        d.text((COVER_W / 2, y), line, font=font, anchor="mm",
+               fill=_INK_NEAR_WHITE + (255,),
+               stroke_width=max(2, font.size // 48),
+               stroke_fill=_INK_NEAR_WHITE + (255,))
         y += line_h
 
-    # 金色短横线
-    rule_y = center_y + block_h // 2 + 56
-    d.rectangle([w // 2 - 70, rule_y, w // 2 + 70, rule_y + 3],
+    rule_y = center + block_h // 2 + 58
+    d.rectangle([COVER_W / 2 - 72, rule_y, COVER_W / 2 + 72, rule_y + 3],
                 fill=accent + (230,))
-
-    # 作者
     if author:
-        author_font = _load_font(42, bold=False)
-        if author_font is not None:
-            d.text((w // 2, rule_y + 84), author, font=author_font,
-                   anchor="mm", fill=ink + (205,))
+        _spaced_text(d, COVER_W / 2, rule_y + 158, author,
+                     _load_font(38, bold=False), ink + (205,), 0.4)
+    _spaced_text(d, COVER_W / 2, COVER_H - 116, meta,
+                 _load_font(28, bold=False), ink + (185,), 0.4)
 
-    # 底部注脚
-    if small is not None:
-        d.text((w // 2, h - 168), "batch_ocr · 文字识别自动排印", font=small,
-               anchor="mm", fill=ink + (130,))
+    return Image.alpha_composite(img, layer).convert("RGB")
 
-    img = Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB")
-    from io import BytesIO
-    buf = BytesIO()
-    img.save(buf, "JPEG", quality=88, optimize=True, progressive=True)
+
+def _cover_split(title: str, author: str, meta: str):
+    """版式 C：分栏式（左深色竖排栏 + 右侧宣纸留白）。"""
+    from PIL import Image, ImageDraw
+    top, bottom, accent, ink = _palette(title)
+    band_w = 420
+    img = _grain(_vignette(_gradient(COVER_W, COVER_H, _PAPER_TOP, _PAPER_BOT),
+                           170, (80, 66, 46)), 0.05)
+    band = _grain(_gradient(band_w, COVER_H, top, bottom), 0.04).convert("RGBA")
+    img = img.convert("RGBA")
+    img.paste(band, (0, 0))
+
+    layer = Image.new("RGBA", (COVER_W, COVER_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    # 栏右缘金线
+    d.rectangle([band_w - 3, 0, band_w, COVER_H], fill=accent + (235,))
+
+    # 栏内：竖排书名（纸色）
+    text = _vclean(title)
+    size = 102 if len(text) <= 8 else (86 if len(text) <= 20 else 74)
+    font = _load_font(size, bold=False)
+    if font is None:
+        return None
+    cols = _vcolumns(text, size, COVER_H - 430, 1.3)
+    x = band_w / 2 + (len(cols) - 1) * size * 0.85
+    for col in cols:
+        _vtext(d, x, 300, col, font, (248, 243, 232, 255), 1.3, stroke=1)
+        x -= size * 1.7
+
+    # 右侧纸面：留白 + 作者
+    cx = band_w + (COVER_W - band_w) / 2
+    _spaced_text(d, cx, 196, _TOP_LABEL, _load_font(28, bold=False),
+                 _PAPER_INK + (130,), 0.42)
+    if author:
+        _spaced_text(d, cx, 796, author, _load_font(42, bold=False),
+                     _PAPER_INK + (210,), 0.34)
+    _spaced_text(d, cx, COVER_H - 116, meta, _load_font(28, bold=False),
+                 _PAPER_INK + (160,), 0.4)
+
+    return Image.alpha_composite(img, layer).convert("RGB")
+
+
+def _write_atomic(path: Path, blob: bytes) -> None:
+    """临时文件 + os.replace：并发出书不会读到半个文件。"""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=path.suffix + ".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _render_cover(title: str, author: str, chapters: int | None,
+                  words_wan: int | None):
+    """渲染封面图（三模板按书名哈希分配）；无字体返回 None。"""
+    if _font_file(True) is None and _font_file(False) is None:
+        return None
+    meta = _meta_line(chapters, words_wan)
+    idx = _template_index(title)
+    builder = (_cover_classic, _cover_modern, _cover_split)[idx]
+    logger.debug("封面：程序化模板 template=%d title=%s", idx, title)
+    img = builder(title, author, meta)
+    if img is None:
+        return None
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=90, optimize=True, progressive=True)
     return buf.getvalue()
 
 
@@ -312,34 +556,29 @@ def find_sibling_cover(source_path: str | Path) -> str | None:
 
 
 def generate_cover(book_title: str, cache_dir: str | Path, *,
-                   author: str = "", kicker: str = "OCR 精校 · 电子书") -> str | None:
+                   author: str = "", chapters: int | None = None,
+                   words_wan: int | None = None) -> str | None:
     """生成（或复用缓存）封面 JPG，返回绝对路径；不可用/失败返回 None。
 
-    缓存名 = 版式版本 + 书名/作者/顶栏的摘要，同一本书重复输出零额外开销；
-    写盘走临时文件 + os.replace，多线程同时出书不会读到半个文件。
+    缓存名 = 版式版本 + 书名/作者/章数/字数摘要，同一本书重复输出零额外开销
+    （内容寻址：参数不同才是不同封面）；写盘走临时文件 + os.replace，
+    多线程同时出书不会读到半个文件。
     """
     title = _normalize_title(book_title)
     try:
         digest = hashlib.sha1(
-            f"{COVER_VERSION}|{title}|{author}|{kicker}".encode("utf-8")
-        ).hexdigest()[:16]
+            f"{COVER_VERSION}|{title}|{author}|{chapters}|{words_wan}"
+            .encode("utf-8")).hexdigest()[:16]
         out_dir = Path(cache_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         out = (out_dir / f"cover-v{COVER_VERSION}-{digest}.jpg").resolve()
         if out.is_file() and out.stat().st_size > 0:
             return str(out)
-        blob = _cover_bytes(title, kicker, author)
+        blob = _render_cover(title, author, chapters, words_wan)
         if not blob:
             logger.info("封面跳过：本机找不到可用中文字体（可设 BATCH_OCR_COVER_FONT）")
             return None
-        fd, tmp = tempfile.mkstemp(dir=str(out_dir), suffix=".jpg.tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(blob)
-            os.replace(tmp, out)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        _write_atomic(out, blob)
         return str(out)
     except Exception as exc:  # 封面是增强项：失败不影响出书
         logger.warning("封面生成失败，本次不出封面：%s", exc)
