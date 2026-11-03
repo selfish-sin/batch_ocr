@@ -1,0 +1,35 @@
+{
+  "id": "cover-v2",
+  "name": "cover-v2",
+  "title": "EPUB 自动封面 v2 并入生产",
+  "description": "封面风格 demo 逐轮拍板后并入生产：三模板高对比配色 + 底行字数章数 + 可选 SenseNova AI 背景（失败回落程序化）",
+  "status": "completed",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "dev",
+  "assignee": "dev",
+  "createdAt": "2026-11-04",
+  "completedAt": "2026-11-04",
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": "0496495, eb1077a",
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "core/generation/cover.py",
+    "core/generation/pipeline.py",
+    "tests/generation/test_cover.py",
+    "tests/generation/test_title.py",
+    "tests/conftest.py",
+    "CONTEXT.md"
+  ],
+  "notes": "全量 pytest 603 passed；真机实渲染 6 本书名（三模板全覆盖）+ 2 本真实 SenseNova 接口（水印被信息带完全遮住）；真管线出书 epubcheck 0 错 0 警；未 push。",
+  "meta": {
+    "shape": "cli-desktop"
+  }
+}
