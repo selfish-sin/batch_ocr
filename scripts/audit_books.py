@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""存量成品离线体检 —— 只读扫描已交付的 Markdown，输出可 grep 的问题清单。
+
+不做预览界面：几百本书的批量核对，「清单 + grep」比点开一本本看更快，
+也不碰 GUI、不碰数据库、不重跑识别、不花额度。
+
+对应已经踩过的坑：
+  - 坑点 51：云端「一页吞掉后面若干页」→ 同一段内容在成品里重复 2~3 次
+    （方剂学实测 410 处完全重复的 6 行连续块），不报错、只是安静地重复
+  - 坑点 44：整页复读机话（字符全合法，质量门拦不住）
+  - 坑点 37/42/46：云端 HTML 表格标记、本地 <fcel> 方言、images/ 裸路径残留
+  - 硬交付线：⚠️ 识别失败块 / 未处理页 / 空壳成品 / 图片死链
+
+只扫 md：txt 是 md 的纯文本派生、epub 由同一次 generate 产出，
+md 是唯一结构源，重复与残留在这里都能看到（避免同一本书报三遍）。
+
+用法::
+
+    python scripts\\audit_books.py
+    python scripts\\audit_books.py --output-dir D:\\out --top 30 --window 6
+    python scripts\\audit_books.py --no-write       # 只打屏幕，不落报告
+
+报告写到 <output>/quality_audit/（cleanup-policy 的保护区，不进 Git）。
+退出码恒为 0：体检结果不是构建失败，发现问题由人决定怎么处理。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUTPUT = ROOT / "output"
+MIN_CHARS = 200
+MIN_LINES = 3
+REPEAT_LINE_MIN_LEN = 20
+REPEAT_LINE_MIN_COUNT = 20
+# 只有 1~2 处重复块常是合法重复（引文重现、目录与正文重章名）。实跑 376 本
+# 后按绝对数分级：>=5 处才当高置信，其余列为「提示」，不淹没真问题。
+REPEAT_BLOCK_REVIEW_MIN = 5
+
+# 合法的自有图片引用（内容哈希命名）。先摘掉再查裸路径，避免把好图当残留。
+_OWN_IMAGE = re.compile(r"!\[[^\]]*\]\((images/([A-Za-z0-9._-]+))\)")
+_INCOMPLETE = re.compile(
+    r"⚠️?\s*识别失败|识别失败（页\s*\d+）|\[识别失败\]|\[未处理\]|识别未完成")
+_RESIDUES: dict[str, re.Pattern[str]] = {
+    "html_table": re.compile(r"</?(?:table|thead|tbody|tr|td|th)\b", re.I),
+    "table_marks": re.compile(r"\b(?:complex_table|simple_table)\b"),
+    "xiaomi_dialect": re.compile(r"(?:&lt;|<)(?:fcel|lcel|ucel|ecel|nl)(?:&gt;|>)", re.I),
+    "bare_image_path": re.compile(r"images/[A-Za-z0-9._/-]+"),
+}
+
+
+@dataclass
+class BookFinding:
+    name: str
+    path: str
+    chars: int = 0
+    lines: int = 0
+    repeated_blocks: int = 0
+    repeated_blocks_at: list[int] = field(default_factory=list)
+    repeated_lines: int = 0
+    incomplete_marks: int = 0
+    residues: dict[str, int] = field(default_factory=dict)
+    dead_image_refs: int = 0
+    severity: str = "ok"
+    details: list[str] = field(default_factory=list)
+
+
+def content_lines(text: str) -> list[str]:
+    """有效正文行：去首尾空白、丢空行与纯表格分隔行。
+
+    重复块判据只比「实打实的文字行」，避免空行数量差异把同一段内容拆散。
+    """
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"[|:\-\s]+", line):
+            continue
+        out.append(line)
+    return out
+
+
+def repeated_blocks(lines: list[str], window: int = 6) -> tuple[int, list[int]]:
+    """非重叠 window 行块的完全重复数，以及重复块首次出现的行号。
+
+    用非重叠分块而不是滑窗：滑窗下相邻窗口错一行就近似相同，会把任何
+    长段落都刷成「重复」。完全相同的 6 行块在正常正文里几乎不会出现。
+    """
+    seen: dict[str, int] = {}
+    dup_lines: list[int] = []
+    for i in range(0, len(lines) - window + 1, window):
+        block = "\n".join(lines[i:i + window])
+        if block in seen:
+            dup_lines.append(i + 1)
+        else:
+            seen[block] = i + 1
+    return len(dup_lines), dup_lines
+
+
+def repeated_lines(lines: list[str]) -> int:
+    """整行复读（坑点 44 的成品残留）。
+
+    沿用坑点 44 的归一化口径：表格行、标题行、目录式短行先剔除。实跑 376 本
+    发现，试卷每页重复的「| 得分 | 评卷人 |」、书签书里出现几十次的篇名都是
+    合法排版，不是模型自回归复读；不排除会把一半以上的书刷成需复核。
+    宁可漏报，不可刷屏。
+    """
+    candidates = (
+        x for x in lines
+        if len(x) >= REPEAT_LINE_MIN_LEN
+        and "|" not in x
+        and not x.startswith("#")
+        and not re.match(r"^第[一二三四五六七八九十百\d]+[篇章节]", x)
+    )
+    counts = Counter(candidates)
+    return sum(1 for c in counts.values() if c >= REPEAT_LINE_MIN_COUNT)
+
+
+def scan_markdown(text: str, *, images_dir: Path | None = None,
+                  window: int = 6) -> dict:
+    """纯函数：扫描单本 md 文本，返回问题字段（不落盘、不抛异常）。"""
+    lines = content_lines(text)
+    without_images = _OWN_IMAGE.sub("", text)
+    residues = {k: len(p.findall(without_images)) for k, p in _RESIDUES.items()}
+    residues = {k: v for k, v in residues.items() if v}
+    incomplete = len(_INCOMPLETE.findall(text))
+
+    dead = 0
+    for _, name in _OWN_IMAGE.findall(text):
+        if images_dir is None or not (images_dir / name).is_file():
+            dead += 1
+
+    # 重复块同样只看纯文字段落：表格书每页重复的表头会刷出一堆假命中。
+    # 行号仍是 content_lines 的有效行序号（不含空行），报告里已按此口径标注。
+    block_lines = [x for x in lines if "|" not in x and not x.startswith("#")]
+    dup_blocks, dup_at = repeated_blocks(block_lines, window)
+    dup_lines = repeated_lines(lines)
+    chars = len(text.strip())
+    return {
+        "chars": chars,
+        "lines": len(lines),
+        "repeated_blocks": dup_blocks,
+        "repeated_blocks_at": dup_at[:20],
+        "repeated_lines": dup_lines,
+        "incomplete_marks": incomplete,
+        "residues": residues,
+        "dead_image_refs": dead,
+        "empty_shell": chars < MIN_CHARS or len(lines) < MIN_LINES,
+    }
+
+
+def scan_file(path: Path, window: int = 6) -> BookFinding:
+    """扫一个 md 文件；读失败不静默，记成 review 并写进 details。"""
+    finding = BookFinding(name=path.stem, path=str(path))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        finding.severity = "unreadable"
+        finding.details.append(f"读取失败: {type(exc).__name__}: {exc}")
+        return finding
+    result = scan_markdown(text, images_dir=path.parent / "images", window=window)
+    for key, value in result.items():
+        setattr(finding, key, value)
+
+    high: list[str] = []   # 高置信：值得人立刻看
+    low: list[str] = []    # 提示：可能是合法排版，别刷屏
+    if result["empty_shell"]:
+        high.append("疑似空壳（正文过短）")
+    if result["repeated_blocks"]:
+        n = result["repeated_blocks"]
+        at = ",".join(str(x) for x in result["repeated_blocks_at"][:5])
+        msg = f"连续 {window} 行块重复 {n} 处（有效行序号 {at}）"
+        (high if n >= REPEAT_BLOCK_REVIEW_MIN else low).append(msg)
+    if result["repeated_lines"]:
+        low.append(f"整行复读 {result['repeated_lines']} 种（已排除表格/标题/目录行）")
+    if result["incomplete_marks"]:
+        high.append(f"识别未完成标记 {result['incomplete_marks']} 处")
+    if result["residues"]:
+        high.append("清洗残留 " + ", ".join(
+            f"{k}={v}" for k, v in result["residues"].items()))
+    if result["dead_image_refs"]:
+        high.append(f"图片引用找不到文件 {result['dead_image_refs']} 处")
+    finding.details = high + [f"（提示）{x}" for x in low]
+    finding.severity = "review" if high else ("warn" if low else "ok")
+    return finding
+
+
+def scan_books(output_dir: Path, window: int = 6) -> list[BookFinding]:
+    md_dir = output_dir / "books" / "markdown"
+    if not md_dir.is_dir():
+        return []
+    return [scan_file(p, window) for p in sorted(md_dir.glob("*.md"))]
+
+
+def render_text(findings: list[BookFinding], window: int, output_dir: Path) -> str:
+    review = [f for f in findings if f.severity in ("review", "unreadable")]
+    warn = [f for f in findings if f.severity == "warn"]
+    lines = [
+        f"# batch_ocr 存量成品体检  {datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"# 目录: {output_dir / 'books' / 'markdown'}",
+        f"# 扫描 {len(findings)} 本：需复核 {len(review)} 本、提示 {len(warn)} 本（重复块窗口 {window} 行）",
+        "# REVIEW = 清洗残留 / 识别未完成 / 空壳 / 图片死链 / 重复块 >= 5 处",
+        "# WARN   = 少量重复块、整行复读（常是合法排版，按需再看）",
+        "# 判据是「可疑」不是「错」：不自动改任何成品，由人核对。",
+        "",
+    ]
+    for f in findings:
+        lines.append(f"[{f.severity.upper()}] {f.name}")
+        lines.append(f"  文件: {f.path}")
+        lines.append(f"  字数={f.chars} 有效行={f.lines}")
+        for d in f.details:
+            lines.append(f"  - {d}")
+        lines.append("")
+    if not findings:
+        lines.append("（没有找到 md 成品）")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="存量成品离线体检（只读，不重跑、不花额度）")
+    ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT,
+                    help="产物根目录（默认 ./output）")
+    ap.add_argument("--window", type=int, default=6, help="重复块的行数（默认 6）")
+    ap.add_argument("--top", type=int, default=20, help="控制台列出的需复核本数")
+    ap.add_argument("--no-write", action="store_true", help="只打屏幕，不落报告")
+    args = ap.parse_args(argv)
+    if args.window < 2:
+        ap.error("--window 至少 2")
+
+    findings = scan_books(args.output_dir, args.window)
+    review = [f for f in findings if f.severity in ("review", "unreadable")]
+    warn = [f for f in findings if f.severity == "warn"]
+    print(f"扫描 {len(findings)} 本 md，需复核 {len(review)} 本、提示 {len(warn)} 本",
+          flush=True)
+    for f in review[:args.top]:
+        print(f"  [{f.severity}] {f.name}: " + "; ".join(f.details), flush=True)
+    if len(review) > args.top:
+        print(f"  …另有 {len(review) - args.top} 本，见报告", flush=True)
+
+    if not args.no_write:
+        report_dir = args.output_dir / "quality_audit"
+        try:
+            report_dir.mkdir(parents=True, exist_ok=True)
+            txt = report_dir / "books_audit.txt"
+            js = report_dir / "books_audit.json"
+            txt.write_text(render_text(findings, args.window, args.output_dir),
+                           encoding="utf-8")
+            js.write_text(json.dumps(
+                {"generated_at": datetime.now().isoformat(timespec="seconds"),
+                 "output_dir": str(args.output_dir), "window": args.window,
+                 "total": len(findings), "review": len(review), "warn": len(warn),
+                 "findings": [asdict(f) for f in findings]},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"报告: {txt}", flush=True)
+            print(f"报告: {js}", flush=True)
+        except OSError as exc:
+            print(f"[ERROR] 报告写入失败: {exc}", file=sys.stderr, flush=True)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
