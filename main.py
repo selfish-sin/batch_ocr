@@ -60,7 +60,7 @@ def _status(**kw):
 
 
 def _fail_reason(*parts, limit=200) -> str:
-    """失败原因压成一行人话短因（GUI 任务行/结算页直接展示，坑点 51）。
+    """失败原因压成一行人话短因（GUI 任务行/结算页直接展示，坑点 52）。
 
     只取第一行、剥掉内部前缀、截断到 limit：界面上一行 200 字已经够看，
     全量细节留在日志区。**调用方要尽量传病根**（fatal_error / error_msg /
@@ -1416,7 +1416,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     reason=_fail_reason(fr["error"]))
         elif fr.get("partial"):
             # 部分页失败在 DB 里同样是 error，界面也标红——但必须带上原因，
-            # 否则用户只看到一行红字不知道缺了哪几页（坑点 51）
+            # 否则用户只看到一行红字不知道缺了哪几页（坑点 52）
             _status(file=Path(fp).name, stage="失败", batch=batch_idx,
                     reason=fr.get("partial_reason") or "部分页识别未完成")
         elif not fr.get("skipped"):

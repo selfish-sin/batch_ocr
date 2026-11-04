@@ -18,8 +18,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.rate_limiter import RateLimiter
+
+if TYPE_CHECKING:
+    import requests  # 函数内延迟导入；此处仅让字符串注解可被静态检查解析
 
 # 项目根（core/generation/providers.py 上两级）
 PROJECT_ROOT = Path(__file__).resolve().parents[2]

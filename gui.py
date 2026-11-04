@@ -1,11 +1,17 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
 import os, sys, json, subprocess, threading, time, re
+import logging
 from core.mineru_api import DAILY_FILE_CAP
-# 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 51）。
+# 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 52）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
 from core.utils import page_hint
+
+# 模块级 logger：导入期体检放行、拦下清单、结算补拉 DB 等分支都要写日志。
+# 之前三处 logger.* 全靠「运行时没走到」才没炸（ruff F821 抓到）；except 里
+# 再抛 NameError 会掩盖原始错误，正是坑点 48 那类显示层拖垮主流程的形态。
+logger = logging.getLogger(__name__)
 
 # Windows 下隐藏控制台黑窗口：必须在任何 heavy import 之前执行，
 # 否则启动阶段（导入 tkinterdnd2 等）黑窗会一直可见。start.bat 一闪即退后，
@@ -168,7 +174,7 @@ def format_review_lines(review_books, limit=5):
     return lines
 
 
-# ── 失败原因归因（坑点 51）──────────────────────────────────
+# ── 失败原因归因（坑点 52）──────────────────────────────────
 # 用户原话：「尽量把所有的失败原因都标注上，之前往往就是日志前面出现的
 # 错误」——末梢那句「文本识别异常: <某异常>」是**症状**不是病根，病根在更早
 # 的行里（分块上传失败 / 额度打满 / 文件打不开 / 鉴权失败）。所以这里按
@@ -1798,7 +1804,7 @@ class BatchOCRGUI:
             added.append(norm)
 
         if added:
-            # 导入期体检：下载没下完的 PDF 当场拦下并说清原因（坑点 51）。
+            # 导入期体检：下载没下完的 PDF 当场拦下并说清原因（坑点 52）。
             # 不拦的话用户只能看到日志里一句「文本识别异常」，界面全程无感。
             added, bad = self._precheck_import(added)
             if bad:
@@ -2162,7 +2168,7 @@ class BatchOCRGUI:
     def _update_task_status(self, filename, status, reason=None):
         """更新单文件状态并刷新进度。
 
-        reason 非空时归入该书的失败原因档案（坑点 51）。失败行直接把
+        reason 非空时归入该书的失败原因档案（坑点 52）。失败行直接把
         **首条**原因贴在行尾——首条即最早那条＝根因，全量在 tooltip 里。
         """
         item = self._task_items.get(filename)
@@ -2539,7 +2545,7 @@ class BatchOCRGUI:
         return cmd
 
     def _note_failure_reason(self, reason):
-        """把一条运行期错误/告警归到「当前正在处理的那本书」（坑点 51）。
+        """把一条运行期错误/告警归到「当前正在处理的那本书」（坑点 52）。
 
         日志行本身不带文件名，靠 _current_file 归因——多 worker 并发时该
         字段是最近一次 [STATUS] 的 file，个别行可能归错书，因此这里只是
@@ -3040,7 +3046,7 @@ class BatchOCRGUI:
                 anchor="w", compound="left")
             fail_head.pack(anchor="w", padx=pad)
             self._inline_icon(fail_head, "error", T.DANGER)
-            # 失败原因直接列在这里：用户不必再翻日志区去找（坑点 51）
+            # 失败原因直接列在这里：用户不必再翻日志区去找（坑点 52）
             for line in format_failed_lines(snap["failed"],
                                             snap.get("reasons") or {}):
                 is_head = not line.startswith(" ")
@@ -4900,8 +4906,11 @@ class BatchOCRGUI:
                         f"端点: {endpoint}\nHTTP {resp.status_code}\n{resp.text[:200]}",
                         None))
             except Exception as e:
+                # except 变量在块结束即被清理，而 after(0, lambda) 是延迟回调：
+                # 直接在 lambda 里读 e 会抛 NameError（ruff F821 抓到）。先取值。
+                err = str(e)[:200]
                 self.root.after(0, lambda: self._show_test_result(
-                    False, name, f"端点: {endpoint}\n连接失败: {str(e)[:200]}", None))
+                    False, name, f"端点: {endpoint}\n连接失败: {err}", None))
 
         threading.Thread(target=_run, daemon=True).start()
 
