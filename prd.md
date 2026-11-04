@@ -1,5 +1,10 @@
 # batch_ocr 重构 — 产品需求文档 (PRD)
 
+> **【历史规划档案 · 未实施】** 本文件写于 2026-07-16，描述的是 Web Workbench
+> （React + Vite、FastAPI、`domain/store/app` 分层、三栏修订编辑器、Demo 模式）方案，
+> **从未落地**。现行实现是 Windows Tkinter GUI + CLI + `core/` 平铺模块，
+> 权威说明见 `CONTEXT.md`。保留仅为决策留档，AI 助手勿据此实现或推断当前结构。
+>
 > 版本：v1.0-draft | 2026-07-16
 >
 > 基于 `design.md` 综合设计文档，本 PRD 定义新系统的功能需求、验收标准和交付路线图。

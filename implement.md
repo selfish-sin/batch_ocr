@@ -1,5 +1,9 @@
 # batch_ocr 重构 — 实施计划
 
+> **【历史规划档案 · 未实施】** 本文的 Phase 1~4（含 Phase 2 Web Workbench）
+> 从未执行；当前代码是 Windows Tkinter GUI + CLI + `core/` 平铺模块。
+> 现行实现以 `CONTEXT.md` 为准，AI 助手勿把这里的阶段当作待办或现状。
+>
 > 版本：v1.0-draft | 2026-07-16
 >
 > 基于 `design.md` 架构设计和 `prd.md` 需求文档，本文件定义各阶段实施步骤、任务拆分、验证门禁和回滚策略。

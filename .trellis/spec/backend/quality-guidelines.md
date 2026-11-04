@@ -1,5 +1,14 @@
 # Quality Guidelines
 
+> **范围声明（2026-11-04）**：本文件的 Required Patterns、Coverage Targets、
+> Code Review Checklist 描述的是 2026-07 的**规划架构**（`domain/` / `store/` /
+> `app/` 分层、`ErrorInfo`、不可变 artifacts、Web 层、异步 Service），**从未实施**。
+> 现行架构是根目录 `main.py` / `gui.py` + `core/` 平铺模块 + SQLite WAL +
+> `[STATUS]`/`[EVENT]` 协议，以 `CONTEXT.md` 与 `runtime-regression-contracts.md`
+> 为准。AI 助手请勿据此推断当前结构或要求新代码满足上述分层。
+> Forbidden Patterns 中「配置必须有代码读取点」「不静默吞错」「密钥不入仓」
+> 「SQL 参数绑定」「写操作走 `_exec`」等原则**仍然适用**。
+>
 > Code quality standards for batch_ocr backend development.
 
 ---

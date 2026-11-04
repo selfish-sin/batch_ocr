@@ -1,5 +1,8 @@
 # batch_ocr CONTEXT
 
+> 当前状态（2026-11-04）：**自用工具的最小工程防护 + 文档去误导**（用户明确按「单人自用本地工具」取舍，不做预览面、不做产品化）。五个逻辑单元：`345fed5` 补 `gui.py` 模块级 `logger`（三处 `logger.*` 此前是运行期 NameError 隐患）、修 Tk 延迟 lambda 读已清理的 except 变量、`providers` 字符串注解补 `TYPE_CHECKING` —— 由 `ruff --select F821` 一次抓出（坑点 48/41 同类）；`0925b0c` 新增 `.gitattributes` 固定 CRLF（坑点 28）、`scripts/verify.ps1` 一条命令（F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器）、`.env.example` 补齐现行 Key 名；`001ee69` 新增 `scripts/audit_books.py` 离线体检存量成品（**不做预览界面**），只读扫 md 输出可 grep 的 review/warn 清单，实跑 376 本 = 123 本需复核 / 46 本提示；`a4dd221` 批次前预览扩展为「本数 / 总页数 / 预计提交份数 / 需切块书目」，复用已有 `[额度]` 块，份数按 `core.mineru_api` 的 190 页·200MB 单点常量估（明确是下界），文案单一出口 `format_batch_preview`（防坑点 41）；最后 README 按现行实现重写、三份历史规划标「未实施」、spec 头部声明规划架构未落地。**刻意不做**：CI / typecheck / 覆盖率 / 打包 / 拆 `gui.py` / 预览面 / 向导 / i18n —— 单人自用无回报；`config.yaml` 三个「当前无效」键**保留**（有代码读取点，切回逐页主引擎即生效，坑点 36 已注明生效条件）。验证：全量 `pytest` + `scripts\verify.ps1`（F821 清零、venv 依赖 OK、无混合行尾）。详见坑点 54。
+>
+
 > 当前状态（2026-11-04）：**EPUB 自动封面 v2 并入生产**（风格 demo 逐轮拍板后落地，视觉基准 `_jobs/cover_demo/out/`）——`core/generation/cover.py` 整文件升 v2：三套程序化版式（A 古籍竖排 / B 现代大字 / C 分栏式）按 `sha256(书名) % 3` 分配（同书永远同一张），8 组高对比深底配色按 `sha256(书名|palette) % 8` 取（近白墨 #f9f5ea + 亮金，对比度 ≥8:1；纸面墨色 #241f18）；底行统一「约 N 万字 · 全 M 章」（缺项只显另一项，都缺显「电子书」），**删掉 v1 的「OCR 精校 · 全 N 章」顶栏与 batch_ocr 注脚、不盖印章**（用户明示「精校」名不副实）。竖排「、」排「·」、末列孤字 ceil 均分（7+1→4+4）；横排 152px 起档 + 描边伪粗 + GaussianBlur 10 暗色光晕。字体走 `output/assets/fonts/LXGWWenKai-Regular.ttf`（霞鹜文楷，无 Bold 用 stroke_width 伪粗）→ STKAITI/simkai/msyh 兜底。新增可选 D AI 插画（SenseNova `sensenova-u1.5-lite` 1024×1536 b64_json，Key 只存 .env，`BATCH_OCR_COVER_AI=0` 可整体关）：背景按 `sha1(title|author)` 缓存在 `<covers>/bg/`，`timeout=(10,90)` 不重试，底部 210px 纯实色带 + 3px 金线压死免费档「日日新」水印；无 Key/超时/坏图一律安静回落程序化。`COVER_VERSION=2` 让 v1 缓存自然失效，缓存摘要含 chapters/words_wan。验证：全量 pytest **603 passed**；真机实渲染 6 本真实书名（三模板全覆盖）+ 2 本走真实接口（水印区被信息带完全遮住）+ 真管线出书 epubcheck 0 错 0 警。详见坑点 53。
 >
 > 前次状态（2026-10-16）：**失败可归因 + 导入期体检**（用户实测驱动，坑点 52）。起因是一份**下载到一半的 31.8MB PDF** 被拖进 GUI，连炸 5 次 `PDF 页数为 0`，而界面全程无感——原因只躺在日志区一行红字里。两个逻辑单元：`fd9eb04` 导入期体检（`core/pdf_utils.precheck_pdf`：空/打不开/0 页/缺 `%%EOF` 四类毫秒级拦下，GUI 弹窗列原因+一键丢弃+逃生门，体检自身异常一律放行）、`4144136` 失败三路归因（运行期 ERROR/WARNING 按文件归档 + `main._fail_reason` 结构化 `[STATUS] reason=` + 结算前从 DB 只读补 `error_msg`；按时间序全量留存，**首条即根因**，任务行贴首条、悬浮看全量+建议、结算页逐条列原因，没归到也显式写「原因未捕获」）。附带修 `_strip_log_prefix` 的既有缺陷：旧正则漏了 logging 的 `MM-DD` 日期段，**从未命中**，归因里一直夹带整段时间戳。验证：新增 50 个用例（10 预检 + 40 归因），含变异验证（倒序插入使根因不再排首位 → 核心不变量用例变红）；真实文件回归：31.8MB 残缺件被判拦下、152.7MB 完整件放行。
@@ -152,6 +155,10 @@ db 页记录
 | `AGENT_WORKFLOW.md` | AI Agent 通用工作流规范（项目固化权威副本，AGENTS.md 顶部有摘要接线）——判定任务 S/M/L 分级、五阶段流程、COMMIT-DISCIPLINE、push 门禁时读 |
 | `docs/quality-audit-2026-10-07.md` + `.trellis/spec/backend/runtime-regression-contracts.md` | 质量审计/已完成修复及当前回归契约（改文本兜底、输出归属、引擎响应、并发记账与冷启动时读） |
 | `tests/test_output_identity.py` + `tests/test_xiaomi_engine.py` + `tests/test_router_worker_state.py` | 四项修复的离线回归与并发断言（改上述运行契约后读并跑） |
+| `scripts/audit_books.py` | 存量成品离线体检：只读扫 `output/books/markdown/*.md`，输出 review/warn 两级可 grep 清单到 `output/quality_audit/`（排查「这本能信吗」、改重复/残留判据时读；配套 `tests/test_audit_books.py`） |
+| `scripts/verify.ps1` | 一条命令验收：F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器；`-Quick` 跳过 pytest（改完代码跑它） |
+| `.gitattributes` + `.env.example` | 行尾口径（坑点 28）与现行 API Key 键名模板（换机器/重装时照着填，值只进 `.env`） |
+| `main.estimate_batch_plan` / `main.format_batch_preview` | 批次前预览的纯估算与**单一文案出口**（改份数口径、切块书目展示时读；配套 `tests/test_batch_preflight.py`） |
 
 ## 配置
 
@@ -176,6 +183,13 @@ python main.py --input ./pdfs --output ./output --formats md,epub,txt
 python main.py --input ./pdfs --output ./output --ocr-card paddleocr
 python main.py --input ./pdfs --output ./output --repair-blank   # 0.98 阈值复判空白页
 python gui.py
+
+# 改代码后：一条命令验收（F821 / venv 依赖 / 混合行尾 / pytest 全量）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Quick
+
+# 存量成品离线体检（只读，不重跑、不花额度；报告落 output/quality_audit/）
+python scripts\audit_books.py --top 20
 ```
 
 `--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/books/markdown/{name}.md`、`output/books/epub/{name}.epub`、`output/books/txt/{name}.txt`（旧布局由 `output_identity.migrate_legacy_layout` 自动迁移）。
@@ -247,6 +261,8 @@ python gui.py
 | 52 | **失败只到「状态」不到「原因」，根因还藏在更早的日志行里（10-16 用户实测：5 次报错全靠翻日志区）** | 用户把**下载到一半的 31.8MB PDF**（152MB 的完整本还没下完）拖进 GUI，连炸 5 次 `PDF 页数为 0（文件残缺或损坏？）`——但界面上**全程无感**：① 导入只查扩展名，残缺件一路进队列；② `[STATUS] stage="失败"` 只带状态不带原因，任务行只变红、结算页只列书名；③ 原因只进日志区一行红字，且末梢那句「文本识别异常」是**症状**不是病根。三处修：① `core/pdf_utils.precheck_pdf` **导入期体检**（空/打不开/0 页/缺尾部 `%%EOF`，只读元数据毫秒级：152MB 书 0.002s、残缺件 0.04s），GUI 弹窗列原因+一键丢弃，留「仍要导入」逃生门；体检自身异常**一律放行**（误判挡好书比不体检更糟）。② **三路归因合并**：运行期 ERROR/WARNING 按 `_current_file` 归档 + `main._fail_reason` 发的结构化 `[STATUS] reason=`（fatal_error/部分页清单/未捕获异常）+ 结算前从 DB 只读补 `error_msg`（覆盖 GUI 收不到日志行的部分失败）——**任一路径单独用都会漏**。③ 展示：任务行行尾贴**首条**（按时间序＝最早＝根因，不做「只留最后一条」的覆盖），悬浮看全量+建议；结算页逐条列原因并给可执行建议（未下载完/额度用尽/重跑该书）；**没归到也显式写「原因未捕获」**，静默省略等于回到老问题。④ **原始串不等人话**：`error_msg` 存的是给机器看的串，真实库 35 本失败里最常见的 `recognize failed pages: [242, 340]` 用户读不出「缺了 242、340 两页」、也匹配不到任何建议，故 `normalize_reason` 做展示层改写（页清单→`识别未完成 2 页（第 242、340 页）`、阶段前缀→`（识别阶段/出书阶段/未捕获）`），原始串仍留在 DB 不动数据；页码折叠抽成 `core.utils.page_hint` 供 GUI 与 main 共用一份口径。顺带修 `_strip_log_prefix`：旧正则 `^\d{2}:\d{2}:\d{2}` 漏了 logging 模块的日期段 `MM-DD`，**从未命中**，导致归因里夹带整段时间戳、建议匹配也被打断 |
 | 53 | **AI 封面背景的三个必带坑（11-04 demo→生产）** | ① **免费档右下角烙「日日新 / sensenova」水印**（实测占底部约 120px，随 1024×1536→1200×1800 等比放大后约 140px）：必须用**底部 210px 纯实色（alpha 255）调色板信息带 + 3px 金线收边**压死，底行文字放带上——半透明遮罩/渐变/模糊都盖不干净；② **接口偶发长读超时**（demo 遇 180s×2）→ 生产 `timeout=(10,90)` 且**不内部重试**，失败直接回落程序化（每本封面只值一次调用，重试只会让出书卡更久）；③ **prompt 必须严令「不含任何文字、字母、数字、水印、印章」+「画面满铺到边缘，四周无留白边框」**，且**不要把书名塞进 prompt**（模型见到书名文本会把字画进图里；文字只能全由 PIL 排，见 tests 的「封面文字里不得出现『精校』」字面量断言）。另：**测试必须默认关 AI**（`tests/conftest.py` 置 `BATCH_OCR_COVER_AI=0`）——本机 `.env` 有 Key，不关就会让单测真调生图接口，慢且烧额度，还会让「同书重输出字节一致」的缓存断言变成不稳定的网络依赖 |
 
+
+| 54 | **最小工程防护四件套（11-04）** | ① `ruff --select F821` 一次抓出 `gui.py` 三处未定义 `logger` 与 Tk 延迟 lambda 读已清理的 `e`（except 变量块结束即删除，回调执行时必炸，坑点 48 同类）；`verify.ps1` 把 F821 设为**唯一**阻断项（历史 25 处 F401 只提示，不为清零而大改）。② Windows PowerShell 5.1 按 GBK 读无 BOM 的 UTF-8 `.ps1`，中文乱码会吃掉引号导致整个脚本语法错 —— 新 `.ps1` 必须存 **UTF-8 带 BOM + CRLF**（同坑点 31 的隐式编码依赖）。③ 代码注释里的「坑点 51」与 CONTEXT 表整体错位一号（当时 51＝失败归因，后插入云端吞页使后续 +1），10 处已统一为 52；**用序号做坑点 ID 会漂**。④ 成品体检的「整行重复」必须先剔表格行 / 标题行 / 目录行（坑点 44 早有此口径），否则试卷每页重复的 `\| 得分 \| 评卷人 \|`、书签书重复几十次的篇名会把 117 本刷成需复核；重复块少于 5 处降为 warn，不淹没真问题 |
 
 ## 硬交付线（T5）
 四绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据 ④ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
