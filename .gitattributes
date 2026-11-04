@@ -1,0 +1,23 @@
+# 行尾口径：坑点 28 —— 编辑器/AI 工具写出 LF 会让整文件行尾漂移，
+# git diff 异常放大到几千行。索引统一 LF、工作区统一 CRLF，规则随仓库走
+# （core.autocrlf=true 是本机设置，换机器/换工具后不一定还在）。
+* text=auto
+
+*.py    text eol=crlf
+*.md    text eol=crlf
+*.txt   text eol=crlf
+*.yaml  text eol=crlf
+*.yml   text eol=crlf
+*.json  text eol=crlf
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.vbs   text eol=crlf
+*.sh    text eol=lf
+
+*.ico   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.jar   binary
+*.db    binary
+*.ttf   binary
