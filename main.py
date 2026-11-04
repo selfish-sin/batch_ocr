@@ -1315,6 +1315,72 @@ def _run_output_target(db, filepath, force, formats, target):
 # ═══════════════════════════════════════════════════════════
 #  批量工作流
 # ═══════════════════════════════════════════════════════════
+def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
+                        cap=0, used=0, chunk_pages=None, max_bytes=None) -> dict:
+    """批次前的客观量与云端额度粗估（纯估算，不拦截、不计费）。
+
+    切块常量取自 core.mineru_api 的 DEFAULT_CHUNK_PAGES / MAX_FILE_BYTES，
+    避免这里再写一份 190/200MB —— 口径改了而预览按老数字报会更误导。
+
+    估计是**下界**：坑点 39 的超限块按页二分重切，实际块数可能更多；
+    重试与续跑也会再扣一份。只用于「开跑前心里有数」。
+    """
+    from core.mineru_api import DEFAULT_CHUNK_PAGES, MAX_FILE_BYTES
+    chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
+    max_bytes = int(max_bytes or MAX_FILE_BYTES)
+    total_pages = 0
+    est = 0
+    chunked = []
+    for f in files:
+        pages = max(1, int(page_counts.get(f, 1) or 1))
+        total_pages += pages
+        if not document_level or Path(f).suffix.lower() != ".pdf":
+            continue
+        if sizes is not None and f in sizes:
+            size = int(sizes[f] or 0)
+        else:
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                size = 0
+        by_pages = -(-pages // chunk_pages)              # ceil
+        by_bytes = -(-size // max_bytes) if size > 0 else 0
+        n = max(1, by_pages, by_bytes)
+        est += n
+        if n > 1:
+            chunked.append((Path(f).name, pages, round(size / (1024 * 1024), 1), n))
+    remaining = max(0, int(cap) - int(used))
+    return {
+        "books": len(files),
+        "total_pages": total_pages,
+        "est_submissions": est,
+        "chunked": chunked,
+        "remaining": remaining,
+        "shortfall": max(0, est - remaining),
+        "document_level": bool(document_level),
+        "chunk_pages": chunk_pages,
+        "max_bytes_mb": max_bytes // (1024 * 1024),
+    }
+
+
+def format_batch_preview(plan, top=5) -> list[str]:
+    """批次预览的日志行 —— 单一文案出口（坑点 41：同一口径别写两遍）。"""
+    if not plan["document_level"]:
+        return [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
+                f"；当前为逐页引擎，不消耗云端额度"]
+    lines = [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
+             f" / 预计提交约 {plan['est_submissions']} 份"
+             f"（按 {plan['chunk_pages']} 页·{plan['max_bytes_mb']}MB 粗估，"
+             f"二分重切会更多）"]
+    if plan["chunked"]:
+        lines.append(f"  [预览] 需切块 {len(plan['chunked'])} 本（页数 / 体积 / 估份数）：")
+        for name, pages, mb, n in plan["chunked"][:top]:
+            lines.append(f"    · {name[:48]}（{pages} 页 / {mb}MB / 约 {n} 份）")
+        if len(plan["chunked"]) > top:
+            lines.append(f"    …另有 {len(plan['chunked']) - top} 本")
+    return lines
+
+
 def run_workflow(db, ocr, files, output_dir, stages=None,
                  force=False, workers=1,
                  max_retries=2, report_failed_pages=True, force_ocr=False, ocr_workers=1,
@@ -1336,36 +1402,40 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         file_page_counts[f] = max(1, count)
         total_pages += file_page_counts[f]
 
-    # 任务开始前报当日 MinerU 额度（用户决策 2026-08-27：不做专属 UI，
-    # 写日志即可——开始前此行、完成后看资源消耗汇总里的同款行）。
-    # 免费额度 5000 份文件/天，**按文件计费不是按页**（2026-10-08 后台截图
-    # + 真实调用实测：8 页书提交扣 1 份）。
-    #
-    # ★主引擎身份的关键差别：MinerU 当兜底引擎时只救失败页，烧多少都无所谓；
-    # 现在它每本书都要扣（≥1 份/本，大书按 200MB 体积切块还要多扣），一个
-    # 50 本的批次最坏能吃掉 50+ 份。所以这里必须**拿批次规模去预估够不够**，
-    # 而不是只打印一个数字了事（2026-10-10 核查发现：额度此前只显示、从不参与决策）。
+    # 任务开始前的批次预览 + 当日额度（用户决策 2026-08-27：不做专属 UI，写日志即可）。
+    # 免费 5000 份文件/天，**按文件计费不是按页**（2026-10-08 后台截图 + 实测：
+    # 8 页书提交扣 1 份）。MinerU 作主引擎时每本都要扣（≥1 份/本，大书按
+    # 200MB 体积二分重切还要多扣），所以不能只打印一个数字，要拿批次规模预估。
+    # 预览只写日志：算不准、读不到 DB 都不能挡住批次（同导入期体检的放行口径）。
     try:
         mineru_used = db.get_mineru_daily_files()
         mineru_cap = _mineru_daily_cap()
-        remaining = max(0, mineru_cap - mineru_used)
+        # 当前唯一的文档级引擎是 MinerU（router.primary_engine_id == "mineru"）；
+        # 逐页引擎不上传云端、不扣份数。
+        primary_id = str(getattr(ocr, "primary_engine_id", "") or "").lower()
+        plan = estimate_batch_plan(
+            files, file_page_counts,
+            document_level=("mineru" in primary_id),
+            cap=mineru_cap, used=mineru_used)
+        for line in format_batch_preview(plan):
+            print(line, flush=True)
         print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
               f"（免费额度，按文件计费、按自然日重置）", flush=True)
-        # 每本至少 1 份；这里按最保守的 1 份估，重书会更多（只用来预警，不做精确计费）
-        need = len(files)
+        remaining = plan["remaining"]
+        need = plan["est_submissions"]
         if remaining <= 0:
-            print(f"  [额度] ★今日额度已用尽，本批次将全部走本地逐页链"
-                  f"（MinerU 不再上传）", flush=True)
-            logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本全部走本地链",
+            print("  [额度] ★今日额度已用尽，云端解析不再上传"
+                  "（失败页改走本地逐页链）", flush=True)
+            logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本不走云端",
                            mineru_used, mineru_cap, len(files))
-        elif need > remaining:
-            print(f"  [额度] ★注意：本批次 {need} 本、剩余额度仅 {remaining} 份，"
-                  f"预计约 {need - remaining} 本会因额度耗尽改走本地逐页链"
-                  f"（慢很多；大书按体积切块还会多扣）", flush=True)
-            logger.warning("MinerU 额度不足：本批次 %d 本，剩余 %d 份，预计 %d 本将降级本地链",
-                           need, remaining, need - remaining)
+        elif plan["document_level"] and need > remaining:
+            print(f"  [额度] ★注意：本批预计需 {need} 份、剩余仅 {remaining} 份，"
+                  f"预计差 {plan['shortfall']} 份，靠后的书会降级本地逐页链"
+                  f"（慢很多；二分重切与重试还会多扣）", flush=True)
+            logger.warning("MinerU 额度不足：本批预计 %d 份，剩余 %d 份，缺口 %d 份",
+                           need, remaining, plan["shortfall"])
     except Exception as e:
-        logger.warning("读取当日 MinerU 用量失败: %s", e)
+        logger.warning("批次预览 / 当日 MinerU 用量读取失败（不影响处理）: %s", e)
 
     def do(fp):
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
