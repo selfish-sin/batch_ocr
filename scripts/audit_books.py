@@ -67,6 +67,8 @@ _OWNERSHIP_SUFFIX = re.compile(r"^(.*)_[0-9a-f]{12}$")
 # 注意「第一章 绪论」这类章标题**不是**模板行（章号后不是顿号/句点），不能吃掉。
 _TEMPLATE_LINE = re.compile(
     r"^(?:【[^】]*】|[一二三四五六七八九十百]{1,3}[、.．]|\d{1,2}[、.．])")
+# 纯符号行（项目符号、分隔线残片）：无字母/汉字/数字，重复它们没有信息量。
+_SYMBOL_ONLY = re.compile(r"^[^\w\u4e00-\u9fff]+$")
 
 
 @dataclass
@@ -107,6 +109,15 @@ def is_template_line(line: str) -> bool:
     return bool(_TEMPLATE_LINE.match(line))
 
 
+def is_content_line(line: str) -> bool:
+    """有实质内容的行：纯符号（`•`、`---`）与 3 字以内的碎片不算。
+
+    重复块判据比的是「内容有没有重复」，项目符号行、表格列被拆出来的短碎片
+    （`现值`/`未来现`/`金流量`）整块相同毫无信息量，却足以把书刷成 review。
+    """
+    return len(line) > 3 and not _SYMBOL_ONLY.match(line)
+
+
 def repeated_blocks(lines: list[str], window: int = 6) -> tuple[int, list[int]]:
     """非重叠 window 行块的完全重复数，以及重复块首次出现的行号。
 
@@ -114,13 +125,17 @@ def repeated_blocks(lines: list[str], window: int = 6) -> tuple[int, list[int]]:
     长段落都刷成「重复」。完全相同的 6 行块在正常正文里几乎不会出现。
 
     整块过半是模板行时跳过：教材每节固定的小标题/序号标题组合会整块相同，
-    那是排版模板不是内容重复。真实重复块夹一两行小标题仍照常检出。
+    那是排版模板不是内容重复。整块过半是无实质内容的短碎片/纯符号行时同样跳过
+    （谢林著作集 56 处「重复块」全是 6 个 `•`）。真实重复块夹一两行小标题
+    或符号行仍照常检出。
     """
     seen: dict[str, int] = {}
     dup_lines: list[int] = []
     for i in range(0, len(lines) - window + 1, window):
         chunk = lines[i:i + window]
         if sum(1 for x in chunk if is_template_line(x)) > window // 2:
+            continue
+        if sum(1 for x in chunk if not is_content_line(x)) > window // 2:
             continue
         block = "\n".join(chunk)
         if block in seen:
@@ -165,6 +180,8 @@ def scan_markdown(text: str, *, images_dir: Path | None = None,
 
     # 重复块同样只看纯文字段落：表格书每页重复的表头会刷出一堆假命中。
     # 行号仍是 content_lines 的有效行序号（不含空行），报告里已按此口径标注。
+    # ★不要在行序列上预过滤纯符号/短碎片行：非重叠分块对行数极度敏感，
+    # 删行让块边界整体平移，反而拼出新假重复（实测 review 30→35）。
     block_lines = [x for x in lines if "|" not in x and not x.startswith("#")]
     dup_blocks, dup_at = repeated_blocks(block_lines, window)
     dup_lines = repeated_lines(lines)

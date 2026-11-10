@@ -91,6 +91,30 @@ class TemplateLineRepeatTests(unittest.TestCase):
         self.assertTrue(ab.is_template_line("【治疗】"))
 
 
+class SymbolNoiseTests(unittest.TestCase):
+    """纯符号行与 1~2 字碎片不算内容——谢林著作集 56 处「重复块」全是
+    6 个 `•`，中药学旧副本 19 处全是表格列拆出来的短碎片（11-10 实跑）。"""
+
+    def test_bullet_only_block_not_counted(self):
+        block = "\n".join(["•"] * 6)
+        text = block + "\n" + block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 0)
+
+    def test_short_fragment_block_not_counted(self):
+        block = "\n".join(["现值", "未来现", "金流量", "现值", "未来现", "金流量"])
+        text = block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 0)
+
+    def test_real_content_mixed_with_symbols_still_detected(self):
+        """真实重复块里夹两行项目符号时仍要检出（只有过半无内容才跳过）。"""
+        block = "\n".join(["•", "患者反复咳嗽咳痰十年，加重伴气促两周。", "•",
+                           "查体双肺可闻及散在湿啰音，心率齐。",
+                           "血常规示白细胞升高，中性粒细胞比例增高。",
+                           "胸部影像学提示双下肺纹理增粗紊乱。"])
+        text = block + "\n" + block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 2)
+
+
 class ResidueTests(unittest.TestCase):
     def test_four_residue_kinds_are_reported(self):
         text = ("<table><tr><td>证型</td></tr></table>\n"
