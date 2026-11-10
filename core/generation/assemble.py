@@ -25,6 +25,10 @@ _CHART_PLACEHOLDER_RE = re.compile(r"^\[?(?:图|表|公式|图片|表格|插图)
 _FRONT_MATTER_TITLE_RE = re.compile(
     r"^(?:自序|代序|序言|序|前言|导言|引言|导读|献词|致谢|编者按|出版说明)")
 CONSERVATION_RATIO = 0.95
+# 守恒上限：切章区间重叠会让同一批页进两章、分子翻倍（实测 1.4424），
+# 只查下限的旧口径放这种重复书过交付线。章标题行/前置合并让 ratio 天然
+# 略高于 1，故阈值留到 1.10。
+CONSERVATION_RATIO_MAX = 1.10
 
 
 def _strip_consumed_heading(md: str, title: str) -> str:
@@ -53,6 +57,11 @@ def _page_view(pb: dict) -> str:
         return (f"> ⚠️ 识别失败（页 {pb.get('page_num')}）："
                 f"{(pb.get('content') or 'OCR 未生成结果').strip()}")
     return pb.get("content") or ""
+
+
+# ⚠️ 引用块：分母明确排除错误页，分子侧的 ⚠ 块是渲染层补的标记、不是内容，
+# 不剥掉会让「有错误页的书」守恒虚高（实测小书 fixture ratio 1.31）。
+_WARN_BLOCK_RE = re.compile(r"^> ⚠️ 识别失败（页 \d+）：.*$", re.M)
 
 
 def _is_chart_placeholder(pb: dict) -> bool:
@@ -220,7 +229,8 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
             chapters.append({"title": "", "md": whole, "level": 2,
                              "front_matter": False,
                              "start_page": page_blocks[0].get("page_num"),
-                             "chars": len(whole)})
+                             "chars": len(whole),
+                             "conserved_chars": len(_WARN_BLOCK_RE.sub("", whole))})
         return {"chapters": chapters, "outline_final": [], "conservation":
                 _conservation(page_blocks, chapters, skip_pages),
                 "mode": mode, "skipped_chapters": []}
@@ -233,23 +243,35 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
         chapters.append({"title": "前言", "md": front_md, "level": 0,
                          "front_matter": True,
                          "start_page": page_blocks[0].get("page_num"),
-                         "chars": len(front_md)})
+                         "chars": len(front_md),
+                         "conserved_chars": len(_WARN_BLOCK_RE.sub("", front_md))})
 
     # 按锚点逐章切
     for i, a in enumerate(anchors):
-        end_pi, end_li = (len(page_blocks), 0) if i == len(anchors) - 1 \
-            else (anchors[i + 1]["pi"], anchors[i + 1]["li"])
+        if i == len(anchors) - 1:
+            # 末章必须在附录起点收口：无附录时到书尾，有附录时到 appendix_pi。
+            # 少了这个收口，[a_last, len) 会把附录区整段包进末章，而下面的
+            # 附录章 [appendix_pi, len) 又原样切一遍——同一批页进两章，
+            # 成品里附录内容出现两次（实测针灸治疗学：404 个重复 6 行块、
+            # 守恒 1.4424，而交付线只查守恒下限，这种书照样判 pass）。
+            end_pi, end_li = ((appendix_pi, 0) if appendix_pi is not None
+                              else (len(page_blocks), 0))
+        else:
+            end_pi, end_li = (anchors[i + 1]["pi"], anchors[i + 1]["li"])
         md = _slice_md(page_blocks, a["pi"], a["li"], end_pi, end_li, skip_pages)
         if i == 0 and merge_front:
             md = f"{front_md.strip()}\n\n{md}" if md.strip() else front_md
         if not md.strip():
             continue  # 空章不落（无空章硬要求）
         # 守恒基数按剥离前的原始切片算：标题行没有被丢，只是改以章名呈现
+        # conserved_chars 同在剥离前算，只多剥一层 ⚠️ 引用块（错误页不进
+        # 分母，⚠ 块是渲染层标记不是内容）
         chars = len(md)
+        conserved = len(_WARN_BLOCK_RE.sub("", md))
         md = _strip_consumed_heading(md, a["title"])
         chapters.append({"title": a["title"], "md": md, "level": a["level"],
                          "front_matter": False, "start_page": a["anchor_page"],
-                         "chars": chars})
+                         "chars": chars, "conserved_chars": conserved})
         outline_final.append({"title": a["title"], "level": a["level"],
                               "anchor_page": a["anchor_page"]})
 
@@ -260,7 +282,8 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
             chapters.append({"title": "附录", "md": md, "level": 2,
                              "front_matter": False,
                              "start_page": page_blocks[appendix_pi].get("page_num"),
-                             "chars": len(md)})
+                             "chars": len(md),
+                             "conserved_chars": len(_WARN_BLOCK_RE.sub("", md))})
 
     conservation = _conservation(page_blocks, chapters, skip_pages)
     return {"chapters": chapters, "outline_final": outline_final,
@@ -292,11 +315,22 @@ def _conservation(page_blocks: list[dict], chapters: list[dict],
             continue
         denominator += len(content)
 
-    numerator = sum(ch.get("chars", len(ch.get("md", ""))) for ch in chapters)
+    # 分子剥掉 ⚠️ 引用块：错误页不进分母，分子侧的 ⚠ 块是渲染层标记不是
+    # 内容——不剥会让有错误页的书 ratio 虚高，误触上限门。conserved_chars
+    # 由 assemble 在切片上现算（剥标题行前的口径，与 chars 对齐）。
+    numerator = sum(ch.get("conserved_chars",
+                           len(_WARN_BLOCK_RE.sub("", ch.get("md", ""))))
+                    for ch in chapters)
     ratio = (numerator / denominator) if denominator else 0.0
     ok = ratio >= CONSERVATION_RATIO
+    # 上限同样要查：切章区间重叠（末章未在附录起点收口）会让同一批页进两章，
+    # 分子翻倍——实测针灸治疗学 ratio 1.4424，成品里附录内容原样出现两次，
+    # 而旧口径只判 <95%，这种重复书照样判 pass。宁可按 1.0 判：章标题行
+    # 与前置合并会让 ratio 天然略高于 1，留到 1.10 以上才判异常。
+    over = ratio > CONSERVATION_RATIO_MAX
     return {"denominator": denominator, "numerator": numerator,
-            "ratio": round(ratio, 4), "ok": ok, "excluded": excluded}
+            "ratio": round(ratio, 4), "ok": ok and not over,
+            "over": over, "excluded": excluded}
 
 
 def delivery_verdict(report: dict) -> str:

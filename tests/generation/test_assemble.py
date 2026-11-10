@@ -215,6 +215,70 @@ class TestAssemble(unittest.TestCase):
         self.assertIn("⚠️ 识别失败（页 2）", r["chapters"][0]["md"])
 
 
+class AppendixOverlapRegressionTests(unittest.TestCase):
+    """末章未在附录起点收口 → 同一批页进两章（2026-11-10 实测定根因）。
+
+    针灸治疗学：404 个重复 6 行块、守恒 1.4424，而旧交付线只查守恒
+    下限，这种「附录内容原样出现两次」的书照样判 pass。book_a 的末章是
+    「第三章 结论」（锚在页 4），附录起点是页 5（参考文献）。
+    """
+
+    def test_last_chapter_stops_at_appendix(self):
+        r = assemble_blocks(book_a(), structure_llm(back_hint=5))
+        chapters = r["chapters"]
+        self.assertEqual([c["title"] for c in chapters],
+                         ["第一章 绪论", "第二章 方法", "第三章 结论", "附录"])
+        # 末章到附录起点收口：参考文献内容只归附录章，不被末章整段包走
+        self.assertNotIn("参考文献", chapters[2]["md"])
+        self.assertNotIn("[1] 某书", chapters[2]["md"])
+        self.assertIn("参考文献", chapters[3]["md"])
+
+    def test_appendix_content_appears_exactly_once(self):
+        r = assemble_blocks(book_a(), structure_llm(back_hint=5))
+        whole = "\n".join(c["md"] for c in r["chapters"])
+        self.assertEqual(whole.count("[1] 某书"), 1)
+        self.assertEqual(whole.count("参考文献"), 1)
+
+    def test_conservation_ratio_drops_to_normal(self):
+        """修复前 ratio 1.4424（附录双算）；修复后回到 ~1.0。"""
+        r = assemble_blocks(book_a(), structure_llm(back_hint=5))
+        self.assertLessEqual(r["conservation"]["ratio"], 1.10)
+        self.assertTrue(r["conservation"]["ok"])
+
+    def test_no_appendix_hint_last_chapter_to_end(self):
+        """无附录起点时行为不变：末章一路到书尾。"""
+        r = assemble_blocks(book_a(), structure_llm(back_hint=None))
+        titles = [c["title"] for c in r["chapters"]]
+        # 页 5 是「参考文献」开头，内容检测仍会认出附录（_is_back_matter）
+        self.assertIn("第三章 结论", titles)
+        self.assertTrue(r["conservation"]["ok"])
+
+
+class ConservationUpperBoundTests(unittest.TestCase):
+    """守恒上限门：重叠切章/内容重复会让分子翻倍，只查下限放它过线。"""
+
+    def test_over_max_flagged_not_ok(self):
+        from core.generation.assemble import _conservation
+        pages = [{"page_num": 1, "content": "正文字符" * 100,
+                  "engine": "glm", "is_error": False}]
+        chapters = [{"title": "第一章", "md": "正文字符" * 130, "chars": 520}]
+        c = _conservation(pages, chapters, set())
+        self.assertGreater(c["ratio"], 1.10)
+        self.assertTrue(c["over"])
+        self.assertFalse(c["ok"])
+
+    def test_slight_above_one_still_ok(self):
+        """章标题行/前置合并让 ratio 天然略高于 1，不能误伤。"""
+        from core.generation.assemble import _conservation
+        pages = [{"page_num": 1, "content": "正文字符" * 100,
+                  "engine": "glm", "is_error": False}]
+        # denominator=400；conserved_chars=405 → ratio 1.0125
+        chapters = [{"title": "第一章", "md": "正文字符" * 101,
+                     "chars": 405, "conserved_chars": 405}]
+        c = _conservation(pages, chapters, set())
+        self.assertFalse(c["over"])
+        self.assertTrue(c["ok"])
+
 class TestDeliveryVerdict(unittest.TestCase):
     def _report(self, **kw):
         base = {"structure_mode": "llm",
@@ -239,6 +303,13 @@ class TestDeliveryVerdict(unittest.TestCase):
     def test_conservation_fail_review(self):
         self.assertEqual(delivery_verdict(
             self._report(conservation={"ok": False, "ratio": 0.90})), "review")
+
+    def test_over_conservation_review(self):
+        """守恒超上限（切章重叠/内容重复）同样不成品——旧口径只查下限，
+        1.44 的重复书照样 pass（针灸治疗学实测）。"""
+        r = self._report(conservation={"ok": False, "ratio": 1.44, "over": True})
+        self.assertEqual(delivery_verdict(r), "review")
+        self.assertFalse(r["quality"]["gates"]["conservation"])
 
     def test_glm_headings_pass(self):
         """glm_headings 降级但有标题 → 结构有依据，算 pass（其余绿时）。"""

@@ -364,7 +364,12 @@ def generate(output_dir: str, filename: str, pages: list,
     if report.get("degradation") == "gate_forced_no_chapters":
         reasons.append("质检门放行：LLM 坚持无章节但与证据矛盾")
     if not report["conservation"].get("ok"):
-        reasons.append(f"字数守恒 {report['conservation']['ratio']:.0%} < 95%")
+        if report["conservation"].get("over"):
+            reasons.append(
+                f"字数守恒 {report['conservation']['ratio']:.0%} > 110%"
+                "（切章区间重叠或内容重复，需人工核对）")
+        else:
+            reasons.append(f"字数守恒 {report['conservation']['ratio']:.0%} < 95%")
     if not report["epubcheck"].get("pass"):
         reasons.append("epubcheck 未通过")
     if report["recognition"].get("pending_pages") or report["recognition"].get("error_pages"):
