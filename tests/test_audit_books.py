@@ -122,6 +122,7 @@ class ScanBooksTests(unittest.TestCase):
         self.assertEqual(data["review"], 1)
         self.assertEqual(data["warn"], 0)
         self.assertEqual(data["findings"][1]["repeated_blocks"], 5)
+        self.assertEqual(data["unfinished"], [])  # 无 DB → 空清单，不是缺键
 
     def test_single_repeat_block_is_warn_not_review(self):
         """1~2 处重复常是合法重复，不能把一半的书刷成需复核。"""
@@ -133,6 +134,115 @@ class ScanBooksTests(unittest.TestCase):
         self.assertEqual(finding.repeated_blocks, 1)
         self.assertEqual(finding.severity, "warn")
         self.assertTrue(any("提示" in d for d in finding.details))
+
+
+def _mini_db(db_path: Path, rows: list[dict], pages: dict[int, list[str]] | None = None):
+    """建最小 schema 的 DB（audit 只读这几列，不需要完整 core.database）。"""
+    import sqlite3
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, filename TEXT,"
+                " status TEXT, total_pages INTEGER, processed_pages INTEGER,"
+                " error_msg TEXT)")
+    for i, r in enumerate(rows, 1):
+        con.execute("INSERT INTO files VALUES (?,?,?,?,?,?,?)",
+                    (i, r.get("path"), r["filename"], r["status"],
+                     r.get("total_pages", 0), r.get("processed_pages", 0),
+                     r.get("error_msg")))
+    con.execute("CREATE TABLE pages (id INTEGER PRIMARY KEY, file_id INTEGER,"
+                " page_num INTEGER, ocr_status TEXT)")
+    for fid, statuses in (pages or {}).items():
+        for pn, st in enumerate(statuses, 1):
+            con.execute("INSERT INTO pages (file_id, page_num, ocr_status)"
+                        " VALUES (?,?,?)", (fid, pn, st))
+    con.commit()
+    con.close()
+
+
+class SourceMissingAnnotationTests(unittest.TestCase):
+    """需复核的书要标「源文件缺失」：识别未完成/重复类问题没源就修不了，
+    报告里明说而不是混在 review 里（2026-11-10：18 本 ⚠️ 书只有 1 本源在盘）。"""
+
+    def _finding(self, name: str, severity: str = "review") -> ab.BookFinding:
+        return ab.BookFinding(name=name, path=f"/x/{name}.md", severity=severity)
+
+    def test_missing_and_present_sources(self):
+        f_miss, f_ok, f_unknown = (self._finding("a"), self._finding("b"),
+                                   self._finding("c"))
+        ab.annotate_source_missing(
+            [f_miss, f_ok, f_unknown],
+            [{"filename": "a.pdf", "path": "/gone/a.pdf", "status": "done"},
+             {"filename": "b.pdf", "path": __file__, "status": "done"}])
+        self.assertIs(f_miss.source_missing, True)
+        self.assertIs(f_ok.source_missing, False)
+        self.assertIsNone(f_unknown.source_missing)  # DB 里查无此书 → 未知，不猜
+
+    def test_hash_suffix_is_stripped_for_matching(self):
+        """归属体系重命名的成品（name_<hash12>）按剥后缀的 stem 找源文件。"""
+        f = self._finding("书名_0fdc2175795a")
+        ab.annotate_source_missing(
+            [f], [{"filename": "书名.pdf", "path": "/gone/书名.pdf", "status": "done"}])
+        self.assertIs(f.source_missing, True)
+
+    def test_no_db_is_silent_noop(self):
+        f = self._finding("a")
+        ab.annotate_source_missing([f], None)
+        self.assertIsNone(f.source_missing)
+
+    def test_only_review_books_annotated(self):
+        f_ok = self._finding("a", severity="ok")
+        ab.annotate_source_missing(
+            [f_ok], [{"filename": "a.pdf", "path": "/gone/a.pdf", "status": "done"}])
+        self.assertIsNone(f_ok.source_missing)
+
+
+class UnfinishedBooksTests(unittest.TestCase):
+    def test_lists_non_done_or_incomplete(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "batch_ocr.db"
+            _mini_db(db, [
+                {"filename": "done.pdf", "path": "/a/done.pdf", "status": "done",
+                 "error_msg": None},
+                {"filename": "partial.pdf", "path": __file__, "status": "error",
+                 "error_msg": "recognize failed pages: [242, 340]"},
+                {"filename": "stuck.pdf", "path": None, "status": "pending",
+                 "error_msg": None},
+            ], pages={1: ["done", "done"], 2: ["done", "error"], 3: ["done", "pending"]})
+            rows = ab.read_db_files(db)
+            unfinished = ab.unfinished_books(rows, db)
+
+        self.assertEqual([u["filename"] for u in unfinished],
+                         ["stuck.pdf", "partial.pdf"])  # 源缺失的排前面
+        self.assertFalse(unfinished[0]["source_exists"])
+        self.assertTrue(unfinished[1]["source_exists"])
+        self.assertEqual(unfinished[1]["error_pages"], 1)
+        self.assertIn("242", unfinished[1]["error_msg"])
+
+    def test_missing_or_broken_db_returns_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(ab.read_db_files(Path(td) / "none.db"), None)
+            self.assertEqual(ab.unfinished_books(None, Path(td) / "none.db"), [])
+            broken = Path(td) / "broken.db"
+            broken.write_text("not a sqlite file", encoding="utf-8")
+            self.assertEqual(ab.read_db_files(broken), None)
+
+    def test_report_contains_unfinished_section(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            md = root / "books" / "markdown"
+            md.mkdir(parents=True)
+            (md / "clean.md").write_text(_lines(30), encoding="utf-8")
+            _mini_db(root / "batch_ocr.db",
+                     [{"filename": "partial.pdf", "path": "/a/partial.pdf",
+                       "status": "error", "error_msg": "recognize failed pages: [5]"}],
+                     pages={1: ["done", "error"]})
+            self.assertEqual(ab.main(["--output-dir", str(root)]), 0)
+            txt = (root / "quality_audit" / "books_audit.txt").read_text(encoding="utf-8")
+            data = json.loads((root / "quality_audit" / "books_audit.json")
+                              .read_text(encoding="utf-8"))
+        self.assertIn("未完成书清单", txt)
+        self.assertIn("partial.pdf", txt)
+        self.assertEqual(len(data["unfinished"]), 1)
+        self.assertEqual(data["unfinished"][0]["error_pages"], 1)
 
 
 if __name__ == "__main__":
