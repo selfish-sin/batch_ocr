@@ -61,6 +61,12 @@ _RESIDUES: dict[str, re.Pattern[str]] = {
 }
 # 归属体系第一次重生成时给重名书追加的「_12 位十六进制」后缀（core/output_identity）。
 _OWNERSHIP_SUFFIX = re.compile(r"^(.*)_[0-9a-f]{12}$")
+# 教材模板行：小标题（【实验室及其他检查】）、「一、诊断」序号标题、「1. 诊断」。
+# 每节固定出现、6 行整块相同的组合在教材里是排版模板而非内容重复——中西医结合
+# 内科学实跑 98 个「重复块」全是这种。整块过半是模板行时不计重复。
+# 注意「第一章 绪论」这类章标题**不是**模板行（章号后不是顿号/句点），不能吃掉。
+_TEMPLATE_LINE = re.compile(
+    r"^(?:【[^】]*】|[一二三四五六七八九十百]{1,3}[、.．]|\d{1,2}[、.．])")
 
 
 @dataclass
@@ -96,16 +102,27 @@ def content_lines(text: str) -> list[str]:
     return out
 
 
+def is_template_line(line: str) -> bool:
+    """教材模板行（【…】小标题 / 「一、」「1.」序号标题）。"""
+    return bool(_TEMPLATE_LINE.match(line))
+
+
 def repeated_blocks(lines: list[str], window: int = 6) -> tuple[int, list[int]]:
     """非重叠 window 行块的完全重复数，以及重复块首次出现的行号。
 
     用非重叠分块而不是滑窗：滑窗下相邻窗口错一行就近似相同，会把任何
     长段落都刷成「重复」。完全相同的 6 行块在正常正文里几乎不会出现。
+
+    整块过半是模板行时跳过：教材每节固定的小标题/序号标题组合会整块相同，
+    那是排版模板不是内容重复。真实重复块夹一两行小标题仍照常检出。
     """
     seen: dict[str, int] = {}
     dup_lines: list[int] = []
     for i in range(0, len(lines) - window + 1, window):
-        block = "\n".join(lines[i:i + window])
+        chunk = lines[i:i + window]
+        if sum(1 for x in chunk if is_template_line(x)) > window // 2:
+            continue
+        block = "\n".join(chunk)
         if block in seen:
             dup_lines.append(i + 1)
         else:

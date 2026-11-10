@@ -56,6 +56,41 @@ class RepeatedContentTests(unittest.TestCase):
         self.assertEqual(ab.scan_markdown(text)["repeated_lines"], 0)
 
 
+class TemplateLineRepeatTests(unittest.TestCase):
+    """教材模板行（【…】小标题、「一、」序号标题）每节固定出现，6 行整块
+    相同几乎全是模板而非内容重复——中西医结合内科学 98 个「重复块」全是这种，
+    不排除会把教材书批量刷成需复核（坑点 54 同款教训）。"""
+
+    def test_template_block_not_counted_as_repeat(self):
+        block = "\n".join(["【实验室及其他检查】", "一、诊断", "二、鉴别诊断",
+                           "【治疗】", "1. 诊断", "三、并发症"])
+        text = block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 0)
+
+    def test_real_prose_repeat_still_detected(self):
+        block = "\n".join(
+            f"Paragraph {i} with substantive prose long enough to avoid template heuristics."
+            for i in range(6)
+        )
+        text = block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 1)
+
+    def test_real_repeat_with_few_template_lines_still_detected(self):
+        """真实重复块夹一两行小标题时不能被模板判据吃掉。"""
+        block = "\n".join(["【临床表现】", "患者反复咳嗽咳痰十年，加重伴气促两周。",
+                           "查体双肺可闻及散在湿啰音，心率齐。", "【辅助检查】",
+                           "血常规示白细胞升高，中性粒细胞比例增高。",
+                           "胸部影像学提示双下肺纹理增粗紊乱。"])
+        text = block + "\n" + block + "\n" + _lines(20)
+        self.assertEqual(ab.scan_markdown(text)["repeated_blocks"], 1)
+
+    def test_chapter_heading_is_not_template_line(self):
+        """「第一章 绪论」是章标题，不能被序号模板判据吃掉。"""
+        self.assertFalse(ab.is_template_line("第一章 绪论"))
+        self.assertTrue(ab.is_template_line("一、诊断"))
+        self.assertTrue(ab.is_template_line("【治疗】"))
+
+
 class ResidueTests(unittest.TestCase):
     def test_four_residue_kinds_are_reported(self):
         text = ("<table><tr><td>证型</td></tr></table>\n"
