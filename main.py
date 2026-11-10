@@ -727,6 +727,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             # ── 1) 有文本层的页：直接写入（或断点续跑时复用缓存）──
             t0 = time.time()
             text_done = 0
+            _last_text_status = t0
+            _TEXT_STATUS_INTERVAL = 2.0  # 文本层页是毫秒级，每页打一行会把日志刷爆
             for pn in sorted(text_by_page.keys()):
                 if _skip_requested():
                     _clear_skip_signal()
@@ -754,11 +756,16 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 }
                 db.increment_processed(fid)
                 text_done += 1
-                at = (time.time() - t0) / max(text_done, 1)
-                rem = len(text_by_page) - text_done
-                et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
-                _status(file=filename, pages=f"{text_done}/{total_pages}", stage="文本识别",
-                        engine="pdf_text", conf="100%", avg=f"{at:.1f}s", eta=et, dpi=render_dpi)
+                # 节流：末页必打，其余每 2s 一次（混合 PDF 的文本层页
+                # 毫秒级翻完，逐页 _status 会把 [STATUS] 日志刷出几千行）
+                _now = time.time()
+                if text_done == len(text_by_page) or _now - _last_text_status >= _TEXT_STATUS_INTERVAL:
+                    _last_text_status = _now
+                    at = (time.time() - t0) / max(text_done, 1)
+                    rem = len(text_by_page) - text_done
+                    et = f"{int(rem*at//60)}分{int(rem*at%60)}秒" if rem > 0 else "完成"
+                    _status(file=filename, pages=f"{text_done}/{total_pages}", stage="文本识别",
+                            engine="pdf_text", conf="100%", avg=f"{at:.1f}s", eta=et, dpi=render_dpi)
 
             if text_by_page and not ocr_needed:
                 used_engine = "pdf_text"
@@ -1437,16 +1444,21 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     except Exception as e:
         logger.warning("批次预览 / 当日 MinerU 用量读取失败（不影响处理）: %s", e)
 
+    # 批次序号一次算好：files.index(fp) 是 O(n) 查找，每本书要调 3~4 次
+    # （do 两处 + _safe_do 一处），整批是 O(n²)——几百本的目录下能跑出
+    # 可感知的卡顿，且纯粹是白比。预建 dict，未知路径回落 0（保持旧行为）。
+    fp_index = {fp: i for i, fp in enumerate(files)}
+
     def do(fp):
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
         worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
         if _skip_requested():
             _clear_skip_signal()
             print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
-            _status(file=Path(fp).name, stage="跳过", batch=f"{files.index(fp)+1}/{len(files)}")
+            _status(file=Path(fp).name, stage="跳过", batch=f"{fp_index.get(fp, 0)+1}/{len(files)}")
             return {"file": fp, "skipped": True}
 
-        _status(file=Path(fp).name, stage="开始", batch=f"{files.index(fp)+1}/{len(files)}")
+        _status(file=Path(fp).name, stage="开始", batch=f"{fp_index.get(fp, 0)+1}/{len(files)}")
         fr = {}
         for st in stages:
             if _skip_requested():
@@ -1480,7 +1492,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                 fr["output"] = res
                 if res.get("error"):
                     fr["error"] = res["error"]
-        batch_idx = f"{files.index(fp)+1}/{len(files)}"
+        batch_idx = f"{fp_index.get(fp, 0)+1}/{len(files)}"
         if fr.get("error"):
             _status(file=Path(fp).name, stage="失败", batch=batch_idx,
                     reason=_fail_reason(fr["error"]))
@@ -1501,7 +1513,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         串行循环原先无保护，一本抛错即中断，后续书既不执行也不入库——
         凭空消失。此处兜底：尽力补一条 error 行，让失败可见而非丢失。
         """
-        batch_idx = f"{files.index(fp)+1}/{len(files)}"
+        batch_idx = f"{fp_index.get(fp, 0)+1}/{len(files)}"
         try:
             return do(fp)
         except Exception as e:
@@ -2234,12 +2246,22 @@ def main():
     print("=" * 60)
 
     print(f"\n[OK] 导入: {args.input}")
+    rejected: list[tuple[str, float]] = []
     try:
         files = scan_directory(args.input,
                                 extensions=file_filter_ext or None,
                                 min_size=file_filter_min,
-                                max_size=file_filter_max)
+                                max_size=file_filter_max,
+                                rejected=rejected)
     except FileNotFoundError as e: print(f"[X] {e}"); sys.exit(1)
+    if rejected:
+        # 静默丢过 >1GB 的书（用户只会看到"这批怎么少了一本"）——这里必须响
+        print(f"   [!] {len(rejected)} 个文件因体积超限被跳过"
+              f"（上限 {file_filter_max} KB ≈ {file_filter_max / 1024:.1f} GB）：")
+        for p, kb in rejected[:5]:
+            print(f"       - {Path(p).name}（{kb / 1024:.1f} GB）")
+        if len(rejected) > 5:
+            print(f"       …另有 {len(rejected) - 5} 个；调大 batch.file_filter.max_size 可纳入")
     if not files: print("[X] 未找到支持的文件"); sys.exit(1)
     print(f"   找到 {len(files)} 个文件")
 

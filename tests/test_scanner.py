@@ -44,5 +44,53 @@ class ScanDirectoryTests(unittest.TestCase):
         self.assertIn(os.path.normpath(semi), files)
 
 
+class RejectedSizeTests(unittest.TestCase):
+    """体积过滤必须可见：静默丢 >1GB 的书，用户只会看到"这批怎么少了一本"。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def _touch(self, name, size=2048):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("x" * size)
+        return p
+
+    def test_oversized_file_reported_not_silently_dropped(self):
+        big = self._touch("big.pdf", size=3000)  # 3KB > max_size=1KB
+        rejected: list = []
+        files = scan_directory(self.tmp, max_size=1, rejected=rejected)
+        self.assertEqual(files, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(os.path.normpath(rejected[0][0]), os.path.normpath(big))
+        self.assertGreater(rejected[0][1], 1)
+
+    def test_rejected_records_across_pipe_paths(self):
+        sub = os.path.join(self.tmp, "sub")
+        os.makedirs(sub)
+        big = os.path.join(sub, "b.pdf")
+        with open(big, "w", encoding="utf-8") as f:
+            f.write("x" * 3000)
+        ok = self._touch("ok.pdf", size=100)  # <1KB，过 max_size=1
+        rejected: list = []
+        files = scan_directory(f"{sub}|{self.tmp}", max_size=1, rejected=rejected)
+        # sub 的 b.pdf 超限记 1 条；self.tmp 递归又会见到同一个 b.pdf 再记 1 条
+        self.assertEqual(files, [os.path.normpath(ok)])
+        self.assertEqual(len(rejected), 2)
+        self.assertTrue(all("b.pdf" in p for p, _ in rejected))
+
+    def test_default_call_unchanged(self):
+        """不传 rejected 的老调用方行为不变（返回 None 参数，零影响）。"""
+        ok = self._touch("ok.pdf")
+        self.assertEqual(scan_directory(self.tmp), [os.path.normpath(ok)])
+
+    def test_wrong_extension_not_reported_as_rejected(self):
+        """扩展名不对是正常过滤，不算「被体积卡掉的书」。"""
+        self._touch("notes.txt")
+        rejected: list = []
+        scan_directory(self.tmp, max_size=1, rejected=rejected)
+        self.assertEqual(rejected, [])
+
+
 if __name__ == "__main__":
     unittest.main()
