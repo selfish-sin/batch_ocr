@@ -199,6 +199,14 @@ def _plan_with_db(f, rows, output_dir, index, owned_stems, db):
                         plan.archive.append(str(p))
         if owned_stem and owned_stem != f["name"]:
             plan.regenerate = False
+            # 被标记的本身可能是早期哈希命名的孤儿副本（归属索引只认 owned_stem）：
+            # 它不在上面按 stem 找的归档清单里，得自己归档自己，否则计划空转、
+            # 打印「只归档旧副本」却什么都没动（中药学_790471519c0d 实测）。
+            if _OWNERSHIP_SUFFIX.match(f["name"]):
+                for fmt, sub in (("md", "markdown"), ("txt", "txt"), ("epub", "epub")):
+                    p = output_dir / "books" / sub / f"{f['name']}.{fmt}"
+                    if p.is_file() and str(p) not in plan.archive:
+                        plan.archive.append(str(p))
             plan.note = (plan.note + "；" if plan.note else "") + \
                 f"归属成品 {owned_stem} 未被标记，只归档旧副本"
     return plan

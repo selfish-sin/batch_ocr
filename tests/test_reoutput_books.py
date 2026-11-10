@@ -163,6 +163,26 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(plan.regenerate)
         self.assertEqual(plan.owned_stem, "针灸治疗学_5f067a2615f2")
 
+    def test_orphan_hash_copy_is_archived_not_left_behind(self):
+        """早期哈希命名的孤儿副本：归属索引指向另一份，自身要被归档而非空转。
+
+        中药学实测：_790471519c0d（10-10 旧副本）与 _175c0c48e830（归属成品）
+        并存，前者被标记，计划打印「只归档旧副本」却没归档任何文件。
+        """
+        tmp = Path(tempfile.mkdtemp())
+        src = tmp / "中药学.pdf"
+        key = os.path.normcase(str(src.resolve()))
+        env = _Env(owned={key: {"stem": "中药学_175c0c48e830"}})
+        env.add_file(src)
+        env.make_product("中药学_790471519c0d", "md")
+        env.make_product("中药学_175c0c48e830", "md")
+
+        (plan,) = rb.build_plans([_finding("中药学_790471519c0d")], env.db, env.root)
+
+        self.assertFalse(plan.regenerate)
+        self.assertEqual([Path(a).name for a in plan.archive],
+                         ["中药学_790471519c0d.md"])
+
     def test_include_repeats_off_by_default(self):
         """重复块类默认不进计划（要显式 --include-repeats）。"""
         picked, skipped = rb.select_fixable([_finding("重复书", repeated_blocks=404)])
