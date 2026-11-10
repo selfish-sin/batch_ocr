@@ -45,8 +45,11 @@ sys.path.insert(0, str(ROOT))
 
 DEFAULT_OUTPUT = ROOT / "output"
 FORMATS = ("md", "txt", "epub")
-# 这些残留重渲染即修；重复块/识别未完成不属于本脚本（见模块 docstring）
+# 这些残留重渲染即修；识别未完成不属于本脚本（见模块 docstring）。
+# 重复块在 --include-repeats 下纳入（assemble 双切修复后重输出即消）。
 FIXABLE_RESIDUES = {"html_table", "table_marks", "xiaomi_dialect", "bare_image_path"}
+# 与 audit_books.REPEAT_BLOCK_REVIEW_MIN 同口径（>=5 处才当高置信）
+REPEAT_BLOCK_REVIEW_MIN = 5
 _OWNERSHIP_SUFFIX = re.compile(r"^(.*)_[0-9a-f]{12}$")
 
 
@@ -73,8 +76,16 @@ def load_audit(audit_json: Path) -> list[dict]:
     return [f for f in data.get("findings", []) if f.get("severity") == "review"]
 
 
-def select_fixable(findings: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
-    """挑「重渲染可修」的复核书；返回 (入选, [(书名, 不修原因)])。"""
+def select_fixable(findings: list[dict],
+                   include_repeats: bool = False
+                   ) -> tuple[list[dict], list[tuple[str, str]]]:
+    """挑「重渲染可修」的复核书；返回 (入选, [(书名, 不修原因)])。
+
+    include_repeats：把「重复块 >= REPEAT_BLOCK_REVIEW_MIN」的书也纳入——
+    2026-11-10 修掉 assemble 末章未在附录起点收口的双切 bug 后，这类书
+    从缓存重输出即可消除重复（outline 缓存命中，零 LLM）。默认关：调用方
+    要显式选择修这一类。
+    """
     picked, skipped = [], []
     for f in findings:
         residues = set((f.get("residues") or {}).keys())
@@ -83,7 +94,9 @@ def select_fixable(findings: list[dict]) -> tuple[list[dict], list[tuple[str, st
             continue
         if residues & FIXABLE_RESIDUES or f.get("dead_image_refs"):
             picked.append(f)
-        # 只有重复块的留给坑点 51 判据修复，这里不列（不属于本脚本范围）
+        elif include_repeats and f.get("repeated_blocks", 0) >= REPEAT_BLOCK_REVIEW_MIN:
+            picked.append(f)
+        # 不纳入的重复块书不列 skipped（那是默认范围外，不是"修不了"）
     return picked, skipped
 
 
@@ -112,17 +125,25 @@ def read_ownership(output_dir: Path) -> tuple[dict, set]:
 def build_plans(findings: list[dict], db, output_dir: Path) -> list[Plan]:
     index, owned_stems = read_ownership(output_dir)
     rows_by_stem = read_db_rows(db)
-    plans = []
+    by_src: dict[str, Plan] = {}
     for f in findings:
         stem = strip_suffix(f["name"])
         rows = rows_by_stem.get(stem) or rows_by_stem.get(f["name"]) or []
-        # 页面状态查询需要 fid，先粗选行再校验
         result = _plan_with_db(f, rows, output_dir, index, owned_stems, db)
-        if isinstance(result, Plan):
-            plans.append(result)
-        else:
+        if not isinstance(result, Plan):
             print(f"  [跳过] {f['name']}: {result[1]}")
-    return plans
+            continue
+        # 同一源的新旧两份成品会各生成一条计划（旧副本归档 + 归属成品重生成），
+        # 按源合并：归档列表并集，regenerate 或（任一条要重生成就重生成）
+        existing = by_src.get(result.source_path)
+        if existing is None:
+            by_src[result.source_path] = result
+            continue
+        existing.archive = list(dict.fromkeys(existing.archive + result.archive))
+        existing.regenerate = existing.regenerate or result.regenerate
+        existing.note = "；".join(dict.fromkeys(
+            x for x in (existing.note, result.note) if x))
+    return list(by_src.values())
 
 
 def _page_counts(db, fid) -> tuple[int, int, int, int]:
@@ -267,6 +288,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="体检报告 JSON（默认 <output>/quality_audit/books_audit.json）")
     ap.add_argument("--include-error", action="store_true",
                     help="连「error 状态但识别完整」的书一起修")
+    ap.add_argument("--include-repeats", action="store_true",
+                    help="连「重复块 >=5 处」的书一起修（assemble 双切修复后"
+                         "从缓存重输出即消；默认不修这一类）")
     ap.add_argument("--apply", action="store_true", help="真跑（默认干跑）")
     ap.add_argument("--dry-run", action="store_true",
                     help="显式干跑（默认即干跑，写出来只为意图明确）")
@@ -293,9 +317,10 @@ def main(argv: list[str] | None = None) -> int:
     db = Database(str(db_path))
 
     findings = load_audit(audit_json)
-    picked, skipped = select_fixable(findings)
+    picked, skipped = select_fixable(findings, include_repeats=args.include_repeats)
     print(f"体检复核 {len(findings)} 本：重渲染可修 {len(picked)} 本，"
-          f"识别未完整跳过 {len(skipped)} 本（重复块类不在本脚本范围）")
+          f"识别未完整跳过 {len(skipped)} 本"
+          + ("（含重复块类）" if args.include_repeats else "（重复块类不在本脚本范围）"))
 
     plans = build_plans(picked, db, output_dir)
     if args.include_error:

@@ -138,6 +138,41 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([Path(a).name for a in plan.archive], ["书C.md"])
         self.assertIn("书C_abc123def456", plan.note)
 
+    def test_same_source_old_and_owned_plans_merge(self):
+        """新旧两份成品同源：旧副本（归档）+ 归属成品（重生成）合成一条计划。
+
+        针灸治疗学实测：无后缀旧副本与 _hash 归属成品都有 404 个重复块，
+        两条计划合并后 = 归档旧副本 + 重生成归属成品，不会跑两遍。
+        """
+        tmp = Path(tempfile.mkdtemp())
+        src = tmp / "针灸治疗学.pdf"
+        key = os.path.normcase(str(src.resolve()))
+        env = _Env(owned={key: {"stem": "针灸治疗学_5f067a2615f2"}})
+        env.add_file(src)
+        env.make_product("针灸治疗学", "md")            # 旧副本（无归属）
+        findings = [
+            _finding("针灸治疗学", residues={"html_table": 3}),
+            _finding("针灸治疗学_5f067a2615f2", repeated_blocks=404),
+        ]
+        picked, _ = rb.select_fixable(findings, include_repeats=True)
+        plans = rb.build_plans(picked, env.db, env.root)
+
+        self.assertEqual(len(plans), 1)  # 按源合并
+        plan = plans[0]
+        self.assertEqual([Path(a).name for a in plan.archive], ["针灸治疗学.md"])
+        self.assertTrue(plan.regenerate)
+        self.assertEqual(plan.owned_stem, "针灸治疗学_5f067a2615f2")
+
+    def test_include_repeats_off_by_default(self):
+        """重复块类默认不进计划（要显式 --include-repeats）。"""
+        picked, skipped = rb.select_fixable([_finding("重复书", repeated_blocks=404)])
+        self.assertEqual(picked, [])
+
+    def test_include_repeats_on(self):
+        picked, _ = rb.select_fixable(
+            [_finding("重复书", repeated_blocks=404)], include_repeats=True)
+        self.assertEqual([f["name"] for f in picked], ["重复书"])
+
     def test_incomplete_pages_skipped(self):
         env = _Env()
         src = env.root / "书D.pdf"
