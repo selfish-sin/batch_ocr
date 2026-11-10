@@ -45,9 +45,10 @@ class StaleProcessingReconcileTests(unittest.TestCase):
         self._add_file("done", age_hours=2)
         self._add_file("error", age_hours=2)
 
-        files_fixed, _ = self.db.reconcile_stale_processing()
+        files_fixed, _, pending_fixed, _ = self.db.reconcile_stale_processing()
 
         self.assertEqual(files_fixed, 1)
+        self.assertEqual(pending_fixed, 0)
         rows = [dict(r) for r in self.db._exec("SELECT status FROM files").fetchall()]
         self.assertEqual(sorted(r["status"] for r in rows),
                          ["done", "error", "pending"])
@@ -55,8 +56,39 @@ class StaleProcessingReconcileTests(unittest.TestCase):
     def test_fresh_processing_left_alone(self):
         """刚置 processing 的（正在跑的批次）不能被误伤。"""
         self._add_file("processing", age_hours=0)
-        files_fixed, _ = self.db.reconcile_stale_processing()
+        files_fixed, _, _, _ = self.db.reconcile_stale_processing()
         self.assertEqual(files_fixed, 0)
+
+    def test_stale_pending_marked_interrupted_error(self):
+        """陈旧 pending（导入过但从没跑完）必须标 error(中断)：
+        任务清单只认 done/error，pending 永远显示「剩余」且点不了重试
+        （2026-11-10 库里实测 13 本，8 本来自被杀批次）。"""
+        self._add_file("pending", age_hours=2)
+        self._add_file("pending", age_hours=0)  # 刚导入、正在排队的不动
+
+        _, _, pending_fixed, _ = self.db.reconcile_stale_processing()
+
+        self.assertEqual(pending_fixed, 1)
+        rows = {r["filename"]: dict(r) for r in self.db._exec(
+            "SELECT filename, status, error_msg FROM files").fetchall()}
+        self.assertEqual(rows["pending2.pdf"]["status"], "error")
+        self.assertIn("interrupted", rows["pending2.pdf"]["error_msg"])
+        self.assertEqual(rows["pending0.pdf"]["status"], "pending")
+
+    def test_requeued_interrupted_file_still_runs(self):
+        """被收口成 error 的书重新导入不受影响：run_recognize 照常置
+        processing（收口不是终审，只是让状态可见、可重试）。"""
+        self._add_file("pending", age_hours=2)
+        self.db.reconcile_stale_processing()
+        fid = self.db._exec("SELECT id FROM files WHERE filename='pending2.pdf'")\
+            .fetchone()["id"]
+
+        # 模拟重跑：run_recognize 的标准开场（main.py）
+        self.db.update_file_status(fid, "processing")
+
+        row = self.db.get_file_by_id(fid)
+        self.assertEqual(row["status"], "processing")
+        self.assertIsNone(row["error_msg"])
 
     def test_unfinished_run_marked_interrupted(self):
         """usage_runs 的 finish_run 只在正常返回后调用，被 kill 就永远 running。"""
@@ -69,7 +101,7 @@ class StaleProcessingReconcileTests(unittest.TestCase):
             "INSERT INTO usage_runs (run_id, status, started_at, file_count)"
             " VALUES ('r-new', 'running', ?, 1)", (now,))
 
-        _files, runs_fixed = self.db.reconcile_stale_processing()
+        _files, runs_fixed, _, _ = self.db.reconcile_stale_processing()
 
         self.assertEqual(runs_fixed, 1)
         self.assertEqual(
@@ -84,6 +116,37 @@ class ProcessedPagesReconcileTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.db = Database(os.path.join(self.tmp, "t.db"))
+
+    def test_reconcile_syncs_counters_for_all_files(self):
+        """批次启动的 reconcile 顺手把全库 processed_pages 校正成实际 done 页数：
+        _sync_processed_pages 只覆盖新跑的书，历史书（坑点 33 的 97 本重复 +1，
+        最离谱 182/112）会永远挂着脏计数，GUI 缓存面板直接显示这个数。"""
+        self.db._exec(
+            "INSERT INTO files (path, filename, status, total_pages, processed_pages,"
+            " stage_status, created_at, updated_at)"
+            " VALUES ('/x/a.pdf','a.pdf','done',112,182,'{}',"
+            " '2026-01-01 00:00:00','2026-01-01 00:00:00')")
+        fid = self.db._exec("SELECT id FROM files").fetchone()["id"]
+        for pn in (1, 2, 3):
+            self.db.add_page(fid, pn)
+            self.db.update_page_ocr(fid, pn, "done", text="t", confidence=1.0)
+        # 另一本 done=2、计数正确的不动
+        self.db._exec(
+            "INSERT INTO files (path, filename, status, total_pages, processed_pages,"
+            " stage_status, created_at, updated_at)"
+            " VALUES ('/x/b.pdf','b.pdf','done',2,2,'{}',"
+            " '2026-01-01 00:00:00','2026-01-01 00:00:00')")
+        fid2 = self.db._exec(
+            "SELECT id FROM files WHERE filename='b.pdf'").fetchone()["id"]
+        for pn in (1, 2):
+            self.db.add_page(fid2, pn)
+            self.db.update_page_ocr(fid2, pn, "done", text="t", confidence=1.0)
+
+        _, _, _, counters_fixed = self.db.reconcile_stale_processing()
+
+        self.assertEqual(counters_fixed, 1)
+        self.assertEqual(self.db.get_file_by_id(fid)["processed_pages"], 3)
+        self.assertEqual(self.db.get_file_by_id(fid2)["processed_pages"], 2)
 
     def _file_with_done_pages(self, done_pages, total=3, processed=0):
         self.db._exec(

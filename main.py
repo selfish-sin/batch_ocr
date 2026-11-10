@@ -2325,8 +2325,10 @@ def main():
     _CURRENT_RUN_ID = uuid.uuid4().hex[:12]
     # 上一批崩在半路的书/运行先收口：文件状态机只往 done/error 推，
     # 没人把 processing 推回去 → 那些书在任务清单里永远显示「剩余」，
-    # 在缓存面板里又完全看不见（后者只认 done）。GUI 也是走这个 main.py
-    # 子进程，所以这里收口两条入口一次覆盖。
+    # 在缓存面板里又完全看不见（后者只认 done）。陈旧 pending 同理标
+    # error(中断)（否则永远「剩余」且点不了重试），processed_pages 顺手
+    # 按实际 done 页数校正（坑点 33 的历史脏计数）。GUI 也是走这个
+    # main.py 子进程，所以这里收口两条入口一次覆盖。
     try:
         db.reconcile_stale_processing()
     except Exception as e:

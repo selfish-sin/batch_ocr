@@ -355,8 +355,19 @@ class Database:
         usage_runs 同理：finish_run 只在 run_workflow 正常返回后调用，
         被 kill 就永远 running（实测 25 条）。
 
-        只动超过 max_age_sec 的陈旧记录，避免误伤正在跑的批次。
-        返回 (复位文件数, 标记中断的 run 数)。
+        陈旧 pending 同样不收敛（2026-11-10 库里实测 13 本：8 本来自被杀批次、
+        2 本导入后从未跑、部分挂着 182/112 这类虚高计数）：任务清单只认
+        done/error，pending 永远显示「剩余」且点不了重试。标 error(interrupted)
+        让它可见、可重试——重跑时 get_done_pages 续跑已完成页，不重复花额度。
+
+        processed_pages 收口成「实际 done 页数」：识别收尾的
+        _sync_processed_pages 只覆盖新跑的书，历史书（坑点 33 的 97 本重复 +1）
+        永远挂着脏计数，GUI 缓存面板直接显示这个数。
+
+        只动超过 max_age_sec 的陈旧记录，避免误伤正在跑的批次
+        （正在排队的新导入行 updated_at 是新鲜的；老行被翻成 error 后
+        重新导入也会照常 processing → done，不影响重跑）。
+        返回 (复位 processing 数, 标记中断的 run 数, 收口 pending 数, 校正计数数)。
 
         ★时间比较必须走 SQLite 的 datetime()：两列的写入格式不一致
         （files.updated_at / usage_runs.started_at 用 isoformat 的 "T" 分隔，
@@ -376,11 +387,31 @@ class Database:
             "WHERE finished_at IS NULL AND datetime(started_at) < datetime(?)",
             (now, cutoff)
         ).rowcount
-        if files_fixed or runs_fixed:
+        pending_fixed = self._exec(
+            "UPDATE files SET status='error', updated_at=?, "
+            "error_msg='interrupted: 批次中断，识别未完成（重跑会从已完成页续跑）' "
+            "WHERE status='pending' AND datetime(updated_at) < datetime(?)",
+            (now, cutoff)
+        ).rowcount
+        # 计数收口对全库做（不按 updated_at 过滤）：批次启动时刻没有任何
+        # 本书在跑，done 页数就是此刻的真值；正在排队的书计数会在识别
+        # 过程中正常递增，不受影响。
+        counters_fixed = self._exec(
+            "UPDATE files SET processed_pages=("
+            " SELECT COUNT(*) FROM pages"
+            "  WHERE pages.file_id = files.id AND pages.ocr_status = 'done')"
+            " WHERE processed_pages <> ("
+            " SELECT COUNT(*) FROM pages"
+            "  WHERE pages.file_id = files.id AND pages.ocr_status = 'done')"
+        ).rowcount
+        if files_fixed or runs_fixed or pending_fixed or counters_fixed:
             logger.warning(
                 "收口陈旧状态：%d 个卡在 processing 的文件已复位为 pending，"
-                "%d 条未收尾的运行标记为 interrupted", files_fixed, runs_fixed)
-        return files_fixed, runs_fixed
+                "%d 条未收尾的运行标记为 interrupted，"
+                "%d 本陈旧 pending 标记为中断（可重试），"
+                "%d 本 processed_pages 按实际 done 页数校正",
+                files_fixed, runs_fixed, pending_fixed, counters_fixed)
+        return files_fixed, runs_fixed, pending_fixed, counters_fixed
 
     # ===== 页面操作 =====
 
