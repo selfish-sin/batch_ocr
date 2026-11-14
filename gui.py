@@ -6,6 +6,7 @@ from core.mineru_api import DAILY_FILE_CAP
 # 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 52）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
+from core.scanner import scan_directory
 from core.utils import page_hint
 
 # 模块级 logger：导入期体检放行、拦下清单、结算补拉 DB 等分支都要写日志。
@@ -376,6 +377,68 @@ def should_autoclear_import(error_cnt, skipped_cnt):
     return error_cnt == 0 and skipped_cnt == 0
 
 
+def completed_db_paths(db_path):
+    """只读查库 → {规范化旧路径: (旧路径, 文件名)}，只收「真正已完成」的书。
+
+    判据必须是 `status='done'` **且** `stage_status.output='done'`：
+    识别跑完但出书失败/没出过的不算完成，跳掉就等于把坏书藏起来。
+    库不存在返回空 dict；SQL/JSON1 异常直接上抛，由调用方决定是否安全降级。
+    """
+    import sqlite3
+    path = os.path.join(db_path, "batch_ocr.db") if os.path.isdir(db_path) else db_path
+    if not os.path.isfile(path):
+        return {}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        rows = con.execute(
+            "SELECT path, filename FROM files WHERE status='done' "
+            "AND json_extract(coalesce(stage_status,'{}'), '$.output')='done'"
+        ).fetchall()
+    finally:
+        con.close()
+    return {os.path.normcase(os.path.normpath(r[0])): (r[0], r[1]) for r in rows}
+
+
+def split_completed_paths(paths, done_rows, expand_dirs=None):
+    """拆分导入清单 → (本次要跑的路径, [(跳过的路径, why, 匹配到的旧路径)]).
+
+    why = 'exact'：完整路径命中已完成记录；
+          'moved'：文件被移走（旧路径已不在盘上）且同名已完成记录唯一，
+                   按文件名跳过——11-14 整目录搬到 01_中医学习 后重导的场景。
+    旧路径仍在盘的**不按同名跳**，那是另一本同名的书；同名记录多条也不跳。
+    expand_dirs 传入目录展开函数（生产用 core.scanner.scan_directory），
+    目录项会先展开再逐本判，返回值里只留没被跳过的文件。
+    """
+    done_rows = done_rows or {}
+    by_name = {}
+    for _key, (old_path, filename) in done_rows.items():
+        by_name.setdefault(os.path.basename(old_path) or filename, []).append(old_path)
+
+    kept, skipped = [], []
+    for raw in paths or []:
+        p = (raw or "").strip()
+        if not p:
+            continue
+        candidates = [p]
+        if expand_dirs is not None and os.path.isdir(p):
+            try:
+                candidates = expand_dirs(p) or []
+            except Exception:
+                candidates = [p]      # 展开失败不拦，交回主流程按原路径处理
+        for one in candidates:
+            key = os.path.normcase(os.path.normpath(one))
+            hit = done_rows.get(key)
+            if hit:
+                skipped.append((one, "exact", hit[0]))
+                continue
+            same = by_name.get(os.path.basename(one)) or []
+            if len(same) == 1 and not os.path.exists(same[0]):
+                skipped.append((one, "moved", same[0]))
+                continue
+            kept.append(one)
+    return kept, skipped
+
+
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
@@ -564,6 +627,7 @@ class BatchOCRGUI:
         self.output_var_stage = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=False)
         self.force_ocr_var = tk.BooleanVar(value=False)
+        self.skip_done_var = tk.BooleanVar(value=True)   # 开始处理时自动跳过已完成
         self.workers_var = tk.IntVar(value=2)        # 文件级并发：多 PDF 同时处理
         self.ocr_workers_var = tk.IntVar(value=2)       # 页面级 OCR 并发（随 OCR 卡片联动）
         self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
@@ -1214,6 +1278,22 @@ class BatchOCRGUI:
         self.cb_recognize.pack(side="left", padx=(0, 14))
         self.cb_output.pack(side="left", padx=(0, 14))
         self.cb_force_ocr.pack(side="left")
+
+        # 「自动跳过已完成」独立一行：它管的是「整批开始前挑哪些书」，
+        # 与三个环节勾选项不是一回事，写在一起容易被当成环节选项。
+        skip_row = tk.Frame(body, bg=T.SURFACE)
+        skip_row.pack(fill="x", pady=(4, 0))
+        self.cb_skip_done = tk.Checkbutton(
+            skip_row, text="自动跳过已完成", variable=self.skip_done_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9),
+        )
+        self.cb_skip_done.pack(side="left")
+        tk.Label(skip_row,
+                 text="库里已出完书的不再重复跑；文件挪过位置也能按同名认出 · "
+                      "结算页「重新处理」不受影响",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                 anchor="w").pack(side="left", padx=(10, 0))
 
         # 输出与并发
         body = self._section(m, "输出与并发", icon="download")
@@ -1957,6 +2037,43 @@ class BatchOCRGUI:
         # ── 首次启动 ──
         if not self.input_var.get():
             messagebox.showerror("错误", "请先导入文件"); return
+
+        # 自动跳过已完成：只在「用户主动点开始处理」时挑书。结算页
+        # 「重新处理 / 重试未成功」带一次性绕过标志，_finish 的自动续跑
+        # 也不再过滤（那批路径本来就是刚排进队列的）。
+        override = getattr(self, "_force_no_skip_done", False)
+        self._force_no_skip_done = False
+        auto_cont = getattr(self, "_auto_continue", False)
+        if self.skip_done_var.get() and not override and not auto_cont:
+            paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
+            try:
+                rows = completed_db_paths(self.output_var.get())
+                kept, skipped = split_completed_paths(
+                    paths, rows, expand_dirs=scan_directory)
+            except Exception as e:
+                # 读不了库就不跳任何书：静默跳过比不跳危险得多
+                logger.warning("自动跳过：读取完成记录失败，本次不跳过: %s", e)
+                self._append_log(
+                    f"⚠ 自动跳过不可用（读库失败：{e}），本次照常处理全部文件\n",
+                    "warning")
+                kept, skipped = paths, []
+            if skipped:
+                self.input_var.set("|".join(kept))
+                detail = "\n".join(
+                    f"  · {os.path.basename(p)}"
+                    f"（{'旧位置已失效，按同名跳过' if why == 'moved' else '路径完全一致'}）"
+                    for p, why, _old in skipped)
+                self._append_log(
+                    f"自动跳过已完成 {len(skipped)} 本（识别+出书均完成）：\n"
+                    f"{detail}\n", "info")
+                self._update_status(
+                    f"自动跳过已完成 {len(skipped)} 本，本次处理 {len(kept)} 本")
+            if not kept:
+                messagebox.showinfo(
+                    "没有需要处理的书",
+                    f"导入的 {len(skipped)} 本都已完成，已跳过。\n"
+                    "要重跑：取消「自动跳过已完成」，或用结算页「重新处理」。")
+                return
 
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
@@ -2956,6 +3073,9 @@ class BatchOCRGUI:
             seen.add(n)
             uniq.append(p)
         self.input_var.set("|".join(uniq))
+        # 「重新处理 / 重试未成功」是明确要重跑：本次绕过自动跳过，
+        # 否则点了按钮却被过滤掉，等于按钮失效。
+        self._force_no_skip_done = True
         self._update_status(f"重新处理 {len(uniq)} 个文件...")
         self.start()
 

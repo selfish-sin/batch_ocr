@@ -147,6 +147,10 @@ try:
     assert app._task_items == {} and app._task_order == []
     assert app.input_var.get() == "", app.input_var.get()
 
+    # 7) 自动跳过已完成的开关默认开、挂在处理流程区
+    assert app.skip_done_var.get() is True
+    assert hasattr(app, "cb_skip_done")
+
     print("GUI SMOKE OK")
 finally:
     tray = getattr(app, "_tray", None)
