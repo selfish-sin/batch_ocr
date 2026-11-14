@@ -207,5 +207,52 @@ class GuiRenderedLineTests(unittest.TestCase):
             self.assertTrue(callable(getattr(gui, name)), name)
 
 
+class NoSuchFileReasonTests(unittest.TestCase):
+    """11-14 实测：整目录被移走后 7 本全报 `no such file`，结算页却写得看不懂。
+
+    三个缺陷叠在一起：完整日期的日志前缀没剥、建议表大小写不匹配、
+    同一根因被三路归因记成 2~4 条。这里逐个锁住。
+    """
+
+    RAW = "no such file: 'D:/BaiduNetdiskDownload/中医十四五习题集/中医内科学习题集.pdf'"
+
+    def test_full_date_log_prefix_is_stripped(self):
+        raw = "2026-11-14 13:36:47 [ERROR] __main__: 文本识别异常: " + self.RAW
+        self.assertTrue(gui._strip_log_prefix(raw).startswith("文本识别异常:"),
+                        gui._strip_log_prefix(raw))
+
+    def test_legacy_short_date_prefix_still_stripped(self):
+        self.assertEqual(gui._strip_log_prefix(
+            "11-14 13:36:47 [ERROR] __main__: " + self.RAW), self.RAW)
+
+    def test_humanized_reason_has_actionable_advice(self):
+        got = normalize_reason(self.RAW)
+        self.assertIn("源文件找不到", got)
+        self.assertIn("移动", got)
+        self.assertIn("重新导入", fail_advice(got))
+
+    def test_three_attribution_routes_dedup_to_one_reason(self):
+        store = {}
+        raws = [
+            "2026-11-14 13:36:47 [ERROR] __main__: 文本识别异常: " + self.RAW,
+            "文本识别异常: " + self.RAW,
+            "run_recognize: " + self.RAW,
+        ]
+        for raw in raws:
+            record_file_reason(store, "中医内科学习题集.pdf",
+                               gui._strip_log_prefix(raw))
+        self.assertEqual(len(store["中医内科学习题集.pdf"]), 1,
+                         store["中医内科学习题集.pdf"])
+        lines = format_failed_lines([("中医内科学习题集.pdf", "error")], store)
+        joined = "\n".join(lines)
+        self.assertIn("源文件找不到", joined)
+        self.assertIn("→", joined)
+        self.assertNotIn("条原因", joined)   # 只剩一条，不再写「3 条原因」
+
+    def test_stage_prefix_unchanged_for_other_errors(self):
+        self.assertTrue(normalize_reason(
+            "run_recognize: PDF 页数为 0").endswith("（识别阶段）"))
+
+
 if __name__ == "__main__":
     unittest.main()

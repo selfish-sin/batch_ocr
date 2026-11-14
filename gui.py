@@ -210,9 +210,26 @@ _FAIL_ADVICE = (
     ("page_blocks 为空", "上游 0 页或结果未落库——查该书识别日志与源文件"),
     ("NoneType", "代码内部空指针——查日志区该书的第一条错误行"),
     ("磁盘", "磁盘/IO 问题——检查剩余空间后重跑"),
+    ("源文件找不到", "源文件已被移动、改名或删除——从现在的位置重新导入"),
     ("不存在", "源文件已被移动或删除——重新导入"),
-    ("No such file", "源文件已被移动或删除——重新导入"),
+    ("no such file", "源文件已被移动、改名或删除——从现在的位置重新导入"),
 )
+
+
+# 「no such file」是 fitz/PyMuPDF 在源文件被移动后抛的原始串，三路归因里
+# 会以三种包装出现（ERROR 日志带「文本识别异常: 」/ [STATUS] reason / DB 的
+# `run_recognize: ...`）。归一成同一句话才能去重，否则一本只坏在一件事上的书
+# 会显示「3 条原因」，看着像三种故障（2026-11-14 实测 7 本全部如此）。
+_NO_SUCH_FILE_RE = re.compile(
+    r"no such file(?: or directory)?\s*:\s*['\"]?(.+?)['\"]?\s*$", re.I | re.S)
+
+
+def _humanize_reason(msg: str) -> str:
+    """机器异常串 → 人话；命中不了就原样返回（不乱猜）。"""
+    m = _NO_SUCH_FILE_RE.search(msg or "")
+    if m:
+        return f"源文件找不到：{m.group(1).strip()}（文件可能已被移动、改名或删除）"
+    return msg
 
 
 def normalize_reason(reason: str) -> str:
@@ -231,17 +248,21 @@ def normalize_reason(reason: str) -> str:
             return f"识别未完成 {len(pages)} 页（第 {page_hint(pages)} 页）"
     m = re.match(r"^(run_recognize|run_output|uncaught)\s*[:：]\s*(.+)$", r, re.S)
     if m:
+        core = m.group(2).strip()
+        human = _humanize_reason(core)
+        if human != core:
+            return human          # 归一后不带阶段后缀，三路归因才能合成一条
         stage = {"run_recognize": "识别阶段", "run_output": "出书阶段",
                  "uncaught": "未捕获"}[m.group(1)]
-        return f"{m.group(2).strip()}（{stage}）"
-    return r
+        return f"{core}（{stage}）"
+    return _humanize_reason(r)
 
 
 # 日志模块的行首是「MM-DD HH:MM:SS [LEVEL] logger: 消息」，日期段可选
 # （有的调用方只打时间）。旧正则只匹配纯时间戳，实际从未命中——归因里
 # 就带着整段时间戳噪音，界面上的「去时间戳」也等于没做。
 _LOG_PREFIX_RE = re.compile(
-    r'^(?:\d{2}-\d{2}\s+)?\d{2}:\d{2}:\d{2}\s+'
+    r'^(?:(?:\d{4}-)?\d{2}-\d{2}\s+)?\d{2}:\d{2}:\d{2}\s+'
     r'\[(?:WARNING|ERROR|INFO|CRITICAL)\]\s+\S+:\s*')
 
 
@@ -251,9 +272,14 @@ def _strip_log_prefix(line: str) -> str:
 
 
 def fail_advice(reason: str) -> str:
-    """失败原因 → 一句话处理建议；无匹配返回空串（不显示箭头）。"""
+    """失败原因 → 一句话处理建议；无匹配返回空串（不显示箭头）。
+
+    大小写不敏感：`No such file` 写进表里，真实异常却是小写 `no such file`，
+    曾导致 7 本「文件被移走」的书一条处理建议都不显示。
+    """
+    low = (reason or "").lower()
     for key, adv in _FAIL_ADVICE:
-        if key in (reason or ""):
+        if key.lower() in low:
             return adv
     return ""
 
