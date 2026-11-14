@@ -1308,7 +1308,14 @@ class BatchOCRGUI:
         left = tk.Frame(split, bg=T.SURFACE)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
-        self._caption(left, "用户清单", "list").pack(anchor="w")
+        # 标题行右侧：「快速清空」——跑完一批后清单里堆着 done/error 行，
+        # 逐行 × 只能删 pending，导入栏那个「清空」也只清输入路径。
+        task_hdr = tk.Frame(left, bg=T.SURFACE)
+        task_hdr.pack(fill="x")
+        self._caption(task_hdr, "用户清单", "list").pack(side="left")
+        self.btn_clear_tasks = self._btn(
+            task_hdr, "清空清单", self._clear_task_list, "ghost", icon="trash")
+        self.btn_clear_tasks.pack(side="right")
         self.task_progress_var = tk.StringVar(value="")
         tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
                  fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
@@ -1954,6 +1961,8 @@ class BatchOCRGUI:
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
         self.running = True; self.start_time = time.time()
+        if hasattr(self, "btn_clear_tasks"):
+            self.btn_clear_tasks.configure(state="disabled")
         self.btn_start.config(text=" 加入队列", state="normal")
         self.btn_stop.config(state="normal")
         self.btn_skip.config(state="normal")
@@ -2029,6 +2038,8 @@ class BatchOCRGUI:
 
     def _finish(self, msg="完成"):
         self.running = False; self.process = None
+        if hasattr(self, "btn_clear_tasks"):
+            self.btn_clear_tasks.configure(state="normal")
         self._stop_spinner()
         # 重置冻结的 running 项
         for v in self._task_items.values():
@@ -2154,6 +2165,29 @@ class BatchOCRGUI:
                 lbl.config(image="", text=self._STATUS_TEXT.get(status, "?"), fg=color)
         except tk.TclError:
             pass
+
+    def _clear_task_list(self):
+        """一键清空用户清单（含已完成/失败行）+ 导入栏残留。
+
+        导入栏那个「清空」只清 input_var（运行中顺带删 pending 行），跑完
+        留下的 done/error 行只能靠这里收掉。运行中禁用——批次内文件已交给
+        子进程，抹掉行会让状态回写找不到目标。
+        """
+        if self.running:
+            self._update_status("处理中不能清空清单（批次内文件已交给子进程）")
+            return
+        self._hide_reason_tip()
+        self._clear_files()
+        for row in self._task_list_inner.winfo_children():
+            row.destroy()
+        self._task_items = {}
+        self._task_order = []
+        self._file_reasons = {}
+        self._review_books = []
+        self._v2_stats = None
+        self._batch_paths = set()
+        self._recount_task_header()
+        self._update_status("已清空用户清单")
 
     def _init_task_list(self):
         """批量开始时，从 input_var 构建任务清单。"""
@@ -3018,37 +3052,61 @@ class BatchOCRGUI:
             pass
 
         pad = 16
-        title_row = tk.Frame(w, bg=T.SURFACE)
+        # 内容区独立滚动：失败书一多，原先「全部直接 pack 到 Toplevel」会把
+        # 窗口撑到屏幕外，底下的失败原因和按钮根本看不到（11-14 用户实测）。
+        # 按钮行留在外层固定在底部，不随明细滚走。
+        view = tk.Frame(w, bg=T.SURFACE)
+        view.pack(fill="x")
+        canvas = tk.Canvas(view, bg=T.SURFACE, width=510, height=420,
+                           highlightthickness=0, bd=0)
+        vsb = ttk.Scrollbar(view, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="x")
+        body = tk.Frame(canvas, bg=T.SURFACE)
+        canvas_win = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>",
+                  lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfig(canvas_win, width=max(e.width, 510)))
+
+        def _on_wheel(e):
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            return "break"
+        # 子控件的 bindtags 含 Toplevel，绑在 w 上即覆盖整个内容区
+        w.bind("<MouseWheel>", _on_wheel)
+
+        title_row = tk.Frame(body, bg=T.SURFACE)
         title_row.pack(anchor="w", padx=pad, pady=(14, 0))
         title_icon = self._icon("check-circle", 20, T.SUCCESS)
         if title_icon is not None:
             tk.Label(title_row, image=title_icon, bg=T.SURFACE).pack(side="left", padx=(0, 8))
         tk.Label(title_row, text="处理完成！", bg=T.SURFACE, fg=T.INK,
                  font=self._font(13, bold=True)).pack(side="left")
-        tk.Label(w, text=f"完成时间 {snap['time']}", bg=T.SURFACE, fg=T.MUTED,
+        tk.Label(body, text=f"完成时间 {snap['time']}", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8), anchor="w").pack(anchor="w", padx=pad, pady=(2, 4))
         if st and st["books"]:
-            tk.Label(w, text=(f"结构恢复：{st['calls']} 次调用 · "
+            tk.Label(body, text=(f"结构恢复：{st['calls']} 次调用 · "
                               f"命中缓存 {st['cache_hits']} 本 · 降级 {st['degraded']} 本"),
                      bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9),
                      anchor="w", justify="left").pack(anchor="w", padx=pad)
             d_color = "#2e7d32" if not st["review"] else "#9a6700"
             delivery_lbl = tk.Label(
-                w, text=(f" 交付判定：可交付 {st['pass']} 本 · "
+                body, text=(f" 交付判定：可交付 {st['pass']} 本 · "
                          f"需人工复核 {st['review']} 本"),
                 bg=T.SURFACE, fg=d_color, font=self._font(9), anchor="w", compound="left")
             delivery_lbl.pack(anchor="w", padx=pad, pady=(2, 0))
             self._inline_icon(delivery_lbl, "check-circle", d_color)
             if st["review"]:
                 review_head = tk.Label(
-                    w, text=f" 需人工复核 {st['review']} 本，原因与处理建议如下：",
+                    body, text=f" 需人工复核 {st['review']} 本，原因与处理建议如下：",
                     bg=T.SURFACE, fg=T.WARN, font=self._font(9, bold=True),
                     anchor="w", compound="left")
                 review_head.pack(anchor="w", padx=pad, pady=(4, 0))
                 self._inline_icon(review_head, "warning", T.WARN)
                 for line in format_review_lines(snap["review_books"]):
                     is_head = not line.startswith("    ")
-                    tk.Label(w, text=line, bg=T.SURFACE,
+                    tk.Label(body, text=line, bg=T.SURFACE,
                              fg=T.INK if is_head else T.INK_SOFT,
                              font=self._font(9, bold=True) if is_head else self._font(8),
                              anchor="w", justify="left",
@@ -3058,16 +3116,16 @@ class BatchOCRGUI:
         # MinerU 当日剩余额度（额度敏感用户决定下一批切不切 MinerU 的依据）
         if getattr(self, "_quota_line", None):
             q_text, q_level = self._quota_line
-            tk.Label(w, text=q_text, bg=T.SURFACE,
+            tk.Label(body, text=q_text, bg=T.SURFACE,
                      fg=MINERU_QUOTA_COLORS.get(q_level, T.MUTED),
                      font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(6, 0))
 
         if failed:
             err_n = sum(1 for _n, s in snap["failed"] if s == "error")
             skip_n = len(failed) - err_n
-            tk.Frame(w, bg=T.LINE, height=1).pack(fill="x", padx=pad, pady=(10, 8))
+            tk.Frame(body, bg=T.LINE, height=1).pack(fill="x", padx=pad, pady=(10, 8))
             fail_head = tk.Label(
-                w, text=f" 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
+                body, text=f" 未成功 {len(failed)} 本（失败 {err_n} · 跳过 {skip_n}）",
                 bg=T.SURFACE, fg=T.DANGER, font=self._font(10, bold=True),
                 anchor="w", compound="left")
             fail_head.pack(anchor="w", padx=pad)
@@ -3076,7 +3134,7 @@ class BatchOCRGUI:
             for line in format_failed_lines(snap["failed"],
                                             snap.get("reasons") or {}):
                 is_head = not line.startswith(" ")
-                tk.Label(w, text=line, bg=T.SURFACE,
+                tk.Label(body, text=line, bg=T.SURFACE,
                          fg=T.INK if is_head else T.INK_SOFT,
                          font=self._font(9, bold=True) if is_head else self._font(8),
                          anchor="w", justify="left",
@@ -3100,8 +3158,14 @@ class BatchOCRGUI:
                       icon="folder-open").pack(side="right")
         self._btn(btns, "关闭", w.destroy, "ghost", icon="close").pack(side="right", padx=(0, 6))
 
-        # 居中于主窗口
+        # 视口高度：内容再长也只占屏幕 80%，其余靠滚动条/滚轮；短内容不撑高。
         w.update_idletasks()
+        content_h = body.winfo_reqheight()
+        max_h = max(320, min(760, int(self.root.winfo_screenheight() * 0.8)))
+        canvas.configure(height=min(max(content_h, 240), max_h))
+        w.update_idletasks()
+
+        # 居中于主窗口
         x = self.root.winfo_rootx() + (self.root.winfo_width() - w.winfo_reqwidth()) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - w.winfo_reqheight()) // 3
         w.geometry(f"+{max(x, 0)}+{max(y, 0)}")

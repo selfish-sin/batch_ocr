@@ -56,7 +56,8 @@ try:
     # 结果面板实时内容
     assert app.result_counts_var.get() == "已完成 2 · 失败 1 · 跳过 1 · 剩余 0", \
         app.result_counts_var.get()
-    assert "🟢 可交付 3 本" in app.result_delivery_var.get()
+    # 图标体系改造后（09-16）状态图标由 _inline_icon 渲染，文字里不再带 emoji
+    assert "可交付 3 本" in app.result_delivery_var.get()
     assert "需复核 1 本" in app.result_delivery_var.get()
     assert "LLM 结构恢复失败" in app.result_review_var.get()
     assert "人工核对章标题" in app.result_review_var.get()  # 处理建议箭头
@@ -81,7 +82,9 @@ try:
     for w in wins:
         w.destroy()
 
-    # 4) MinerU 剩余额度行（临时 db 注入一条 mineru 用量：已用 300 → 剩余 700）
+    # 4) MinerU 剩余额度行（临时 db 注入一条 mineru 用量）
+    #    口径早已改为「每日 5,000 份文件」；老格式 usage 行按 1 份回落，
+    #    故这里只锁「剩余 + 分母 5,000 份」，不再写死具体已用数。
     tmp = tempfile.mkdtemp()
     app.output_var.set(tmp)
     db = Database(os.path.join(tmp, "batch_ocr.db"))
@@ -93,10 +96,56 @@ try:
         " 1.0, 'ok', NULL, '{\"batch_pages\": 300}', datetime('now','localtime'))")
     app._refresh_quota_line()
     assert app._quota_line is not None, "额度行应可读"
-    assert "剩余：700" in app._quota_line[0], app._quota_line
+    assert "剩余" in app._quota_line[0] and "5,000 份" in app._quota_line[0], app._quota_line
     app._refresh_result_panel()
-    assert "剩余：700" in app.result_quota_var.get(), app.result_quota_var.get()
+    assert "剩余" in app.result_quota_var.get(), app.result_quota_var.get()
     db.close()
+
+    # 5) 结算页滚动：内容挂在 Canvas 里、scrollregion 完整、滚轮可用、
+    #    按钮行留在外层（不随明细滚走）。把视口故意压矮验证 yview 真能滚。
+    def _find_canvas(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Canvas):
+                return child
+            found = _find_canvas(child)
+            if found is not None:
+                return found
+        return None
+
+    long_snap = {
+        "time": "2026-11-14 13:36:53",
+        "stats": {"books": 12, "pass": 0, "review": 0, "degraded": 0,
+                  "calls": 21, "cache_hits": 0},
+        "review_books": [],
+        "failed": [(f"book{i}.pdf", "error") for i in range(12)],
+        "paths": {f"book{i}.pdf": f"D:/x/book{i}.pdf" for i in range(12)},
+        "reasons": {f"book{i}.pdf": [f"原因{j}" for j in range(3)]
+                    for i in range(12)},
+    }
+    app._open_settlement_window(long_snap)
+    wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+    assert len(wins) == 1, f"长结算页应只有 1 个窗口，实际 {len(wins)}"
+    win = wins[0]
+    root.update_idletasks()
+    cv = _find_canvas(win)
+    assert cv is not None, "结算页应有可滚动画布"
+    cv.configure(height=100)
+    root.update_idletasks()
+    bbox = cv.bbox("all")
+    assert bbox and bbox[3] > 100, f"scrollregion 应包含全部明细: {bbox}"
+    cv.yview_moveto(0.5)
+    assert cv.yview()[0] > 0, "内容应可向下滚动"
+    assert win.bind("<MouseWheel>"), "滚轮应绑定到结算窗口"
+    win.destroy()
+
+    # 6) 用户清单一键清空：含已完成/失败行与导入栏残留一起收掉
+    assert hasattr(app, "btn_clear_tasks"), "用户清单应有快速清空按钮"
+    app.input_var.set("D:/x/a.pdf|D:/x/b.pdf")
+    app._add_task_row("a.pdf", "D:/x/a.pdf")
+    app._add_task_row("b.pdf", "D:/x/b.pdf")
+    app._clear_task_list()
+    assert app._task_items == {} and app._task_order == []
+    assert app.input_var.get() == "", app.input_var.get()
 
     print("GUI SMOKE OK")
 finally:
