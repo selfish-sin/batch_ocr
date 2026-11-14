@@ -628,6 +628,7 @@ class BatchOCRGUI:
         self.force_var = tk.BooleanVar(value=False)
         self.force_ocr_var = tk.BooleanVar(value=False)
         self.skip_done_var = tk.BooleanVar(value=True)   # 开始处理时自动跳过已完成
+        self._clear_task_btns = []   # 两处「清空清单」入口统一启停（处理中禁用）
         self.workers_var = tk.IntVar(value=2)        # 文件级并发：多 PDF 同时处理
         self.ocr_workers_var = tk.IntVar(value=2)       # 页面级 OCR 并发（随 OCR 卡片联动）
         self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
@@ -1289,11 +1290,17 @@ class BatchOCRGUI:
             font=self._font(9),
         )
         self.cb_skip_done.pack(side="left")
+        # 同一行右端放第二个「清空清单」入口：点开始处理之前就能顺手清掉
+        # 上批堆在用户清单里的 done/error 行（与清单标题行那个共用方法）。
+        self.btn_clear_tasks_flow = self._btn(
+            skip_row, "清空清单", self._clear_task_list, "ghost", icon="trash")
+        self.btn_clear_tasks_flow.pack(side="right")
+        self._clear_task_btns.append(self.btn_clear_tasks_flow)
         tk.Label(skip_row,
                  text="库里已出完书的不再重复跑；文件挪过位置也能按同名认出 · "
                       "结算页「重新处理」不受影响",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                 anchor="w").pack(side="left", padx=(10, 0))
+                 anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
 
         # 输出与并发
         body = self._section(m, "输出与并发", icon="download")
@@ -1396,6 +1403,7 @@ class BatchOCRGUI:
         self.btn_clear_tasks = self._btn(
             task_hdr, "清空清单", self._clear_task_list, "ghost", icon="trash")
         self.btn_clear_tasks.pack(side="right")
+        self._clear_task_btns.append(self.btn_clear_tasks)
         self.task_progress_var = tk.StringVar(value="")
         tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
                  fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
@@ -2078,8 +2086,8 @@ class BatchOCRGUI:
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
         self.running = True; self.start_time = time.time()
-        if hasattr(self, "btn_clear_tasks"):
-            self.btn_clear_tasks.configure(state="disabled")
+        for btn in getattr(self, "_clear_task_btns", ()):
+            btn.configure(state="disabled")
         self.btn_start.config(text=" 加入队列", state="normal")
         self.btn_stop.config(state="normal")
         self.btn_skip.config(state="normal")
@@ -2155,8 +2163,8 @@ class BatchOCRGUI:
 
     def _finish(self, msg="完成"):
         self.running = False; self.process = None
-        if hasattr(self, "btn_clear_tasks"):
-            self.btn_clear_tasks.configure(state="normal")
+        for btn in getattr(self, "_clear_task_btns", ()):
+            btn.configure(state="normal")
         self._stop_spinner()
         # 重置冻结的 running 项
         for v in self._task_items.values():
