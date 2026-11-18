@@ -19,6 +19,7 @@ from core.epub_generator import EpubOptions
 from core.generation.assemble import assemble_blocks, delivery_verdict
 from core.generation.evidence import collect_evidence
 from core.generation.llm_structure import extract_glm_headings, recover_structure
+from core.generation.metadata import PAGES_FOR_METADATA, extract_metadata
 from core.generation.polish import (
     compute_cache_key,
     load_outline_cache,
@@ -265,6 +266,14 @@ def generate(output_dir: str, filename: str, pages: list,
     if title_info["source"] == "llm":
         logger.info("书名归一：%s → %s（LLM）", filename, book_title)
 
+    # ── 版权页元数据（作者/出版社/年份）：只读前 5 页文本，零额外调用 ──
+    # 与书名归一互补：书名解决「这本书叫什么」，元数据解决「谁出的、哪一年」。
+    # 抽不到就是空串，绝不猜——错作者比空更难被用户发现。
+    meta_text = "\n".join(
+        b["content"] for b in blocks[:PAGES_FOR_METADATA] if not b.get("is_error"))
+    metadata = extract_metadata(meta_text)
+    report["metadata"] = metadata
+
     # 结构模式判定（含降级）与 degradation 记账
     mode = structure.get("mode")
     degradation = None
@@ -330,6 +339,26 @@ def generate(output_dir: str, filename: str, pages: list,
     if images_dir and "![" in md_text:
         md_text, _ = resolve_own_image_refs(md_text, images_dir)
     txt_text = render_txt(assembled["chapters"], book_title)
+
+    # ── 成品内容质量档位（与离线体检共用 core.quality_scan 一份判据）──
+    # 只写报告与日志，**不进 delivery_verdict**：存量书不因口径变化被自动改判
+    # （spec §4.5-3）。images_dir 必须传，否则所有图片引用都会被算成死链。
+    try:
+        from core.quality_scan import quality_tier, scan_markdown
+        _scan = scan_markdown(md_text, images_dir=images_dir or None)
+        report["content_quality"] = {
+            "tier": quality_tier(_scan),
+            "repeated_blocks": _scan["repeated_blocks"],
+            "repeated_lines": _scan["repeated_lines"],
+            "incomplete_marks": _scan["incomplete_marks"],
+            "residues": _scan["residues"],
+            "dead_image_refs": _scan["dead_image_refs"],
+        }
+        logger.info("内容质量档位：%s", report["content_quality"]["tier"])
+    except Exception as exc:   # 检查自身失败不能连坐出书（spec §4.2-1）
+        logger.warning("内容质量检查失败（不影响交付）: %s", exc)
+        report["content_quality"] = {"tier": "未能检查", "error": str(exc)}
+
     epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
     cover_path, cover_mode = None, "none"
     if options.epub:
@@ -343,7 +372,10 @@ def generate(output_dir: str, filename: str, pages: list,
                                          output_dir, options.epub_options,
                                          cover_path, images_dir=images_dir,
                                          book_title=book_title,
-                                         creator=title_info["author"])
+                                         # 版权页作者比书名后缀可靠；两者都没有就留空
+                                         creator=title_info["author"] or metadata["author"],
+                                         publisher=metadata["publisher"],
+                                         date=metadata["year"])
     report["cover"] = {"mode": cover_mode,
                        "path": str(cover_path) if cover_path else None}
     report["epubcheck"] = epubcheck

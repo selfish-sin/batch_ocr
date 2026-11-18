@@ -41,34 +41,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT / "output"
-MIN_CHARS = 200
-MIN_LINES = 3
-REPEAT_LINE_MIN_LEN = 20
-REPEAT_LINE_MIN_COUNT = 20
-# 只有 1~2 处重复块常是合法重复（引文重现、目录与正文重章名）。实跑 376 本
-# 后按绝对数分级：>=5 处才当高置信，其余列为「提示」，不淹没真问题。
-REPEAT_BLOCK_REVIEW_MIN = 5
+# 判据本体在 core.quality_scan：交付线（pipeline）与本脚本共用同一份实现，
+# 禁止各写一份（坑点 41 的教训）。sys.path 是因为本文件作为脚本直跑时
+# __file__ 在 scripts/，项目根不在搜索路径里。
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from core.quality_scan import (  # noqa: E402 - 依赖上面的 sys.path
+    classify,
+    content_lines,
+    is_content_line,
+    is_template_line,
+    repeated_blocks,
+    repeated_lines,
+    scan_markdown,
+)
 
-# 合法的自有图片引用（内容哈希命名）。先摘掉再查裸路径，避免把好图当残留。
-_OWN_IMAGE = re.compile(r"!\[[^\]]*\]\((images/([A-Za-z0-9._-]+))\)")
-_INCOMPLETE = re.compile(
-    r"⚠️?\s*识别失败|识别失败（页\s*\d+）|\[识别失败\]|\[未处理\]|识别未完成")
-_RESIDUES: dict[str, re.Pattern[str]] = {
-    "html_table": re.compile(r"</?(?:table|thead|tbody|tr|td|th)\b", re.I),
-    "table_marks": re.compile(r"\b(?:complex_table|simple_table)\b"),
-    "xiaomi_dialect": re.compile(r"(?:&lt;|<)(?:fcel|lcel|ucel|ecel|nl)(?:&gt;|>)", re.I),
-    "bare_image_path": re.compile(r"images/[A-Za-z0-9._/-]+"),
-}
 # 归属体系第一次重生成时给重名书追加的「_12 位十六进制」后缀（core/output_identity）。
 _OWNERSHIP_SUFFIX = re.compile(r"^(.*)_[0-9a-f]{12}$")
-# 教材模板行：小标题（【实验室及其他检查】）、「一、诊断」序号标题、「1. 诊断」。
-# 每节固定出现、6 行整块相同的组合在教材里是排版模板而非内容重复——中西医结合
-# 内科学实跑 98 个「重复块」全是这种。整块过半是模板行时不计重复。
-# 注意「第一章 绪论」这类章标题**不是**模板行（章号后不是顿号/句点），不能吃掉。
-_TEMPLATE_LINE = re.compile(
-    r"^(?:【[^】]*】|[一二三四五六七八九十百]{1,3}[、.．]|\d{1,2}[、.．])")
-# 纯符号行（项目符号、分隔线残片）：无字母/汉字/数字，重复它们没有信息量。
-_SYMBOL_ONLY = re.compile(r"^[^\w\u4e00-\u9fff]+$")
 
 
 @dataclass
@@ -88,115 +77,7 @@ class BookFinding:
     source_missing: bool | None = None
 
 
-def content_lines(text: str) -> list[str]:
-    """有效正文行：去首尾空白、丢空行与纯表格分隔行。
 
-    重复块判据只比「实打实的文字行」，避免空行数量差异把同一段内容拆散。
-    """
-    out: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if re.fullmatch(r"[|:\-\s]+", line):
-            continue
-        out.append(line)
-    return out
-
-
-def is_template_line(line: str) -> bool:
-    """教材模板行（【…】小标题 / 「一、」「1.」序号标题）。"""
-    return bool(_TEMPLATE_LINE.match(line))
-
-
-def is_content_line(line: str) -> bool:
-    """有实质内容的行：纯符号（`•`、`---`）与 3 字以内的碎片不算。
-
-    重复块判据比的是「内容有没有重复」，项目符号行、表格列被拆出来的短碎片
-    （`现值`/`未来现`/`金流量`）整块相同毫无信息量，却足以把书刷成 review。
-    """
-    return len(line) > 3 and not _SYMBOL_ONLY.match(line)
-
-
-def repeated_blocks(lines: list[str], window: int = 6) -> tuple[int, list[int]]:
-    """非重叠 window 行块的完全重复数，以及重复块首次出现的行号。
-
-    用非重叠分块而不是滑窗：滑窗下相邻窗口错一行就近似相同，会把任何
-    长段落都刷成「重复」。完全相同的 6 行块在正常正文里几乎不会出现。
-
-    整块过半是模板行时跳过：教材每节固定的小标题/序号标题组合会整块相同，
-    那是排版模板不是内容重复。整块过半是无实质内容的短碎片/纯符号行时同样跳过
-    （谢林著作集 56 处「重复块」全是 6 个 `•`）。真实重复块夹一两行小标题
-    或符号行仍照常检出。
-    """
-    seen: dict[str, int] = {}
-    dup_lines: list[int] = []
-    for i in range(0, len(lines) - window + 1, window):
-        chunk = lines[i:i + window]
-        if sum(1 for x in chunk if is_template_line(x)) > window // 2:
-            continue
-        if sum(1 for x in chunk if not is_content_line(x)) > window // 2:
-            continue
-        block = "\n".join(chunk)
-        if block in seen:
-            dup_lines.append(i + 1)
-        else:
-            seen[block] = i + 1
-    return len(dup_lines), dup_lines
-
-
-def repeated_lines(lines: list[str]) -> int:
-    """整行复读（坑点 44 的成品残留）。
-
-    沿用坑点 44 的归一化口径：表格行、标题行、目录式短行先剔除。实跑 376 本
-    发现，试卷每页重复的「| 得分 | 评卷人 |」、书签书里出现几十次的篇名都是
-    合法排版，不是模型自回归复读；不排除会把一半以上的书刷成需复核。
-    宁可漏报，不可刷屏。
-    """
-    candidates = (
-        x for x in lines
-        if len(x) >= REPEAT_LINE_MIN_LEN
-        and "|" not in x
-        and not x.startswith("#")
-        and not re.match(r"^第[一二三四五六七八九十百\d]+[篇章节]", x)
-    )
-    counts = Counter(candidates)
-    return sum(1 for c in counts.values() if c >= REPEAT_LINE_MIN_COUNT)
-
-
-def scan_markdown(text: str, *, images_dir: Path | None = None,
-                  window: int = 6) -> dict:
-    """纯函数：扫描单本 md 文本，返回问题字段（不落盘、不抛异常）。"""
-    lines = content_lines(text)
-    without_images = _OWN_IMAGE.sub("", text)
-    residues = {k: len(p.findall(without_images)) for k, p in _RESIDUES.items()}
-    residues = {k: v for k, v in residues.items() if v}
-    incomplete = len(_INCOMPLETE.findall(text))
-
-    dead = 0
-    for _, name in _OWN_IMAGE.findall(text):
-        if images_dir is None or not (images_dir / name).is_file():
-            dead += 1
-
-    # 重复块同样只看纯文字段落：表格书每页重复的表头会刷出一堆假命中。
-    # 行号仍是 content_lines 的有效行序号（不含空行），报告里已按此口径标注。
-    # ★不要在行序列上预过滤纯符号/短碎片行：非重叠分块对行数极度敏感，
-    # 删行让块边界整体平移，反而拼出新假重复（实测 review 30→35）。
-    block_lines = [x for x in lines if "|" not in x and not x.startswith("#")]
-    dup_blocks, dup_at = repeated_blocks(block_lines, window)
-    dup_lines = repeated_lines(lines)
-    chars = len(text.strip())
-    return {
-        "chars": chars,
-        "lines": len(lines),
-        "repeated_blocks": dup_blocks,
-        "repeated_blocks_at": dup_at[:20],
-        "repeated_lines": dup_lines,
-        "incomplete_marks": incomplete,
-        "residues": residues,
-        "dead_image_refs": dead,
-        "empty_shell": chars < MIN_CHARS or len(lines) < MIN_LINES,
-    }
 
 
 def scan_file(path: Path, window: int = 6) -> BookFinding:
@@ -212,26 +93,9 @@ def scan_file(path: Path, window: int = 6) -> BookFinding:
     for key, value in result.items():
         setattr(finding, key, value)
 
-    high: list[str] = []   # 高置信：值得人立刻看
-    low: list[str] = []    # 提示：可能是合法排版，别刷屏
-    if result["empty_shell"]:
-        high.append("疑似空壳（正文过短）")
-    if result["repeated_blocks"]:
-        n = result["repeated_blocks"]
-        at = ",".join(str(x) for x in result["repeated_blocks_at"][:5])
-        msg = f"连续 {window} 行块重复 {n} 处（有效行序号 {at}）"
-        (high if n >= REPEAT_BLOCK_REVIEW_MIN else low).append(msg)
-    if result["repeated_lines"]:
-        low.append(f"整行复读 {result['repeated_lines']} 种（已排除表格/标题/目录行）")
-    if result["incomplete_marks"]:
-        high.append(f"识别未完成标记 {result['incomplete_marks']} 处")
-    if result["residues"]:
-        high.append("清洗残留 " + ", ".join(
-            f"{k}={v}" for k, v in result["residues"].items()))
-    if result["dead_image_refs"]:
-        high.append(f"图片引用找不到文件 {result['dead_image_refs']} 处")
-    finding.details = high + [f"（提示）{x}" for x in low]
-    finding.severity = "review" if high else ("warn" if low else "ok")
+    # 分级口径与交付时同一份（core.quality_scan.classify）：
+    # 同一本书在交付日志和离线报告里必须判得一样，否则用户没法对上账。
+    finding.severity, finding.details = classify(result, window)
     return finding
 
 
@@ -356,13 +220,18 @@ def render_text(findings: list[BookFinding], window: int, output_dir: Path,
         f"# 扫描 {len(findings)} 本：需复核 {len(review)} 本、提示 {len(warn)} 本（重复块窗口 {window} 行）",
         "# REVIEW = 清洗残留 / 识别未完成 / 空壳 / 图片死链 / 重复块 >= 5 处",
         "# WARN   = 少量重复块、整行复读（常是合法排版，按需再看）",
+        "# 档位    = 良好 / 一般 / 建议复核 —— 与交付时同一判据（core.quality_scan），"
+        "不落库、不自动改判",
         "# 判据是「可疑」不是「错」：不自动改任何成品，由人核对。",
         "",
     ]
+    tier_of = {"ok": "良好", "warn": "一般",
+               "review": "建议复核", "unreadable": "建议复核"}
     for f in findings:
         lines.append(f"[{f.severity.upper()}] {f.name}")
         lines.append(f"  文件: {f.path}")
-        lines.append(f"  字数={f.chars} 有效行={f.lines}")
+        lines.append(f"  档位: {tier_of.get(f.severity, '建议复核')}"
+                     f" | 字数={f.chars} 有效行={f.lines}")
         if f.severity == "review" and f.source_missing:
             lines.append("  - 源文件缺失：识别未完成/重复类问题需先补源文件才能修"
                          "（清洗残留类可从缓存重输出修复，不受影响）")

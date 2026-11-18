@@ -875,7 +875,9 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
                modified: str, cover_path: str | None = None,
                rights: str = "OCR 识别生成，仅供学习参考",
                image_names: list[str] | None = None,
-               creator: str | None = None) -> str:
+               creator: str | None = None,
+               publisher: str | None = None,
+               date: str | None = None) -> str:
     """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章（+ 图片），spine 含全部章。
 
     EPUB3 必填：version=3.0、dcterms:modified、nav(properties=nav)。
@@ -928,6 +930,12 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     meta_extra = ""
     if creator:
         meta_extra = f'<dc:creator>{_xml_escape(creator)}</dc:creator>\n'
+    # 出版社 / 年份来自版权页抽取（core.generation.metadata），抽不到就不写，
+    # 不用「未知」占位——阅读器书库里一屏「未知出版社」比空更难用。
+    if publisher:
+        meta_extra += f'<dc:publisher>{_xml_escape(publisher)}</dc:publisher>\n'
+    if date:
+        meta_extra += f'<dc:date>{_xml_escape(date)}</dc:date>\n'
     meta_extra += f'<dc:rights>{_xml_escape(rights)}</dc:rights>\n'
     if cover_path:
         meta_extra += '<meta name="cover" content="cover"/>\n'

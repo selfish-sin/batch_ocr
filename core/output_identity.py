@@ -90,7 +90,8 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 # 4: EPUB 自动封面（无封面图时按书名生成并进 OEBPS/Images/cover.jpg）
 #    + 书名归一（dc:title 用清洗/LLM 书名）——旧成品既没封面也是脏书名，
 #    不 +1 会一直「已跳过」拿不到新成品（2026-10-31）
-OUTPUT_RULES_VERSION = 4
+# 5: EPUB 元数据补出版社/年份（版权页抽取，core.generation.metadata）
+OUTPUT_RULES_VERSION = 5
 
 
 @contextmanager
