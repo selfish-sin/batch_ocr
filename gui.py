@@ -2,6 +2,7 @@
 """
 import os, sys, json, subprocess, threading, time, re
 import logging
+from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
 # 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 52）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
@@ -27,7 +28,7 @@ if sys.platform == "win32":
         pass
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 # GUI 进程自身也要加载 .env：结构层 Key 状态显示 / 「测试」按钮 / 送图自检
 # 都直接读 os.environ。批处理是另一条子进程（main.py 导入时各自 load_env），
@@ -1382,6 +1383,15 @@ class BatchOCRGUI:
                                     icon="list")
         self.btn_record.configure(state="disabled")
         self.btn_record.pack(side="left", padx=(12, 0))
+
+        # 只读体检入口：以前只能在命令行跑，界面上看不见等于没有。
+        self.btn_health = self._btn(br, "项目体检", self._run_health_check, "ghost",
+                                    icon="check-circle")
+        self.btn_health.pack(side="left", padx=(12, 0))
+        # 成品检索：直接查已出的 md，不用一本本翻（FTS5，本地零网络）。
+        self.btn_search = self._btn(br, "全书检索", self._ask_search, "ghost",
+                                    icon="list")
+        self.btn_search.pack(side="left", padx=(6, 0))
 
         # 批次完成效果：用户清单（左） + 完成结果（右） 50/50 分栏，一览全图
         body = self._section(m, "批次完成效果", icon="check-circle")
@@ -3680,6 +3690,126 @@ class BatchOCRGUI:
     def _history_clear(self):
         if messagebox.askyesno("确认", "确定清空所有历史记录？"):
             self.history = []; self._save_history(); self._history_refresh()
+
+    # ── 工具：项目体检 / 全书检索（只读，后台线程不阻塞界面）──
+    def _run_health_check(self):
+        """跑只读体检（scripts/health_report.py），完成后给结论并可打开报告。"""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "scripts", "health_report.py")
+        if not os.path.exists(script):
+            messagebox.showerror("项目体检", f"找不到体检脚本：\n{script}")
+            return
+        self.btn_health.configure(state="disabled")
+
+        def work():
+            try:
+                proc = subprocess.run(
+                    [sys.executable, script], capture_output=True, text=True,
+                    timeout=180, encoding="utf-8", errors="replace")
+                report = ""
+                for line in reversed((proc.stdout or "").splitlines()):
+                    if "报告已写入" in line:
+                        report = line.split("：", 1)[-1].strip()
+                        break
+                self.root.after(0, lambda: self._show_health_result(
+                    proc.returncode, report, (proc.stderr or "").strip()))
+            except Exception as exc:   # 体检自身失败不能连坐界面
+                self.root.after(0, lambda err=exc: (
+                    self.btn_health.configure(state="normal"),
+                    messagebox.showerror("项目体检", f"运行失败：\n{err}")))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_health_result(self, code, report, stderr):
+        self.btn_health.configure(state="normal")
+        summary = ""
+        if report and os.path.exists(report):
+            try:
+                with open(report, encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("- 结论"):
+                            summary = line.split("：", 1)[-1].strip()
+                            break
+            except OSError:
+                pass
+        text = summary or ("体检完成" if code == 0 else "体检发现问题")
+        if stderr:
+            text += f"\n\n错误输出：\n{stderr[:400]}"
+        if report and os.path.exists(report):
+            if messagebox.askyesno("项目体检", f"{text}\n\n是否打开报告看修复建议？"):
+                try:
+                    os.startfile(report)
+                except Exception as exc:
+                    messagebox.showerror("打开失败", str(exc))
+        else:
+            messagebox.showinfo("项目体检", text)
+
+    def _ask_search(self):
+        kw = simpledialog.askstring(
+            "全书检索", "关键词（≥3 字走索引，2 字自动短词回退）：", parent=self.root)
+        if not kw or not kw.strip():
+            return
+        kw = kw.strip()
+        out_dir = self.output_var.get() or os.path.abspath("output")
+        self.btn_search.configure(state="disabled")
+
+        def work():
+            try:
+                from scripts.search_books import search
+                hits = search(Path(out_dir), kw, limit=30)
+                self.root.after(0, lambda: self._show_search_results(kw, hits, out_dir))
+            except Exception as exc:
+                self.root.after(0, lambda err=exc: (
+                    self.btn_search.configure(state="normal"),
+                    messagebox.showerror("全书检索", f"检索失败：\n{err}")))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_search_results(self, kw, hits, out_dir):
+        self.btn_search.configure(state="normal")
+        if not hits:
+            if messagebox.askyesno(
+                    "全书检索",
+                    f"没有找到「{kw}」。\n\n若刚加过书，索引可能还没建——现在重建？"):
+                self._reindex_search_async(out_dir)
+            return
+        w = tk.Toplevel(self.root)
+        w.title(f"全书检索 · {kw}")
+        w.configure(bg=T.SURFACE)
+        w.transient(self.root)
+        try:
+            w.iconbitmap(WINDOW_ICON_FILE)
+        except Exception:
+            pass
+        tk.Label(w, text=f"「{kw}」命中 {len(hits)} 段", bg=T.SURFACE, fg=T.INK,
+                 font=self._font(11, bold=True), anchor="w").pack(
+            fill="x", padx=14, pady=(12, 4))
+        box = scrolledtext.ScrolledText(
+            w, width=76, height=22, bg=T.SURFACE_2, fg=T.INK, relief="flat",
+            font=self._font(9), wrap="word")
+        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        for hit in hits:
+            box.insert("end", f"{hit['book']}\n  {hit['chapter']}\n  {hit['snippet']}\n\n")
+        box.configure(state="disabled")
+        self._btn(w, "关闭", w.destroy, "ghost").pack(anchor="e", padx=14, pady=(0, 12))
+
+    def _reindex_search_async(self, out_dir):
+        self.btn_search.configure(state="disabled")
+
+        def work():
+            try:
+                from scripts.search_books import reindex
+                books, segs = reindex(Path(out_dir))
+                self.root.after(0, lambda: (
+                    self.btn_search.configure(state="normal"),
+                    messagebox.showinfo("全书检索",
+                                        f"索引已重建：{books} 本 / {segs} 段")))
+            except Exception as exc:
+                self.root.after(0, lambda err=exc: (
+                    self.btn_search.configure(state="normal"),
+                    messagebox.showerror("全书检索", f"重建索引失败：\n{err}")))
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ── 从缓存重输出 ──
     def _open_cache_db(self):
