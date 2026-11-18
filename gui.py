@@ -352,6 +352,16 @@ def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=Non
     }
 
 # ── 任务清单状态纯函数（_recount_task_header / 结算页共用，可离线单测）─────
+def tier_summary_parts(stats):
+    """内容质量档位 → 展示片段（如 ["良好 12", "一般 2"]）；无数据返回 []。
+
+    档位只做展示：交付判定仍是四绿（pass/review），不因档位改判。
+    """
+    tiers = (stats or {}).get("tiers") or {}
+    return [f"{name} {tiers[name]}" for name in ("良好", "一般", "建议复核")
+            if tiers.get(name)]
+
+
 def task_breakdown(statuses):
     """按行状态统计任务清单，返回 (已完成, 失败, 跳过, 剩余待处理)。
 
@@ -2120,6 +2130,8 @@ class BatchOCRGUI:
         if hasattr(self, "scan_var"):
             self.scan_var.set("")
         self._update_status("处理中..."); self._tick_timer()
+        # 开跑前预览（后台算，不阻塞启动）：要几份 / 额度够不够 / 大概多久。
+        threading.Thread(target=self._preview_batch, daemon=True).start()
         threading.Thread(target=self._run_process, daemon=True).start()
 
     def stop(self):
@@ -2510,6 +2522,72 @@ class BatchOCRGUI:
             self.root.after_cancel(self._spinner_id)
             self._spinner_id = None
 
+    def _preview_batch(self):
+        """开跑前预览：要几份 / 额度够不够 / 大概多久（后台算，结果写日志）。
+
+        口径与 ``main.estimate_batch_plan`` / ``format_batch_preview`` 共用同一出口，
+        这里只负责收集页数与额度。**任何一步失败都静默跳过**——预览不能影响开跑。
+        """
+        try:
+            raw = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
+            paths = []
+            for p in raw:
+                if os.path.isdir(p):
+                    paths.extend(scan_directory(p) or [])
+                else:
+                    paths.append(p)
+            files, pages, sizes = [], {}, {}
+            for p in paths:
+                if not os.path.isfile(p):
+                    continue
+                files.append(p)
+                sizes[p] = os.path.getsize(p)
+                if p.lower().endswith(".pdf"):
+                    try:
+                        import fitz
+                        with fitz.open(p) as doc:
+                            pages[p] = doc.page_count
+                    except Exception:
+                        pages[p] = 0
+            if not files:
+                return
+
+            from main import (estimate_batch_plan, format_batch_preview,
+                              history_sec_per_page)
+
+            # 主引擎是否文档级（MinerU）——与 main 的 ("mineru" in primary_id) 同口径
+            slot = ""
+            try:
+                import yaml
+                cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        "config.yaml")
+                with open(cfg_path, encoding="utf-8") as fh:
+                    slot = str(((yaml.safe_load(fh) or {}).get("slots") or {})
+                               .get("ocr") or "")
+            except Exception:
+                pass
+
+            used, sec_per_page, hist_runs = 0, 6.0, 0
+            out = self.output_var.get() or os.path.abspath("output")
+            db_path = os.path.join(out, "batch_ocr.db")
+            if os.path.isfile(db_path):
+                db = Database(db_path)
+                try:
+                    used = db.get_mineru_daily_files()
+                    sec_per_page, hist_runs = history_sec_per_page(db)
+                finally:
+                    db.close()
+
+            plan = estimate_batch_plan(
+                files, pages, sizes=sizes,
+                document_level=("mineru" in slot.lower()),
+                cap=DAILY_FILE_CAP, used=used,
+                sec_per_page=sec_per_page, history_runs=hist_runs)
+            text = "\n".join(format_batch_preview(plan)) + "\n"
+            self.root.after(0, lambda: self._append_log(text, "info"))
+        except Exception as exc:      # 预览失败不影响开跑
+            logger.debug("批次预览跳过：%s", exc)
+
     def _run_process(self):
         main_py = os.path.join(os.path.dirname(__file__), "main.py")
 
@@ -2895,6 +2973,12 @@ class BatchOCRGUI:
             st["books"] += 1
             overall = ev.get("overall")
             st["pass" if overall == "pass" else "review"] += 1
+            # 内容质量档位（良好/一般/建议复核）：按批累计，结算页与结果面板显示。
+            # 与交付判定分开：档位不改变 pass/review（口径变更不改判存量书）。
+            tier = ev.get("quality_tier")
+            if tier:
+                tiers = st.setdefault("tiers", {})
+                tiers[tier] = tiers.get(tier, 0) + 1
             ratio = ev.get("ratio")
             ratio_s = f"{ratio:.0%}" if isinstance(ratio, (int, float)) else "-"
             base = os.path.basename(str(ev.get("file", "")))
@@ -3235,6 +3319,11 @@ class BatchOCRGUI:
                 bg=T.SURFACE, fg=d_color, font=self._font(9), anchor="w", compound="left")
             delivery_lbl.pack(anchor="w", padx=pad, pady=(2, 0))
             self._inline_icon(delivery_lbl, "check-circle", d_color)
+            tier_parts = tier_summary_parts(st)
+            if tier_parts:
+                tk.Label(body, text="  内容质量：" + " · ".join(tier_parts),
+                         bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9),
+                         anchor="w").pack(anchor="w", padx=pad)
             if st["review"]:
                 review_head = tk.Label(
                     body, text=f" 需人工复核 {st['review']} 本，原因与处理建议如下：",
@@ -3376,10 +3465,12 @@ class BatchOCRGUI:
             f"已完成 {done} · 失败 {err} · 跳过 {skip} · 剩余 {remain}")
         st = getattr(self, "_v2_stats", None)
         if st and st["books"]:
+            tier_parts = tier_summary_parts(st)
+            extra = f"\n内容质量：{' · '.join(tier_parts)}" if tier_parts else ""
             self.result_delivery_var.set(
                 f" 可交付 {st['pass']} 本 · 需复核 {st['review']} 本\n"
                 f"结构恢复：{st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本"
-                f" · 降级 {st['degraded']} 本")
+                f" · 降级 {st['degraded']} 本" + extra)
             d_color = "#2e7d32" if not st["review"] else "#9a6700"
             self.result_delivery_label.configure(fg=d_color)
             self._inline_icon(self.result_delivery_label, "check-circle", d_color)

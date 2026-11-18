@@ -424,6 +424,9 @@ def generate(output_dir: str, filename: str, pages: list,
                         "ratio": report["conservation"]["ratio"],
                         "chapters": len(assembled["chapters"]),
                         "review_reasons": reasons,
+                        # 内容质量档位（良好/一般/建议复核）：结算页按批汇总显示，
+                        # 不进 delivery_verdict（口径变更不改判存量书）
+                        "quality_tier": (report.get("content_quality") or {}).get("tier", ""),
                         "report_path": options.save_report_path})
 
     return {"md": md_text, "txt": txt_text, "epub": epub_path, "report": report}
