@@ -391,6 +391,31 @@ def check_assets(ctx: Ctx) -> list[Item]:
             detail="缺霞鹜文楷：封面会退到系统字体（STKAITI/msyh），可能没有封面",
             fix="把字体放到 output/assets/fonts/，或用 BATCH_OCR_COVER_FONT 指定",
         ))
+
+    # epubcheck 是交付硬线的一部分，但缺 jar 时 validate_epub 会「安静返回通过」
+    # （core/epub_validator.py：jar 缺失 -> (True, "未安装，跳过校验")），属于
+    # 典型的静默降质。体检必须把它报出来。
+    # 口径与 core/epub_validator._JAR_CANDIDATES 一致（这里按 ctx.root 找，
+    # 便于测试隔离）。
+    jar = next((p for p in (
+        ctx.root / "tools" / "epubcheck" / "epubcheck-5.3.0" / "epubcheck.jar",
+        ctx.root / "tools" / "epubcheck" / "epubcheck.jar",
+    ) if p.is_file()), None)
+    if jar is None:
+        items.append(Item(
+            group="", name="epubcheck", status=FAIL,
+            detail="缺 epubcheck.jar：EPUB 交付线会静默跳过校验（不报错，但也没验）",
+            fix="从备份恢复 tools/epubcheck/，或按 tools/epubcheck/下载.sh 重新下载；仅需本机 Java",
+        ))
+    elif not shutil.which("java"):
+        items.append(Item(
+            group="", name="epubcheck", status=WARN,
+            detail=f"{_rel(jar, ctx)} 存在，但找不到 java：校验会被跳过",
+            fix="装 JRE/JDK 并确认 java 在 PATH 上",
+        ))
+    else:
+        items.append(Item(group="", name="epubcheck", status=OK,
+                          detail=f"{_rel(jar, ctx)} + java 就绪"))
     return items
 
 
@@ -590,11 +615,45 @@ def check_probe(ctx: Ctx) -> list[Item]:
     return items
 
 
+# ── 7b. 提示词资产 ────────────────────────────────────────────────
+
+def check_prompts(ctx: Ctx) -> list[Item]:
+    """提示词是必需资产：缺失时识别引擎跳过 / 结构恢复降级，必须报出来。"""
+    base = ctx.root / "prompts"
+    if not base.is_dir():
+        return [Item(
+            group="", name="提示词目录", status=FAIL,
+            detail="缺 prompts/：Xiaomi 引擎与结构恢复都会降级",
+            fix="从备份恢复 prompts/（xiaomi_ocr.md / structure_system.md）",
+        )]
+    try:
+        from core.prompts import load  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        return [Item(group="", name="提示词加载器", status=FAIL,
+                     detail=f"core.prompts 导入失败：{exc}",
+                     fix="确认 core/prompts.py 存在且未被损坏")]
+
+    items: list[Item] = []
+    for name in ("xiaomi_ocr", "structure_system"):
+        try:
+            asset = load(name, base_dir=base)
+            items.append(Item(group="", name=f"提示词 {name}", status=OK,
+                              detail=asset.header))
+        except Exception as exc:  # noqa: BLE001
+            items.append(Item(
+                group="", name=f"提示词 {name}", status=FAIL,
+                detail=f"不可用：{exc}",
+                fix="首行必须是 <!-- version: N | 日期 | 说明 -->，正文不能为空",
+            ))
+    return items
+
+
 CHECKS = (
     ("解释器与依赖", check_interpreters),
     ("Key 与卡片", check_keys),
     ("配置有效性", check_config),
     ("引擎与交付资产", check_assets),
+    ("提示词资产", check_prompts),
     ("GPU", check_gpu),
     ("数据与成品", check_data),
 )

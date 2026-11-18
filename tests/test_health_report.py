@@ -169,10 +169,23 @@ class AssetTests(unittest.TestCase):
                         "vendor/llamacpp/ggml-cuda.dll",
                         "vendor/models/xiaomi-ocr-0/xiaomiocr0-Q8_0.gguf",
                         "vendor/models/xiaomi-ocr-0/mmproj-xiaomiocr0-f16.gguf",
-                        "output/assets/fonts/LXGWWenKai-Regular.ttf"):
+                        "output/assets/fonts/LXGWWenKai-Regular.ttf",
+                        "tools/epubcheck/epubcheck-5.3.0/epubcheck.jar"):
                 _write(root / rel, "x")
             items = hr.check_assets(hr.Ctx(root=root, output_dir=root / "output", env={}))
-        self.assertFalse([i for i in items if i.status in (hr.FAIL, hr.WARN)])
+        by_name = {i.name: i for i in items}
+        self.assertEqual(by_name["Xiaomi-OCR-0 资产"].status, hr.OK)
+        # java 是否在 PATH 取决于机器，这个用例只锁「jar 在就不该判失败」
+        self.assertNotEqual(by_name["epubcheck"].status, hr.FAIL)
+
+    def test_missing_epubcheck_is_fail(self):
+        """坑点：jar 缺失时 validate_epub 会安静返回通过——静默降质必须报出来。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "vendor").mkdir()
+            items = hr.check_assets(hr.Ctx(root=root, output_dir=root / "output", env={}))
+        self.assertTrue(any(i.status == hr.FAIL and i.name == "epubcheck"
+                            for i in items))
 
 
 class DataTests(unittest.TestCase):
