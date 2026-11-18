@@ -1,5 +1,7 @@
 # batch_ocr CONTEXT
 
+> 当前状态（2026-11-18）：**项目健康度自检 + 批次可预期性补全**（需求规格 `.codeartsdoer/specs/quality_upgrade/spec.md` 按实测收窄为 v2：复检/错字密度/封面提示词冻结，依据见该文档 §0.1）——新增 `scripts/health_report.py`：只读、默认零网络、报告脱敏，六组检查覆盖双解释器依赖、Key 有无（**只判存在，绝不回显**）、配置死键（坑点 36 的三条报「警告+已知无作用」不报失败）、引擎资产/字体、GPU、状态库/成品计数；`--probe` 只打 MinerU `GET /api/v4/quota` 与结构层 `GET /models` 两个不耗解析额度的鉴权端点（本机实测 20 通过/3 警告/0 失败，三条警告正是 circuit_breaker / document_fallback_wait / mineru.fallback 三个死键）。批次预览补两项：`main.history_sec_per_page` 取 `usage_runs` 近 20 次成功批次的秒/页中位数（无样本回落 6.0s/页、读库失败不阻断），`degrade_books` 按清单顺序算「几本额度不够、整本降级本地链」；`format_batch_preview` 一次说清「要几份 / 够不够 / 多久」。结构层 GUI 说明由「LLM 通读正文」改为「前 40 页筛出的证据」（实际不送全书）。
+>
 > 当前状态（2026-11-14）：**结算页可读性 + 批次清单交互**（用户实测「结果没滚动、失败原因看不懂、不知道该干嘛」）——① 结算页内容改 Canvas+Scrollbar 可滚动（视口 ≤ 屏幕 80%、按钮行固定底部），用户清单标题行与处理流程区各一个「清空清单」入口（共用 `_clear_task_list`，含 done/error 行，运行中同步禁用）；② 失败原因展示层归一：日志完整日期前缀、`no such file` 说人话、建议表大小写不敏感，同一根因不再显示 3~4 条；③ 新增「自动跳过已完成」（默认开）：`completed_db_paths` 只收 `status=done` 且 `stage_status.output=done`，`split_completed_paths` 两级匹配＝完整路径 / 旧路径已失效且同名唯一，目录走 `scan_directory` 展开，跳过清单写日志、读库失败不跳、结算页「重新处理」绕过。真实库验证：11-14 那 18 本从 `01_中医学习` 重导 → 跳过 11 本 done、只跑 7 本 error（根因是整目录被移走，旧路径 `D:\BaiduNetdiskDownload\中医十四五习题集\` 已不存在）。
 >
 > 当前状态（2026-11-10）：**存量成品修复批次 + assemble 双切 bug 根因修复**（承接 11-04 体检 123 本需复核的盘点）——四个逻辑单元：`84d22ff` reconcile 收口陈旧 pending（13 本卡「剩余」不可重试 → 标 interrupted 可重试）+ 全库 processed_pages 校正（坑点 55）；`3900069` audit 报告 DB 只读富化（源文件缺失标注 + 未完成书清单：41 本未完成、36 本源缺失）；`a5ac555`+`68727d2` 新增 `scripts/reoutput_books.py` 从缓存重输出修复（60 本实跑 0 失败，html_table 残留 56→10 本，配套 14 例；旧副本可恢复归档到 `_custom/archive_reoutput_*`）+ scanner 体积过滤可见化 / files.index O(n²) / 文本层 _status 节流；`66ee5a1` **assemble 末章未在附录起点收口 → 附录内容在成品里出现两次**（50 本「重复块」书的真根因，实测针灸治疗学 404 块、守恒 1.4424，而交付线只查守恒下限放它 pass）——末章收口到 appendix_pi + 守恒上限门 1.10 + 分子剥 ⚠ 块对齐分母口径（坑点 57）。修复后重复书重输出已完成第二轮 9 本（`--include-repeats`；中西医结合内科学 27→0、恶的透明性 5→0、重读马克思 14→1，另 4 本重复仍在——抽查坐实是合集多册重复前言/版权页/作者简介，属内容本身，非装配 bug）。验证：全量 pytest 661 passed；assemble 35 例（含附录只切一次/上限门/1.01 不误伤）；reoutput 实跑 60 本 0 失败。详见坑点 55/56/57；`11-10` 体检判据再修两条：① 教材模板行块（`【…】`/`一、`/`1.`）整块相同不算重复（中西医结合内科学 98 处假 review）；② 整块过半是纯符号行/≤3 字碎片同样跳过（谢林著作集 56 处全是 6 个 `•`）——全量体检 364 本 review 59→28，仅重复类 9→7（坑点 58）。
@@ -158,6 +160,7 @@ db 页记录
 | `docs/quality-audit-2026-10-07.md` + `.trellis/spec/backend/runtime-regression-contracts.md` | 质量审计/已完成修复及当前回归契约（改文本兜底、输出归属、引擎响应、并发记账与冷启动时读） |
 | `tests/test_output_identity.py` + `tests/test_xiaomi_engine.py` + `tests/test_router_worker_state.py` | 四项修复的离线回归与并发断言（改上述运行契约后读并跑） |
 | `scripts/audit_books.py` | 存量成品离线体检：只读扫 `output/books/markdown/*.md`，输出 review/warn 两级可 grep 清单到 `output/quality_audit/`（排查「这本能信吗」、改重复/残留判据时读；配套 `tests/test_audit_books.py`）。**11-10 起 DB 只读富化**：需复核书标「源文件缺失」（识别未完成/重复类没源就修不了，18 本 ⚠️ 书只有 1 本源在盘）、报告末尾附「未完成书清单」（非 done 或有 pending/error 页，含源在盘标记，源缺失的排前面） |
+| `scripts/health_report.py` | **项目健康度自检**（11-18）：只读、默认零网络、报告脱敏落 `output/quality_audit/health_<stamp>.md`；六组检查（解释器/Key/配置死键/引擎资产/GPU/数据）+ `--probe` 免费鉴权探活（MinerU `/api/v4/quota`、结构层 `/models`，**不消耗解析额度**）；死键清单把坑点 36 编码成可执行检查。换机器恢复、排查「Key 为什么没用」、改体检判据时读，配套 `tests/test_health_report.py` |
 | `scripts/reoutput_books.py` | **存量成品从缓存重输出修复**（11-10）：选 audit 报告里重渲染可修的书 → 归档旧副本（可恢复搬移+MANIFEST）→ `main.run_output(force=True)` 重生成。零 OCR 额度零 LLM（源 PDF 不在盘也能跑，见坑点 56）。`--dry-run`（默认）只看计划；`--include-error` 带出 error 可恢复书；`--include-repeats` 带出重复块书（坑点 57 修复后）；`--formats` 默认 md,txt,epub。跑完必须重跑 audit_books 复验 |
 | `scripts/verify.ps1` | 一条命令验收：F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器；`-Quick` 跳过 pytest（改完代码跑它） |
 | `.gitattributes` + `.env.example` | 行尾口径（坑点 28）与现行 API Key 键名模板（换机器/重装时照着填，值只进 `.env`） |
@@ -193,6 +196,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1 -Quick
 
 # 存量成品离线体检（只读，不重跑、不花额度；报告落 output/quality_audit/）
 python scripts\audit_books.py --top 20
+
+# 项目健康度体检（只读、默认零网络；--probe 才验 Key，不消耗解析额度）
+python scripts\health_report.py
 
 # 存量成品从缓存重输出修复（零额度零 LLM；先干跑看计划，再 --apply）
 python scripts\reoutput_books.py --dry-run                      # 清洗残留/死链类
