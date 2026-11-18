@@ -1,6 +1,6 @@
 # batch_ocr CONTEXT
 
-> 当前状态（2026-11-18）：**项目健康度自检 + 批次可预期性补全**（需求规格 `.codeartsdoer/specs/quality_upgrade/spec.md` 按实测收窄为 v2：复检/错字密度/封面提示词冻结，依据见该文档 §0.1）——新增 `scripts/health_report.py`：只读、默认零网络、报告脱敏，六组检查覆盖双解释器依赖、Key 有无（**只判存在，绝不回显**）、配置死键（坑点 36 的三条报「警告+已知无作用」不报失败）、引擎资产/字体、GPU、状态库/成品计数；`--probe` 只打 MinerU `GET /api/v4/quota` 与结构层 `GET /models` 两个不耗解析额度的鉴权端点（本机实测 20 通过/3 警告/0 失败，三条警告正是 circuit_breaker / document_fallback_wait / mineru.fallback 三个死键）。批次预览补两项：`main.history_sec_per_page` 取 `usage_runs` 近 20 次成功批次的秒/页中位数（无样本回落 6.0s/页、读库失败不阻断），`degrade_books` 按清单顺序算「几本额度不够、整本降级本地链」；`format_batch_preview` 一次说清「要几份 / 够不够 / 多久」。结构层 GUI 说明由「LLM 通读正文」改为「前 40 页筛出的证据」（实际不送全书）。
+> 当前状态（2026-11-18）：**项目健康度自检 + 批次可预期性补全**（需求规格 `.codeartsdoer/specs/quality_upgrade/spec.md` 按实测收窄为 v2：复检/错字密度/封面提示词冻结，依据见该文档 §0.1）——新增 `scripts/health_report.py`：只读、默认零网络、报告脱敏，六组检查覆盖双解释器依赖、Key 有无（**只判存在，绝不回显**）、配置死键（坑点 36 的三条报「警告+已知无作用」不报失败）、引擎资产/字体、GPU、状态库/成品计数；`--probe` 只打 MinerU `GET /api/v4/quota` 与结构层 `GET /models` 两个不耗解析额度的鉴权端点（本机实测 20 通过/3 警告/0 失败，三条警告正是 circuit_breaker / document_fallback_wait / mineru.fallback 三个死键）。批次预览补两项：`main.history_sec_per_page` 取 `usage_runs` 近 20 次成功批次的秒/页中位数（无样本回落 6.0s/页、读库失败不阻断），`degrade_books` 按清单顺序算「几本额度不够、整本降级本地链」；`format_batch_preview` 一次说清「要几份 / 够不够 / 多久」。结构层 GUI 说明由「LLM 通读正文」改为「前 40 页筛出的证据」（实际不送全书）。同日继续落地：`core/quality_scan.py`（判据与 audit 同源，交付侧只写 report、不改判）、`core/generation/metadata.py`（前 5 页抽作者/出版社/年份，`OUTPUT_RULES_VERSION` 4→5）、`core/prompts.py`+`prompts/`（两组 v1，加载失败降级并由体检报错）、`scripts/prompt_eval.py`（快照 diff，不做效果评估）、`scripts/search_books.py`（FTS5，385 本/8 万段）、`docs/RESTORE.md`（换机恢复）；体检补 **epubcheck** 项（缺 jar=失败——交付线此时会静默跳过校验）。全量 pytest **743 passed**。
 >
 > 当前状态（2026-11-14）：**结算页可读性 + 批次清单交互**（用户实测「结果没滚动、失败原因看不懂、不知道该干嘛」）——① 结算页内容改 Canvas+Scrollbar 可滚动（视口 ≤ 屏幕 80%、按钮行固定底部），用户清单标题行与处理流程区各一个「清空清单」入口（共用 `_clear_task_list`，含 done/error 行，运行中同步禁用）；② 失败原因展示层归一：日志完整日期前缀、`no such file` 说人话、建议表大小写不敏感，同一根因不再显示 3~4 条；③ 新增「自动跳过已完成」（默认开）：`completed_db_paths` 只收 `status=done` 且 `stage_status.output=done`，`split_completed_paths` 两级匹配＝完整路径 / 旧路径已失效且同名唯一，目录走 `scan_directory` 展开，跳过清单写日志、读库失败不跳、结算页「重新处理」绕过。真实库验证：11-14 那 18 本从 `01_中医学习` 重导 → 跳过 11 本 done、只跑 7 本 error（根因是整目录被移走，旧路径 `D:\BaiduNetdiskDownload\中医十四五习题集\` 已不存在）。
 >
@@ -161,6 +161,10 @@ db 页记录
 | `tests/test_output_identity.py` + `tests/test_xiaomi_engine.py` + `tests/test_router_worker_state.py` | 四项修复的离线回归与并发断言（改上述运行契约后读并跑） |
 | `scripts/audit_books.py` | 存量成品离线体检：只读扫 `output/books/markdown/*.md`，输出 review/warn 两级可 grep 清单到 `output/quality_audit/`（排查「这本能信吗」、改重复/残留判据时读；配套 `tests/test_audit_books.py`）。**11-10 起 DB 只读富化**：需复核书标「源文件缺失」（识别未完成/重复类没源就修不了，18 本 ⚠️ 书只有 1 本源在盘）、报告末尾附「未完成书清单」（非 done 或有 pending/error 页，含源在盘标记，源缺失的排前面） |
 | `scripts/health_report.py` | **项目健康度自检**（11-18）：只读、默认零网络、报告脱敏落 `output/quality_audit/health_<stamp>.md`；六组检查（解释器/Key/配置死键/引擎资产/GPU/数据）+ `--probe` 免费鉴权探活（MinerU `/api/v4/quota`、结构层 `/models`，**不消耗解析额度**）；死键清单把坑点 36 编码成可执行检查。换机器恢复、排查「Key 为什么没用」、改体检判据时读，配套 `tests/test_health_report.py` |
+| `core/quality_scan.py` | **成品内容质量判据单一出口**（11-18）：`scan_markdown` / `classify` / `quality_tier`，交付侧（pipeline 写 `report["content_quality"]`，**不进 delivery_verdict**）与 `scripts/audit_books.py` 共用；改判据只改这里，配套 `tests/test_quality_scan.py` |
+| `core/generation/metadata.py` | **版权页元数据**（11-18）：前 5 页抽作者/出版社/年份/ISBN，抽不到留空绝不猜；接进 `_build_opf` 的 dc:publisher/dc:date（`OUTPUT_RULES_VERSION` 4→5）。改 EPUB 元数据时读，配套 `tests/test_metadata.py` |
+| `core/prompts.py` + `prompts/` | **提示词资产**（11-18）：`xiaomi_ocr`（直接生成正文）与 `structure_system` 两组 v1；首行版本头 `<!-- version:N｜日期｜说明 -->`；加载失败抛 `PromptAssetError`，调用方降级兜底、体检报失败；`scripts/prompt_eval.py` 只做快照 diff（**不做效果评估**） |
+| `scripts/search_books.py` | **成品全文检索**（11-18）：FTS5 trigram，≥3 字走索引、2 字回退 LIKE，索引落 `output/.search/index.db`；本机 385 本/80145 段。另 `docs/RESTORE.md` 是换机恢复清单（vendor/epubcheck/字体/.env/output 均不在 git） |
 | `scripts/reoutput_books.py` | **存量成品从缓存重输出修复**（11-10）：选 audit 报告里重渲染可修的书 → 归档旧副本（可恢复搬移+MANIFEST）→ `main.run_output(force=True)` 重生成。零 OCR 额度零 LLM（源 PDF 不在盘也能跑，见坑点 56）。`--dry-run`（默认）只看计划；`--include-error` 带出 error 可恢复书；`--include-repeats` 带出重复块书（坑点 57 修复后）；`--formats` 默认 md,txt,epub。跑完必须重跑 audit_books 复验 |
 | `scripts/verify.ps1` | 一条命令验收：F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器；`-Quick` 跳过 pytest（改完代码跑它） |
 | `.gitattributes` + `.env.example` | 行尾口径（坑点 28）与现行 API Key 键名模板（换机器/重装时照着填，值只进 `.env`） |
@@ -199,6 +203,9 @@ python scripts\audit_books.py --top 20
 
 # 项目健康度体检（只读、默认零网络；--probe 才验 Key，不消耗解析额度）
 python scripts\health_report.py
+
+# 成品全文检索（FTS5，本地零网络；首次或加书后先 --reindex）
+python scripts\search_books.py 阳明病
 
 # 存量成品从缓存重输出修复（零额度零 LLM；先干跑看计划，再 --apply）
 python scripts\reoutput_books.py --dry-run                      # 清洗残留/死链类
@@ -296,8 +303,4 @@ python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归�
 
 SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`/`mineru`（非卡片 id）。
 
-## 用户待办（提醒过）
-
-**全部完成（2026-09-06 用户确认亲手走查通过，后续不再提醒）**：
-- git 历史 GLM Key 清洗后不作废重发（2026-08-18 决定，未外传）。
-- GUI 五项人工走查均已验证：F7 走查清单；托盘/通知（关窗收托盘、托盘菜单恢复/退出、批次完成气泡、收托盘后完成恢复窗口弹结算页）；单实例（重复点图标唤起不另开进程、托盘状态点图标恢复）；队列 UX（结算页「重新处理/一键重试未成功」、导入栏完成自动清空有失败保留、每行页级进度、停止/异常退出不弹结算页）；批次完成效果改版（「完成记录」重开结算页、主界面左右分栏、结算页 MinerU 剩余行）。
+_（2026-09-06 之前的用户待办已全部完成并归档，不再列出；历史见 git log。）_
