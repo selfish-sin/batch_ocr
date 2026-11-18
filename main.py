@@ -1322,9 +1322,46 @@ def _run_output_target(db, filepath, force, formats, target):
 # ═══════════════════════════════════════════════════════════
 #  批量工作流
 # ═══════════════════════════════════════════════════════════
+# 无历史样本时的每页耗时默认值（秒）：MinerU 实测 8 页 20.6s≈2.6s/页，
+# 本地 xiaomi 热 2.7s/页、paddle 冷启 8~82s，再加出书阶段，取保守 6s/页。
+DEFAULT_SEC_PER_PAGE = 6.0
+# 每本书的固定开销（打开 PDF、写库、六阶段出书打包），秒。
+DEFAULT_SEC_PER_BOOK = 20.0
+
+
+def history_sec_per_page(db, limit=20) -> tuple[float, int]:
+    """从 usage_runs 取最近 N 次成功批次的中位「秒/页」，用于耗时预估。
+
+    返回 (sec_per_page, 样本批次数)。取中位数而不是均值：一两次被打断的
+    长批次会把均值拉飞。读库失败/无样本一律回落默认值，绝不阻断批次预览。
+    """
+    try:
+        runs = db.list_runs(limit)
+    except Exception:
+        return DEFAULT_SEC_PER_PAGE, 0
+    rates = []
+    for row in runs or []:
+        try:
+            pages = int(row.get("total_pages") or 0)
+            sec = float(row.get("elapsed_sec") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pages > 0 and sec > 0 and (row.get("status") in (None, "ok", "partial")):
+            rates.append(sec / pages)
+    if not rates:
+        return DEFAULT_SEC_PER_PAGE, 0
+    rates.sort()
+    mid = len(rates) // 2
+    median = rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
+    return max(1.0, min(60.0, median)), len(rates)
+
+
 def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
-                        cap=0, used=0, chunk_pages=None, max_bytes=None) -> dict:
-    """批次前的客观量与云端额度粗估（纯估算，不拦截、不计费）。
+                        cap=0, used=0, chunk_pages=None, max_bytes=None,
+                        sec_per_page=DEFAULT_SEC_PER_PAGE,
+                        sec_per_book=DEFAULT_SEC_PER_BOOK,
+                        history_runs=0) -> dict:
+    """批次前的客观量、云端额度与耗时粗估（纯估算，不拦截、不计费）。
 
     切块常量取自 core.mineru_api 的 DEFAULT_CHUNK_PAGES / MAX_FILE_BYTES，
     避免这里再写一份 190/200MB —— 口径改了而预览按老数字报会更误导。
@@ -1338,10 +1375,12 @@ def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
     total_pages = 0
     est = 0
     chunked = []
+    per_book = []          # 每本预计份数（0=不占云端），用于算「几本会降级」
     for f in files:
         pages = max(1, int(page_counts.get(f, 1) or 1))
         total_pages += pages
         if not document_level or Path(f).suffix.lower() != ".pdf":
+            per_book.append(0)      # 图片/逐页引擎不占云端份数
             continue
         if sizes is not None and f in sizes:
             size = int(sizes[f] or 0)
@@ -1354,9 +1393,25 @@ def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
         by_bytes = -(-size // max_bytes) if size > 0 else 0
         n = max(1, by_pages, by_bytes)
         est += n
+        per_book.append(n)
         if n > 1:
             chunked.append((Path(f).name, pages, round(size / (1024 * 1024), 1), n))
     remaining = max(0, int(cap) - int(used))
+
+    # 额度不够时，文档级引擎是「整本上传」，所以只要一本的份数放不下就整本
+    # 降级本地逐页链（不是按页降）。按清单顺序消耗剩余额度，估出降级本数。
+    left = remaining
+    degrade_books = 0
+    for n in per_book:
+        if n <= 0:
+            continue
+        if left >= n:
+            left -= n
+        else:
+            degrade_books += 1
+
+    est_seconds = int(total_pages * float(sec_per_page)
+                      + len(files) * float(sec_per_book))
     return {
         "books": len(files),
         "total_pages": total_pages,
@@ -1364,6 +1419,10 @@ def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
         "chunked": chunked,
         "remaining": remaining,
         "shortfall": max(0, est - remaining),
+        "degrade_books": degrade_books,
+        "est_seconds": est_seconds,
+        "sec_per_page": round(float(sec_per_page), 1),
+        "history_runs": int(history_runs),
         "document_level": bool(document_level),
         "chunk_pages": chunk_pages,
         "max_bytes_mb": max_bytes // (1024 * 1024),
@@ -1371,10 +1430,26 @@ def estimate_batch_plan(files, page_counts, *, sizes=None, document_level=True,
 
 
 def format_batch_preview(plan, top=5) -> list[str]:
-    """批次预览的日志行 —— 单一文案出口（坑点 41：同一口径别写两遍）。"""
+    """批次预览的日志行 —— 单一文案出口（坑点 41：同一口径别写两遍）。
+
+    三要素必须在开跑前一次说清：要烧多少份、兜里的够不够、跑完大概多久。
+    「够不够」还要落到「几本会降级」，否则用户只知道超了、不知道影响几本。
+    """
+    from core.utils import format_time
+
+    eta = int(plan.get("est_seconds") or 0)
+    src = (f"按历史 {plan['history_runs']} 批均值" if plan.get("history_runs")
+           else f"按默认 {plan.get('sec_per_page', DEFAULT_SEC_PER_PAGE)} 秒/页（无历史样本）")
+    eta_line = (f"  [预览] 预计耗时约 {format_time(eta)}（{src}；"
+                f"云端排队、二分重切、续跑都可能更长）") if eta > 0 else ""
+
     if not plan["document_level"]:
-        return [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
-                f"；当前为逐页引擎，不消耗云端额度"]
+        lines = [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
+                 f"；当前为逐页引擎，不消耗云端额度"]
+        if eta_line:
+            lines.append(eta_line)
+        return lines
+
     lines = [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
              f" / 预计提交约 {plan['est_submissions']} 份"
              f"（按 {plan['chunk_pages']} 页·{plan['max_bytes_mb']}MB 粗估，"
@@ -1385,6 +1460,14 @@ def format_batch_preview(plan, top=5) -> list[str]:
             lines.append(f"    · {name[:48]}（{pages} 页 / {mb}MB / 约 {n} 份）")
         if len(plan["chunked"]) > top:
             lines.append(f"    …另有 {len(plan['chunked']) - top} 本")
+    if eta_line:
+        lines.append(eta_line)
+    if plan.get("degrade_books"):
+        lines.append(f"  [预览] 额度不足：约 {plan['degrade_books']} 本将改走本地逐页慢链"
+                     f"（需 {plan['est_submissions']} 份 / 剩 {plan['remaining']} 份）")
+    else:
+        lines.append(f"  [预览] 额度够用：需 {plan['est_submissions']} 份"
+                     f" / 剩 {plan['remaining']} 份")
     return lines
 
 
@@ -1420,10 +1503,12 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         # 当前唯一的文档级引擎是 MinerU（router.primary_engine_id == "mineru"）；
         # 逐页引擎不上传云端、不扣份数。
         primary_id = str(getattr(ocr, "primary_engine_id", "") or "").lower()
+        sec_per_page, hist_runs = history_sec_per_page(db)
         plan = estimate_batch_plan(
             files, file_page_counts,
             document_level=("mineru" in primary_id),
-            cap=mineru_cap, used=mineru_used)
+            cap=mineru_cap, used=mineru_used,
+            sec_per_page=sec_per_page, history_runs=hist_runs)
         for line in format_batch_preview(plan):
             print(line, flush=True)
         print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"

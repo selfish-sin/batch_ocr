@@ -87,5 +87,88 @@ class FormatPreviewTests(unittest.TestCase):
         self.assertNotIn("预计提交约", joined)
 
 
+class EstimateEtaTests(unittest.TestCase):
+    """耗时与降级本数：开跑前要能回答「多久」和「哪几本会变慢」。"""
+
+    def test_eta_scales_with_pages_and_books(self):
+        f = _files("a.pdf")
+        plan = main.estimate_batch_plan(
+            [f[0]], {f[0]: 100}, sizes={f[0]: 1024}, cap=5000,
+            sec_per_page=3.0, sec_per_book=10.0)
+        self.assertEqual(plan["est_seconds"], 100 * 3 + 10)
+
+    def test_degrade_counts_whole_books(self):
+        """额度只够 2 份、要 3 份 → 整本降级 1 本（文档级引擎不按页降）。"""
+        files = _files("a.pdf", "b.pdf", "c.pdf")
+        plan = main.estimate_batch_plan(
+            files, {f: 8 for f in files}, sizes={}, cap=2, used=0)
+        self.assertEqual(plan["est_submissions"], 3)
+        self.assertEqual(plan["degrade_books"], 1)
+
+    def test_no_degrade_when_quota_covers(self):
+        files = _files("a.pdf")
+        plan = main.estimate_batch_plan(
+            files, {f: 8 for f in files}, sizes={}, cap=5)
+        self.assertEqual(plan["degrade_books"], 0)
+
+    def test_preview_mentions_eta_and_degrade(self):
+        files = _files("a.pdf", "b.pdf", "c.pdf")
+        plan = main.estimate_batch_plan(
+            files, {f: 8 for f in files}, sizes={}, cap=2,
+            sec_per_page=6.0, sec_per_book=20.0, history_runs=4)
+        joined = "\n".join(main.format_batch_preview(plan))
+        self.assertIn("预计耗时约", joined)
+        self.assertIn("额度不足", joined)
+        self.assertIn("1 本", joined)
+        self.assertIn("历史 4 批均值", joined)   # 有样本时说明依据，不伪装成精确值
+
+
+class HistoryPaceTests(unittest.TestCase):
+    def test_median_of_recent_runs(self):
+        class _Db:
+            def list_runs(self, limit=20):
+                return [
+                    {"total_pages": 100, "elapsed_sec": 200, "status": "ok"},   # 2.0
+                    {"total_pages": 100, "elapsed_sec": 400, "status": "ok"},   # 4.0
+                    {"total_pages": 100, "elapsed_sec": 300, "status": "ok"},   # 3.0
+                ]
+
+        sec, n = main.history_sec_per_page(_Db())
+        self.assertEqual(n, 3)
+        self.assertAlmostEqual(sec, 3.0)
+
+    def test_error_runs_are_ignored(self):
+        """中途崩掉的批次耗时不可比，不能污染均值。"""
+
+        class _Db:
+            def list_runs(self, limit=20):
+                return [
+                    {"total_pages": 100, "elapsed_sec": 100, "status": "error"},
+                    {"total_pages": 100, "elapsed_sec": 600, "status": "ok"},
+                ]
+
+        sec, n = main.history_sec_per_page(_Db())
+        self.assertEqual(n, 1)
+        self.assertAlmostEqual(sec, 6.0)
+
+    def test_read_failure_falls_back_to_default(self):
+        class _Db:
+            def list_runs(self, limit=20):
+                raise RuntimeError("database is locked")
+
+        sec, n = main.history_sec_per_page(_Db())
+        self.assertEqual(n, 0)
+        self.assertEqual(sec, main.DEFAULT_SEC_PER_PAGE)
+
+    def test_no_samples_falls_back_to_default(self):
+        class _Db:
+            def list_runs(self, limit=20):
+                return []
+
+        sec, n = main.history_sec_per_page(_Db())
+        self.assertEqual(n, 0)
+        self.assertEqual(sec, main.DEFAULT_SEC_PER_PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
