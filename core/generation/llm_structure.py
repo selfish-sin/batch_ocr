@@ -11,23 +11,24 @@ T2 结构恢复 + 确定性质检门 + 自动重试回路（本版核心）
 
 from __future__ import annotations
 
+import logging
 import re
 
 from core.generation.evidence import build_evidence_prompt, expand_toc_page_range
 from core.text_utils import _normalize_title
 
-SYSTEM_PROMPT = """你是专业的书籍结构分析引擎。你的任务是分析一本中文书 OCR 后的前部页面，
-恢复这本书的权威章节大纲。规则：
-- 只依据给出的材料判断，绝不臆造书中不存在的章节
-- outline 条目的标题必须能在正文里逐字或近似找到（OCR 可能有少量错字）
-- outline 只要卷/章两级：level 1=部件(卷/篇)，level 2=章；不要输出节/小节条目
-  （全书 outline 控制在 60 条以内，宁缺勿滥）
-- page_hint 是该标题可能出现的页码（1-based，按给出材料的页码），不确定填 null
-- book_title 输出这本书**规范的书名**：去掉下载站名、文件格式、编号、副本序号等噪音，
-  保留「第X版」「卷/册」等信息；材料里明确写着书名（版权页/扉页/目录页眉）时以材料为准
-- 如果这本书没有明确的章节结构（如小说、散文、书信集），outline 返回空数组 []，
-  这是完全合法的答案，不要硬凑
-- 输出严格的 JSON，不加任何解释文字、不用 markdown 围栏"""
+logger = logging.getLogger(__name__)
+
+# 正文在 prompts/structure_system.md（版本头 + 全文），**代码里不留第二份副本**
+# ——两份必然漂移。加载失败置空串：recover_structure 返回 missing_prompt，
+# pipeline 走现有降级出书（标题切章 / 整本一章 + 标需复核），不假装成功。
+try:
+    from core.prompts import get as _get_prompt
+
+    SYSTEM_PROMPT = _get_prompt("structure_system")
+except Exception as _exc:  # noqa: BLE001
+    logger.error("结构恢复提示词加载失败（将降级出书）: %s", _exc)
+    SYSTEM_PROMPT = ""
 
 _MD_HEADING_RE = re.compile(r"^(#{1,2})\s+(.+?)\s*$")
 _MIN_HIT_RATE = 0.6
@@ -212,6 +213,12 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
     - gate_forced=True：质检门误杀放行（LLM 坚持无章节但证据矛盾，按 no_chapters 放行不阻断）
     """
     system = SYSTEM_PROMPT
+    if not system:
+        # 提示词资产缺失：明确失败，让 pipeline 走降级出书（不空跑 LLM 白烧额度）
+        return {"ok": False, "outline": [], "mode": None, "toc_pages": [],
+                "front_matter_end_hint": None, "back_matter_start_hint": None,
+                "llm_calls": [], "error": "missing_prompt",
+                "book_title": None, "gate_forced": False}
     user = build_evidence_prompt(book_title, evidence)
     feedback: str | None = None
     llm_calls: list[dict] = []

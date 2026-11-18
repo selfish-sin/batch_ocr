@@ -57,13 +57,17 @@ HEALTH_CACHE_SECONDS = 30.0
 # 第一个要调整的开关，故默认给足。
 DEFAULT_IMAGE_MIN_TOKENS = 1024
 
-# 模型卡「整页 document」任务的官方 prompt（英文版）。
-DOC_PARSE_PROMPT = (
-    "Extract all information from the main body of the document image and represent "
-    "it in markdown format, ignoring headers and footers. Tables should be expressed "
-    "in OTSL format, formulas should be represented in LATEX format, and the content "
-    "should be organized in reading order."
-)
+# 模型卡「整页 document」任务的官方 prompt（英文版），正文在 prompts/xiaomi_ocr.md
+# （版本头 + 全文）。这是**唯一直接生成正文**的提示词，改动必须走评估/diff。
+# 加载失败置空串：ocr_image 会带 error_type=missing_prompt 直接交兜底链，
+# 不让一个资产文件缺失把整条识别链拖死（paddle/rapid 不需要提示词）。
+try:
+    from core.prompts import get as _get_prompt
+
+    DOC_PARSE_PROMPT = _get_prompt("xiaomi_ocr")
+except Exception as _exc:  # noqa: BLE001 - 资产缺失/格式错都要降级
+    logger.error("Xiaomi-OCR 提示词加载失败（该引擎将跳过）: %s", _exc)
+    DOC_PARSE_PROMPT = ""
 
 
 class XiaomiOCREngine:
@@ -357,6 +361,14 @@ class XiaomiOCREngine:
             return self._ocr_image_serial(image)
 
     def _ocr_image_serial(self, image: Any) -> dict[str, Any]:
+        if not DOC_PARSE_PROMPT:
+            self._record_error(0.0, "missing_prompt",
+                               {"asset": "prompts/xiaomi_ocr.md"})
+            return self._error_result(
+                "missing_prompt", "xm_missing_prompt",
+                "提示词资产缺失：prompts/xiaomi_ocr.md（本引擎跳过，交 paddle/rapid）",
+            )
+
         if not (self.server_exe.is_file() and self.model_path.is_file()):
             self._record_error(0.0, "engine_unavailable", {"reason": "binary_or_weights_missing"})
             return self._error_result(
