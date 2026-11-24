@@ -1973,6 +1973,13 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     # 熔断器，文档级主引擎全程不经过它，故单独给 MinerU 一个口
                     transient_cooldown_sec=float(
                         (mineru_cfg or {}).get("transient_cooldown_seconds", 30.0) or 30.0),
+                    # 连续任务超时的指数冷却封顶与探测模式轮询上限：
+                    # 2026-11-24 云端卡死 3+ 小时，固定 30s 冷却让每本书白等满
+                    # 20 分钟轮询才降级，额度与墙钟双输（见 adapter 注释）
+                    timeout_cooldown_cap_sec=float(
+                        (mineru_cfg or {}).get("timeout_cooldown_cap_seconds", 1800.0) or 1800.0),
+                    probe_task_timeout_sec=float(
+                        (mineru_cfg or {}).get("probe_task_timeout_seconds", 600.0) or 600.0),
                     # 文档级调用是一段长阻塞（正常几十分钟），逐页循环里的
                     # 跳过检查够不着：接上「跳过/停止」探针，用户点了才能真中断。
                     cancel_check=_skip_requested,

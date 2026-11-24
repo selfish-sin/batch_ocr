@@ -41,7 +41,10 @@ _KNOWN_ERROR_TYPES = frozenset({
 # errors 里出现即视为「永久性/该止损」的类型：出现一个就必须熔断或冷却，
 # 不能因为「同批另有块成功了」就当没发生（否则额度打满/Key 失效要等到
 # 整本全灭才被发现，当天剩下的书本本白跑上传往返）。
-_STOP_TYPES = ("auth_error", "missing_api_key", "quota_error")
+# 整本/部分成功路径里、一见就必须立刻熔断/冷却的错误类型。
+# timeout 也在列：2026-11-24 云端拥堵 3+ 小时，部分成功的书（如 641 页只挂 1 块）
+# 原先不触发任何冷却，下一本照样白扣额度；含超时块同样是「云端病了」的证据。
+_STOP_TYPES = ("auth_error", "missing_api_key", "quota_error", "timeout")
 
 
 def _seconds_until_next_local_midnight() -> float:
@@ -63,7 +66,9 @@ class MinerUCloudEngine:
 
     def __init__(self, api_key=None, model_version="vlm", chunk_pages=190,
                  qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None,
-                 transient_cooldown_sec=30.0):
+                 transient_cooldown_sec=30.0,
+                 timeout_cooldown_cap_sec=1800.0,
+                 probe_task_timeout_sec=600.0):
         self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
         self.model_version = model_version or "vlm"
         self.client = MinerUClient(
@@ -81,6 +86,18 @@ class MinerUCloudEngine:
         # 逐页路径根本不进熔断状态机 → 那套参数对 MinerU 主引擎全程无效。
         # MinerU 作主引擎时的真实止损就是这里的 _cooldown_until，故必须给它自己的口。
         self.transient_cooldown_sec = max(0.0, float(transient_cooldown_sec))
+        # 连续任务超时的指数冷却封顶（秒）：30s 固定冷却对「云端长时间故障」
+        # 等于没有止损——2026-11-24 实测云端卡死 3+ 小时，30s 冷却让之后每本书
+        # 都白跑一次上传 + 20 分钟轮询（~9 份额度 + 数小时墙钟）。改为
+        # 30→60→120→…→封顶，云端持续故障时探测频率被压到每 30 分钟一次。
+        self.timeout_cooldown_cap_sec = max(
+            1.0, float(timeout_cooldown_cap_sec))
+        # 连击 ≥2 后的「探测模式」轮询上限：云端疑似长时间故障时，每次试探
+        # 最多等 10 分钟而不是白等满 20 分钟；一次成功即退出探测模式。
+        self.probe_task_timeout_sec = max(
+            60.0, float(probe_task_timeout_sec))
+        self._timeout_streak = 0      # 连续任务超时次数（任何成功清零）
+        self._orig_task_timeout = None  # 进探测模式前的轮询上限，退出时还原
         self.requires_single_worker = True  # 上传/轮询/下载全程串行
         self.document_level = True          # run_recognize 走文档级分支
         # 明确声明「没有逐页接口」：路由逐页路径据此直接跳过本引擎。
@@ -160,10 +177,15 @@ class MinerUCloudEngine:
             # 缺这个数会让多块的书在额度显示里被少算。
             chunks = max(1, int(getattr(self.client, "submissions_this_call", 1)))
             if ok:
-                # 部分成功也必须止损：只要 errors 里出现额度/鉴权类错误，
+                # 部分成功也必须止损：只要 errors 里出现额度/鉴权/超时类错误，
                 # 就说明该熔断的没熔断——原先只看 ok，止损要等整本全灭才生效。
-                for stop_type in self._stop_types_in(errors):
+                stop_types = list(self._stop_types_in(errors))
+                for stop_type in stop_types:
                     self._mark_failure(stop_type)
+                if "timeout" not in stop_types:
+                    # 干净的成功（含无超时块的部分成功）才清零连击；
+                    # 含超时块说明云端仍带病，保持连击与探测模式
+                    self._exit_probe_mode()
                 self._push_usage({"engine": "mineru", "model": self.model_version,
                                   "stage": "recognize", "elapsed_sec": elapsed,
                                   "prompt_tokens": None, "completion_tokens": None,
@@ -219,6 +241,26 @@ class MinerUCloudEngine:
         finally:
             self.limiter.release()
 
+    def _enter_probe_mode(self):
+        """连击 ≥2 后缩短轮询上限（探测模式）：云端疑似长时间故障时，把每次
+        试探的代价从「白等满整段 task_timeout」降到 probe_task_timeout_sec。
+        云端恢复后第一次成功会经 _exit_probe_mode 还原。"""
+        if self._timeout_streak < 2 or self.client is None:
+            return
+        if self._orig_task_timeout is None:
+            self._orig_task_timeout = float(
+                getattr(self.client, "task_timeout", 0) or 0)
+        if (self._orig_task_timeout
+                and self._orig_task_timeout > self.probe_task_timeout_sec):
+            self.client.task_timeout = self.probe_task_timeout_sec
+
+    def _exit_probe_mode(self):
+        """一次干净的云端成功 = 云端已恢复：清零连击、还原轮询上限。"""
+        if self.client is not None and self._orig_task_timeout:
+            self.client.task_timeout = self._orig_task_timeout
+        self._orig_task_timeout = None
+        self._timeout_streak = 0
+
     def _stop_types_in(self, errors: Dict[int, str]):
         """errors 里出现的、需要立刻熔断/冷却的错误类型（去重、保序）。
 
@@ -248,7 +290,18 @@ class MinerUCloudEngine:
                 "当天剩余页改走本地逐页链", error_type)
         elif error_type in ("rate_limited", "server_error", "network_error",
                             "timeout", "endpoint_error"):
-            self._cooldown_until = time.time() + self.transient_cooldown_sec
+            if error_type == "timeout":
+                self._timeout_streak += 1
+                cooldown = min(
+                    self.transient_cooldown_sec * (2 ** (self._timeout_streak - 1)),
+                    self.timeout_cooldown_cap_sec)
+                self._cooldown_until = time.time() + cooldown
+                logger.warning(
+                    "MinerU 连续第 %d 次任务超时，云端解析冷却 %.0f 秒"
+                    "（本书其余页转本地逐页链）", self._timeout_streak, cooldown)
+                self._enter_probe_mode()
+            else:
+                self._cooldown_until = time.time() + self.transient_cooldown_sec
         elif error_type == "cancelled":
             pass  # 用户主动中断，不是故障：既不冷却也不永久停摆
         else:
