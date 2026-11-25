@@ -38,7 +38,7 @@
 - [x] T15 `gui.py`：行内模型下拉、本批模型下拉、全部跟随默认、运行中禁用。
 - [x] T16 `gui.py`：`_build_process_cmd` 生成 manifest 并追加 `--file-engines`（含输出目录确保存在）。
 - [x] T17 全量 `pytest tests -q`（874 passed）+ `scripts/verify.ps1 -Quick`（VERIFY OK）。
-- [ ] T18 真实小批冒烟（可选）：需要云端 Key 与真实 PDF，本次未跑。
+- [x] T18 lane 装配离线冒烟：`test_document_lane_single_book_page_lane_parallel` 锁文档 lane=1、逐页 lane=workers、共享输出池（真实云端 2 本冒烟需 Key，未跑）。
 - [x] T19 更新 `CONTEXT.md`（文件索引、CLI、并发/暂停/按书选模型、坑点）。
 
 ## 完成判定

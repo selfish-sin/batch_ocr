@@ -235,6 +235,40 @@ class PauseControllerTests(unittest.TestCase):
             self.assertFalse(os.path.exists(sig))
 
 
+class LaneWiringTests(unittest.TestCase):
+    def test_document_lane_single_book_page_lane_parallel(self):
+        """文档级 lane 恒 1 本；逐页 lane 用 --workers；共享同一个输出池。"""
+        import types
+        import main
+
+        calls = []
+
+        def fake_run_workflow(db, ocr, files, out, **kw):
+            calls.append((ocr.engine_id, list(files), kw.get("workers"),
+                          kw.get("output_pool")))
+            return [{"file": f} for f in files]
+
+        doc_router = types.SimpleNamespace(document_level=True, engine_id="doc")
+        page_router = types.SimpleNamespace(document_level=False, engine_id="page")
+        orig = main.run_workflow
+        main.run_workflow = fake_run_workflow
+        try:
+            results = main.run_workflow_lanes(
+                None, {"doc": doc_router, "page": page_router},
+                {"doc": ["a.pdf", "b.pdf"], "page": ["c.pdf"]},
+                "out", default_router=None, stages=["recognize"], workers=4,
+                output_pool="POOL")
+        finally:
+            main.run_workflow = orig
+
+        by_engine = {c[0]: c for c in calls}
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(by_engine["doc"][2], 1, "文档 lane 必须一次一本书")
+        self.assertEqual(by_engine["page"][2], 4, "逐页 lane 用 --workers")
+        self.assertTrue(all(c[3] == "POOL" for c in calls), "共享输出池")
+        self.assertEqual(len(results), 3)
+
+
 class OutputPoolTests(unittest.TestCase):
     def test_submit_is_async_and_collectable(self):
         pool = OutputPool(max_workers=1)
