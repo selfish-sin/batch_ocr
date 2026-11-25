@@ -107,6 +107,12 @@ WINDOW_ICON_FILE = os.path.join(os.path.dirname(__file__),
 # ── GUI 行为配置（config.yaml 的 gui: 段，缺字段用内置默认，不崩）────────
 _GUI_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.yaml")
 
+# 多批次并行（「批次」页签）总开关。
+#   False = 界面与旧版完全一致：不注册页签、主批次不加 --batch-id、
+#           日志仍写共用的 batch_ocr.log（后端 --batch-id/--primary 能力保留，只是 GUI 不用）。
+#   True  = 恢复批次页签与多批次面板；代码一直保留，不需要回滚。
+ENABLE_BATCH_TAB = False
+
 
 def _load_gui_config():
     """读取 config.yaml 的 gui: 段；文件缺失/损坏时返回内置默认。"""
@@ -1236,8 +1242,10 @@ class BatchOCRGUI:
         self._add_tab("tab_history", "历史", "history", self._build_history_tab)
         self._add_tab("tab_usage", "用量", "chart", self._build_usage_tab)
         self._add_tab("tab_model", "模型", "chip", self._build_model_tab)
-        # 批次页签依赖模型页签的 slot_vars（引擎下拉取当前 OCR 卡），必须排在它后面
-        self._add_tab("tab_batch", "批次", "list", self._build_batch_tab)
+        # 批次页签默认隐藏（ENABLE_BATCH_TAB=False，界面与旧版一致）。
+        # 依赖模型页签的 slot_vars（引擎下拉取当前 OCR 卡），必须排在它后面。
+        if ENABLE_BATCH_TAB:
+            self._add_tab("tab_batch", "批次", "list", self._build_batch_tab)
 
     def _add_tab(self, attr, text, icon, builder):
         """加一个带图标的页签（图标不可用时退回纯文字 tab）。
@@ -2500,7 +2508,13 @@ class BatchOCRGUI:
         return f"{base}-{i}"
 
     def _register_batch_task(self, batch_id, input_str, output, primary, is_main=False):
-        """登记/复位一批并画行；返回实际使用的 batch_id。"""
+        """登记/复位一批并画行；返回实际使用的 batch_id。
+
+        批次页签关闭时（ENABLE_BATCH_TAB=False）直接返回 None：不建行，也不给
+        主批次加 --batch-id，保证主流程与旧版完全一致（共用日志、不写 files.batch_id）。
+        """
+        if not ENABLE_BATCH_TAB or getattr(self, "batch_table", None) is None:
+            return None
         task = None
         if is_main:
             # 只复用「主批次」自己的行（自动续跑必须沿用同一 batch_id），
