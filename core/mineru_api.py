@@ -493,6 +493,53 @@ def _chunk_ranges(page_nums: List[int], chunk_size: int):
         yield page_nums[i:i + chunk_size]
 
 
+class _ProgressFile:
+    """上传用的文件包装：requests 每读一块就按时间打一条心跳。
+
+    上传阶段原先只有「完成」一行日志（2026-11-25 13:27 实况：两块传完后
+    12 分钟零输出，看不出是在传、在等还是已经死掉，最后只能人工杀进程并重传整本）。
+    requests 对文件对象会反复调用 read()，在这里打点最贴近真实进度；
+    实现 __len__ 让 requests 照常算出 Content-Length，不改变上传语义。
+    """
+
+    def __init__(self, fh, size: int, label: str, every_sec: float = 30.0):
+        self._fh = fh
+        self._size = max(1, int(size))
+        self._label = label
+        self._every = every_sec
+        self._sent = 0
+        self._t0 = time.time()
+        self._last = self._t0
+
+    def read(self, n: int = -1):
+        data = self._fh.read(n)
+        if data:
+            self._sent += len(data)
+            now = time.time()
+            if now - self._last >= self._every or self._sent >= self._size:
+                self._last = now
+                elapsed = max(0.01, now - self._t0)
+                logger.info("MinerU 上传中 %s: %.0f%%（%.1f/%.1fMB，%.0fs，%.1fMB/s）",
+                            self._label, self._sent * 100.0 / self._size,
+                            self._sent / 1048576, self._size / 1048576,
+                            elapsed, (self._sent / 1048576) / elapsed)
+        return data
+
+    def __len__(self):
+        return self._size
+
+    def __iter__(self):
+        # 真文件对象本身可迭代；requests 用 hasattr(__iter__) 判定「流式 body」，
+        # 少了它会走表单分支、丢失 Content-Length。实际传输仍走 read()。
+        return iter(self._fh)
+
+    def seek(self, *args):
+        return self._fh.seek(*args)
+
+    def tell(self):
+        return self._fh.tell()
+
+
 # 云端把任务标 failed，但报错本身提示"稍后重试"的措辞 → 瞬时故障，重试即可。
 # 实测（2026-08-23/24）云端抖动时返回 "parsing failed, please try again later"，
 # 当时代码把 task_failed 一律视为不可重试，整个块被弃、退化成 paddle 逐页慢爬。
@@ -876,7 +923,10 @@ class MinerUClient:
         t0 = time.time()
         try:
             with open(path, "rb") as fh:
-                resp = self._session.put(upload_url, data=fh, timeout=timeout,
+                # 包一层进度：上传中途卡住时也能从日志看出传到哪了，
+                # 不必等到写超时（大块最长 1800s）才有唯一一行结果。
+                body = _ProgressFile(fh, size, Path(path).name)
+                resp = self._session.put(upload_url, data=body, timeout=timeout,
                                          proxies={"http": None, "https": None})
         except Exception as e:
             raise MinerUApiError(

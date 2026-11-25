@@ -12,7 +12,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from core.mineru_api import (MinerUApiError, MinerUCancelled, MinerUClient,
-                             _build_chunk_pdf, _chunk_ranges, _parse_zip)
+                             _build_chunk_pdf, _chunk_ranges, _parse_zip,
+                             _ProgressFile)
 
 # 1×1 透明 GIF：落盘/内嵌的测试要真图字节（_store_images 认魔数，epubcheck 认格式）
 TINY_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
@@ -25,6 +26,24 @@ def _make_zip(payload: dict, name="content_list_v2.json") -> bytes:
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr(name, json.dumps(payload))
     return buf.getvalue()
+
+class UploadHeartbeatTests(unittest.TestCase):
+    """上传心跳（2026-11-25）：传的过程中要能在日志里看见进度，而不是只在结束时有一行。"""
+
+    def test_len_reports_real_size_for_content_length(self):
+        # requests 的 super_len 依赖 __len__ 算 Content-Length，包一层不能丢
+        buf = io.BytesIO(b"x" * 100)
+        self.assertEqual(len(_ProgressFile(buf, 100, "a.pdf")), 100)
+
+    def test_heartbeat_logged_while_reading(self):
+        data = b"x" * 1024
+        body = _ProgressFile(io.BytesIO(data), len(data), "a.pdf", every_sec=0)
+        with self.assertLogs("core.mineru_api", level="INFO") as cm:
+            while body.read(256):
+                pass
+        self.assertTrue(any("MinerU 上传中 a.pdf" in line for line in cm.output))
+        self.assertTrue(any("100%" in line for line in cm.output))
+
 
 class KeyRotationTests(unittest.TestCase):
     """Key 池轮换（2026-11-25）：只在 key 级故障时换，服务端故障绝不换。"""
@@ -759,7 +778,10 @@ class UploadTimeoutAndSplitTests(unittest.TestCase):
             c._upload_file("https://up/1", path)
         finally:
             os.unlink(path)
-        self.assertIsInstance(seen["data"], io.IOBase, "必须流式发送文件对象")
+        # 仍是流式：传的是包装后的文件对象（带 __len__ 让 requests 算 Content-Length），
+        # 不是把整块读成 bytes（2026-11-25 加进度心跳后包了一层）。
+        self.assertIsInstance(seen["data"], _ProgressFile, "必须流式发送文件对象")
+        self.assertEqual(len(seen["data"]), 4096)
         self.assertEqual(seen["timeout"], c._upload_timeout(4096))
 
     def test_upload_failure_error_carries_size_and_elapsed(self):
