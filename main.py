@@ -1616,6 +1616,23 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                       f"（慢很多；二分重切与重试还会多扣）", flush=True)
                 logger.warning("MinerU 额度不足：本批预计 %d 份，剩余 %d 份，缺口 %d 份",
                                need, remaining, plan["shortfall"])
+
+        # 另外两家云引擎的当日用量一起呈现（2026-11-25：以前只统计 MinerU，
+        # 用户切引擎时看不到 Paddle 还剩多少页、讯飞今天用了几页）。
+        # 单位不同，逐条带名字写，绝不做总和。
+        from core.paddleocr_api import DAILY_PAGE_CAP as _PADDLE_PAGE_CAP
+        _usage_today = db.get_cloud_daily_usage()
+        _m_today = int((_usage_today.get("mineru") or {}).get("chunks") or 0)
+        _p_today = int((_usage_today.get("paddle-cloud") or {}).get("pages") or 0)
+        _x_today = int((_usage_today.get("xf-ocr") or {}).get("calls") or 0)
+        if is_paddle_cloud:
+            print(f"  [额度] MinerU：今日 {_m_today:,} / {mineru_cap:,} 份"
+                  f"（剩余 {max(0, mineru_cap - _m_today):,}）", flush=True)
+        else:
+            print(f"  [额度] PaddleOCR 云：今日 {_p_today:,} / {_PADDLE_PAGE_CAP:,} 页"
+                  f"（剩余 {max(0, _PADDLE_PAGE_CAP - _p_today):,} 页）", flush=True)
+        print(f"  [额度] 讯飞 MaaS：今日 {_x_today:,} 页"
+              f"（限免至 2026-12-31 10:00，无固定上限）", flush=True)
     except Exception as e:
         logger.warning("批次预览 / 当日 MinerU 用量读取失败（不影响处理）: %s", e)
 

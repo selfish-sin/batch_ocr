@@ -4,6 +4,7 @@ import os, sys, json, subprocess, threading, time, re
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
+from core.paddleocr_api import DAILY_PAGE_CAP as PADDLE_DAILY_PAGE_CAP
 # 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 52）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
@@ -508,6 +509,30 @@ def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=Fa
     if daily_cap and n >= daily_cap * 0.8:
         return text + "（余额偏少）", "warn"
     return text, "ok"
+
+
+def cloud_quota_text(usage, mineru_cap=MINERU_DAILY_FILE_CAP,
+                     paddle_cap=PADDLE_DAILY_PAGE_CAP):
+    """三个云引擎的当日额度，一行展示（2026-11-25：以前只有 MinerU）。
+
+    单位不同（MinerU 份 / Paddle 页 / 讯飞 页），逐段带名字写，绝不做总和。
+    返回 (text, level)，level∈{ok, warn, full}，与 mineru_quota_text 同口径。
+    """
+    m = int((usage.get("mineru") or {}).get("chunks") or 0)
+    p = int((usage.get("paddle-cloud") or {}).get("pages") or 0)
+    x = int((usage.get("xf-ocr") or {}).get("calls") or 0)
+    parts = [
+        f"MinerU 剩余 {max(0, mineru_cap - m):,}/{mineru_cap:,} 份",
+        f"Paddle 剩余 {max(0, paddle_cap - p):,}/{paddle_cap:,} 页",
+        f"讯飞 今日 {x:,} 页（限免至 12-31）",
+    ]
+    if m >= mineru_cap or p >= paddle_cap:
+        level = "full"
+    elif m >= mineru_cap * 0.8 or p >= paddle_cap * 0.8:
+        level = "warn"
+    else:
+        level = "ok"
+    return " ｜ ".join(parts), level
 
 
 # ─── 模态劫持自愈（坑点 21 家族兜底）───────────────────────
@@ -3374,12 +3399,13 @@ class BatchOCRGUI:
                              wraplength=470).pack(anchor="w", padx=pad,
                                                   pady=(2, 0) if is_head else (0, 0))
 
-        # MinerU 当日剩余额度（额度敏感用户决定下一批切不切 MinerU 的依据）
+        # 当日各云引擎额度（额度敏感用户决定下一批切哪个引擎的依据）
         if getattr(self, "_quota_line", None):
             q_text, q_level = self._quota_line
             tk.Label(body, text=q_text, bg=T.SURFACE,
                      fg=MINERU_QUOTA_COLORS.get(q_level, T.MUTED),
-                     font=self._font(9), anchor="w").pack(anchor="w", padx=pad, pady=(6, 0))
+                     font=self._font(9), anchor="w", justify="left",
+                     wraplength=470).pack(anchor="w", padx=pad, pady=(6, 0))
 
         if failed:
             err_n = sum(1 for _n, s in snap["failed"] if s == "error")
@@ -3452,7 +3478,7 @@ class BatchOCRGUI:
         self._retry_paths(paths)
 
     def _refresh_quota_line(self):
-        """读当日 MinerU 已用页数 → 剩余额度行缓存（结算页 / 批次完成面板共用）。
+        """读当日各云引擎用量 → 额度行缓存（结算页 / 批次完成面板共用）。
 
         db 不存在（还没跑过批）置 None 行隐藏；查询异常给出错误文案不静默。
         主线程调用（start/_finish/弹结算页都是），单条聚合查询开销可忽略。
@@ -3468,12 +3494,11 @@ class BatchOCRGUI:
         try:
             db = Database(db_path)
             try:
-                self._quota_line = mineru_quota_text(
-                    db.get_mineru_daily_files(), remaining=True)
+                self._quota_line = cloud_quota_text(db.get_cloud_daily_usage())
             finally:
                 db.close()
         except Exception as e:
-            self._quota_line = (f"MinerU 剩余额度读取失败：{e}", "warn")
+            self._quota_line = (f"云引擎额度读取失败：{e}", "warn")
 
     def _refresh_result_panel(self):
         """右栏「批次完成结果」面板：计数/交付判定/复核明细/未成功/剩余额度。
@@ -4394,8 +4419,8 @@ class BatchOCRGUI:
         db.close()
 
     def _update_mineru_quota(self, db):
-        """刷新用量页右上角的当日 MinerU 额度提示（按文件份数）。"""
-        text, level = mineru_quota_text(db.get_mineru_daily_files())
+        """刷新用量页的当日云引擎额度提示（MinerU 份 / Paddle 页 / 讯飞 页）。"""
+        text, level = cloud_quota_text(db.get_cloud_daily_usage())
         self.mineru_quota_var.set(text)
         self.mineru_quota_label.configure(
             fg=MINERU_QUOTA_COLORS.get(level, T.MUTED))

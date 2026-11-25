@@ -715,6 +715,40 @@ class Database:
         ).fetchone()
         return int(row["files"] or 0) if row else 0
 
+    def get_cloud_daily_usage(self, day=None):
+        """某自然日（默认今天，本地时区）各云引擎的用量，供额度行展示。
+
+        单位各不相同，别混着加：
+        - `mineru`：**份**（SUM(extra.chunks)，老行/坏 json 回落 1，同
+          `get_mineru_daily_files` 的口径）；
+        - `paddle-cloud`：**页**（SUM(extra.batch_pages)，提交即扣，失败也计）；
+        - `xf-ocr`：**页/次**（一次调用 = 一页，COUNT(*)）。
+
+        返回 {engine: {"calls": n, "chunks": n, "pages": n}}；没有记录的引擎
+        不出现，调用方用 .get(engine, {}) 兜底。
+        """
+        rows = self._exec(
+            "SELECT engine, COUNT(*) AS calls, "
+            " COALESCE(SUM(CASE WHEN json_valid(extra)"
+            "   AND json_extract(extra,'$.chunks') IS NOT NULL"
+            "   THEN CAST(json_extract(extra,'$.chunks') AS INTEGER) ELSE 1 END), 0) AS chunks, "
+            " COALESCE(SUM(CASE WHEN json_valid(extra)"
+            "   AND json_extract(extra,'$.batch_pages') IS NOT NULL"
+            "   THEN CAST(json_extract(extra,'$.batch_pages') AS INTEGER) ELSE 0 END), 0) AS pages "
+            "FROM usage_calls "
+            "WHERE date(created_at,'localtime')=COALESCE(?, date('now','localtime')) "
+            "GROUP BY engine",
+            (day,),
+        ).fetchall()
+        out = {}
+        for row in rows:
+            out[row["engine"]] = {
+                "calls": int(row["calls"] or 0),
+                "chunks": int(row["chunks"] or 0),
+                "pages": int(row["pages"] or 0),
+            }
+        return out
+
     # ===== 日志 =====
 
     def add_log(self, file_id, level, message):
