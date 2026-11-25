@@ -1,6 +1,6 @@
 {
   "slots": {
-    "ocr": "mineru-ocr"
+    "ocr": "xf-ocr"
   },
   "visual_cards": [
     {
@@ -67,19 +67,96 @@
         "chunk_pages": 190,
         "task_timeout": 1200
       }
+    },
+    {
+      "id": "paddle-cloud",
+      "name": "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天",
+      "provider": "PaddleOCR AI Studio",
+      "type": "visual",
+      "model_id": "PP-StructureV3",
+      "api_key": "",
+      "builtin": true,
+      "note": "免费 20,000 页/天（按页计）· 单文件 ≤100 页，超出页会被云端忽略",
+      "extra": {
+        "model": "PP-StructureV3",
+        "chunk_pages": 100,
+        "task_timeout": 1800
+      }
+    },
+    {
+      "id": "xf-ocr",
+      "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31",
+      "provider": "讯飞星辰 MaaS",
+      "type": "visual",
+      "model_id": "xoppaddleocrv16",
+      "api_key": "",
+      "builtin": true,
+      "note": "限时免费至 2026-12-31 10:00（过期按官方计费）· 逐页纯文本，无版面/无图",
+      "extra": {
+        "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"
+      }
+    },
+    {
+      "id": "siliconflow-ocr",
+      "name": "硅基流动 PaddleOCR-VL-1.5（逐页 / 免费）",
+      "provider": "SiliconFlow",
+      "type": "visual",
+      "model_id": "PaddlePaddle/PaddleOCR-VL-1.5",
+      "api_key": "",
+      "builtin": true,
+      "note": "免费（按 RPM 限流）· 官方提示词必须用极简 `OCR:`，长中文指令会复读 · DocVQA 96.36",
+      "extra": {
+        "base_url": "https://api.siliconflow.cn/v1/chat/completions",
+        "api_key_env": "SILICONFLOW_API_KEY",
+        "prompt": "OCR:",
+        "max_tokens": 4096,
+        "rpm": 60
+      }
+    },
+    {
+      "id": "modelbest-ocr",
+      "name": "ModelBest MiniCPM-OCR-1.0（逐页 / 文档解析）",
+      "provider": "ModelBest 面壁智能",
+      "type": "visual",
+      "model_id": "MiniCPM-OCR-1.0",
+      "api_key": "",
+      "builtin": true,
+      "note": "实测 2.1s/页直接出 Markdown + 版面 blocks · 异步 PDF 最多 500 页且有取消端点",
+      "extra": {
+        "base_url": "https://api.modelbest.cn/v1",
+        "api_key_env": "MODELBEST_API_KEY",
+        "endpoint": "document-parse",
+        "rpm": 60,
+        "upright": true,
+        "recognize_seal": false
+      }
     }
   ],
   "text_cards": [],
   "struct_cards": {
     "layers": [
       {
-        "base_url": "https://tokenrhythm.studio/v1",
-        "api_key_env": "STRUCT_LLM_KEY_TOKENRHYTHM",
-        "model": "hy4",
+        "base_url": "https://api.modelverse.cn/v1/chat/completions",
+        "api_key_env": "MODELVERSE_API_KEY",
+        "model": "hy4-flash",
         "enabled": true,
-        "name": "纪元律动",
-        "reasoning_effort": "none",
-        "api_key": ""
+        "name": "ModelVerse 混元4-Flash（免费 / 文本）"
+      },
+      {
+        "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+        "api_key": "",
+        "model": "Hy4-flash",
+        "enabled": true,
+        "name": "AMD",
+        "api_key_env": "STRUCT_LLM_KEY_AMD"
+      },
+      {
+        "base_url": "https://opencode.ai/inference/openai/v1",
+        "api_key": "",
+        "model": "mimo-v2.6-flash-free",
+        "enabled": true,
+        "name": "opencode",
+        "api_key_env": "STRUCT_LLM_KEY_OPENCODE"
       },
       {
         "base_url": "https://api.deepseek.com",
@@ -88,6 +165,14 @@
         "enabled": true,
         "name": "DeepSeek官网V4.1-Flash",
         "reasoning_effort": "low"
+      },
+      {
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": "",
+        "model": "inclusionai/ling-3.2-flash:free",
+        "enabled": true,
+        "name": "openrouter",
+        "api_key_env": "STRUCT_LLM_KEY_OPENROUTER"
       }
     ]
   }
