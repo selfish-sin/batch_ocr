@@ -17,6 +17,7 @@ import base64
 import io
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -29,6 +30,26 @@ DEFAULT_BASE_URL = "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"
 DEFAULT_MODEL = "xoppaddleocrv16"
 DEFAULT_PROMPT = "识别图片中的全部文字，按阅读顺序输出纯文本，不要解释、不要总结。"
 MAX_TOKENS = 8192
+
+# xoppaddleocrv16 属 PaddleOCR-VL 系，会把内部定位标记（layout token）漏进正文：
+# `书名<|LOC_193|><|LOC_169|><|LOC_640|>…`。2026-11-25 实测《人体解剖学》：
+# p267 原始 16185 字符里 1376 个标记（剥掉后只剩 1057 字正常正文）、
+# p269 原始 50161 字符里 3964 个标记。不清洗有两层后果：
+# ① 95% 的文字量是坐标噪音，正文被淹没；
+# ② 质量门的复读判据把 `<|LOC_nnn|>` 归一化后当正文，同一 12 字窗命中几百次
+#    → 整页误判 repetition_loop → 好页被拒，还把主引擎一路推到熔断（20 分钟白跑）。
+# 这类标记对纯文本交付没有任何版面价值，adapter 直接剥掉是唯一正确的落点。
+_VL_MARK_RE = re.compile(r"<\|[A-Za-z0-9_]{1,24}\|>")
+
+
+def strip_vl_marks(text: str) -> str:
+    """剥掉 PaddleOCR-VL 方言的 `<|LOC_xxx|>` 结构标记，并收拢空白。"""
+    if not text:
+        return ""
+    cleaned = _VL_MARK_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 class XFOCREngine:
@@ -157,15 +178,17 @@ class XFOCREngine:
         try:
             payload = resp.json()
             choice = (payload.get("choices") or [{}])[0]
-            text = ((choice.get("message") or {}).get("content") or "").strip()
+            raw_text = ((choice.get("message") or {}).get("content") or "").strip()
             finish = choice.get("finish_reason")
             usage = payload.get("usage") or {}
         except Exception as e:
             return self._error_result("invalid_response", "xf_bad_json",
                                       f"响应解析失败: {e}")
 
-        if not text:
-            self._mark_failure("server_error")
+        if not raw_text:
+            # 模型没吐字是「这页没识别出东西」，不是服务端故障——不冷却。
+            # 冷却会与路由器熔断叠加（30s 内每页都返回 engine_unavailable），
+            # 把后面正常页一起拖住（2026-11-25 实测）。
             return self._error_result("empty_result", "xf_empty",
                                       "返回为空（模型未输出文字）")
         if finish == "length":
@@ -176,9 +199,16 @@ class XFOCREngine:
                               "completion_tokens": usage.get("completion_tokens"),
                               "total_tokens": usage.get("total_tokens"),
                               "status": "error", "error_type": "output_truncated",
-                              "page_num": None, "extra": {"chars": len(text)}})
+                              "page_num": None, "extra": {"chars": len(raw_text)}})
             return self._error_result("output_truncated", "xf_truncated",
-                                      f"输出被 max_tokens={MAX_TOKENS} 截断（{len(text)} 字）")
+                                      f"输出被 max_tokens={MAX_TOKENS} 截断（{len(raw_text)} 字）")
+
+        # 剥 PaddleOCR-VL 结构标记后再交质量门/落库（见 _VL_MARK_RE 注释）
+        text = strip_vl_marks(raw_text)
+        marks = len(_VL_MARK_RE.findall(raw_text))
+        if not text:
+            return self._error_result("empty_result", "xf_marks_only",
+                                      f"输出只有结构标记（{marks} 个），没有正文")
 
         self._exit_cooldown()
         self._push_usage({"engine": self.engine_id, "model": self.model,
@@ -187,7 +217,8 @@ class XFOCREngine:
                           "completion_tokens": usage.get("completion_tokens"),
                           "total_tokens": usage.get("total_tokens"),
                           "status": "ok", "error_type": None, "page_num": None,
-                          "extra": {"chars": len(text)}})
+                          "extra": {"chars": len(text), "raw_chars": len(raw_text),
+                                    "vl_marks": marks}})
         return {"text": text, "md_raw": text, "confidence": 0.9, "words": [],
                 "engine": self.engine_id, "elapsed_sec": round(elapsed, 3)}
 

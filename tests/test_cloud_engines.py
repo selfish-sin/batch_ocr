@@ -162,6 +162,29 @@ class XFOCRTests(unittest.TestCase):
         e._cooldown_until = 0
         self.assertTrue(e.available, "限流只是冷却，不该永久停用")
 
+    def test_vl_marks_are_stripped_before_quality_gate(self):
+        """xoppaddleocrv16 会把 `<|LOC_nnn|>` 定位标记漏进正文，必须先剥掉。
+
+        2026-11-25 实网实测《人体解剖学》：p267 原始 16185 字符里 1376 个标记
+        （剥掉后只剩 1057 字正常正文）。不剥的话质量门把标记归一化后当正文，
+        同一 12 字窗命中几百次 → 整页误判 repetition_loop → 好页被拒。
+        """
+        e = self._engine()
+        raw = "中国医学史<|LOC_193|><|LOC_169|><|LOC_640|>\n免疫学基础<|LOC_361|><|LOC_219|>"
+        with patch("requests.post", return_value=self._resp(content=raw)):
+            res = e.ocr_image(Image.new("RGB", (20, 20), "white"))
+        self.assertEqual(res["text"], "中国医学史\n免疫学基础")
+        self.assertNotIn("LOC_", res["text"])
+
+    def test_marks_only_output_fails_without_cooldown(self):
+        """全页只剩标记 = 这页没识别出东西：报错但不冷却（冷却会叠加熔断）。"""
+        e = self._engine()
+        with patch("requests.post",
+                   return_value=self._resp(content="<|LOC_1|><|LOC_2|>")):
+            res = e.ocr_image(Image.new("RGB", (20, 20), "white"))
+        self.assertEqual(res["error_type"], "empty_result")
+        self.assertTrue(e.available, "空结果不是服务端故障，不该进入冷却")
+
     def test_no_key_unavailable(self):
         with patch.dict("os.environ", {"XF_MAAS_API_KEY": ""}, clear=False):
             e = XFOCREngine(api_key="")
