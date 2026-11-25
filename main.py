@@ -48,6 +48,7 @@ from core.xf_ocr_adapter import XFOCREngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
 from core.single_instance import batch_mutex_name, is_first_instance
+from core.page_integrity import check_page_integrity, compress_page_nums
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,63 @@ def _sync_processed_pages(db, fid):
         return done
     except Exception as e:
         logger.warning("收口 processed_pages 失败: %s", e)
+        return None
+
+
+def _page_integrity(db, fid, total_pages=None, expected_done=None):
+    """读库做页完整性校验（漏页 / 归位 / 残留失败标记）。
+
+    只读，不阻断任何流程：识别收尾与输出预检共用同一份判据，
+    避免两处各写一套「数了几个 pending/error」的口径。
+    """
+    if total_pages is None:
+        try:
+            fr = db.get_file_by_id(fid) or {}
+            total_pages = int(fr.get("total_pages") or 0)
+        except Exception:
+            total_pages = 0
+    pages = db.get_all_pages(fid) if hasattr(db, "get_all_pages") else db.get_done_pages(fid)
+    return check_page_integrity(total_pages, pages, expected_done=expected_done)
+
+
+def _clear_stale_failure_marks(db, fid, stale_pages):
+    """把「已成功但仍带失败标记」的页清干净。
+
+    页状态已是 done（正文非空），error_msg 里残留的 ocr_failed/pdf_render_failed
+    等只是打回时的历史标记；不清会让后续排查误以为该页仍失败。
+    """
+    cleared = 0
+    for pn in stale_pages or []:
+        try:
+            db.update_page_ocr(fid, pn, "done", error_msg=None)
+            cleared += 1
+        except Exception as e:
+            logger.warning("清除页%d 失败标记出错: %s", pn, e)
+    return cleared
+
+
+def _report_page_integrity(db, fid, filename, total_pages=None, expected_done=None):
+    """识别收尾统一校验：先去掉残留失败标记，再报告仍未归位/漏掉的页。"""
+    try:
+        integ = _page_integrity(db, fid, total_pages, expected_done=expected_done)
+        if integ["stale_marks"]:
+            cleared = _clear_stale_failure_marks(db, fid, integ["stale_marks"])
+            if cleared:
+                logger.info("[完整性] %s: 清除 %d 页残留失败标记（%s）",
+                            filename, cleared,
+                            compress_page_nums(integ["stale_marks"]))
+                # 清完复算，避免把已处理的问题再报一遍
+                integ = _page_integrity(db, fid, total_pages, expected_done=expected_done)
+        if integ["ok"]:
+            logger.info("[完整性] %s: %d/%d 页齐全，无残留失败标记",
+                        filename, integ["done"], integ["total_pages"] or integ["rows"])
+        else:
+            for line in integ["issues"]:
+                logger.warning("[完整性] %s: %s", filename, line)
+            db.add_log(fid, "WARNING", "页完整性校验未通过: " + "; ".join(integ["issues"]))
+        return integ
+    except Exception as e:
+        logger.warning("页完整性校验失败（不阻断识别）: %s", e)
         return None
 
 
@@ -1273,13 +1331,20 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
 
     _flush_ocr_usage(db, ocr, fid=fid)
     _sync_processed_pages(db, fid)
+    # 漏页 / 归位 / 去标记的统一校验：本次成功页必须在库里落成 done 且位置正确，
+    # 打回后重新识别的页不能还挂着失败标记（残留标记自动清掉再报告）。
+    integ = _report_page_integrity(
+        db, fid, filename, total_pages=total_pages,
+        expected_done={pn for pn, r in results_by_page.items() if r.get("ok")},
+    )
     if _CURRENT_RUN_ID and total_pages:
         try:
             db.update_run_pages(_CURRENT_RUN_ID, total_pages)
         except Exception:
             pass
 
-    return fid, all_text, {"pages": total_pages, "errors": error_pages, "engine": used_engine}
+    return fid, all_text, {"pages": total_pages, "errors": error_pages,
+                            "engine": used_engine, "integrity": integ}
 
 
 def _fb(fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe):
@@ -1323,6 +1388,14 @@ def _run_output_target(db, filepath, force, formats, target):
     epub_path = target.path("epub")
     txt_path = target.path("txt")
 
+    # 输出前完整性校验：漏页（库里缺行）不会改变成品指纹，缓存分支也会照样
+    # 跳过，所以必须放在缓存判断之前——否则缺页书永远无人发现。
+    integ = _page_integrity(db, fid, total_pages=int((fr or {}).get("total_pages") or 0))
+    if not integ["ok"]:
+        print(f"[WARNING] {filename}: 页完整性异常（{'; '.join(integ['issues'])}），"
+              f"输出可能缺页或含「⚠️ 识别失败」标注块", flush=True)
+        db.add_log(fid, "WARNING", "输出前完整性校验未通过: " + "; ".join(integ["issues"]))
+
     # 缓存命中：所有已选格式文件都在才算跳过
     want_md = "md" in formats
     want_epub = "epub" in formats
@@ -1341,15 +1414,6 @@ def _run_output_target(db, filepath, force, formats, target):
 
     db.add_log(fid, "INFO", f"文档生成: {filepath} (formats={','.join(formats)})")
     _status(file=filename, stage="文档生成", step="开始")
-
-    # T8 预检：识别未完成页计数 + CLI WARNING（正文会以「⚠️ 识别失败」块呈现）
-    pending_pages = sum(1 for p in dps if p.get("ocr_status") == "pending")
-    error_pages = sum(1 for p in dps if p.get("ocr_status") == "error")
-    if pending_pages or error_pages:
-        print(f"[WARNING] {filename}: 识别未完成（pending={pending_pages}, "
-              f"error={error_pages}），输出将包含识别失败标注块", flush=True)
-        db.add_log(fid, "WARNING",
-                   f"识别未完整即输出: pending={pending_pages} error={error_pages}")
 
     generated = []
     md_result = None

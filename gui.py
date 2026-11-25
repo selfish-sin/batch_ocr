@@ -4963,14 +4963,21 @@ class BatchOCRGUI:
         # 已完成的页不参与统计——只数没识别成的。
         try:
             _all = db.get_all_pages(fid) if hasattr(db, "get_all_pages") else dps
+            _fr = db.get_file_by_id(fid) or {}
+            _total = int(_fr.get("total_pages") or 0)
             _pending = sum(1 for p in _all if p.get("ocr_status") == "pending")
             _error = sum(1 for p in _all if p.get("ocr_status") == "error")
         except Exception:
+            _all, _total = dps, 0
             _pending = _error = 0
         if _pending or _error:
             return False, (f"该书仍有 {_pending + _error} 页未识别完成"
                            f"（pending={_pending}, error={_error}），"
                            f"重输出会得到一本带 ⚠️ 缺页的书；请先重跑识别")
+        # 漏页护栏：页记录缺行时管线只渲染「有的行」，成品静默少页
+        if _total and len(_all) < _total:
+            return False, (f"该书页记录不全（库里 {len(_all)} 页 / 应 {_total} 页），"
+                           f"重输出会得到缺页书；请先重跑识别补齐页记录")
 
         want_md, want_epub, want_txt = ("md" in formats, "epub" in formats, "txt" in formats)
         if want_epub and not HAS_EPUB_LIB:
