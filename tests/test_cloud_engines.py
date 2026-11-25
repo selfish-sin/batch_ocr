@@ -53,6 +53,40 @@ class PaddleClientTests(unittest.TestCase):
         self.assertNotIn("imgs/a.jpg", md)
         self.assertIn("正文", md)
 
+    def test_html_img_is_rewritten_to_markdown_ref(self):
+        """PP-StructureV3 的图片是 `<img>` 标签，必须转成 markdown 图片语法。
+
+        2026-11-25 实测：不转的话导出层 `own_image_names` 收不到引用（只认
+        `![](images/<sha>)`），清洗层 R4 还会把 img/div 整条删掉——图片文件
+        落盘了却永远进不了成品（静默无图）。
+        """
+        from core.paddleocr_api import _rewrite_html_images
+
+        own = "images/" + "a" * 32 + ".png"
+        md = ('<div style="text-align: center;">'
+              '<img src="%s" alt="Image" width="33%%" /></div>' % own)
+        out = _rewrite_html_images(md)
+        self.assertIn("![](images/%s.png)" % ("a" * 32), out)
+        self.assertNotIn("<img", out)
+        # 外层 <div> 留给清洗层 R4 去标签，这里不做（职责分离）
+        self.assertEqual(out, '<div style="text-align: center;">'
+                              '![](images/%s.png)</div>' % ("a" * 32))
+
+        # 非自有 src（空 / 外链 / 残留相对路径）整条删，不留坏引用
+        self.assertEqual(_rewrite_html_images('<img src="" alt="Image" width="33%" />'), "")
+        self.assertNotIn("<img", _rewrite_html_images('<p>正文</p><img src="imgs/a.jpg">'))
+
+    def test_page_markdown_keeps_caption_and_drops_img_tag(self):
+        c = self._client()
+        res = {"layoutParsingResults": [{"markdown": {
+            "text": '<div style="text-align: center;">'
+                    '<img src="imgs/a.jpg" alt="Image" width="33%" /></div>'
+                    "\n\n<div>图2-24 腹膜（正中矢状切面）</div>",
+            "images": {}}}]}
+        md = c._page_markdown(res, assets_dir=None)
+        self.assertNotIn("<img", md)
+        self.assertIn("图2-24 腹膜（正中矢状切面）", md)
+
     def test_missing_token_not_available(self):
         # 显式清掉环境变量：开发机 .env 里真有 token 时，这条不能假绿
         with patch.dict("os.environ", {"PADDLEOCR_API_TOKEN": ""}, clear=False):

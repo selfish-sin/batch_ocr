@@ -20,17 +20,41 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from core.mineru_api import (POLL_NOTE_SEC, _ProgressFile, _build_chunk_pdf,
                              _chunk_ranges, _looks_like_image, _safe_remove)
+from core.text_utils import _OWN_IMG_REF_RE
 
 logger = logging.getLogger(__name__)
 
 JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
 DEFAULT_MODEL = "PP-StructureV3"
+
+# PP-StructureV3 的图片是 **HTML 标签**，不是 markdown 图片语法：
+# `<div style="text-align: center;"><img src="imgs/xxx.jpg" alt="Image" width="33%" /></div>`
+# （2026-11-25 实测人体解剖学 p100/p267）。不转换的后果和 xf 的 LOC 标记同类：
+# ① 图片落盘后引用仍是 `<img>`，而 `MD_IMG_REF_RE` 只认 `![](images/<sha>)`
+#    → own_image_names 收不到它 → 导出层不会复制/内嵌 → 成品一张图都没有；
+# ② 清洗层 R4 的 `_HTML_BLOCK_TAG_RE` 含 img/div，会把整条标签删掉
+#    （文件白落盘、正文只剩一行图注，静默无图）。
+# 故在客户端就把自有图转成 markdown 语法，复用 MinerU 那条已打通的交付链。
+_HTML_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*[\"']?([^\"'\s>]*)[\"']?[^>]*>", re.I)
+
+
+def _rewrite_html_images(md: str) -> str:
+    """把 `<img src="images/<sha>.<ext>">` 转成 `![](images/<sha>.<ext>)`；非自有一律删。"""
+    if not md or "<img" not in md.lower():
+        return md
+
+    def _swap(m: re.Match) -> str:
+        src = (m.group(1) or "").strip()
+        return f"![]({src})" if _OWN_IMG_REF_RE.fullmatch(src) else ""
+
+    return _HTML_IMG_RE.sub(_swap, md)
 # 官方硬限制：单文件超 100 页的部分**不会被解析**（也不报错），所以切块上限就是 100。
 MAX_PAGES_PER_JOB = 100
 DAILY_PAGE_CAP = 20000
@@ -276,12 +300,12 @@ class PaddleOCRClient:
         md = md_block.get("text") or ""
         images = md_block.get("images") or {}
         if not images:
-            return md
+            return _rewrite_html_images(md)
         if not assets_dir:
             # 不落盘就别留外链：EPUB 里指向 http 的图片是坏引用
             for ref in images:
                 md = md.replace(f"![]({ref})", "").replace(ref, "")
-            return md
+            return _rewrite_html_images(md)
         out_dir = Path(assets_dir) / "images"
         out_dir.mkdir(parents=True, exist_ok=True)
         kept = 0
@@ -308,4 +332,4 @@ class PaddleOCRClient:
             kept += 1
         if kept:
             logger.info("PaddleOCR 图片落盘 %d 张 → %s", kept, assets_dir)
-        return md
+        return _rewrite_html_images(md)
