@@ -289,14 +289,15 @@ class DocumentFallbackTests(unittest.TestCase):
             self.assertEqual(p["ocr_engine"], "mineru")
         self.assertEqual(stats["errors"], [])
 
-    def test_document_rescue_then_local_fallback_chain(self):
-        """GLM 漏页 → MinerU 补漏（先）→ MinerU 仍漏的页 → paddle/rapid 逐页补（后）。"""
+    def test_local_chain_rescues_before_document_fallback(self):
+        """本地链先救（2026-11-25 重构）：paddle 能救的页绝不上云，云端 0 次调用。
+
+        旧行为是「主引擎一失败就交 MinerU」，本地引擎全程闲置；7 页小缺口
+        白等 20 分钟云端队列。新顺序：主引擎 → 本地逐页链 → 云端文档级。
+        """
         failing = FailingEngine()
         doc_fb = FakeDocEngine({
-            "ok": True,
-            "pages": {1: "r1"},   # MinerU 只救出页 1，页 2/3 仍漏
-            "errors": {},
-            "engine": "mineru",
+            "ok": True, "pages": {1: "r1"}, "errors": {}, "engine": "mineru",
         })
         paddle = FakePageEngine(text="paddle-rescue", engine="paddleocr")
         router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
@@ -305,18 +306,37 @@ class DocumentFallbackTests(unittest.TestCase):
                                  document_fallback=doc_fb)
         fid, stats = _run_recognize_with(self.db, router, self.tmp)
 
-        pdf = os.path.join(self.tmp, "book.pdf")
-        # 补投默认关闭 → 云端只被调一次；页 2/3 仍漏，由 paddle 逐页补
-        self.assertEqual(doc_fb.ocr_document_calls, [(pdf, [1, 2, 3])])
-        self.assertEqual(paddle.calls, 2, "MinerU 漏的 2 页应走 paddle 补漏")
-        p1 = self.db.get_page(fid, 1)
-        p2 = self.db.get_page(fid, 2)
-        p3 = self.db.get_page(fid, 3)
-        self.assertEqual(p1["ocr_engine"], "mineru")
-        self.assertEqual(p2["ocr_engine"], "paddleocr")
-        self.assertEqual(p3["ocr_engine"], "paddleocr")
+        self.assertEqual(doc_fb.ocr_document_calls, [],
+                         "本地链已救回的页不许再上云（白烧额度与墙钟）")
+        self.assertEqual(paddle.calls, 3, "三页都应先由本地链接管")
+        for pn in (1, 2, 3):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "paddleocr")
         self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
-        self.assertEqual(stats["errors"], [], "两层补漏后不应有 error 页")
+        self.assertEqual(stats["errors"], [])
+
+    def test_document_fallback_chain_runs_in_order_after_local_fails(self):
+        """本地链全败 → 文档级链按顺序：paddle-cloud 先，mineru 只接它救不回的页。"""
+        failing = FailingEngine()
+        paddle_cloud = FakeDocEngine({
+            "ok": True, "pages": {1: "c1"}, "errors": {}, "engine": "paddle-cloud",
+        })
+        mineru = FakeDocEngine({
+            "ok": True, "pages": {1: "m1", 2: "m2", 3: "m3"},
+            "errors": {}, "engine": "mineru",
+        })
+        router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
+                                 primary_engine_id="glm", fallback_engines=[],
+                                 document_fallback=[paddle_cloud, mineru])
+        fid, stats = _run_recognize_with(self.db, router, self.tmp)
+
+        pdf = os.path.join(self.tmp, "book.pdf")
+        self.assertEqual(paddle_cloud.ocr_document_calls, [(pdf, [1, 2, 3])],
+                         "第一顺位应拿到全部失败页")
+        self.assertEqual(mineru.ocr_document_calls, [(pdf, [2, 3])],
+                         "第二顺位只接第一顺位没救回的页，不重复上传")
+        self.assertEqual(self.db.get_page(fid, 1)["ocr_engine"], "paddle-cloud")
+        self.assertEqual(self.db.get_page(fid, 2)["ocr_engine"], "mineru")
+        self.assertEqual(stats["errors"], [])
 
     def test_primary_cooldown_waits_then_recovers_without_mineru(self):
         """GLM 429 冷却中：轮询等恢复继续用 GLM，不整本走 MinerU（省额度）。"""

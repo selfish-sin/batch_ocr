@@ -25,8 +25,9 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from core.mineru_api import (POLL_NOTE_SEC, _ProgressFile, _build_chunk_pdf,
-                             _chunk_ranges, _looks_like_image, _safe_remove)
+from core.mineru_api import (PENDING_WARN_SEC, POLL_NOTE_SEC, _ProgressFile,
+                             _build_chunk_pdf, _chunk_ranges, _looks_like_image,
+                             _safe_remove)
 from core.text_utils import _OWN_IMG_REF_RE
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class PaddleOCRClient:
     def __init__(self, token: str = "", model: str = DEFAULT_MODEL,
                  chunk_pages: int = MAX_PAGES_PER_JOB,
                  poll_interval: float = 5.0, task_timeout: float = 1800.0,
+                 pending_abort_sec: float = 600.0,
                  request_timeout: Tuple[float, float] = (15, 600),
                  cancel_check=None):
         self.token = (token or os.getenv("PADDLEOCR_API_TOKEN") or "").strip()
@@ -102,6 +104,10 @@ class PaddleOCRClient:
                                       MAX_PAGES_PER_JOB))
         self.poll_interval = max(1.0, float(poll_interval))
         self.task_timeout = max(30.0, float(task_timeout))
+        # 排队硬放弃：与 MinerU 同口径。云端迟迟不给第一页进度说明任务没被调度，
+        # 继续等只会把整条流水线钉在同步阻塞上（<=0 关闭该止损）。
+        self.pending_abort_sec = (
+            float(pending_abort_sec) if pending_abort_sec else 0.0)
         self.request_timeout = request_timeout
         self._cancel_check = cancel_check
         # 本次 parse_pdf 实际提交了几个文件块（每块 1 次 job）——按块记账用
@@ -196,6 +202,8 @@ class PaddleOCRClient:
         last_state = ""
         last_prog = ""
         calls = 0
+        pending_since = None
+        pending_warned = False
         while time.time() - t0 < self.task_timeout:
             if self._cancel_check is not None:
                 try:
@@ -251,6 +259,28 @@ class PaddleOCRClient:
                 raise PaddleApiError(
                     f"PaddleOCR 任务失败: {data.get('errorMsg') or 'unknown'}",
                     "task_failed")
+            # 排队判定：没有进度（extractedPages 缺失/为 0）且状态非 running/done。
+            # 一旦吐出第一页进度就退出排队计时——那说明确实在被调度，慢是另一回事。
+            queued = (done in (None, 0)) and state not in ("done", "failed", "running")
+            if queued:
+                if pending_since is None:
+                    pending_since = now
+                if (not pending_warned
+                        and now - pending_since >= PENDING_WARN_SEC):
+                    pending_warned = True
+                    logger.warning(
+                        "PaddleOCR 连续排队 %.0f 分钟未出第一页（job %s，state=%s）："
+                        "疑似任务未被调度", (now - pending_since) / 60.0,
+                        job_id, state or "unknown")
+                if (self.pending_abort_sec > 0
+                        and now - pending_since >= self.pending_abort_sec):
+                    raise PaddleApiError(
+                        f"连续排队 {int(now - pending_since)}s 未出第一页"
+                        f"（上限 {int(self.pending_abort_sec)}s，job {job_id}）："
+                        "放弃本次云端解析交下一次兜底", "timeout")
+            else:
+                pending_since = None
+                pending_warned = False
             prog_key = f"{done}/{total}"
             if prog_key != last_prog:
                 last_prog = prog_key

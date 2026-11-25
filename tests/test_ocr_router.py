@@ -307,8 +307,12 @@ class OCREngineRouterTests(unittest.TestCase):
         router._cb_open_count = 3
         self.assertEqual(router._cb_next_cooldown(), 5.0, "超过 cap 封顶")
 
-    def test_breaker_open_with_document_fallback_returns_marker(self):
-        """熔断开 + 配了 document_fallback：跳过本地 fallback，返回救援标记。"""
+    def test_breaker_open_still_tries_local_chain_before_document(self):
+        """熔断开 + 配了文档级兜底：**仍先试本地链**（2026-11-25 重构）。
+
+        旧行为是「熔断即 defer 给云端」，一本几百页会整体压在 MinerU 队列上，
+        pending 时整条流水线停摆。新顺序：熔断只跳过主引擎，本地链照常接管。
+        """
         primary = FakeEngine({"text": "", "error": "down", "error_type": "network_error"})
         paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
         rapid = FakeEngine({"text": "rapid", "confidence": 0.7})
@@ -325,10 +329,10 @@ class OCREngineRouterTests(unittest.TestCase):
 
         result = router.ocr_image(object())
 
-        self.assertEqual(result["error_type"], "document_fallback_needed")
-        self.assertEqual(primary.calls, 0)
-        self.assertEqual(paddle.calls, 0, "有文档级兜底时熔断不应再试 paddle")
-        self.assertEqual(rapid.calls, 0)
+        self.assertEqual(result.get("text"), "paddle", "熔断时本地链应接管")
+        self.assertEqual(primary.calls, 0, "熔断中主引擎不该被调用")
+        self.assertEqual(paddle.calls, 1)
+        self.assertEqual(rapid.calls, 0, "paddle 成功就不该继续往下")
 
     def test_breaker_open_without_document_fallback_falls_back(self):
         """熔断开但没有文档级兜底：维持现状，走本地 fallback。"""
@@ -381,10 +385,11 @@ class OCREngineRouterTests(unittest.TestCase):
         router._cb_open_until = time.monotonic() + 12
         self.assertAlmostEqual(router.primary_recovery_seconds, 12.0, delta=1.0)
 
-    def test_primary_failure_with_document_fallback_defers_to_rescue(self):
-        """主引擎单页失败（非熔断）+ 配了文档级兜底：不试 paddle/rapid，返回补漏标记。
+    def test_primary_failure_prefers_local_chain_over_document(self):
+        """主引擎单页失败 + 配了文档级兜底：**本地链先接住**（2026-11-25 重构）。
 
-        GLM 断页漏页时应先交 MinerU 文档级补漏，而不是直接掉到 paddle/rapid。
+        旧行为是「主引擎一失败就交云端」，7 页小缺口白等 20 分钟云端队列；
+        新顺序：主引擎 → 本地逐页链 → 云端文档级（本地能救就不烧云端额度）。
         """
         primary = FakeEngine({"text": "", "error": "glm empty", "error_type": "empty_result"})
         paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
@@ -400,11 +405,31 @@ class OCREngineRouterTests(unittest.TestCase):
 
         result = router.ocr_image(object())
 
-        self.assertEqual(result["error_type"], "document_fallback_needed")
-        self.assertIn("primary_failed", result["error"])
+        self.assertEqual(result.get("text"), "paddle")
         self.assertEqual(primary.calls, 1)
-        self.assertEqual(paddle.calls, 0, "GLM 失败页应先交文档级补漏，不直接掉 paddle")
+        self.assertEqual(paddle.calls, 1, "本地链应先于云端接管")
         self.assertEqual(rapid.calls, 0)
+
+    def test_local_chain_all_fail_marks_document_fallback(self):
+        """本地链全败才打 document_fallback_needed，且带 local_chain_failed 标记。"""
+        primary = FakeEngine({"text": "", "error": "glm empty", "error_type": "empty_result"})
+        paddle = FakeEngine({"text": "", "error": "paddle empty",
+                             "error_type": "empty_result"})
+        doc_fb = FakeEngine({"text": "n/a"})
+        router = OCREngineRouter(
+            rapid_engine=None,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+            document_fallback=doc_fb,
+        )
+
+        result = router.ocr_image(object())
+
+        self.assertEqual(result["error_type"], "document_fallback_needed")
+        self.assertTrue(result.get("local_chain_failed"),
+                        "标记给 main：本地链已跑过，别再逐页重试同一串引擎")
+        self.assertEqual(paddle.calls, 1, "本地链确实被尝试过")
 
     def test_ocr_fallback_only_skips_primary(self):
         """ocr_fallback_only：只用本地链（paddle→rapid），不碰主引擎。"""
@@ -601,7 +626,12 @@ class OCREngineRouterTests(unittest.TestCase):
 
 
 
-        """GLM 返回乱码文本（无报错）→ 有文档级兜底时交 MinerU 补漏，不直接掉 paddle。"""
+    def test_quality_gate_garbage_prefers_local_chain(self):
+        """GLM 返回乱码文本（无报错）→ 先走本地链接住（2026-11-25 重构）。
+
+        乱码/复读是**页面**属性，本地引擎同样能识别；旧逻辑把它直接推给云端，
+        7 页小缺口也要走一趟上传往返。
+        """
         primary = FakeEngine({"text": "嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯 嗯", "confidence": 0.95})
         paddle = FakeEngine({"text": "paddle", "confidence": 0.9})
         doc_fb = FakeEngine({"text": "n/a"})
@@ -614,9 +644,8 @@ class OCREngineRouterTests(unittest.TestCase):
 
         result = router.ocr_image(object())
 
-        self.assertEqual(result["error_type"], "document_fallback_needed")
-        self.assertIn("low_quality", result["error"])
-        self.assertEqual(paddle.calls, 0, "乱码页应先交文档级补漏")
+        self.assertEqual(result.get("text"), "paddle", "本地链应先接住乱码页")
+        self.assertEqual(paddle.calls, 1)
 
     def test_quality_gate_rejects_garbage_then_local_fallback(self):
         """无文档级兜底：乱码 GLM 页掉 paddle→rapid 逐页链。"""

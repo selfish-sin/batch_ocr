@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import os
 import re
@@ -40,6 +41,15 @@ MAX_TOKENS = 8192
 #    → 整页误判 repetition_loop → 好页被拒，还把主引擎一路推到熔断（20 分钟白跑）。
 # 这类标记对纯文本交付没有任何版面价值，adapter 直接剥掉是唯一正确的落点。
 _VL_MARK_RE = re.compile(r"<\|[A-Za-z0-9_]{1,24}\|>")
+
+# 内容审核拒的稳定标识（2026-11-25 实测《倒叙的美术史》《为了多数人的现代化》）：
+#   code=10040 图像/音视频违规；code=10014 文字不予显示。
+# 这类 400 与「参数写错」是两种性质：审核拒是**页面属性**（换本地引擎就能识别），
+# 归 bad_request 会把它算进逐页主引擎熔断——一本图集几十页连击直接把引擎打挂，
+# 后面正常页全部 defer 给云端兜底（实测 5 次连击 → 99 页 pending）。
+# 归 sensitive_content 后 router 不计熔断、不重试，直接换本地链。
+_XF_REVIEW_CODES = frozenset({"10040", "10014"})
+_XF_REVIEW_HINTS = ("根据相关法律法规", "不予显示", "无法提供关于以下相关内容的图像")
 
 
 def strip_vl_marks(text: str) -> str:
@@ -173,6 +183,14 @@ class XFOCREngine:
             return self._error_result("server_error", f"xf_http_{status}",
                                       f"服务端错误 HTTP {status}: {resp.text[:160]}")
         if status >= 300:
+            code, msg = self._parse_error_body(resp.text)
+            if code in _XF_REVIEW_CODES or any(h in msg for h in _XF_REVIEW_HINTS):
+                # 页面被内容审核拦下：换本地引擎即可，别当引擎故障（不计熔断、不重试）
+                logger.info("讯飞 OCR 内容审核拦截 page(HTTP %s, code=%s)，转下一引擎",
+                            status, code or "-")
+                return self._error_result(
+                    "sensitive_content", f"xf_review_{code or status}",
+                    f"内容审核拦截（HTTP {status}，code={code or '-'}）：{msg[:120]}")
             return self._error_result("bad_request", f"xf_http_{status}",
                                       f"请求被拒 HTTP {status}: {resp.text[:160]}")
         try:
@@ -241,6 +259,22 @@ class XFOCREngine:
         buf = io.BytesIO()
         pil.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode("ascii"), "image/png"
+
+    @staticmethod
+    def _parse_error_body(body: str) -> tuple[str, str]:
+        """从 {"error":{"code":10040,"message":"…"}} 里取出 (code, message)。
+
+        非 JSON / 结构不符时返回 ("", 原文)，调用方按提示词兜底判断。
+        """
+        text = (body or "").strip()
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return "", text
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(err, dict):
+            return "", text
+        return str(err.get("code") or ""), str(err.get("message") or "")
 
     def _exit_cooldown(self):
         self._cooldown_until = 0.0

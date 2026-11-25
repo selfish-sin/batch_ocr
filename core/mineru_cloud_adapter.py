@@ -65,7 +65,8 @@ class MinerUCloudEngine:
     engine_id = "mineru"
 
     def __init__(self, api_key=None, model_version="vlm", chunk_pages=190,
-                 qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None,
+                 qpm=30, max_concurrent=2, task_timeout=1200,
+                 pending_abort_sec=300.0, cancel_check=None,
                  transient_cooldown_sec=30.0,
                  timeout_cooldown_cap_sec=1800.0,
                  probe_task_timeout_sec=600.0,
@@ -88,6 +89,9 @@ class MinerUCloudEngine:
             model_version=self.model_version,
             chunk_pages=chunk_pages,
             task_timeout=task_timeout,
+            # pending 阶段硬放弃：排队不会因多等而变快，等满 20 分钟只是把
+            # 整个批次钉在同步阻塞上（2026-11-25 实测进程被拖死）
+            pending_abort_sec=pending_abort_sec,
             max_concurrent=max_concurrent,
             cancel_check=cancel_check,
         )

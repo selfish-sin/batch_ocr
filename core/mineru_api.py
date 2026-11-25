@@ -46,6 +46,11 @@ TASK_TIMEOUT_SEC = 1200    # 单块任务轮询上限（vlm 大块可能较慢�
 # 在排队、在解析、已经死掉，用户和事后排查都分不出来。
 POLL_NOTE_SEC = 60.0       # 每 60s 打一行 state 心跳
 PENDING_WARN_SEC = 300.0   # 连续 pending 超过 5 分钟 → 告警「疑似不被调度」（坑点 67①）
+# 连续 pending 超过这个时长就**放弃**（不是只告警）：正常提交后几秒内就会进 running，
+# 迟迟 pending 说明该 Key/账号没被调度。2026-11-25 实测两个批次 pending 12+ 分钟，
+# 期间整条流水线被同步阻塞、进程最后直接消失——19 分钟的“等到总超时”是纯亏。
+# 可用 config ocr.engines.mineru.pending_abort_seconds 覆盖。
+PENDING_ABORT_SEC = 300.0
 MAX_FILE_BYTES = 200 * 1024 * 1024  # API 单文件 ≤200MB，云端硬拒（file size exceeds limit）
 MAX_FILE_PAGES = 200                # API 单文件 ≤200 页
 # 免费档每日份数上限（**按文件计费**：一次任务提交 = 1 份，与该文件页数无关）。
@@ -568,6 +573,7 @@ class MinerUClient:
                  model_version: str = "vlm", chunk_pages: int = DEFAULT_CHUNK_PAGES,
                  poll_interval: float = 2.0, poll_max_interval: float = 10.0,
                  task_timeout: float = TASK_TIMEOUT_SEC,
+                 pending_abort_sec: float = PENDING_ABORT_SEC,
                  request_timeout: Tuple[float, float] = (10, 60),
                  max_concurrent: int = 2, cancel_check=None,
                  api_keys: Optional[List[str]] = None):
@@ -594,6 +600,11 @@ class MinerUClient:
         self.poll_interval = poll_interval
         self.poll_max_interval = poll_max_interval
         self.task_timeout = task_timeout
+        # pending 阶段硬放弃阈值：<=0 表示退回旧行为（只告警、等满 task_timeout）。
+        # 单独成参数是因为 pending 与 running 的成本完全不同——pending 是纯排队，
+        # 不会因为多等而更快；running 才是真的在解析，该给足时间。
+        self.pending_abort_sec = (
+            float(pending_abort_sec) if pending_abort_sec else 0.0)
         self.request_timeout = request_timeout
         # 块级并行度：>200 页的书切多块时，各块「上传+轮询」并行等待，
         # 不再串行叠加（单块失败语义不变，仍只记 errors 不中断）
@@ -1025,8 +1036,17 @@ class MinerUClient:
                 logger.warning(
                     "MinerU 连续 pending %.0f 分钟未进入 running（batch %s）："
                     "疑似该 Key/账号不被调度（坑点 67① —— 认证通过但任务不排，"
-                    "不是 auth/quota 故障，池轮换不会触发）；仍等到 %.0f 分钟总超时",
-                    (now - pending_since) / 60.0, batch_id, self.task_timeout / 60.0)
+                    "不是 auth/quota 故障，池轮换不会触发）",
+                    (now - pending_since) / 60.0, batch_id)
+            # pending 硬放弃：排队不会因为多等而变快，继续等只是把整条流水线
+            # 钉在同步阻塞上（2026-11-25 两批 pending 12+ 分钟后进程消失）。
+            if (self.pending_abort_sec > 0 and pending_since is not None
+                    and now - pending_since >= self.pending_abort_sec):
+                raise MinerUApiError(
+                    f"连续 pending {int(now - pending_since)}s 未进入 running"
+                    f"（上限 {int(self.pending_abort_sec)}s，batch {batch_id}）："
+                    "该 Key/账号未被调度，放弃本次云端解析交本地/其他云端引擎",
+                    "timeout")
 
             if state == "done":
                 full_url = r.get("full_zip_url")

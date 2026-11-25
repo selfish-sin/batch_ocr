@@ -85,10 +85,13 @@ class ConfigAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             items = hr.check_config(self._ctx(td, cfg))
         by_name = {i.name: i for i in items}
-        self.assertEqual(by_name["已知无作用配置 ocr.circuit_breaker"].status, hr.WARN)
+        # 2026-11-25 兜底链 v3 之后只剩这一条仍是「有条件生效」：
+        # circuit_breaker 对逐页主引擎已生效、mineru.fallback 已决定是否进兜底链，
+        # 两者都不再是死键，不该继续报「已知无作用」。
         self.assertEqual(
             by_name["已知无作用配置 ocr.document_fallback_wait_seconds"].status, hr.WARN)
-        self.assertEqual(by_name["已知无作用配置 ocr.engines.mineru.fallback"].status, hr.WARN)
+        self.assertNotIn("已知无作用配置 ocr.circuit_breaker", by_name)
+        self.assertNotIn("已知无作用配置 ocr.engines.mineru.fallback", by_name)
         self.assertFalse([i for i in items if i.status == hr.FAIL],
                          "已知无作用是设计取舍，不是故障")
 

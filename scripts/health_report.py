@@ -46,9 +46,9 @@ _DEPS_MAIN = ("pytest", "ruff")
 # 当前架构下「配了也不生效」的键，来自坑点 36 的实测结论。
 # 报「警告 + 已知无作用」而不是「失败」——它们是可保留的兼容占位。
 _KNOWN_NOOP = {
-    "ocr.circuit_breaker": "仅对逐页主引擎生效；当前主引擎是文档级 MinerU，逐页路径不进该状态机",
-    "ocr.document_fallback_wait_seconds": "仅在配了 document_fallback（主引擎非 MinerU）时生效",
-    "ocr.engines.mineru.fallback": "MinerU 自己当主引擎时 document_fallback 被置 None，本键无实际作用",
+    # 2026-11-25 兜底链 v3 之后：熔断器对逐页主引擎（xf-ocr/xiaomi/paddle）已生效，
+    # 只有「主引擎是文档级」时才不进状态机；不再是死键，留作说明而不再报无作用。
+    "ocr.document_fallback_wait_seconds": "仅主引擎是文档级时才用于整本切换前的等恢复",
 }
 
 # 已退役引擎（config / 卡片里残留只会被忽略，不会报错）

@@ -82,9 +82,11 @@ class PollHeartbeatTests(unittest.TestCase):
         self.assertIn("疑似该 Key/账号不被调度", joined,
                       "连续 pending 超过 5 分钟要能指向坑点 67①，而不是干等")
         self.assertEqual(ctx.exception.error_type, "timeout")
-        # 超时消息带 batch id 与最后状态：事后能直接拿它去查云端
+        # pending 硬放弃（2026-11-25）：5 分钟不进 running 就放弃，不再等满总超时。
+        # 消息必须带 batch id——事后能直接拿它去查云端。
         self.assertIn("batch-abc", str(ctx.exception))
-        self.assertIn("state=pending", str(ctx.exception))
+        self.assertIn("pending", str(ctx.exception))
+        self.assertIn("300", str(ctx.exception), "应写明 pending 放弃阈值")
 
     def test_running_does_not_trigger_not_scheduled_warning(self):
         """state=running 说明确实在解析，只是慢——不能误报「不被调度」。"""

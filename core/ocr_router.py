@@ -207,9 +207,20 @@ class OCREngineRouter:
         self.primary_engine_id = primary_engine_id or self._infer_engine_id(primary_engine)
         if self.primary_engine_id == "glm" and self.glm is None:
             self.glm = primary_engine
-        # 文档级兜底引擎（如 MinerU 云）：熔断时不走本地 fallback，交 run_recognize
-        # 做整本文档级救援。只当主引擎用，不能进 per-page fallback 链。
-        self.document_fallback = document_fallback
+        # 文档级兜底链（有序，如 [paddle-cloud, mineru]）：本地逐页链全败后
+        # 由 run_recognize 按顺序整批救援。只当主引擎/文档级兜底用，不进 per-page 链。
+        # 2026-11-25 重构：单槽位时 MinerU 事实上成了失败页的唯一出口；
+        # 现改为列表，且**排在本地链之后**（顺序由 main 的收尾救援执行）。
+        _raw_doc_fb = document_fallback
+        if _raw_doc_fb is None:
+            self.document_fallbacks: list[Any] = []
+        elif isinstance(_raw_doc_fb, (list, tuple)):
+            self.document_fallbacks = [e for e in _raw_doc_fb if e is not None]
+        else:
+            self.document_fallbacks = [_raw_doc_fb]
+        # 兼容旧判据：任何「配了文档级兜底吗」的代码继续可用
+        self.document_fallback = (
+            self.document_fallbacks[0] if self.document_fallbacks else None)
         # 本地常驻服务引擎（llama.cpp llama-server 等），供 preheat_local_servers 预热；
         # 线程镜像路由克隆不传此项 → 预热自然只在主路由发生一次。
         # 泛化为列表：以后再加本地服务引擎（如已接入的 Xiaomi-OCR-0）不必再改 router 签名。
@@ -233,7 +244,8 @@ class OCREngineRouter:
         if rapid_engine is not None and id(rapid_engine) not in seen and rapid_engine is not self.primary:
             self._fallbacks.append(("rapid", rapid_engine))
 
-        engines = [self.primary] + [eng for _, eng in self._fallbacks] + [self.document_fallback]
+        engines = ([self.primary] + [eng for _, eng in self._fallbacks]
+                   + list(self.document_fallbacks))
         self._usage_state = _UsageState(engines=[eng for eng in engines
                                                if callable(getattr(eng, "take_usage", None))])
         self._breaker = _CircuitState()
@@ -428,6 +440,11 @@ class OCREngineRouter:
     def document_level(self) -> bool:
         """主引擎是否为文档级（整文档进、按页出），run_recognize 据此走文档分支。"""
         return bool(getattr(self.primary, "document_level", False))
+
+    @property
+    def primary_has_per_page(self) -> bool:
+        """公开判据：主引擎是否有逐页接口（main 的整本切换逻辑用）。"""
+        return self._primary_has_per_page
 
     @property
     def _primary_has_per_page(self) -> bool:
@@ -744,41 +761,9 @@ class OCREngineRouter:
                             primary_id, self._cb_fail_count, self._cb_next_cooldown(),
                             self._cb_open_count)
 
-            # ── 配了文档级兜底（MinerU 云）：主引擎失败页不试 per-page 链 ──
-            # 主引擎（GLM）断页/漏页时优先交给文档级补漏（MinerU 整本处理失败页），
-            # MinerU 仍漏的页再由 run_recognize 用 ocr_fallback_only 走 paddle→rapid，
-            # 而不是 GLM 一失败就直接掉到 paddle/rapid。
-            if self.document_fallback is not None:
-                return {
-                    "text": "",
-                    "confidence": 0,
-                    "words": [],
-                    "engine": primary_id,
-                    "error": (
-                        f"primary_failed ({error_type or 'empty_response'}): "
-                        f"{(primary_result.get('error') or 'empty_ocr_text')[:120]}"
-                    ),
-                    "error_type": "document_fallback_needed",
-                    # 原始错误类型透传：主引擎永久性错误（key 缺失/鉴权/额度）
-                    # 由调用方识别后立即断出，不做无意义的逐页重试
-                    "primary_error_type": error_type or None,
-                    "elapsed_sec": primary_result.get("elapsed_sec", 0.0),
-                }
         else:
             # 熔断中 / 文档级主引擎，构造一个跳过结果
             primary_structural_skip = not self._primary_has_per_page
-            if self.document_fallback is not None:
-                # 有文档级兜底：不试本地 fallback（避免 paddle 慢爬），
-                # 返回标记交给 run_recognize 的整本文档级救援
-                return {
-                    "text": "",
-                    "confidence": 0,
-                    "words": [],
-                    "engine": primary_id,
-                    "error": f"circuit_breaker_open (连续失败{self._cb_fail_count}次), defer to document fallback",
-                    "error_type": "document_fallback_needed",
-                    "elapsed_sec": 0.0,
-                }
             if primary_structural_skip:
                 # 主引擎没有逐页接口：这不是熔断、也不是「降级」——它压根没被调用过。
                 # error_type 留 document_level_only，让调用方仍能认出这是结构问题；
@@ -880,6 +865,20 @@ class OCREngineRouter:
             )
             last_result = fallback_result
             failed_engine = fallback_id
+
+        # ── 本地链全败：交给文档级云端链（run_recognize 的收尾救援）──
+        # 顺序语义（2026-11-25 重构）：主引擎 → 本地逐页链 → 云端文档级。
+        # 云端只接「本地确实救不回」的页，不再像旧逻辑那样主引擎一失败就上云
+        # （旧行为让 7 页小缺口白等 20 分钟云端队列，进程还会被 pending 拖死）。
+        if self.document_fallbacks:
+            last_result = dict(last_result or {})
+            last_result["error_type"] = "document_fallback_needed"
+            # 原始失败类型透传：main 据此区分「永久错误」与「页面难页」
+            last_result.setdefault(
+                "primary_error_type",
+                (primary_result or {}).get("error_type") or None)
+            # 整条本地链已经试过 → main 不再对该页逐页重试（重试只会再跑一遍同样的链）
+            last_result["local_chain_failed"] = True
         return last_result
 
     def ocr_fallback_only(self, image: Any) -> dict[str, Any]:

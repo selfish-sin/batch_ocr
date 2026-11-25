@@ -9,6 +9,13 @@ ocr:
     rapid:
       enabled: true                  # 低档兜底
       confidence_threshold: 0.0
+    paddle_cloud:
+      enabled: true                  # 云端文档级（PaddleOCR AI Studio，需 PADDLEOCR_API_TOKEN；无 token 自动跳过）
+      # ★文档级兜底顺位 1：按页计费（20,000 页/天），单文件 ≤100 页由客户端切块。
+      # 2026-11-25 起排在 MinerU 之前——本地链救不回的页先给它，MinerU 是最后一档。
+      fallback: true
+      # 连续排队（拿不到第一页进度）多少秒就放弃，避免把整条流水线钉在同步阻塞上
+      pending_abort_seconds: 600
     mineru:
       enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
       # ★免费额度：每日份文件数上限（按文件计费，一次提交 = 1 份，与页数无关）。
@@ -26,10 +33,14 @@ ocr:
       # 连续超时 ≥2 次后的「探测模式」轮询上限（秒）：云端疑似长时间故障时
       # 每次试探最多等 600s 而非满 1200s；一次干净成功即退出并还原满值。
       probe_task_timeout_seconds: 600
-      # ★仅在 MinerU **不是**主引擎时才起作用（主引擎≠mineru 时，主引擎失败页交 MinerU 整本补漏）。
-      # 当前 slots.ocr=mineru-ocr（它就是主引擎），代码会把 document_fallback 置 None
-      # 以免自我兜底，故本项当前无实际作用——保留仅为将来切回逐页主引擎时不用改配置。
+      # ★文档级兜底顺位（2026-11-25 重排：本地链 → paddle-cloud → mineru）。
+      # 只有逐页主引擎的本地链全败后才会上云；MinerU 是最后一档。
+      # 它按「份」计费、pending 时会把整条流水线钉住，故不再排在 Paddle 云前面。
       fallback: true
+      # ★连续 pending（云端不给 running）多少秒就**放弃**本次云端解析。
+      # 排队不会因为多等而变快：2026-11-25 两批 pending 12+ 分钟，期间主线程
+      # 同步阻塞、进程最后直接消失。0/负数 = 退回旧行为（只告警、等满总超时）。
+      pending_abort_seconds: 300
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）

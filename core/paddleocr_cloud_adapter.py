@@ -39,6 +39,7 @@ class PaddleCloudEngine:
 
     def __init__(self, token: Optional[str] = None, model: str = DEFAULT_MODEL,
                  chunk_pages: int = MAX_PAGES_PER_JOB, task_timeout: float = 1800.0,
+                 pending_abort_sec: float = 600.0,
                  poll_interval: float = 5.0,
                  transient_cooldown_sec: float = 30.0,
                  timeout_cooldown_cap_sec: float = 1800.0,
@@ -50,6 +51,7 @@ class PaddleCloudEngine:
             chunk_pages=chunk_pages,
             poll_interval=poll_interval,
             task_timeout=task_timeout,
+            pending_abort_sec=pending_abort_sec,
             cancel_check=cancel_check,
         )
         self.token = self.client.token

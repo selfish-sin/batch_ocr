@@ -480,9 +480,16 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         if not ok:
             logger.warning("MinerU 页 %d 文本质检不过(%s)，留给逐页兜底", pn, reason)
             continue
+        # 引擎名取实际调用的文档级引擎（paddle-cloud / mineru），不能写死 mineru：
+        # 2026-11-25 起文档级兜底是「有序链」，写死会让 paddle-cloud 救回的页
+        # 在统计与续跑判定里被记成 MinerU
+        _doc_engine_id = (res.get("engine") or getattr(engine, "engine_id", None)
+                          or "document")
         db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
-                           confidence=0.95, engine="mineru", words=[], error_msg=None)
-        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True, "engine": "mineru"}
+                           confidence=0.95, engine=_doc_engine_id, words=[],
+                           error_msg=None)
+        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
+                               "engine": _doc_engine_id}
         db.increment_processed(fid)
         written.add(pn)
 
@@ -524,7 +531,7 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
         output_dir=output_dir,
     )
     if doc_written:
-        used_engine = "mineru"
+        used_engine = getattr(engine, "engine_id", used_engine)
         # 已写页从逐页兜底集合剔除，避免重复 OCR
         pnums = pnums - doc_written
     return pnums, used_engine
@@ -533,23 +540,34 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
                                    render_dpi, total_pages, filename, used_engine,
                                    output_dir=None):
-    """逐页失败后，用文档级兜底引擎整批救援 error_pages。
+    """本地逐页链救不回的页，按顺序交文档级云端链（paddle-cloud → mineru）。
 
+    顺序（2026-11-25 重构，用户要求 MinerU 后排）：本地免费链已经试过，
+    这里才是云端。链上每个引擎各自 try：一个不可用/失败不影响下一个，
+    单个引擎救回的页立即从待救援集合剔除，不重复上传。
     返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
     """
-    if not error_pages or getattr(ocr, "document_fallback", None) is None \
-            or not getattr(ocr.document_fallback, "available", False):
+    if not error_pages:
         return error_pages, used_engine
-    rescue_pages = sorted(set(error_pages))
-    logger.warning("主引擎失败，文档级兜底救援 %d 页: %s", len(rescue_pages), rescue_pages)
-    rescued = _document_ocr_pages(
-        db, ocr.document_fallback, fid, filepath, rescue_pages, results_by_page,
-        render_dpi=render_dpi, total_pages=total_pages, filename=filename,
-        output_dir=output_dir,
-    )
-    if rescued:
-        used_engine = "mineru"
-        error_pages = [p for p in error_pages if p not in rescued]
+    chain = list(getattr(ocr, "document_fallbacks", None) or [])
+    for engine in chain:
+        if not error_pages:
+            break
+        eid = getattr(engine, "engine_id", "document")
+        if not getattr(engine, "available", False):
+            logger.info("文档级兜底 %s 不可用，跳过", eid)
+            continue
+        rescue_pages = sorted(set(error_pages))
+        logger.warning("本地链未救回 %d 页 [%s]，交文档级兜底 %s: %s",
+                       len(rescue_pages), filename, eid, rescue_pages)
+        rescued = _document_ocr_pages(
+            db, engine, fid, filepath, rescue_pages, results_by_page,
+            render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+            output_dir=output_dir,
+        )
+        if rescued:
+            used_engine = eid
+            error_pages = [p for p in error_pages if p not in rescued]
     return error_pages, used_engine
 
 
@@ -623,6 +641,11 @@ _RECOVERY_POLL_INTERVAL = 2.0  # 主引擎恢复等待的轮询间隔（秒）
 # 永久性错误类型：重试无意义（配置/账号问题，不会自愈），逐页重试只会白烧
 # 云端调用（quota_error 时一本书每页 3 次必败调用）。命中即断出交给兜底链。
 _PERMANENT_ERROR_TYPES = frozenset({"missing_api_key", "auth_error", "quota_error"})
+
+# 瞬时错误：抖动可能自愈，逐页重试仍有意义（区别于 sensitive/low_quality 这类页面属性）
+_TRANSIENT_ERROR_TYPES = frozenset({
+    "network_error", "server_error", "rate_limited", "timeout", "endpoint_error",
+})
 
 
 def _wait_for_primary_recovery(ocr, max_wait=None) -> bool:
@@ -847,23 +870,30 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         filename=filename, used_engine=used_engine,
                         output_dir=output_dir,
                     )
-                # ── 2.6) 文档级兜底（配置 mineru.fallback）：主引擎不健康时整本先走 MinerU ──
-                elif pnums and getattr(ocr, "document_fallback", None) is not None \
-                        and getattr(ocr.document_fallback, "available", False) \
+                # ── 2.6) 主引擎是文档级且不可用 → 整本改走兜底链 ──
+                # 2026-11-25 重构：逐页主引擎（xf-ocr/xiaomi/paddle）不健康时**不再整本切云端**，
+                # 交给下面的逐页循环由本地链接管（router 已改为本地优先）；只有主引擎
+                # 压根没有逐页接口（MinerU 当主引擎）时才需要整本切。
+                elif pnums and getattr(ocr, "document_fallbacks", None) \
+                        and not getattr(ocr, "primary_has_per_page", True) \
                         and not ocr.primary_ok:
-                    # 冷却/熔断通常是 30s 级：先等主引擎恢复，避免整本烧 MinerU 额度
+                    # 冷却/熔断通常是 30s 级：先等主引擎恢复，避免整本烧云端额度
                     _wait_for_primary_recovery(ocr)
                     if ocr.primary_ok:
-                        logger.info("主引擎 %s 已恢复，不整本切 MinerU", ocr.primary_engine_id)
+                        logger.info("主引擎 %s 已恢复，不整本切文档级兜底", ocr.primary_engine_id)
                     else:
-                        logger.warning("主引擎 %s 不可用/已熔断，整本改走文档级兜底 %s",
-                                       ocr.primary_engine_id, "mineru")
-                        pnums, used_engine = _apply_document_pages(
-                            db, ocr.document_fallback, fid, filepath, pnums, results_by_page,
-                            render_dpi=render_dpi, total_pages=total_pages,
-                            filename=filename, used_engine=used_engine,
-                            output_dir=output_dir,
-                        )
+                        for _doc_engine in ocr.document_fallbacks:
+                            if not pnums or not getattr(_doc_engine, "available", False):
+                                continue
+                            _doc_eid = getattr(_doc_engine, "engine_id", "document")
+                            logger.warning("主引擎 %s 无逐页接口且不可用，整本改走 %s",
+                                           ocr.primary_engine_id, _doc_eid)
+                            pnums, used_engine = _apply_document_pages(
+                                db, _doc_engine, fid, filepath, pnums, results_by_page,
+                                render_dpi=render_dpi, total_pages=total_pages,
+                                filename=filename, used_engine=used_engine,
+                                output_dir=output_dir,
+                            )
 
                 rendered_pages = set()
                 ocr_lock = threading.Lock()
@@ -920,6 +950,14 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             if res.get("error_type") == "document_fallback_needed":
                                 if "circuit_breaker" in (res.get("error") or ""):
                                     # 熔断中且有文档级兜底：重试无意义，直接失败等整本救援
+                                    le = res.get("error") or "document_fallback_needed"
+                                    break
+                                if (res.get("local_chain_failed")
+                                        and res.get("primary_error_type")
+                                        not in _TRANSIENT_ERROR_TYPES):
+                                    # 本地整条链（xiaomi→paddle→rapid）刚跑过且全败：
+                                    # 再重试只是把同一条链重跑一遍，白烧时间与云端调用。
+                                    # 瞬时错误（网络/5xx/限流）例外——抖动可能自愈，保留原重试预算。
                                     le = res.get("error") or "document_fallback_needed"
                                     break
                                 # 永久性错误（key 缺失/鉴权失败/额度耗尽）：重试必败，
@@ -1028,9 +1066,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 if completed_ocr % 20 == 0 or _now - ocr_last_beat >= 60:
                                     ocr_last_beat = _now
                                     logger.info(
-                                        "逐页识别进度: %d/%d 页（失败 %d，当前引擎 %s，"
+                                        "逐页识别进度 [%s]: %d/%d 页（失败 %d，当前引擎 %s，"
                                         "已用 %.1f 分钟）",
-                                        completed_ocr, ocr_planned,
+                                        filename, completed_ocr, ocr_planned,
                                         len(error_pages), used_engine,
                                         (_now - ocr_started_at) / 60.0)
                                 if r.get("ok"):
@@ -2114,6 +2152,10 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     qpm=mineru_extra.get("qpm", 30),
                     max_concurrent=mineru_extra.get("max_concurrent", 2),
                     task_timeout=mineru_extra.get("task_timeout", 1200),
+                    # pending 硬放弃（秒）：排队不会因多等而变快，等满 20 分钟
+                    # 是把整个批次钉死在同步阻塞上（2026-11-25 实测进程被拖死）
+                    pending_abort_sec=float(
+                        (mineru_cfg or {}).get("pending_abort_seconds", 300.0) or 300.0),
                     # 瞬时故障冷却：config 的 circuit_breaker 三键只管逐页主引擎的
                     # 熔断器，文档级主引擎全程不经过它，故单独给 MinerU 一个口
                     transient_cooldown_sec=float(
@@ -2154,6 +2196,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     model=pc_extra.get("model", "PP-StructureV3"),
                     chunk_pages=pc_extra.get("chunk_pages", 100),
                     task_timeout=float(pc_extra.get("task_timeout", 1800) or 1800),
+                    pending_abort_sec=float(
+                        paddle_cloud_cfg.get("pending_abort_seconds", 600.0) or 600.0),
                     transient_cooldown_sec=float(
                         paddle_cloud_cfg.get("transient_cooldown_seconds", 30.0) or 30.0),
                     timeout_cooldown_cap_sec=float(
@@ -2301,16 +2345,30 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     for _cid, (_eid, _eng) in engine_map.items():
         _inject_card_precision(_eng, _cards_by_id.get(_cid))
 
+    # ── 文档级兜底链（有序）：paddle-cloud → mineru ──
+    # 2026-11-25 重构（用户要求 MinerU 后排）：MinerU 按「份」计费且 pending 时
+    # 会把整条流水线拖死；Paddle 云按「页」计费、20000 页/天，更适合先接本地漏页。
+    # 两个引擎各自 available 判定，未配 Key 的自动不进链。
+    # 主引擎本身是文档级（MinerU/Paddle 云作主）时不挂文档级兜底：
+    # 整本已经交给云端了，再挂一条文档级链只会让失败页整本重传第二家（双倍计费）。
+    # 此时失败页走本地逐页链，链路终点由 main 的 2.7 收尾。
+    _doc_chain: list[Any] = []
+    if not getattr(primary, "document_level", False):
+        if (paddle_cloud_engine is not None
+                and paddle_cloud_engine is not primary
+                and paddle_cloud_cfg.get("fallback", True)):
+            _doc_chain.append(paddle_cloud_engine)
+        if (mineru_fallback and mineru_engine is not None
+                and mineru_engine is not primary):
+            _doc_chain.append(mineru_engine)
+
     return OCREngineRouter(
         rapid_engine=rapid,
         primary_engine=primary,
         primary_engine_id=primary_id,
         fallback_engines=fallback_engines,
-        # 文档级兜底：mineru.fallback=true 且 mineru 非主引擎时，熔断后整本改走 MinerU
-        document_fallback=(
-            mineru_engine if (mineru_fallback and mineru_engine is not None
-                              and mineru_engine is not primary) else None
-        ),
+        # 文档级兜底链：逐页主引擎失败 → 本地链 → 这里（按列表顺序）
+        document_fallback=_doc_chain or None,
         # 本地常驻服务引擎：preheat_local_servers() 批次开始前预热（冷启动 ~3~12s）
         local_server_engines=(
             [("xiaomi", xiaomi_engine)] if xiaomi_engine is not None else []
