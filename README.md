@@ -50,6 +50,11 @@ GUI 用 `venv\Scripts\pythonw.exe`；CLI / 测试用 PATH 上的 `python`
 现行真正要用的 Key：`MINERU_API_KEY`（主引擎）、`SENSENOVA_API_KEY` /
 `STRUCT_LLM_*`（结构层与可选 AI 封面）。GLM / DeepSeek / Qwen-MT 是退役或规划项。
 
+**MinerU 多 Key 轮换**（2026-11-25）：`.env` 里写 `MINERU_API_KEYS=key1,key2,key3`（逗号分隔，
+`MINERU_API_KEY` 仍作兼容的第一把）。只在**鉴权失败 / 额度耗尽**（key 级故障）时自动换下一把；
+云端整体停摆（任务 pending / 超时）**不换 key**——那不是 key 的问题，换了也白烧额度。
+日志只打 key 指纹，不打完整 key。详见 CONTEXT.md 坑点 65。
+
 `config.yaml` 里 `ocr.circuit_breaker.*`、`document_fallback_wait_seconds`、
 `engines.mineru.fallback` 只在**逐页引擎作主引擎**时生效；当前主引擎是文档级
 MinerU，它们不参与决策，切回 `xiaomi-ocr` 等逐页卡即启用。**有代码读取点，不是死配置，别删。**
