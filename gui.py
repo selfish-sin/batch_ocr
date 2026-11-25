@@ -738,6 +738,7 @@ class BatchOCRGUI:
         self._batch_refreshing = False
         self._main_batch_id = None      # 「处理」页签当前批次的 batch_id
         self._max_concurrent_batches = 4
+        self._quitting = False          # 退出竞态兜底：Popen 返回后若已退出立即杀掉
         self._last_settlement = None   # 上批结算快照（settlement_snapshot），「完成记录」入口用
         self._quota_line = None        # (text, level) MinerU 剩余额度行缓存，start/finish/弹窗时刷新
         self.start_time = None
@@ -823,6 +824,7 @@ class BatchOCRGUI:
     def _quit_app(self):
         """真正退出：清理所有子进程后退出（托盘菜单「退出」/ 未开托盘时关闭窗口）。"""
         self._stop_requested = True
+        self._quitting = True
         # 多批次并行：主批次 + 批次页签启动的每一批都要杀进程树，避免退出后残留
         procs, seen = [], set()
         for proc in [self.process] + [t.get("process") for t in
@@ -2820,6 +2822,12 @@ class BatchOCRGUI:
             self.root.after(0, lambda: self._finish_batch_task(task, "启动失败"))
             return
         task["process"] = proc
+        if getattr(self, "_quitting", False):
+            # 同上：退出竞态兜底
+            try:
+                proc.kill()
+            except Exception:
+                pass
         self._append_batch_log(
             batch_id, f"PID={proc.pid} 已启动（引擎 {task['primary']}）\n", "success")
 
@@ -3495,6 +3503,13 @@ class BatchOCRGUI:
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # 退出竞态兜底：点「退出」正好卡在 Popen 返回前后时，_quit_app 抓不到
+            # 这个刚出生的进程，这里补一刀，保证退出后无残留子进程。
+            if getattr(self, "_quitting", False):
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
 
             # 记录本批次实际发给子进程的文件（用于 _finish 续跑判断和 × 删除限制）
             self._batch_paths = {
