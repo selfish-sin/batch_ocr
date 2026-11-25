@@ -3454,7 +3454,7 @@ class BatchOCRGUI:
 
             plan = estimate_batch_plan(
                 files, pages, sizes=sizes,
-                document_level=("mineru" in slot.lower()),
+                document_level=("mineru" in slot.lower() or "paddle-cloud" in slot.lower()),
                 cap=DAILY_FILE_CAP, used=used,
                 sec_per_page=sec_per_page, history_runs=hist_runs)
             text = "\n".join(format_batch_preview(plan)) + "\n"
@@ -5798,7 +5798,7 @@ class BatchOCRGUI:
     # 送图编码由卡片控制的引擎（其余引擎本地直接读原图，编码设置无意义）
     IMG_QUALITY_ENGINES = {"xiaomi-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
-    PRECISION_DOC_LEVEL = {"mineru-ocr"}
+    PRECISION_DOC_LEVEL = {"mineru-ocr", "paddle-cloud"}
     # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
         "xiaomi-ocr": "120 DPI",

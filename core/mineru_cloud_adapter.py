@@ -19,6 +19,7 @@ import time
 from datetime import datetime, timedelta
 from typing import Dict
 
+from core.engine_lanes import get_window
 from core.mineru_api import MinerUApiError, MinerUClient
 from core.rate_limiter import RateLimiter
 
@@ -70,7 +71,8 @@ class MinerUCloudEngine:
                  transient_cooldown_sec=30.0,
                  timeout_cooldown_cap_sec=1800.0,
                  probe_task_timeout_sec=600.0,
-                 api_keys=None):
+                 api_keys=None,
+                 account="mineru-main"):
         # Key 池：显式 api_keys > MINERU_API_KEYS（逗号分隔） > MINERU_API_KEY（单把）。
         # Key 只进 .env，绝不进 git 跟踪文件。
         pool = [k.strip() for k in (api_keys or []) if k and k.strip()]
@@ -125,6 +127,9 @@ class MinerUCloudEngine:
         self._cooldown_until = 0.0
         self._usage_log: list[dict] = []
         self._usage_lock = threading.Lock()
+        # 账号级书锁：MinerU 内部块并发保持现状（sliding），但一本书没跑完
+        # 不允许另一本书进入同一账号窗口。
+        self.window = get_window(account, max_concurrent, "sliding")
 
     # ---------- 记账 ----------
 
@@ -186,7 +191,9 @@ class MinerUCloudEngine:
         t0 = time.time()
         self.limiter.acquire()
         try:
-            pages, errors = self.client.parse_pdf(filepath, page_nums, assets_dir=assets_dir)
+            with self.window.book():
+                pages, errors = self.client.parse_pdf(
+                    filepath, page_nums, assets_dir=assets_dir)
             ok = bool(pages)
             elapsed = time.time() - t0
             # 本次实际提交了几份文件（多块/重试都会翻倍）。额度按份计费，

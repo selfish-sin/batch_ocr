@@ -1,0 +1,249 @@
+"""文档级上传窗口 / 书级暂停 / 按书选模型 基元测试（不联网）。"""
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from core.engine_lanes import (DocumentWindow, OutputPool, PauseController,
+                               WindowRegistry, WindowStopped,
+                               group_files_by_card, norm_file_key,
+                               read_engine_manifest, resolve_card_for)
+from core.paddleocr_api import PaddleApiError, PaddleOCRClient
+
+
+class DocumentWindowTests(unittest.TestCase):
+    def setUp(self):
+        WindowRegistry.reset()
+
+    def tearDown(self):
+        WindowRegistry.reset()
+
+    def test_barrier_waits_group_before_next(self):
+        """3 块、窗口 2：第 3 块必须等前 2 块都完成后再开始。"""
+        win = DocumentWindow("acc", max_inflight=2, mode="barrier")
+        lock = threading.Lock()
+        running = {"now": 0, "peak": 0}
+        spans = {}
+
+        def fn(chunk):
+            with lock:
+                running["now"] += 1
+                running["peak"] = max(running["peak"], running["now"])
+                spans.setdefault(chunk, {})["start"] = time.time()
+            time.sleep(0.08)
+            with lock:
+                running["now"] -= 1
+                spans[chunk]["end"] = time.time()
+            return chunk
+
+        with win.book():
+            results, stopped = win.map([1, 2, 3], fn)
+
+        self.assertIsNone(stopped)
+        self.assertEqual([r[0] for r in results], [1, 2, 3])
+        self.assertLessEqual(running["peak"], 2, "在飞块数不得超过窗口宽度")
+        first_group_end = max(spans[1]["end"], spans[2]["end"])
+        self.assertGreaterEqual(spans[3]["start"], first_group_end,
+                                "第 3 块必须在第 1/2 块都返回后才提交")
+
+    def test_book_is_atomic(self):
+        """书 A 未释放 book() 时，书 B 的 book() 必须阻塞。"""
+        win = DocumentWindow("acc", max_inflight=2, mode="barrier")
+        held = threading.Event()
+        release = threading.Event()
+        entered_b = threading.Event()
+
+        def holder():
+            with win.book():
+                held.set()
+                release.wait(timeout=2)
+
+        t1 = threading.Thread(target=holder, daemon=True)
+        t1.start()
+        self.assertTrue(held.wait(timeout=1))
+
+        def second():
+            with win.book():
+                entered_b.set()
+
+        t2 = threading.Thread(target=second, daemon=True)
+        t2.start()
+        self.assertFalse(entered_b.wait(timeout=0.2), "书 B 不得与书 A 并行")
+        release.set()
+        self.assertTrue(entered_b.wait(timeout=1))
+        t1.join(timeout=1)
+        t2.join(timeout=1)
+
+    def test_registry_reuses_same_window(self):
+        a = WindowRegistry.get("paddle-main", 2, "barrier")
+        b = WindowRegistry.get("paddle-main", 2, "barrier")
+        self.assertIs(a, b)
+
+
+class PaddleWindowTests(unittest.TestCase):
+    @staticmethod
+    def _client(**kw):
+        kw.setdefault("max_inflight_jobs", 2)
+        return PaddleOCRClient(token="t", chunk_pages=1, poll_interval=1,
+                               task_timeout=30, window_mode="barrier", **kw)
+
+    def test_quota_stops_remaining(self):
+        """第 1 组撞 429 后，剩余块不再提交，全部记 quota_error。"""
+        c = self._client()
+        calls = []
+
+        def fake(pdf_path, chunk, assets):
+            calls.append(chunk[0])
+            raise PaddleApiError("当日额度已用尽", "quota_error")
+
+        c._parse_chunk = fake
+        pages, errors = c.parse_pdf("x.pdf", [1, 2, 3, 4, 5], assets_dir=None)
+
+        self.assertEqual(pages, {})
+        self.assertEqual(len(calls), 2, "窗口 2：只应提交第一组两块")
+        self.assertEqual(set(errors), {1, 2, 3, 4, 5})
+        for pn in (3, 4, 5):
+            self.assertTrue(errors[pn].startswith("quota_error:"),
+                            errors[pn])
+
+    def test_timeout_stops_remaining(self):
+        c = self._client()
+        calls = []
+
+        def fake(pdf_path, chunk, assets):
+            calls.append(chunk[0])
+            raise PaddleApiError("轮询超时", "timeout")
+
+        c._parse_chunk = fake
+        _, errors = c.parse_pdf("x.pdf", [1, 2, 3], assets_dir=None)
+
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(v.startswith("timeout:") for v in errors.values()))
+
+    def test_stop_check_blocks_before_any_submit(self):
+        c = self._client(stop_check=lambda: "quota_error")
+        calls = []
+        c._parse_chunk = lambda pdf_path, chunk, assets: calls.append(chunk) or {}
+        _, errors = c.parse_pdf("x.pdf", [1, 2, 3], assets_dir=None)
+        self.assertEqual(calls, [])
+        self.assertTrue(all(v.startswith("quota_error:") for v in errors.values()))
+
+    def test_missing_token_raises(self):
+        with mock.patch.dict("os.environ", {"PADDLEOCR_API_TOKEN": ""},
+                             clear=False):
+            c = PaddleOCRClient(token="", max_inflight_jobs=2)
+        with self.assertRaises(PaddleApiError) as ctx:
+            c.parse_pdf("x.pdf", [1])
+        self.assertEqual(ctx.exception.error_type, "missing_api_key")
+
+
+class ManifestTests(unittest.TestCase):
+    def test_manifest_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            mf = os.path.join(td, "m.json")
+            with open(mf, "w", encoding="utf-8") as fh:
+                fh.write('{"version":1,"default":"xf-ocr","files":'
+                         '{"a.pdf":"paddle-cloud"}}')
+            default, mapping = read_engine_manifest(mf)
+            self.assertEqual(default, "xf-ocr")
+            self.assertEqual(mapping[norm_file_key(os.path.join(td, "a.pdf"))],
+                             "paddle-cloud")
+
+            self.assertEqual(resolve_card_for(os.path.join(td, "a.pdf"), mapping,
+                                              None, default), "paddle-cloud")
+            self.assertEqual(resolve_card_for(os.path.join(td, "b.pdf"), mapping,
+                                              None, default), "xf-ocr")
+            self.assertEqual(resolve_card_for(os.path.join(td, "b.pdf"), mapping,
+                                              "xiaomi-ocr", default), "xiaomi-ocr")
+
+    def test_manifest_bad_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            mf = os.path.join(td, "bad.json")
+            with open(mf, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            with self.assertRaises(ValueError):
+                read_engine_manifest(mf)
+
+    def test_group_files_by_card_keeps_order(self):
+        groups = group_files_by_card(
+            [("a", None), ("b", "paddle-cloud"), ("c", None), ("d", "paddle-cloud")],
+            default_card="xf-ocr")
+        self.assertEqual(groups["xf-ocr"], ["a", "c"])
+        self.assertEqual(groups["paddle-cloud"], ["b", "d"])
+
+
+class DatabaseEngineColumnTests(unittest.TestCase):
+    def test_file_engine_roundtrip(self):
+        from core.database import Database
+
+        with tempfile.TemporaryDirectory() as td:
+            book = os.path.join(td, "book.pdf")
+            with open(book, "wb") as fh:
+                fh.write(b"%PDF-1.4 test")
+            db = Database(os.path.join(td, "batch_ocr.db"))
+            try:
+                fid = db.add_file(book)["id"]
+                self.assertIsNone(db.get_file_engine(fid))
+                db.set_file_engine(fid, "paddle-cloud")
+                self.assertEqual(db.get_file_engine(fid), "paddle-cloud")
+                db.set_file_engine(fid, "")
+                self.assertIsNone(db.get_file_engine(fid))
+            finally:
+                db.close()
+
+
+class PauseControllerTests(unittest.TestCase):
+    def test_pause_book_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            sig = os.path.join(td, ".pause_signal")
+            stages = []
+            pc = PauseController(sig, poll_interval=0.02,
+                                 status_cb=lambda stage, **kw: stages.append(stage))
+            pc.request()
+            out = {}
+
+            def worker():
+                out["paused"] = pc.wait_if_paused(file="a.pdf")
+
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            time.sleep(0.1)
+            self.assertTrue(t.is_alive(), "暂停中不得越过书边界")
+            self.assertIn("暂停中", stages)
+            self.assertIn("暂停", stages)
+            pc.resume()
+            t.join(timeout=1)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(out.get("paused"))
+            self.assertIn("继续", stages)
+
+    def test_no_pause_returns_false(self):
+        with tempfile.TemporaryDirectory() as td:
+            sig = os.path.join(td, ".pause_signal")
+            pc = PauseController(sig, poll_interval=0.01)
+            self.assertFalse(pc.wait_if_paused())
+
+    def test_clear_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            sig = os.path.join(td, ".pause_signal")
+            with open(sig, "w", encoding="utf-8") as fh:
+                fh.write("1")
+            PauseController.clear_stale(sig)
+            self.assertFalse(os.path.exists(sig))
+
+
+class OutputPoolTests(unittest.TestCase):
+    def test_submit_is_async_and_collectable(self):
+        pool = OutputPool(max_workers=1)
+        t0 = time.time()
+        fut = pool.submit(lambda: (time.sleep(0.15), "done")[1])
+        self.assertLess(time.time() - t0, 0.1, "submit 不得阻塞识别 lane")
+        pool.shutdown(wait=True)
+        self.assertEqual(fut.result(), "done")
+
+
+if __name__ == "__main__":
+    unittest.main()

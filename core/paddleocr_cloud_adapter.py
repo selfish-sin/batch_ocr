@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Dict, Optional
 
+from core.engine_lanes import get_window
 from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.paddleocr_api import (DAILY_PAGE_CAP, DEFAULT_MODEL, MAX_PAGES_PER_JOB,
                                 PaddleApiError, PaddleOCRClient)
@@ -44,7 +45,10 @@ class PaddleCloudEngine:
                  transient_cooldown_sec: float = 30.0,
                  timeout_cooldown_cap_sec: float = 1800.0,
                  probe_task_timeout_sec: float = 600.0,
-                 cancel_check=None):
+                 cancel_check=None,
+                 account: str = "paddle-main",
+                 max_inflight_jobs: int = 2,
+                 window_mode: str = "barrier"):
         self.client = PaddleOCRClient(
             token=token or "",
             model=model,
@@ -53,7 +57,14 @@ class PaddleCloudEngine:
             task_timeout=task_timeout,
             pending_abort_sec=pending_abort_sec,
             cancel_check=cancel_check,
+            max_inflight_jobs=max_inflight_jobs,
+            window_mode=window_mode,
         )
+        # 账号级书锁 + 同书块窗口：同一 Paddle 账号一次只跑一本书，
+        # 书内最多 max_inflight_jobs 个块在飞（barrier 等齐再下一组）。
+        self.window = get_window(account, max_inflight_jobs, window_mode)
+        # 每块提交前问一次账号是否仍可用（额度冷却 / Key 失效后立即停传）
+        self.client.stop_check = lambda: self.available
         self.token = self.client.token
         self.model = self.client.model
         self.requires_single_worker = True   # 每本书内块串行；避免多书抢同一账号额度
@@ -117,8 +128,10 @@ class PaddleCloudEngine:
 
         t0 = time.time()
         try:
-            pages, errors = self.client.parse_pdf(filepath, page_nums,
-                                                  assets_dir=assets_dir)
+            # 同一账号一次只允许一本书提交：书全部块返回并落库后才放行下一本。
+            with self.window.book():
+                pages, errors = self.client.parse_pdf(
+                    filepath, page_nums, assets_dir=assets_dir)
             elapsed = time.time() - t0
             chunks = max(1, int(getattr(self.client, "submissions_this_call", 0) or 1))
             ok = bool(pages)

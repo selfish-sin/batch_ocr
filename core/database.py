@@ -138,6 +138,8 @@ class Database:
                 # 多批次并行：一条文件记录归属哪个批次（--batch-id）。
                 # 老库补列后历史行是 NULL，list_batches 归到空批次。
                 "batch_id": "TEXT",
+                # 按书选模型：用户为该文件选择的 OCR 卡片 id；NULL = 跟随批次默认。
+                "ocr_card": "TEXT",
             },
             "pages": {
                 "ocr_words_json": "TEXT",
@@ -339,6 +341,26 @@ class Database:
             "UPDATE files SET batch_id=?, updated_at=? WHERE id=?",
             (batch_id, datetime.now().isoformat(), int(file_id))
         )
+
+    # ===== 按书选模型 =====
+
+    def set_file_engine(self, file_id, card_id):
+        """记录该文件选择的 OCR 卡片；空值写 NULL（回退批次默认）。"""
+        value = (card_id or "").strip() or None
+        self._exec(
+            "UPDATE files SET ocr_card=?, updated_at=? WHERE id=?",
+            (value, datetime.now().isoformat(), int(file_id))
+        )
+
+    def get_file_engine(self, file_id) -> str | None:
+        """读取该文件选择的 OCR 卡片；未选择/老记录返回 None。"""
+        row = self._exec(
+            "SELECT ocr_card FROM files WHERE id=?", (int(file_id),)
+        ).fetchone()
+        if not row:
+            return None
+        value = (row[0] or "").strip()
+        return value or None
 
     def list_batches(self):
         """按批次聚合进度（未打标识的历史行归到空批次 ''）。
