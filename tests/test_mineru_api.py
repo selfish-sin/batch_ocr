@@ -404,8 +404,10 @@ class ClientRequestFlowTests(unittest.TestCase):
         self.assertEqual(eng.client.max_concurrent, 3)
 
     def test_no_api_key_raises(self):
-        # 显式清空环境变量：同进程其他测试可能 import main 触发 load_env 注入真实 key
-        with patch.dict(os.environ, {"MINERU_API_KEY": ""}, clear=False):
+        # 显式清空两个环境变量：同进程其他测试可能 import main 触发 load_env 注入真实 key；
+        # 2026-11-25 起池（MINERU_API_KEYS）优先于单 key，只清 MINERU_API_KEY 会漏
+        with patch.dict(os.environ, {"MINERU_API_KEY": "", "MINERU_API_KEYS": ""},
+                        clear=False):
             c = MinerUClient(api_key="")
             with self.assertRaises(MinerUApiError) as ctx:
                 c.parse_pdf("book.pdf", [1])

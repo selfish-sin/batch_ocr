@@ -4613,7 +4613,15 @@ class BatchOCRGUI:
         mineru_card = next((c for c in self.cards.get("visual_cards", [])
                             if c.get("id") == "mineru-ocr"), None)
         if mineru_card and mineru_card.get("api_key"):
-            _set_env("MINERU_API_KEY", mineru_card.get("api_key", ""))
+            new_key = mineru_card.get("api_key", "").strip()
+            pooled = self._env_value("MINERU_API_KEYS")
+            if pooled:
+                # 池优先于单 key：界面改的 key 必须落到池的第一位，否则 MINERU_API_KEYS
+                # 存在时这次修改会被静默忽略（2026-11-25 对齐客户端取 key 的优先级）
+                rest = [k.strip() for k in pooled.split(",")
+                        if k.strip() and k.strip() != new_key]
+                _set_env("MINERU_API_KEYS", ",".join([new_key] + rest))
+            _set_env("MINERU_API_KEY", new_key)
 
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(env_lines) + "\n")
@@ -4629,8 +4637,9 @@ class BatchOCRGUI:
         return [c["id"] for c in self.cards.get("visual_cards", [])]
 
     # 卡片 id → .env 变量名（Key 只存 .env，卡片 api_key 留空时凭此判定"已配置"）
+    # 值为元组时按顺序取第一个非空：MinerU 现在池（MINERU_API_KEYS）优先于单 key
     _ENV_KEY_FOR_CARD = {
-        "mineru-ocr": "MINERU_API_KEY",
+        "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     }
 
     def _env_value(self, name):
@@ -4652,8 +4661,16 @@ class BatchOCRGUI:
 
     def _card_env_key(self, card):
         """卡片在 .env 中对应的 API Key（无映射则为空串）。"""
-        env_name = self._ENV_KEY_FOR_CARD.get(card.get("id"))
-        return self._env_value(env_name) if env_name else ""
+        env_names = self._ENV_KEY_FOR_CARD.get(card.get("id"))
+        if not env_names:
+            return ""
+        if isinstance(env_names, str):
+            env_names = (env_names,)
+        for name in env_names:
+            value = self._env_value(name)
+            if value:
+                return value
+        return ""
 
     def _card_has_key(self, card):
         """卡片是否已配置 Key：本地引擎恒有；卡片 api_key 或 .env 中命中即算已配置。"""

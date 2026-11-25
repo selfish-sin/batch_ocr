@@ -531,6 +531,9 @@ class MinerUClient:
         self._key_index = 0
         # 本次进程内已判定不可用的 key（鉴权失败/额度耗尽）——不再回头用
         self._dead_keys: set = set()
+        # 判死/切 key 会在多块并行上传时被多个线程同时触发（max_concurrent>=2），
+        # 无锁会互相覆盖 _key_index，还会把别的线程刚换上的好 key 误判死
+        self._key_lock = threading.RLock()
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.model_version = model_version or "vlm"
         self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
@@ -554,14 +557,16 @@ class MinerUClient:
     @property
     def available(self) -> bool:
         """还有可用的 key 吗（池里至少一把没被判死）。"""
-        return any(i not in self._dead_keys for i in range(len(self.api_keys)))
+        with self._key_lock:
+            return any(i not in self._dead_keys for i in range(len(self.api_keys)))
 
     @property
     def api_key(self) -> str:
         """当前这把 key（保持旧接口不变，调用方无需改）。"""
         if not self.api_keys:
             return ""
-        return self.api_keys[self._key_index % len(self.api_keys)]
+        with self._key_lock:
+            return self.api_keys[self._key_index % len(self.api_keys)]
 
     @property
     def key_fingerprint(self) -> str:
@@ -577,19 +582,20 @@ class MinerUClient:
         （11-24 夜实测：两把 key 同时 pending = 服务端停摆，不是 key 的问题）。
         池里没有别的可用 key 时返回 False，让上层按原逻辑失败/降级。
         """
-        n = len(self.api_keys)
-        if n <= 1:
+        with self._key_lock:
+            n = len(self.api_keys)
+            if n <= 1:
+                return False
+            cur = self._key_index % n
+            for step in range(1, n):
+                idx = (cur + step) % n
+                if idx in self._dead_keys:
+                    continue
+                self._key_index = idx
+                logger.warning("MinerU 换 key：%s → %s（原因：%s）",
+                               self._fingerprint_of(cur), self._fingerprint_of(idx), reason)
+                return True
             return False
-        cur = self._key_index % n
-        for step in range(1, n):
-            idx = (cur + step) % n
-            if idx in self._dead_keys:
-                continue
-            self._key_index = idx
-            logger.warning("MinerU 换 key：%s → %s（原因：%s）",
-                           self._fingerprint_of(cur), self._fingerprint_of(idx), reason)
-            return True
-        return False
 
     def _fingerprint_of(self, idx: int) -> str:
         if not self.api_keys:
@@ -597,13 +603,22 @@ class MinerUClient:
         k = self.api_keys[idx % len(self.api_keys)]
         return (k[:8] + "…") if k else "(none)"
 
-    def _mark_key_dead(self, reason: str) -> None:
-        """把当前 key 标记为本次进程内不可用，并尝试切到下一把。"""
-        idx = self._key_index % len(self.api_keys) if self.api_keys else -1
-        if idx >= 0:
+    def _mark_key_dead(self, reason: str, key: str | None = None) -> bool:
+        """把实际失败的 key 判死（本次进程内不再用），并尝试切到下一把。
+
+        key: 该次请求真正用的那把。并发下不能用「当前索引」猜，否则会把
+             另一个线程刚换上的好 key 误判死；找不到时退回当前 key。
+        返回: 判死后池里是否还有可用 key（False 时调用方应直接失败）。
+        """
+        with self._key_lock:
+            if not self.api_keys:
+                return False
+            target = key if key in self.api_keys else self.api_key
+            idx = self.api_keys.index(target)
             self._dead_keys.add(idx)
             logger.warning("MinerU key 判死：%s（原因：%s）", self._fingerprint_of(idx), reason)
-        self._rotate_key(reason)
+            self._rotate_key(reason)
+            return self.available
 
     # ---------- 主入口 ----------
 
@@ -809,7 +824,8 @@ class MinerUClient:
 
     def _request_upload_urls(self, name: str, data_id: str) -> Tuple[str, str]:
         url = f"{self.base_url}/api/v4/file-urls/batch"
-        headers = {"Authorization": f"Bearer {self.api_key}",
+        key = self.api_key
+        headers = {"Authorization": f"Bearer {key}",
                    "Content-Type": "application/json"}
         payload = {"files": [{"name": name, "data_id": data_id}],
                    "model_version": self.model_version}
@@ -824,8 +840,11 @@ class MinerUClient:
         if resp.status_code >= 300:
             err = classify_llm_error(resp.status_code, resp.text,
                                      has_api_key=self.available, code_prefix="mineru")
-            # 鉴权失败 / 额度耗尽 = key 级故障 → 换一把重试（池里还有别的才换）
-            if err["error_type"] in _KEY_LEVEL_ERRORS and self._rotate_key(err["error_type"]):
+            # 鉴权失败 / 额度耗尽 = key 级故障 → 先把这把判死，再换下一把重试。
+            # 必须判死：否则池里的坏 key 会被反复轮回来，递归到栈溢出
+            # （2026-11-25 复现：2 把 key 持续 401 → 近千次请求后 RecursionError）。
+            if (err["error_type"] in _KEY_LEVEL_ERRORS
+                    and self._mark_key_dead(err["error_type"], key)):
                 return self._request_upload_urls(name, data_id)
             raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
         try:
@@ -877,10 +896,13 @@ class MinerUClient:
 
     def _poll_batch(self, batch_id: str) -> Dict:
         url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
-        headers = {"Authorization": f"Bearer {self.api_key}"}
         t0 = time.time()
         interval = self.poll_interval
         while time.time() - t0 < self.task_timeout:
+            # headers 必须每轮重算：换 key 后仍发旧 key 会一直 401，
+            # 且循环里没有 sleep，等于在整个 task_timeout 内空转打接口。
+            key = self.api_key
+            headers = {"Authorization": f"Bearer {key}"}
             # 文档级调用是一段无返回的长阻塞（正常几十秒~几十分钟），
             # 逐页循环里的跳过检查在这里够不着——不接进来，用户点「跳过/停止」
             # 后 GUI 会一直看着像卡死，直到这一本跑完才生效。
@@ -905,9 +927,10 @@ class MinerUClient:
                 continue
             if resp.status_code >= 300:
                 err = classify_llm_error(resp.status_code, resp.text, code_prefix="mineru")
-                # 鉴权失败 = key 级故障 → 换一把继续轮询（batch_id 是账号级还是 key 级？
-                # 同一 batch_id 用另一把 key 仍能取到结果——实测三把 key 各自独立建任务）
-                if err["error_type"] in _KEY_LEVEL_ERRORS and self._rotate_key(err["error_type"]):
+                # 鉴权失败 = key 级故障 → 判死这把 key 再换下一把（下一轮用新 headers）。
+                # 判死保证最多换「池大小」次，池空立即失败，不会无限轮询。
+                if (err["error_type"] in _KEY_LEVEL_ERRORS
+                        and self._mark_key_dead(err["error_type"], key)):
                     continue
                 raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
             try:
