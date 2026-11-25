@@ -1,6 +1,6 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
-import os, sys, json, subprocess, threading, time, re
+import os, sys, json, subprocess, threading, time, re, sqlite3
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
@@ -130,6 +130,31 @@ def _load_gui_config():
         return {"tray": tray, "notifications": notif, "batches": batches}
     except Exception:
         return default
+
+
+# 本地逐页引擎（多批共用一份，允许并行；排队即可）。
+# 口径与 config.yaml 的 ocr.fallback_order 一致——那张表就是本地兜底链，
+# 改引擎归属只改 config，不要在这里另立一份名单。
+_LOCAL_OCR_FALLBACK = ("xiaomi-ocr", "paddleocr", "rapid-ocr")
+_local_ocr_cache = None
+
+
+def _local_ocr_ids():
+    global _local_ocr_cache
+    if _local_ocr_cache is not None:
+        return _local_ocr_cache
+    ids = None
+    try:
+        import yaml
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        order = ((cfg.get("ocr") or {}).get("fallback_order")) or []
+        ids = {str(x).strip() for x in order if str(x).strip()}
+    except Exception:
+        ids = None
+    _local_ocr_cache = frozenset(ids or _LOCAL_OCR_FALLBACK)
+    return _local_ocr_cache
+
 
 def normalize_key_pool(items):
     """收敛 API Key 池：接受 .env 原始串或字符串列表，去空白/去重、保序。
@@ -710,7 +735,6 @@ class BatchOCRGUI:
         # tasks: batch_id -> {process, input, output, primary, status, is_main, ui...}
         self.tasks = {}
         self._batch_queue = []          # 超并发上限后排队等待启动的 batch_id
-        self._batch_dbs = {}            # 输出目录 -> Database（只读批次进度）
         self._batch_refreshing = False
         self._main_batch_id = None      # 「处理」页签当前批次的 batch_id
         self._max_concurrent_batches = 4
@@ -812,11 +836,6 @@ class BatchOCRGUI:
                 proc.kill()
                 subprocess.run(f"taskkill /F /T /PID {pid}",
                                shell=True, capture_output=True, timeout=5)
-            except Exception:
-                pass
-        for db in getattr(self, "_batch_dbs", {}).values():
-            try:
-                db.close()
             except Exception:
                 pass
 
@@ -2183,9 +2202,31 @@ class BatchOCRGUI:
                     "要重跑：取消「自动跳过已完成」，或用结算页「重新处理」。")
                 return
 
+        # 主批次也过同一道闸：同引擎并发 = 抢额度，同目录清单重叠 = 重复上传。
+        # 检查在建行/置 running 之前做，被拦下时界面保持「未启动」，不出现假运行态。
+        card_id_now = self.slot_vars["ocr"].get().strip() if hasattr(self, "slot_vars") else ""
+        probe_id = (getattr(self, "_main_batch_id", None)
+                    if (auto_cont and getattr(self, "_main_batch_id", None))
+                    else self._derive_batch_id(self.input_var.get()))
+        probe = {"batch_id": probe_id, "input": self.input_var.get(),
+                 "output": self.output_var.get(), "primary": card_id_now,
+                 "is_main": True}
+        conflict = self._batch_engine_conflict(probe)
+        overlap = self._batch_input_overlap(probe) if not conflict else None
+        if conflict or overlap:
+            if conflict:
+                msg = (f"引擎 {card_id_now} 正在批次「{conflict}」上使用。\n"
+                       "云引擎不能同时跑两批（会互抢额度/限流），"
+                       "请先停下该批或换引擎。")
+            else:
+                msg = (f"本次清单与运行中的批次「{overlap}」有交集（同一输出目录）。\n"
+                       "同一本书被两个进程同时处理会重复上传、重复计费，已取消。")
+            self._append_log("⚠ " + msg.replace("\n", " ") + "\n", "warning")
+            self._ask_main_thread("批次冲突，未启动", msg)
+            return
+
         # 注册到「批次」面板：主批次也是多批次里的一行，进度/停止与其他批一致。
         # 自动续跑沿用同一 batch_id，否则续跑那一截的进度会丢。
-        card_id_now = self.slot_vars["ocr"].get().strip() if hasattr(self, "slot_vars") else ""
         if auto_cont and getattr(self, "_main_batch_id", None):
             self._main_batch_id = self._register_batch_task(
                 self._main_batch_id, self.input_var.get(), self.output_var.get(),
@@ -2588,6 +2629,87 @@ class BatchOCRGUI:
                 n += 1
         return n
 
+    # ─── 防灾难：云引擎不重复 + 清单不重叠 ───────────────────
+
+    @staticmethod
+    def _norm_path(p):
+        return os.path.normcase(os.path.abspath(str(p)))
+
+    @classmethod
+    def _paths_overlap(cls, a, b):
+        """同一路径，或一方是另一方的父目录（目录 ⊃ 文件/子目录）。"""
+        if a == b:
+            return True
+        try:
+            return os.path.commonpath([a, b]) in (a, b)
+        except ValueError:      # 跨盘符
+            return False
+
+    def _running_tasks(self):
+        return [t for t in self.tasks.values()
+                if t.get("status") == "运行中" and not t.get("queued")]
+
+    def _batch_engine_conflict(self, task):
+        """同一云引擎不允许两批同时跑；本地引擎设计上就是共享的。
+
+        这是 11-25「多批同时跑互相抢额度、重复上传」的直接防线：
+        「云引擎各自独立」不等于「同一引擎可以开两批」。
+        """
+        engine = (task.get("primary") or "").strip()
+        if not engine or engine in _local_ocr_ids():
+            return None
+        for other in self._running_tasks():
+            if other.get("batch_id") == task.get("batch_id"):
+                continue
+            if (other.get("primary") or "").strip() == engine:
+                return other.get("batch_id")
+        return None
+
+    def _batch_input_overlap(self, task):
+        """同一输出目录下两批清单有交集 → 同一本书会被两个进程重复处理。"""
+        try:
+            my_out = self._norm_path(task.get("output") or "output")
+        except Exception:
+            return None
+        mine = [self._norm_path(p) for p in str(task.get("input") or "").split("|")
+                if p.strip()]
+        if not mine:
+            return None
+        for other in self._running_tasks():
+            if other.get("batch_id") == task.get("batch_id"):
+                continue
+            try:
+                if self._norm_path(other.get("output") or "output") != my_out:
+                    continue
+            except Exception:
+                continue
+            theirs = [self._norm_path(p) for p in str(other.get("input") or "").split("|")
+                      if p.strip()]
+            if any(self._paths_overlap(p, q) for p in theirs for q in mine):
+                return other.get("batch_id")
+        return None
+
+    def _has_same_output_running(self, output, exclude=None):
+        """同输出目录是否已有本 GUI 的批次在跑（决定要不要 --allow-concurrent）。"""
+        try:
+            target = self._norm_path(output or "output")
+        except Exception:
+            return False
+        if self.running and self._norm_path(self.output_var.get()) == target:
+            return True
+        for task in self.tasks.values():
+            if exclude is not None and task.get("batch_id") == exclude.get("batch_id"):
+                continue
+            if task.get("status") != "运行中" or task.get("queued") \
+                    or not task.get("output"):
+                continue
+            try:
+                if self._norm_path(task["output"]) == target:
+                    return True
+            except Exception:
+                continue
+        return False
+
     def _start_batch(self):
         input_str = self.batch_input_var.get().strip()
         if not input_str:
@@ -2603,6 +2725,9 @@ class BatchOCRGUI:
                 "错误", "「处理」页签的环节至少要选一个（识别 / 文档生成）")
             return
         output = self.batch_output_var.get().strip() or self.output_var.get()
+        if not output:
+            messagebox.showerror("错误", "请先选择输出目录")
+            return
         batch_id = self._unique_batch_id(self._derive_batch_id(input_str))
         task = {
             "batch_id": batch_id, "input": input_str, "output": output,
@@ -2610,6 +2735,22 @@ class BatchOCRGUI:
             "user_stopped": False, "started_at": time.time(), "elapsed": 0,
             "is_main": False, "ui": {}, "stages": stages, "formats": formats,
         }
+        # 入队前先拦：同引擎 / 同书重复处理都是 11-25 那类「灾难」的直接成因
+        conflict = self._batch_engine_conflict(task)
+        if conflict:
+            messagebox.showerror(
+                "引擎已被占用",
+                f"引擎 {primary} 正在批次「{conflict}」上使用。\n\n"
+                "云引擎之间必须错开（各自额度/限流/熔断独立），"
+                "本地引擎才能多批共用。请换一个引擎，或等该批结束。")
+            return
+        overlap = self._batch_input_overlap(task)
+        if overlap:
+            messagebox.showerror(
+                "清单与运行中的批次重叠",
+                f"本批清单与批次「{overlap}」有交集（同一输出目录）。\n\n"
+                "同一本书被两个进程同时处理会重复上传、重复计费，已取消。")
+            return
         self.tasks[batch_id] = task
         self._build_batch_row(task)
         self._set_batch_ui(task, name=batch_id, engine=primary)
@@ -2628,6 +2769,20 @@ class BatchOCRGUI:
         self._launch_batch(task)
 
     def _launch_batch(self, task):
+        # 排队期间引擎/清单可能被别的批占用，启动前再核一次（防灾难的最后一道闸）
+        conflict = self._batch_engine_conflict(task)
+        overlap = self._batch_input_overlap(task) if not conflict else None
+        if conflict or overlap:
+            reason = (f"引擎 {task['primary']} 已被批次「{conflict}」占用" if conflict
+                      else f"清单与批次「{overlap}」重叠")
+            task["queued"] = True
+            self._set_batch_status(task, "排队中")
+            if task["batch_id"] not in self._batch_queue:
+                self._batch_queue.append(task["batch_id"])
+            self._append_batch_log(task["batch_id"], f"{reason}，继续排队\n", "warning")
+            self._refresh_queue_label()
+            return
+
         main_py = os.path.join(os.path.dirname(__file__), "main.py")
         task["queued"] = False
         task["started_at"] = time.time()
@@ -2637,7 +2792,10 @@ class BatchOCRGUI:
                 task.get("formats") or ["md"],
                 input_str=task["input"], output_str=task["output"],
                 ocr_card_id=task["primary"], batch_id=task["batch_id"],
-                allow_concurrent=True)
+                # 只有「本 GUI 已在同目录跑另一批」才放行并发；
+                # 否则保留 main.py 的互斥体保护（外部进程在跑时照旧拒绝）。
+                allow_concurrent=self._has_same_output_running(
+                    task["output"], exclude=task))
         except ValueError as exc:
             self._set_batch_status(task, "启动失败")
             self._append_batch_log(task["batch_id"], f"启动失败：{exc}\n", "error")
@@ -2735,13 +2893,24 @@ class BatchOCRGUI:
                 pass
 
     def _drain_batch_queue(self):
+        """放行排队批：跳过硬冲突（同引擎 / 清单重叠）的那几条，避免死循环。"""
         while self._batch_queue and \
                 self._active_batch_count() < self._max_concurrent_batches:
-            batch_id = self._batch_queue.pop(0)
-            task = self.tasks.get(batch_id)
-            if task is None or task.get("status") != "排队中":
-                continue
-            self._launch_batch(task)
+            launched = False
+            for batch_id in list(self._batch_queue):
+                if self._active_batch_count() >= self._max_concurrent_batches:
+                    break
+                task = self.tasks.get(batch_id)
+                if task is None or task.get("status") != "排队中":
+                    self._batch_queue.remove(batch_id)
+                    continue
+                if self._batch_engine_conflict(task) or self._batch_input_overlap(task):
+                    continue
+                self._batch_queue.remove(batch_id)
+                self._launch_batch(task)
+                launched = True
+            if not launched:
+                break
         self._refresh_queue_label()
 
     def _refresh_queue_label(self):
@@ -2751,13 +2920,32 @@ class BatchOCRGUI:
 
     # ─── 进度刷新（DB 按 batch_id 聚合）──────────────────────
 
-    def _batch_db(self, output):
-        key = os.path.abspath(output or "output")
-        db = self._batch_dbs.get(key)
-        if db is None:
-            db = Database(os.path.join(key, "batch_ocr.db"))
-            self._batch_dbs[key] = db
-        return db
+    def _read_batch_summary(self, output, batch_id):
+        """只读聚合一个批次的页进度；库/表还不存在就返回 None。
+
+        刻意不走 Database.__init__——它会跑 journal_mode / 建表 / 迁移 / 建索引，
+        GUI 每 2s 对正在写的库做 DDL 只会制造锁竞争。read-only URI 保证零写入。
+        """
+        db_path = os.path.join(os.path.abspath(output or "output"), "batch_ocr.db")
+        if not os.path.exists(db_path):
+            return None
+        conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True, timeout=2)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS files, "
+                " SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_files, "
+                " SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS error_files, "
+                " COALESCE(SUM(total_pages),0) AS total_pages, "
+                " COALESCE(SUM(processed_pages),0) AS processed_pages "
+                "FROM files WHERE COALESCE(batch_id,'')=?",
+                (batch_id or "",)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        keys = ("files", "done_files", "error_files", "total_pages", "processed_pages")
+        return {k: int(v or 0) for k, v in zip(keys, row)}
 
     def _tick_batch_panel(self):
         try:
@@ -2782,9 +2970,9 @@ class BatchOCRGUI:
             out = []
             for task in targets:
                 try:
-                    summary = self._batch_db(task["output"]).get_batch_summary(
-                        task["batch_id"])
-                    out.append((task["batch_id"], summary))
+                    summary = self._read_batch_summary(task["output"], task["batch_id"])
+                    if summary is not None:
+                        out.append((task["batch_id"], summary))
                 except Exception:
                     pass
 
