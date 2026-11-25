@@ -3243,10 +3243,8 @@ class BatchOCRGUI:
         else:
             icon_lbl = tk.Label(row, text="○", width=2, anchor="e",
                                 bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
-        icon_lbl.pack(side="left")
         name_lbl = tk.Label(row, text=name, anchor="w", bg=T.SURFACE,
                             fg=T.MUTED, font=self._font(8))
-        name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
         rm_img = self._icon("close", 11, T.MUTED)
         if rm_img is not None:
             rm_btn = tk.Label(row, image=rm_img, bg=T.SURFACE, cursor="hand2")
@@ -3265,6 +3263,10 @@ class BatchOCRGUI:
                                   state="disabled" if getattr(self, "running", False) else "readonly",
                                   width=18)
         card_combo.pack(side="right", padx=(0, 6))
+        # ★先 pack 右侧控件、最后 pack 书名：书名很长时 Label 的请求宽度会把
+        #   最后 pack 的下拉框挤成 1px（看起来像「摆设」、点不开）。
+        icon_lbl.pack(side="left")
+        name_lbl.pack(side="left", padx=(2, 0), fill="x", expand=True)
         self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                   "status": "pending", "row": row,
                                   "rm_btn": rm_btn, "path": path,
