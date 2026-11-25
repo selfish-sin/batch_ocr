@@ -103,7 +103,9 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 - **`config ocr.engines.mineru.fallback` 决定 MinerU 是否进文档级兜底链**（2026-11-25 起生效）：`true` 且 MinerU 非主引擎 → 挂进 `document_fallbacks` 的**最后一顺位**（paddle-cloud 之后）；MinerU 自己作主引擎时仍不自我兜底（`_doc_chain` 整条为空，失败页走本地链）。`paddle_cloud.fallback` 同义，控制 Paddle 云是否挂链（顺位 1）。
 - **单文件 200MB 上限按体积自适应切块**（10-10 修复）：原先只按**页数**切（190 页/块），**不看体积**——云端对超限文件是硬拒（`task_failed: file size exceeds limit (200MB)`），白跑一次上传往返不说，整本直接判死。实测 253.8MB/112 页的高清扫描书整本 0 成功。现 `MinerUClient._extract_chunk` 在**上传前**量导出体积（`MAX_FILE_BYTES=200MB`），超了就**按页二分重切**（必要时递归到单页）；单页仍超限则明确报 `bad_request` 交逐页本地链兜底。同书实测：整块 253.8MB → 自动切成 123.7MB + 130.1MB 两块，112 页全覆盖、页码映射不错位。**别再把它当「按页数够了」的事**——扫描件页均体积方差极大，只能按体积切。
 - **文档级引擎不得进逐页调用路径**（10-10 修复）：MinerU 的 `ocr_image` 只是占位（恒返回 `internal_error`「不走逐页 OCR」）。原先 router `ocr_image` 照调不误 → 文档级整本失败后，逐页循环每页一次**假失败** → 连续 5 次推爆熔断 → 30s→60s 冷却空转，整本几百页卡在「跳过主引擎/半开试探」里打转（日志刷屏 `from=mineru to=xiaomi error_type=circuit_breaker`）。现由引擎显式声明 `per_page_supported=False`（MinerUCloudEngine 已加），router 逐页路径据此直接跳过主引擎、**且不计入熔断**（结构上没这接口 ≠ 引擎故障），错误类型记 `document_level_only`。**不靠 `document_level` 推断**：文档级 ≠ 不能逐页（测试替身即反例），所以是独立标志位。
-- **额度按「实际提交份数」记账，不是按 usage 条数**（10-10 修复）：usage 按**文档**记一条，而计费按**文件份数**——多块书、触发重试都会提交多份。原先 `COUNT(*)` 会把 190 页切 2 块的书记成 1 份（253MB 那本修复后正好命中）。现 `MinerUClient.submissions_this_call` 数每次真实上传（`parse_pdf` 开头归零、带锁自增），适配器写进 `extra.chunks`，`get_mineru_daily_files` 改 `SUM(json_extract(extra,'$.chunks'))`，老行/坏 JSON 回落 1 份（保守）。另：引擎不可用的早退分支一次 API 都没发，显式记 `chunks: 0`，否则虚高。
+- **同账号上传窗口（2026-11-26，`core/engine_lanes.py`）**：任一云端账号同一时刻最多 **2 个文档块**在飞；同书 2 块一组 `barrier`（组内等齐才提交下一组），且**一本书没跑完不放行下一本**（账号级 `DocumentWindow.book()`）。`quota/auth/missing_api_key/timeout` 命中后**本书剩余块不再提交**，剩余页统一记该错误类型，避免逐块撞同一账号问题；已提交块不打断。MinerU 与 Paddle 各用独立窗口（`mineru` 仍 `sliding`，Paddle 默认 `barrier`）。**出书（run_output）走 `OutputPool(1)` 与识别 lane 解耦**——书 A 出书未完成时书 B 已开始上传；放行只看「本书块全部返回并落库」，不等本地出书。
+- **书级暂停（2026-11-26）**：GUI「暂停」写项目根 `.pause_signal`；main 在**书边界**（每本书开始前）轮询，当前书剩余块继续跑完、暂停期间零新提交、继续后不重传已完成块。开跑前无条件清陈旧信号（与 `.skip_signal` 同口径）；`[STATUS] stage=暂停中/暂停/继续` 三态，GUI 暂停期间不得判卡死。粒度只有 `book`（`--pause-granularity book`）。
+- **按书选模型（2026-11-26）**：`--file-engines <manifest.json>`（`{"version":1,"default":"xf-ocr","files":{"<绝对/相对路径>":"paddle-cloud"}}`，相对路径按 manifest 目录解析）；优先级 manifest > `files.ocr_card`（续跑沿用用户上次选择）> 批默认（`--primary/--ocr-card/slots.ocr`）。未知卡片或非法 JSON → 退出码 2，不处理任何文件。多卡时 `run_workflow_lanes` 每卡一条 lane：文档级 lane 恒 1 本书、逐页 lane 用 `--workers`；本地引擎（xiaomi/paddleocr/文档级客户端）全进程共享，**Rapid 不共享**（按 lane/worker 线程克隆）。
 - **二分重切：一侧坏掉不能连坐另一侧**（10-10 修复）：`{**f(chunk[:mid]), **f(chunk[mid:])}` 这种写法在左边抛异常时**右边根本不执行**——一个超限单页就能让右半完全合规的页一次云端解析都没跑，整本书退回慢速逐页链。现两侧各自 try，成功的页并入 `ChunkPartialError.pages`（嵌套重切时逐级上抛并合并内层部分结果），`_merge` 只给「真的没拿到结果的页」记 error。
 - **错误类型白名单必须与 `classify_llm_error` 对齐**（10-10 修复）：白名单漏了 `network_error`/`endpoint_error`/`sensitive_content`/`unknown_mineru_error`，这些会被改写成 `unknown` → `_mark_failure` 命中不了任何分支 → **网络故障零冷却，每本书都白跑一次完整上传往返才失败**。另给 `_mark_failure` 补 else 兜底告警，`cancelled`（用户中断）明确不冷却不永久停摆。
 - **部分成功也必须止损**（10-10 修复）：多块书里块 1 成功、块 2 报 `quota_error`/`auth_error` 时，`ok=True` 走成功分支**根本不调 `_mark_failure`**——额度打满/Key 失效要等到「整本全灭」才被发现，当天剩下的书本本白跑上传往返。现 `_stop_types_in(errors)` 扫全量 errors，命中就熔断。
@@ -182,6 +184,7 @@ db 页记录
 | `core/text_utils.py` | words_to_markdown / clean_publish_markdown（**R1-R13 唯一清洗出口**；R3.5 `html_table_to_markdown`、R3.6 `xiaomi_table_to_markdown`、R3.5b/c 云端裸路径与占位标记）；**自有图片引用**（`images/<sha>`，坑点 46）：R3 先摘引用占位再放回、`own_image_names`/`rewrite_own_image_refs`/`resolve_own_image_refs`（按资产目录收口，MD 与 EPUB 共用一份口径）/ inject_heading_anchors_and_toc / strip_markdown（TXT 去语法，纯文本输出专用）/ is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/page_integrity.py` | **页完整性校验单一出口**（2026-11-25）：`check_page_integrity` 只读检测漏页（缺行/越界/重复/乱序）、未归位（本次成功页没落成 done）、假成功（done 空正文）、残留失败标记（done 仍挂 ocr_failed）；main 识别收尾自动清标记并告警、输出前预检与 GUI 重输出护栏共用。改「漏页判定」「去标记」时读，配套 `tests/test_page_integrity.py` |
+| `core/engine_lanes.py` | **文档级上传窗口 / 书级暂停 / lane 基元**（2026-11-26）：`DocumentWindow(account)` 提供 `book()` 书级独占与 `map()` 块级 barrier/sliding 并发（同账号最多 2 块在飞、书原子）；`PauseController` 管 `.pause_signal` 书边界暂停；`OutputPool` 出书解耦；`read_engine_manifest/resolve_card_for/group_files_by_card` 支撑按书选模型。改上传并发、暂停语义、按书选模型时读，配套 `tests/test_engine_lanes.py` |
 | `core/output_identity.py` | OutputTarget/output_target：CLI/GUI 成品归属、命名、锁、暂存发布及指纹缓存（改同名输出、缓存/并发生成/重输出时读）。**改清洗/渲染规则必须 +1 `OUTPUT_RULES_VERSION`**（进指纹，否则规则修了已有书重输出仍报「已跳过」，见坑点 43） |
 | `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline） |
 | `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
@@ -235,6 +238,8 @@ python main.py --input ./pdfs --output ./output
 python main.py --input ./pdfs --output ./output --formats md,epub
 python main.py --input ./pdfs --output ./output --formats md,epub,txt
 python main.py --input ./pdfs --output ./output --ocr-card paddleocr
+python main.py --input ./pdfs --output ./output --file-engines ./output/logs/.engine_map_main.json  # 按书选模型
+python main.py --input ./pdfs --output ./output --pause-granularity book  # 书级暂停（GUI 写 .pause_signal）
 python main.py --input ./pdfs --output ./output --repair-blank   # 0.98 阈值复判空白页
 python gui.py
 
@@ -260,6 +265,7 @@ python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归�
 
 `--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/books/markdown/{name}.md`、`output/books/epub/{name}.epub`、`output/books/txt/{name}.txt`（旧布局由 `output_identity.migrate_legacy_layout` 自动迁移）。
 `--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--force-ocr` 强制硬识别。报告落盘当前由 `GenerateOptions.save_report_path` 控制，CLI 没有 `--save-report` 参数。
+`--file-engines`：按书选模型 manifest（见上文「按书选模型」）；不传＝整批同一张卡，行为与旧版一致。`--pause-granularity`：目前仅 `book`（一本书全部块落库后才停）。GUI 用户清单行级下拉 + 「本批模型」自动生成该 manifest 并追加参数；续跑时 manifest 丢失则回退 `files.ocr_card`。
 
 ## 坑点表（都有回归用例锁定，改相关代码前先看测试）
 

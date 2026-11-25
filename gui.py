@@ -96,6 +96,8 @@ HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
 
 # 跳过当前文件的信号文件路径（main.py 监听这个文件存在就跳过当前文件）
 SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".skip_signal")
+# 书级暂停信号（main.py 只在书边界检查：不打断已提交的云端块）
+PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".pause_signal")
 
 
 MODEL_CARDS_FILE = os.path.join(os.path.dirname(__file__), "model_cards.json")
@@ -1550,6 +1552,11 @@ class BatchOCRGUI:
         self.btn_stop = self._btn(br, "停止", self.stop, "danger", icon="stop")
         self.btn_stop.configure(state="disabled")
         self.btn_stop.pack(side="left", padx=3)
+        # 书级暂停：点一次写信号（当前书跑完后停住），再点一次继续
+        self.btn_pause = self._btn(br, "暂停", self.toggle_pause, "ghost",
+                                   icon="pause")
+        self.btn_pause.configure(state="disabled")
+        self.btn_pause.pack(side="left", padx=3)
         self.btn_skip = self._btn(br, "跳过当前", self.skip_current, "ghost", icon="next")
         self.btn_skip.configure(state="disabled")
         self.btn_skip.pack(side="left", padx=3)
@@ -1590,6 +1597,18 @@ class BatchOCRGUI:
             task_hdr, "清空清单", self._clear_task_list, "ghost", icon="trash")
         self.btn_clear_tasks.pack(side="right")
         self._clear_task_btns.append(self.btn_clear_tasks)
+        # 本批模型：只影响仍为「跟随默认」的行（行级选择优先）
+        self.batch_card_var = tk.StringVar(value="跟随默认")
+        self._batch_card_combo = ttk.Combobox(
+            task_hdr, textvariable=self.batch_card_var,
+            values=[o[0] for o in self._task_card_options()],
+            state="readonly", width=20)
+        self._batch_card_combo.pack(side="right", padx=(0, 6))
+        tk.Label(task_hdr, text="本批模型", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="right", padx=(0, 3))
+        self.btn_row_default = self._btn(
+            task_hdr, "全部跟随默认", self._reset_row_cards, "ghost")
+        self.btn_row_default.pack(side="right", padx=(0, 6))
         self.task_progress_var = tk.StringVar(value="")
         tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
                  fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
@@ -2309,11 +2328,20 @@ class BatchOCRGUI:
 
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
+        self._paused = False
+        try:
+            if os.path.exists(PAUSE_SIGNAL_FILE):
+                os.remove(PAUSE_SIGNAL_FILE)
+        except Exception:
+            pass
         self.running = True; self.start_time = time.time()
         for btn in getattr(self, "_clear_task_btns", ()):
             btn.configure(state="disabled")
         self.btn_start.config(text=" 加入队列", state="normal")
         self.btn_stop.config(state="normal")
+        self.btn_pause.config(state="normal", text="暂停")
+        self._batch_card_combo.configure(state="disabled")
+        self.btn_row_default.configure(state="disabled")
         self.btn_skip.config(state="normal")
         # 隐藏文件列表区
         if hasattr(self, "_file_list_frame"):
@@ -2337,6 +2365,34 @@ class BatchOCRGUI:
         # 开跑前预览（后台算，不阻塞启动）：要几份 / 额度够不够 / 大概多久。
         threading.Thread(target=self._preview_batch, daemon=True).start()
         threading.Thread(target=self._run_process, daemon=True).start()
+
+    def toggle_pause(self):
+        """书级暂停/继续：写/删 .pause_signal，由 main.py 在书边界生效。"""
+        if not self.running or not self.process:
+            return
+        if os.path.exists(PAUSE_SIGNAL_FILE):
+            try:
+                os.remove(PAUSE_SIGNAL_FILE)
+            except Exception as e:
+                self._append_log(f"继续失败（删暂停信号）: {e}\n", "error")
+                return
+            self._paused = False
+            self.btn_pause.config(text="暂停")
+            self._update_status("处理中...")
+            self._append_log("▶ 已继续：下一本书开始（已完成的书不会重传）\n", "info")
+        else:
+            try:
+                with open(PAUSE_SIGNAL_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(str(int(time.time())))
+            except Exception as e:
+                self._append_log(f"暂停信号写入失败: {e}\n", "error")
+                return
+            self._paused = True
+            self.btn_pause.config(text="继续")
+            self._update_status("暂停中（等待当前书完成）")
+            self._append_log(
+                "⏸ 已请求暂停：当前书剩余块会跑完并落库，之后停住；"
+                "不会打断在传的云端块\n", "warning")
 
     def stop(self):
         # 标记用户主动停止：阻止 _run_process 在子进程被 kill 后触发"异常退出"自动续跑。
@@ -2370,6 +2426,12 @@ class BatchOCRGUI:
                 os.remove(SKIP_SIGNAL_FILE)
         except Exception:
             pass
+        try:
+            if os.path.exists(PAUSE_SIGNAL_FILE):
+                os.remove(PAUSE_SIGNAL_FILE)
+        except Exception:
+            pass
+        self._paused = False
 
         self._append_log("✓ 已停止\n", "success")
         self._finish("已停止")
@@ -2404,11 +2466,25 @@ class BatchOCRGUI:
                                        image=rm_img if rm_img is not None else "",
                                        cursor="hand2")
         self.btn_stop.config(state="disabled")
+        self.btn_pause.config(state="disabled", text="暂停")
+        self._batch_card_combo.configure(state="readonly")
+        self.btn_row_default.configure(state="normal")
+        for _item in self._task_items.values():
+            try:
+                _item.get("card_combo") and _item["card_combo"].configure(state="readonly")
+            except Exception:
+                pass
         self.btn_skip.config(state="disabled", text=" 跳过当前")
+        self._paused = False
         self.progress.stop(); self.progress["mode"] = "determinate"
         try:
             if os.path.exists(SKIP_SIGNAL_FILE):
                 os.remove(SKIP_SIGNAL_FILE)
+        except Exception:
+            pass
+        try:
+            if os.path.exists(PAUSE_SIGNAL_FILE):
+                os.remove(PAUSE_SIGNAL_FILE)
         except Exception:
             pass
 
@@ -3138,6 +3214,23 @@ class BatchOCRGUI:
     _STATUS_TEXT = {"pending": "○", "running": "◐", "done": "✓",
                     "error": "✗", "skipped": "⏭"}
 
+    def _task_card_options(self):
+        """用户清单行级下拉选项：[(显示名, card_id)]，首项「跟随默认」。"""
+        opts = [("跟随默认", "")]
+        seen = set()
+        for c in (getattr(self, "cards", {}) or {}).get("visual_cards", []) or []:
+            cid = (c.get("id") or "").strip()
+            if not cid:
+                continue
+            label = (c.get("name") or cid).strip()
+            if len(label) > 16:
+                label = label[:16] + "…"
+            if label in seen:
+                label = f"{label} [{cid}]"
+            seen.add(label)
+            opts.append((label, cid))
+        return opts
+
     def _add_task_row(self, name, path):
         """在用户清单追加一行；已存在返回 False（三处入队路径共用一份）。"""
         if name in self._task_items:
@@ -3165,12 +3258,43 @@ class BatchOCRGUI:
         progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
                                 fg=T.MUTED, font=self._font(8))
         progress_lbl.pack(side="right", padx=(0, 6))
+        # 行级 OCR 卡片：默认「跟随默认」；运行中禁用（批次已交给子进程）
+        opts = self._task_card_options()
+        card_var = tk.StringVar(value=opts[0][0])
+        card_combo = ttk.Combobox(row, textvariable=card_var, values=[o[0] for o in opts],
+                                  state="disabled" if getattr(self, "running", False) else "readonly",
+                                  width=18)
+        card_combo.pack(side="right", padx=(0, 6))
         self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                   "status": "pending", "row": row,
                                   "rm_btn": rm_btn, "path": path,
-                                  "progress": progress_lbl}
+                                  "progress": progress_lbl,
+                                  "card_var": card_var, "card_combo": card_combo}
+        card_combo.bind("<<ComboboxSelected>>",
+                        lambda e, n=name: self._on_row_card_change(n))
         self._task_order.append(name)
         return True
+
+    def _on_row_card_change(self, filename):
+        item = self._task_items.get(filename)
+        if not item:
+            return
+        label = item["card_var"].get()
+        cid = dict(self._task_card_options()).get(label, "")
+        if cid:
+            self._update_status(f"{filename}: 本卡 {cid}")
+
+    def _reset_row_cards(self):
+        """全部跟随默认：清掉所有行级卡片覆盖。"""
+        if self.running:
+            return
+        first = self._task_card_options()[0][0]
+        for item in self._task_items.values():
+            try:
+                item["card_var"].set(first)
+            except Exception:
+                pass
+        self._update_status("已把用户清单全部设为「跟随默认」")
 
     def _set_task_icon(self, item, status, angle=0):
         """刷新某行的状态图标（不可用时退回字符符号）。"""
@@ -3628,6 +3752,13 @@ class BatchOCRGUI:
                     # 秒数。间隔按 30/60/120s 拉长（原先每 10s 一行、连刷 6 次，
                     # 屏幕上全是重复噪音，却看不出是正常的云端长阻塞）。
                     # 心跳是纯显示，它崩了同样不许终止整批监控（见下方同源注释）。
+                    # 已暂停时子进程本来就不产出：心跳改成明确提示，不判卡死
+                    if getattr(self, "_paused", False):
+                        if stall_count in self._HEARTBEAT_TICKS:
+                            self._append_log(
+                                "  ⏸ 已暂停，等待继续（当前书已完成，未开始新书）\n",
+                                "dim")
+                        continue
                     if stall_count in self._HEARTBEAT_TICKS:
                         try:
                             waited = stall_count * 10
@@ -3735,6 +3866,38 @@ class BatchOCRGUI:
             cmd.append("--force")
         if self.force_ocr_var.get():
             cmd.append("--force-ocr")
+
+        # 按书选模型：行级覆盖写 manifest；未选的行跟随「本批模型」（缺省=槽位）
+        label2id = dict(self._task_card_options())
+        batch_card = label2id.get(
+            self.batch_card_var.get() if hasattr(self, "batch_card_var") else "", "")
+        wanted = {os.path.normcase(os.path.abspath(p))
+                  for p in str(input_str).split("|") if p.strip()}
+        row_cards = {}
+        for item in (getattr(self, "_task_items", {}) or {}).values():
+            path = item.get("path")
+            if not path:
+                continue
+            if wanted and os.path.normcase(os.path.abspath(path)) not in wanted:
+                continue
+            label = item["card_var"].get() if item.get("card_var") else ""
+            cid = label2id.get(label, "")
+            if cid:
+                row_cards[os.path.abspath(path)] = cid
+        if row_cards or batch_card:
+            logs_dir = os.path.join(output_str or os.path.abspath("output"), "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            slug = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(batch_id or "main"))[:40] or "main"
+            manifest_path = os.path.join(logs_dir, f".engine_map_{slug}.json")
+            payload = {"version": 1,
+                       "default": batch_card or ocr_card_id,
+                       "files": row_cards}
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            cmd.extend(["--file-engines", manifest_path])
+            self._append_log(
+                f"  按书选模型: {len(row_cards)} 本指定卡片，默认 {payload['default']}"
+                f"（manifest: {manifest_path}）\n", "info")
         return cmd
 
     def _note_failure_reason(self, reason):
@@ -3751,6 +3914,19 @@ class BatchOCRGUI:
         store = self.__dict__.setdefault("_file_reasons", {})
         record_file_reason(store, fname, reason)
 
+    def _on_pause_status(self, stage):
+        """main.py 的书边界暂停三态（暂停中/暂停/继续）。"""
+        if stage == "继续":
+            self._paused = False
+            self.btn_pause.config(text="暂停")
+            self._update_status("处理中...")
+        elif stage == "暂停":
+            self._paused = True
+            self.btn_pause.config(text="继续")
+            self._update_status("已暂停（等待继续）")
+        else:
+            self._update_status("暂停中（等待当前书完成）")
+
     def _parse_status(self, line):
         m = re.match(r'\[STATUS\]\s+(\{.+\})', line)
         if not m: return
@@ -3764,6 +3940,9 @@ class BatchOCRGUI:
         # 否则只能刷出一个没有信息量的秒数（2026-10-10 用户反馈）
         self._current_stage = stage
         self._current_file = fname or self._current_file
+        if stage in ("暂停中", "暂停", "继续"):
+            self.root.after(0, lambda s=stage: self._on_pause_status(s))
+            return
         if stage == "完成":
             self._refresh_quota_line()  # 每本完成即刷新当日额度，别等整批结束
         if fname and self._task_items:
@@ -4608,6 +4787,15 @@ class BatchOCRGUI:
         if stage == "跳过":
             reason = data.get("reason", "")
             self._append_log(f"  ⏭ 跳过: {filename} {reason}\n", "dim")
+            return
+
+        # ── 暂停/继续 ──
+        if stage in ("暂停中", "暂停", "继续"):
+            text = {"暂停中": "收到暂停请求，等待当前书完成（不打断在传的块）",
+                    "暂停": "已暂停：当前书已完成，未开始新书",
+                    "继续": "已继续：从未完成的书接着跑，已完成的不重传"}[stage]
+            tag = "warning" if stage != "继续" else "info"
+            self._append_log(f"  ⏸ {text}\n", tag)
             return
 
         # ── 其他未知stage ──
