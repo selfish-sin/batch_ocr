@@ -12,6 +12,29 @@ if sys.platform == "win32":
 
 # 跳过当前文件的信号文件路径（与 gui.py 保持一致）
 SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".skip_signal")
+# 书级暂停信号（与 gui.py 保持一致）：存在即暂停，只在书边界生效
+PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pause_signal")
+
+
+class _SkipBatchPreview(Exception):
+    """多 lane 运行时只有首 lane 打批次预览，其余 lane 用这个哨兵跳过。"""
+
+
+def _pause_requested() -> bool:
+    """GUI 是否已请求暂停（只在书边界检查，不打断在飞云端块）。"""
+    try:
+        return os.path.exists(PAUSE_SIGNAL_FILE)
+    except Exception:
+        return False
+
+
+def _clear_pause_signal():
+    """清理暂停信号（启动时清陈旧、停止时清残留）。"""
+    try:
+        if os.path.exists(PAUSE_SIGNAL_FILE):
+            os.remove(PAUSE_SIGNAL_FILE)
+    except Exception:
+        pass
 
 
 def _skip_requested() -> bool:
@@ -33,6 +56,9 @@ def _clear_skip_signal():
 from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
+from core.engine_lanes import (OutputPool, PauseController,
+                               group_files_by_card, read_engine_manifest,
+                               resolve_card_for)
 from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
 from core.paddleocr_adapter import PaddleOCREngine
@@ -1640,10 +1666,14 @@ def format_batch_preview(plan, top=5) -> list[str]:
 def run_workflow(db, ocr, files, output_dir, stages=None,
                  force=False, workers=1,
                  max_retries=2, report_failed_pages=True, force_ocr=False, ocr_workers=1,
-                 denoise=True, max_inflight=0, formats=None):
+                 denoise=True, max_inflight=0, formats=None,
+                 output_pool=None, pause=None, preview=True, show_progress=True):
     """批量执行环节 — 每个文件依次经过指定 stages
 
     formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "epub" / "txt"。
+    output_pool: 非空时 output 环节异步提交（识别不等出书，下一本可立即开始）。
+    pause: PauseController；书边界检查，暂停期间不开始新书。
+    preview/show_progress: 多 lane 并行时只有首 lane 打开，避免重复刷屏。
     """
     stages = stages or ["recognize", "output"]
     formats = list(formats) if formats else ["md"]
@@ -1687,6 +1717,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     # 「按文件/一本一份」会让人把预算算少一个数量级，见 CONTEXT 坑点 61。
     # 预览只写日志：算不准、读不到 DB 都不能挡住批次（同导入期体检的放行口径）。
     try:
+        if not preview:
+            raise _SkipBatchPreview()
         mineru_used = db.get_mineru_daily_files()
         mineru_cap = _mineru_daily_cap()
         # 文档级引擎有两家（MinerU / PaddleOCR 云），计费口径不同：
@@ -1749,6 +1781,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                   f"（剩余 {max(0, _PADDLE_PAGE_CAP - _p_today):,} 页）", flush=True)
         print(f"  [额度] 讯飞 MaaS：今日 {_x_today:,} 页"
               f"（限免至 2026-12-31 10:00，无固定上限）", flush=True)
+    except _SkipBatchPreview:
+        pass
     except Exception as e:
         logger.warning("批次预览 / 当日 MinerU 用量读取失败（不影响处理）: %s", e)
 
@@ -1760,6 +1794,9 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     def do(fp):
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
         worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
+        # 书边界暂停：当前书全部块已落库后才会走到下一本，这里停住不打断在飞块
+        if pause is not None:
+            pause.wait_if_paused(file=Path(fp).name)
         if _skip_requested():
             _clear_skip_signal()
             print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
@@ -1795,6 +1832,13 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                         f"识别未完成 {len(ep)} 页"
                         f"（第 {page_hint(ep)} 页），原因见日志区红色行")
             elif st == "output":
+                if output_pool is not None:
+                    # 出书走独立输出池：识别 lane 立即取下一本书，不占云端窗口
+                    fr["_output_future"] = output_pool.submit(
+                        run_output, db, fp, output_dir, force=force,
+                        formats=formats)
+                    fr["output"] = {"status": "queued"}
+                    break
                 _, res = run_output(db, fp, output_dir, force=force,
                                     formats=formats)
                 fr["output"] = res
@@ -1838,12 +1882,14 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
             return {"file": fp, "error": f"uncaught: {e}"}
 
     if workers <= 1:
-        with tqdm(total=total_pages, desc="处理进度", unit="页") as pbar:
+        with tqdm(total=total_pages, desc="处理进度", unit="页",
+                  disable=not show_progress) as pbar:
             for fp in files:
                 results.append(_safe_do(fp))
                 pbar.update(file_page_counts.get(fp, 1))
     else:
-        with tqdm(total=total_pages, desc="处理进度", unit="页") as pbar:
+        with tqdm(total=total_pages, desc="处理进度", unit="页",
+                  disable=not show_progress) as pbar:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = {ex.submit(_safe_do, fp): fp for fp in files}
                 for fut in as_completed(futs):
@@ -1851,6 +1897,96 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     results.append(fut.result())  # _safe_do 已吞所有异常
                     pbar.update(file_page_counts.get(fp, 1))
     return results
+
+
+def _drain_output_futures(results):
+    """收口 OutputPool 的异步出书结果（识别 lane 早已取走下一本）。"""
+    for r in results or []:
+        if not isinstance(r, dict):
+            continue
+        fut = r.pop("_output_future", None)
+        if fut is None:
+            continue
+        try:
+            res = fut.result()
+        except Exception as e:  # noqa: BLE001 — 出书失败只影响该书结果
+            logger.exception("出书线程异常: %s", r.get("file"))
+            res = {"error": f"output: {e}"}
+        r["output"] = res
+        if isinstance(res, dict) and res.get("error"):
+            r["error"] = r.get("error") or res["error"]
+
+
+def run_workflow_lanes(db, routers, groups, output_dir, *, default_router,
+                       stages=None, workers=1, pause=None, output_pool=None,
+                       **kwargs):
+    """单进程多 lane：每个卡片一个 lane，文档 lane 恒 1 本书、逐页 lane 可并行。
+
+    routers: {card_id: OCREngineRouter}；default_router 供分组键为 None 的书使用。
+    output_pool: 全 lane 共享的 OutputPool（出书与识别解耦，不占云端窗口）。
+    """
+    jobs = [(card_id, list(paths)) for card_id, paths in (groups or {}).items()
+            if paths]
+    results: list[dict] = []
+    results_lock = threading.Lock()
+    lane_errors: list[tuple] = []
+
+    def _lane(idx, card_id, paths):
+        ocr = routers.get(card_id) or default_router
+        if ocr is None:
+            msg = f"卡片 {card_id!r} 无可用的 OCR router"
+            logger.error("%s，跳过 %d 本书", msg, len(paths))
+            with results_lock:
+                lane_errors.append((card_id, msg))
+            return
+        lane_workers = 1 if getattr(ocr, "document_level", False) \
+            else max(1, int(workers or 1))
+        try:
+            part = run_workflow(
+                db, ocr, paths, output_dir, stages=stages, workers=lane_workers,
+                pause=pause, output_pool=output_pool,
+                preview=(idx == 0), show_progress=(idx == 0), **kwargs)
+            with results_lock:
+                results.extend(part)
+        except Exception as e:  # noqa: BLE001 — 单 lane 异常不拖垮其他 lane
+            logger.exception("lane %s 异常终止", card_id)
+            with results_lock:
+                lane_errors.append((card_id, str(e)))
+
+    threads = []
+    for idx, (card_id, paths) in enumerate(jobs):
+        t = threading.Thread(target=_lane, args=(idx, card_id, paths),
+                             name=f"lane-{card_id or 'default'}", daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    if lane_errors:
+        logger.error("有 %d 个 lane 异常结束: %s", len(lane_errors), lane_errors)
+    return results
+
+
+_ROUTER_CACHE: dict = {}
+
+
+def _create_router_for(card_id, ocr_eng_cfg, cards, *, ocr_cfg,
+                       shared_engines=None):
+    """按卡片 id 构建（并缓存）router；本地引擎经 shared_engines 全进程共享。"""
+    key = card_id or "__default__"
+    cached = _ROUTER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    router, _meta = _create_ocr_router(
+        ocr_eng_cfg, cards, requested_card_id=card_id,
+        circuit_breaker_cfg=(ocr_cfg.get("circuit_breaker", {}) or {}),
+        document_fallback_wait_seconds=ocr_cfg.get(
+            "document_fallback_wait_seconds", 120.0),
+        quality_gate_enabled=bool(
+            (ocr_cfg.get("quality_gate", {}) or {}).get("enabled", True)),
+        shared_engines=shared_engines,
+    )
+    _ROUTER_CACHE[key] = router
+    return router
 
 
 # ═══════════════════════════════════════════════════════════
@@ -2185,7 +2321,8 @@ def _inject_card_precision(engine, card):
 
 
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
-                       document_fallback_wait_seconds=None, quality_gate_enabled=None):
+                       document_fallback_wait_seconds=None, quality_gate_enabled=None,
+                       shared_engines=None):
     """Create the selected OCR primary with a full fallback chain.
 
     档位：
@@ -2200,6 +2337,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
     card_id = card["id"]
+    # 按书选模型时多张卡各建一个 router：本地引擎（xiaomi/paddleocr/文档级）
+    # 必须全进程共享，否则每张卡各起一份 worker 进程/模型实例。
+    shared = shared_engines if shared_engines is not None else {}
 
     rapid_cfg = (ocr_eng_cfg.get("rapid", {}) or {})
     paddle_cfg = (ocr_eng_cfg.get("paddleocr", {}) or {})
@@ -2215,19 +2355,22 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     engine_map: dict[str, tuple[str, Any]] = {}  # id -> (engine_id, engine_obj)
 
     # Rapid（低档兜底，进程内，带 md_raw）
+    # ★不跨 router 共享：RapidOCR 不保证线程安全，多 lane 并行时各 lane 一份
+    #   （_thread_local_ocr_router 还会再按 worker 线程克隆）。
     rapid = None
     if rapid_enabled:
         try:
             rapid = RapidOCREngine(
                 confidence_threshold=float(rapid_cfg.get("confidence_threshold", 0.0) or 0.0)
             )
-            engine_map["rapid-ocr"] = ("rapid", rapid)
         except Exception as exc:
             logger.error("RapidOCR engine construction failed: %s", exc, exc_info=True)
+    if rapid is not None:
+        engine_map["rapid-ocr"] = ("rapid", rapid)
 
     # MinerU 云（文档级）：整 PDF 上传解析，按页回填 markdown（T11）
-    mineru_engine = None
-    if mineru_enabled:
+    mineru_engine = shared.get("mineru")
+    if mineru_engine is None and mineru_enabled:
         mineru_card = next(
             (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "mineru-ocr"),
             None,
@@ -2263,16 +2406,19 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     cancel_check=_skip_requested,
                 )
                 engine_map["mineru-ocr"] = ("mineru", mineru_engine)
+                shared["mineru"] = mineru_engine
             except Exception as exc:
                 logger.error("MinerU OCR engine construction failed: %s", exc, exc_info=True)
         else:
             logger.info("MinerU-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
+    elif mineru_engine is not None:
+        engine_map["mineru-ocr"] = ("mineru", mineru_engine)
 
     # PaddleOCR 云（文档级 / PP-StructureV3）：2026-11-25 MinerU 整夜 pending 后接入。
     # 单文件 ≤100 页（超出云端静默忽略），额度按页 20,000/天。Key 只认 .env。
-    paddle_cloud_engine = None
+    paddle_cloud_engine = shared.get("paddle-cloud")
     paddle_cloud_cfg = (ocr_eng_cfg.get("paddle_cloud", {}) or {})
-    if paddle_cloud_cfg.get("enabled", True):
+    if paddle_cloud_engine is None and paddle_cloud_cfg.get("enabled", True):
         pc_card = next(
             (c for c in (cards or {}).get("visual_cards", [])
              if c.get("id") == "paddle-cloud"), None,
@@ -2298,17 +2444,20 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     cancel_check=_skip_requested,
                 )
                 engine_map["paddle-cloud"] = ("paddle-cloud", paddle_cloud_engine)
+                shared["paddle-cloud"] = paddle_cloud_engine
             except Exception as exc:
                 logger.error("PaddleOCR cloud engine construction failed: %s",
                              exc, exc_info=True)
         else:
             logger.info("PaddleOCR 云未配置 token（卡片与环境变量均为空），跳过")
+    elif paddle_cloud_engine is not None:
+        engine_map["paddle-cloud"] = ("paddle-cloud", paddle_cloud_engine)
 
     # 讯飞星辰 MaaS 逐页 OCR（xoppaddleocrv16，限免至 2026-12-31 10:00）：
     # 纯文本、无版面/无图，定位「逐页兜底」；不进默认 fallback_order，需显式指定。
-    xf_engine = None
+    xf_engine = shared.get("xf")
     xf_cfg = (ocr_eng_cfg.get("xf_ocr", {}) or {})
-    if xf_cfg.get("enabled", True):
+    if xf_engine is None and xf_cfg.get("enabled", True):
         xf_card = next(
             (c for c in (cards or {}).get("visual_cards", [])
              if c.get("id") == "xf-ocr"), None,
@@ -2327,28 +2476,33 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     cancel_check=_skip_requested,
                 )
                 engine_map["xf-ocr"] = ("xf-ocr", xf_engine)
+                shared["xf"] = xf_engine
             except Exception as exc:
                 logger.error("XF MaaS OCR engine construction failed: %s",
                              exc, exc_info=True)
         else:
             logger.info("讯飞 MaaS OCR 未配置 Key（卡片与环境变量均为空），跳过")
+    elif xf_engine is not None:
+        engine_map["xf-ocr"] = ("xf-ocr", xf_engine)
 
     # Xiaomi-OCR-0 本地（llama.cpp 常驻服务，无需 key）：paddle 之前的本地兜底（09-30）
-    xiaomi_engine = None
-    if xiaomi_enabled:
+    xiaomi_engine = shared.get("xiaomi")
+    if xiaomi_engine is None and xiaomi_enabled:
         try:
             xiaomi_card = next(
                 (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "xiaomi-ocr"),
                 None,
             ) or {}
             xiaomi_engine = XiaomiOCREngine(card=xiaomi_card)
-            engine_map["xiaomi-ocr"] = ("xiaomi", xiaomi_engine)
+            shared["xiaomi"] = xiaomi_engine
         except Exception as exc:
             logger.error("XiaomiOCR engine construction failed: %s", exc, exc_info=True)
+    if xiaomi_engine is not None:
+        engine_map["xiaomi-ocr"] = ("xiaomi", xiaomi_engine)
 
     # 经典 PaddleOCR（中档默认）
-    paddle_engine = None
-    if paddle_enabled:
+    paddle_engine = shared.get("paddleocr")
+    if paddle_engine is None and paddle_enabled:
         paddle_card = next(
             (c for c in (cards or {}).get("visual_cards", []) if c.get("id") == "paddleocr"),
             None,
@@ -2375,9 +2529,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             }
         try:
             paddle_engine = PaddleOCREngine(paddle_card)
-            engine_map["paddleocr"] = ("paddleocr", paddle_engine)
+            shared["paddleocr"] = paddle_engine
         except Exception as exc:
             logger.error("PaddleOCR classic engine construction failed: %s", exc, exc_info=True)
+    if paddle_engine is not None:
+        engine_map["paddleocr"] = ("paddleocr", paddle_engine)
 
     # --- 可插拔云引擎（Agent B 工厂）：config 开关 + 环境变量决定是否构建 ---
     # 未安装/未配置时静默跳过，不阻断内置链（ImportError 兜住 B 尚未交付的情况）。
@@ -2389,6 +2545,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                             "modelbest": "modelbest-ocr"}
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested) or {}).items():
+            _cached = shared.get(f"extra:{_eid}")
+            if _cached is not None:
+                _eng = _cached
+            else:
+                shared[f"extra:{_eid}"] = _eng
             engine_map[_eid] = (_eid, _eng)
             _card_key = _extra_card_keys.get(_eid)
             if _card_key:
@@ -2688,6 +2849,10 @@ def main():
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
     p.add_argument("--primary", help="覆盖 slots.ocr 的 OCR 卡片 ID，仅影响本进程（等价 --ocr-card，优先级更高）")
+    p.add_argument("--file-engines",
+                   help="按书选模型清单 JSON（路径 → 卡片 id）；不传=整批同一张卡")
+    p.add_argument("--pause-granularity", default="book", choices=["book"],
+                   help="暂停粒度：book（一本书全部块落库后才停，目前仅支持）")
     p.add_argument("--batch-id", help="批次标识（默认按输入目录名生成）；落库 files.batch_id 并隔离日志文件")
     p.add_argument("--list-batches", action="store_true",
                    help="打印各批次进度后退出（不处理文件）")
@@ -2810,16 +2975,44 @@ def main():
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
+    # 按书选模型：先解析/校验 manifest。未知卡片/非法 JSON 一律不处理任何文件。
+    lanes_mode = bool(args.file_engines)
+    manifest_map: dict[str, str] = {}
+    shared_engines: dict = {}          # 多卡 router 共享本地引擎实例
+    default_card = (args.primary or args.ocr_card
+                    or ((cards or {}).get("slots") or {}).get("ocr"))
+    if lanes_mode:
+        try:
+            m_default, manifest_map = read_engine_manifest(args.file_engines)
+        except ValueError as exc:
+            print(f"[X] {exc}", flush=True)
+            sys.exit(2)
+        if m_default:
+            default_card = m_default
+        known_ids = {c.get("id") for c in (cards or {}).get("visual_cards", [])
+                     if c.get("id")}
+        unknown = {v for v in manifest_map.values() if v not in known_ids}
+        if default_card and default_card not in known_ids:
+            unknown.add(default_card)
+        if unknown:
+            print(f"[X] manifest 引用了未知 OCR 卡片: "
+                  f"{', '.join(sorted(unknown))}", flush=True)
+            sys.exit(2)
+        print(f"   按书选模型: {len(manifest_map)} 条显式选择，"
+              f"默认卡片 {default_card or '(槽位)'}", flush=True)
     try:
         ocr, engine_meta = _create_ocr_router(
             ocr_eng_cfg, cards, requested_card_id=(args.primary or args.ocr_card),
             circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
             document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
             quality_gate_enabled=bool((ocr_cfg.get("quality_gate", {}) or {}).get("enabled", True)),
+            shared_engines=shared_engines,
         )
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)
         p.error(str(exc))
+    # 主 router 复用给同卡片的 lane，避免重复构建本地引擎
+    _ROUTER_CACHE[args.primary or args.ocr_card or "__default__"] = ocr
 
     # 批次开始前后台预热本地常驻服务（xiaomi llama-server，冷启动 ~3~12s 藏进
     # 主引擎前几页识别时间）；可配 ocr.engines.xiaomi.preheat=false 关闭
@@ -2860,8 +3053,10 @@ def main():
         print(f"    · 所选主引擎 {ocr.primary_engine_id} 配置或依赖不可用", flush=True)
         sys.exit(2)
 
-    # 仅当主引擎要求单 worker 时限制文件级并发（Rapid 不需要）
-    if getattr(ocr, "requires_single_worker", False) and args.workers != 1:
+    # 仅当主引擎要求单 worker 时限制文件级并发（Rapid 不需要）。
+    # lanes 模式由 lane 自己限流（文档 lane 恒 1，逐页 lane 用 workers），不全局压回 1。
+    if (not lanes_mode and getattr(ocr, "requires_single_worker", False)
+            and args.workers != 1):
         logger.info(
             "Primary engine requires single worker; overriding workers=%s to 1",
             args.workers,
@@ -2879,6 +3074,9 @@ def main():
     # os._exit 不清理），文件就留在原地 → **下一批第一本书被静默跳过**，
     # 用户只会看到"这批怎么少了一本"。这里在开跑前无条件清一次。
     _clear_skip_signal()
+    # 暂停信号同理：上一进程残留会让本批第一本书直接卡在「暂停」。
+    _clear_pause_signal()
+    pause_ctl = PauseController(PAUSE_SIGNAL_FILE, status_cb=_status)
 
     # 预唤醒本地服务（PaddleOCR）；Rapid 无需预热
     _warmup_local_engines(ocr)
@@ -2902,15 +3100,25 @@ def main():
                            "batch_id": batch_id,
                            "primary": args.primary or args.ocr_card},
                  stages=stages, file_count=len(files))
-    # 批次维度落库：识别开始前先把本批文件登记好（add_file 幂等），
+    # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
+    # 每本书的卡片优先级：manifest > files.ocr_card（续跑沿用上次） > 批默认。
+    resolved: list[tuple[str, object]] = []
     try:
         for _fp in files:
-            _fr = db.add_file(_fp)
-            if _fr and _fr.get("id"):
-                db.set_file_batch(_fr["id"], batch_id)
+            _fr = db.add_file(_fp) or {}
+            _fid = _fr.get("id")
+            if _fid:
+                db.set_file_batch(_fid, batch_id)
+            _db_card = db.get_file_engine(_fid) if _fid else None
+            _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
+                     if (lanes_mode or _db_card) else None)
+            if _card and _fid:
+                db.set_file_engine(_fid, _card)
+            resolved.append((_fp, _card))
     except Exception as e:
-        logger.warning("写入批次标识失败（不影响处理）: %s", e)
+        logger.warning("写入批次标识/按书选模型失败（不影响处理）: %s", e)
+        resolved = [(fp, None) for fp in files]
     logger.info("批次标识: %s（日志: %s）", batch_id, log_file)
     print(f"    批次: {batch_id}  ·  本次运行 ID: {_CURRENT_RUN_ID}")
 
@@ -2948,15 +3156,50 @@ def main():
     print(f"    文件级并发: {args.workers}  ·  页面级OCR并发: {effective_ocr_workers}  ·  预渲染上限: {effective_max_inflight if effective_max_inflight > 0 else effective_ocr_workers * 2}")
     print(f"    共 {len(files)} 个文件\n")
 
-    results = run_workflow(db, ocr, files, args.output, stages=stages,
-                           force=args.force, workers=args.workers,
-                           max_retries=int(err_cfg.get("page_max_retries", 2) or 2),
-                           report_failed_pages=bool(err_cfg.get("report_failed_pages", True)),
-                           force_ocr=args.force_ocr,
-                           ocr_workers=effective_ocr_workers,
-                           denoise=denoise,
-                           max_inflight=effective_max_inflight,
-                           formats=out_formats)
+    results = []
+    output_pool = None
+    _run_kwargs = dict(
+        force=args.force,
+        max_retries=int(err_cfg.get("page_max_retries", 2) or 2),
+        report_failed_pages=bool(err_cfg.get("report_failed_pages", True)),
+        force_ocr=args.force_ocr,
+        ocr_workers=effective_ocr_workers,
+        denoise=denoise,
+        max_inflight=effective_max_inflight,
+        formats=out_formats,
+    )
+    if lanes_mode:
+        # 单进程 lane：每个卡片一条 lane；文档 lane 一次一本书，逐页 lane 可并行。
+        groups = group_files_by_card(resolved, default_card)
+        routers = {
+            _card: _create_router_for(_card, ocr_eng_cfg, cards, ocr_cfg=ocr_cfg,
+                                      shared_engines=shared_engines)
+            for _card in groups
+        }
+        if "output" in stages:
+            output_pool = OutputPool(1)
+        try:
+            results = run_workflow_lanes(
+                db, routers, groups, args.output, default_router=ocr,
+                stages=stages, workers=args.workers, pause=pause_ctl,
+                output_pool=output_pool, **_run_kwargs)
+        finally:
+            if output_pool is not None:
+                output_pool.shutdown(wait=True)
+            _drain_output_futures(results)
+    else:
+        # 文档级单卡：出书走独立输出池，识别立即取下一本（不等本地出书）。
+        if (getattr(ocr, "document_level", False)
+                and "recognize" in stages and "output" in stages):
+            output_pool = OutputPool(1)
+        try:
+            results = run_workflow(db, ocr, files, args.output, stages=stages,
+                                   workers=args.workers, pause=pause_ctl,
+                                   output_pool=output_pool, **_run_kwargs)
+        finally:
+            if output_pool is not None:
+                output_pool.shutdown(wait=True)
+            _drain_output_futures(results)
     elapsed = tm.elapsed_str()
     elapsed_sec = tm.elapsed()
     st = db.get_stats()
