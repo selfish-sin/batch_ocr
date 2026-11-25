@@ -520,6 +520,36 @@ class ErrorTypePropagationTests(unittest.TestCase):
                          "internal_error")
 
 
+class TimeoutCooldownTests(unittest.TestCase):
+    """一次任务超时已经值 20 分钟墙钟：冷却不能只有 30 秒（2026-11-25 实测）。"""
+
+    def _engine(self):
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+        return MinerUCloudEngine(api_key=API_KEY)
+
+    def test_first_timeout_cools_down_at_least_probe_window(self):
+        e = self._engine()
+        e._mark_failure("timeout")
+        self.assertFalse(e.available, "超时后必须立刻停用云端，下一本书才不白等")
+        remaining = e._cooldown_until - time.time()
+        self.assertGreaterEqual(remaining, e.probe_task_timeout_sec - 5,
+                                "首次超时的冷却至少按探测轮询上限算，不能是 30s")
+
+    def test_streak_escalates_but_capped(self):
+        e = self._engine()
+        for _ in range(6):
+            e._mark_failure("timeout")
+        remaining = e._cooldown_until - time.time()
+        self.assertLessEqual(remaining, e.timeout_cooldown_cap_sec + 5,
+                             "连续超时只能指数退避到封顶，不能无限增长")
+
+    def test_success_resets_streak(self):
+        e = self._engine()
+        e._mark_failure("timeout")
+        e._exit_probe_mode()
+        self.assertEqual(e._timeout_streak, 0)
+
+
 class QuotaExhaustionBreakerTests(unittest.TestCase):
     """额度打满（每日 5000 份文件）后的行为：当天停用云端、次日自动恢复。"""
 

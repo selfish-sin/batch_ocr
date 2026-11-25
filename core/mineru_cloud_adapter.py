@@ -304,8 +304,13 @@ class MinerUCloudEngine:
                             "timeout", "endpoint_error"):
             if error_type == "timeout":
                 self._timeout_streak += 1
+                # 一次任务超时本身就值 20 分钟墙钟：紧接着只冷却 30s，等于让
+                # 下一本书立刻再白等一轮（2026-11-25 云端整夜 pending，30 本书
+                # 会为此白烧近 10 小时）。首次超时的冷却至少按「探测轮询上限」
+                # 计，之后指数退避到 timeout_cooldown_cap_sec。
+                base = max(self.transient_cooldown_sec, self.probe_task_timeout_sec)
                 cooldown = min(
-                    self.transient_cooldown_sec * (2 ** (self._timeout_streak - 1)),
+                    base * (2 ** (self._timeout_streak - 1)),
                     self.timeout_cooldown_cap_sec)
                 self._cooldown_until = time.time() + cooldown
                 logger.warning(
