@@ -44,5 +44,47 @@ class PoolCardMappingTests(unittest.TestCase):
                          ("MINERU_API_KEYS", "MINERU_API_KEY"))
 
 
+class CloudCardNoteTests(unittest.TestCase):
+    """额度/限免信息必须在 UI 卡片上写清楚（2026-11-25 计费口径事故后用户要求）。"""
+
+    def test_default_cards_carry_billing_notes(self):
+        cards = gui.BatchOCRGUI._default_cards(None)
+        by_id = {c["id"]: c for c in cards["visual_cards"]}
+        self.assertIn("2026-12-31 10:00", by_id["xf-ocr"]["note"])
+        self.assertIn("限免", by_id["xf-ocr"]["name"],
+                      "优惠信息要写在模型名后面，用户一眼能看到")
+        self.assertIn("20,000 页/天", by_id["paddle-cloud"]["note"])
+        self.assertIn("190 页/块", by_id["mineru-ocr"]["note"],
+                      "MinerU 按块计份，不能让人以为是按本")
+
+    def test_existing_card_gets_note_and_legacy_name(self):
+        g = gui.BatchOCRGUI.__new__(gui.BatchOCRGUI)
+        cards = {
+            "slots": {"ocr": "xf-ocr"},
+            "visual_cards": [{
+                "id": "xf-ocr",
+                "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）",
+                "type": "visual",
+            }],
+            "text_cards": [],
+        }
+        out = g._ensure_builtin_cards(cards)
+        card = next(c for c in out["visual_cards"] if c["id"] == "xf-ocr")
+        self.assertEqual(card["name"],
+                         "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31")
+        self.assertIn("2026-12-31", card["note"])
+
+    def test_user_renamed_card_is_not_overwritten(self):
+        g = gui.BatchOCRGUI.__new__(gui.BatchOCRGUI)
+        cards = {
+            "slots": {"ocr": "xf-ocr"},
+            "visual_cards": [{"id": "xf-ocr", "name": "我的讯飞", "type": "visual"}],
+            "text_cards": [],
+        }
+        out = g._ensure_builtin_cards(cards)
+        card = next(c for c in out["visual_cards"] if c["id"] == "xf-ocr")
+        self.assertEqual(card["name"], "我的讯飞")
+
+
 if __name__ == "__main__":
     unittest.main()

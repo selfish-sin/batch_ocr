@@ -3687,6 +3687,10 @@ class BatchOCRGUI:
                 "rapid": "RapidOCR兜底",
                 "rapid-ocr": "RapidOCR兜底",
                 "pdf_text": "PDF文本提取",
+                # 2026-11-25 新增两家云引擎：状态行必须显示自己的名字，
+                # 否则 PaddleOCR 的任务会被标成 MinerU（日志实测踩过）
+                "paddle-cloud": "PaddleOCR 云（文档级）",
+                "xf-ocr": "讯飞 MaaS（逐页）",
                 # GLM-OCR 已退役（额度耗尽）；保留键仅用于历史记录展示
                 "glm": "GLM云端（已退役）", "glm-ocr": "GLM云端（已退役）",
             }
@@ -3694,7 +3698,7 @@ class BatchOCRGUI:
             err_text = f" · ⚠{err_count}错" if err_count else ""
             # 文档级引擎上传 PDF 原件、不过本机渲染，显示 DPI 是假信息
             # （gui 别处对 mineru-ocr 已标「不适用」，这里要一致）
-            doc_level = engine in ("mineru", "mineru-ocr")
+            doc_level = engine in ("mineru", "mineru-ocr", "paddle-cloud")
             dpi_text = "" if doc_level else (f" · {dpi}dpi" if dpi else "")
             sec = data.get("page_sec")
             sec_text = f" · {sec}s" if sec else ""
@@ -4513,8 +4517,23 @@ class BatchOCRGUI:
                  "provider": "MinerU 云", "type": "visual",
                  "model_id": "vlm", "base_url": "https://mineru.net",
                  "api_key": "", "builtin": False,
+                 "note": "免费 5,000 份/天 · 190 页/块（按提交块计份，不是按本）",
                  "extra": {"model_version": "vlm", "chunk_pages": 190,
                            "qpm": 30, "max_concurrent": 2, "task_timeout": 1200}},
+                {"id": "paddle-cloud",
+                 "name": "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天",
+                 "provider": "PaddleOCR AI Studio", "type": "visual",
+                 "model_id": "PP-StructureV3", "api_key": "", "builtin": True,
+                 "note": "免费 20,000 页/天（按页计）· 单文件 ≤100 页，超出页会被云端忽略",
+                 "extra": {"model": "PP-StructureV3", "chunk_pages": 100,
+                           "task_timeout": 1800}},
+                {"id": "xf-ocr",
+                 "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31",
+                 "provider": "讯飞星辰 MaaS", "type": "visual",
+                 "model_id": "xoppaddleocrv16", "api_key": "", "builtin": True,
+                 "note": "限时免费至 2026-12-31 10:00（过期按官方计费）· 逐页纯文本，无版面/无图",
+                 "extra": {"base_url":
+                           "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"}},
             ],
             "text_cards": []
         }
@@ -4563,6 +4582,18 @@ class BatchOCRGUI:
                         current_extra.setdefault(extra_key, extra_value)
                 else:
                     current.setdefault(key, value)
+
+        # 2026-11-25：额度/限免信息上卡片（用户改过名字的不覆盖，只补一次旧默认名）
+        legacy_names = {
+            "xf-ocr": ("讯飞 MaaS OCR（逐页 / xoppaddleocrv16）",
+                       "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31"),
+            "paddle-cloud": ("PaddleOCR 云（文档级 / PP-StructureV3）",
+                             "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天"),
+        }
+        for _card in cards["visual_cards"]:
+            _hit = legacy_names.get(_card.get("id"))
+            if _hit and (_card.get("name") or "").strip() == _hit[0]:
+                _card["name"] = _hit[1]
         paddle = next((c for c in cards["visual_cards"] if c.get("id") == "paddleocr"), None)
         if paddle and paddle.get("builtin", True):
             paddle["name"] = "PaddleOCR（中层 / Markdown）"
@@ -4674,6 +4705,9 @@ class BatchOCRGUI:
     # 值为元组时按顺序取第一个非空：MinerU 现在池（MINERU_API_KEYS）优先于单 key
     _ENV_KEY_FOR_CARD = {
         "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+        # 2026-11-25 新增两个云引擎：Key 同样只进 .env
+        "paddle-cloud": ("PADDLEOCR_API_TOKEN",),
+        "xf-ocr": ("XF_MAAS_API_KEY",),
     }
 
     def _env_value(self, name):
@@ -5596,6 +5630,19 @@ class BatchOCRGUI:
                 bg=bg, fg=T.MUTED, anchor="w",
             ).pack(side="left")
 
+            # 额度/优惠备注：三个云引擎各有各的计费方式（按份/按页/限免），
+            # 写在卡片上，避免"以为都是按本算"（2026-11-25 计费口径事故）。
+            note_text = (card.get("note") or "").strip()
+            if note_text:
+                note_row = tk.Frame(card_frame, bg=bg)
+                note_row.pack(fill="x", pady=(1, 0))
+                promo = ("免费" in note_text or "限免" in note_text)
+                tk.Label(
+                    note_row, text=f"※ {note_text}", font=self._font(8),
+                    bg=bg, fg=(T.WARN if promo else T.MUTED), anchor="w",
+                    justify="left", wraplength=520,
+                ).pack(side="left")
+
             btn_row = tk.Frame(card_frame, bg=bg)
             btn_row.pack(fill="x", pady=(8, 0))
             if self._is_local_server_card(card):
@@ -5901,6 +5948,13 @@ class BatchOCRGUI:
                 tk.Checkbutton(w, text="显示", variable=show_key_var, command=_toggle_key,
                                font=("Microsoft YaHei", 8)).grid(row=row-1, column=3, padx=2)
 
+        if (card.get("note") or "").strip():
+            tk.Label(w, text=f"※ {card['note']}", font=("Microsoft YaHei", 8),
+                     fg="#8a6d00", anchor="w", justify="left",
+                     wraplength=440).grid(row=row, column=0, columnspan=4,
+                                          padx=8, pady=(8, 0), sticky="w")
+            row += 1
+
         def _current_key():
             """测试连接 / 取模型列表用：池里第一把非空 Key（非池卡用单 Key 输入框）。"""
             for var, _fr, _ent in pool_rows:
@@ -5943,6 +5997,14 @@ class BatchOCRGUI:
 
         def _save():
             _apply_fields(card)
+            env_names = self._card_env_names(card)
+            if not pool_env and env_names:
+                # 非池云卡（paddle-cloud / xf-ocr）：输入的 Key 写 .env，
+                # 卡片里恒为空——model_cards.json 是 git 文件，写进去等于提交 Key
+                typed = (card.get("api_key") or "").strip()
+                if typed:
+                    self._write_env({env_names[0]: typed})
+                card["api_key"] = ""
             self.cards["slots"] = {
                 "ocr": self.slot_vars["ocr"].get()
             }
