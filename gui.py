@@ -5948,6 +5948,7 @@ class BatchOCRGUI:
             }
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            msg = f"已保存 {card['name']}"
             if pool_env:
                 keys = normalize_key_pool([v.get() for v, _fr, _ent in pool_rows])
                 updates = {pool_env: ",".join(keys)}
@@ -5956,8 +5957,18 @@ class BatchOCRGUI:
                     # 单 Key 变量同步成池首位：老代码/老配置只读这一个
                     updates[fallback] = keys[0] if keys else ""
                 self._write_env(updates)
+                # .env 只在进程启动时读一次：正在跑的批次用不到刚改的池
+                # （2026-11-25：15:58 加了 Key，15:45 起的批次一直看不到）
+                try:
+                    if is_busy(batch_mutex_name(self.output_var.get())):
+                        msg += "；当前有批次在跑，新 Key 从下一批生效"
+                        self._append_log(
+                            "Key 池已写入 .env；正在运行的批次读的是启动时的配置，"
+                            "新 Key 需重启批次才生效。\n", "warning")
+                except Exception:
+                    pass
             self._render_card_pools()
-            self._update_status(f"已保存 {card['name']}")
+            self._update_status(msg)
             w.destroy()
 
         btn_row = tk.Frame(w); btn_row.grid(row=row, column=0, columnspan=4, pady=14)

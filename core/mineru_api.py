@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://mineru.net"
 DEFAULT_CHUNK_PAGES = 190  # API 单文件 ≤200 页，留余量
 TASK_TIMEOUT_SEC = 1200    # 单块任务轮询上限（vlm 大块可能较慢）
+# 轮询阶段可观测性（2026-11-25 两次「静默 20 分钟」复盘）：
+# 上传只要几秒，真正长时间没输出的是「等云端结果」这段——没有心跳时，
+# 在排队、在解析、已经死掉，用户和事后排查都分不出来。
+POLL_NOTE_SEC = 60.0       # 每 60s 打一行 state 心跳
+PENDING_WARN_SEC = 300.0   # 连续 pending 超过 5 分钟 → 告警「疑似不被调度」（坑点 67①）
 MAX_FILE_BYTES = 200 * 1024 * 1024  # API 单文件 ≤200MB，云端硬拒（file size exceeds limit）
 MAX_FILE_PAGES = 200                # API 单文件 ≤200 页
 # 免费档每日份数上限（**按文件计费**：一次任务提交 = 1 份，与该文件页数无关）。
@@ -948,6 +953,11 @@ class MinerUClient:
         url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
         t0 = time.time()
         interval = self.poll_interval
+        polls = 0
+        last_note = t0
+        pending_since = None
+        pending_warned = False
+        last_state = ""
         while time.time() - t0 < self.task_timeout:
             # headers 必须每轮重算：换 key 后仍发旧 key 会一直 401，
             # 且循环里没有 sleep，等于在整个 task_timeout 内空转打接口。
@@ -990,6 +1000,32 @@ class MinerUClient:
             results = (data.get("data") or {}).get("extract_result") or []
             r = results[0] if results else {}
             state = (r.get("state") or "").lower()
+
+            # 状态心跳 + 「疑似不被调度」告警（2026-11-25 两批静默 20 分钟复盘）。
+            # 这两条都是纯观测：不改超时、不换 key、不影响重试语义。
+            polls += 1
+            if state:
+                last_state = state
+            now = time.time()
+            if state == "pending":
+                if pending_since is None:
+                    pending_since = now
+            else:
+                pending_since = None
+                pending_warned = False
+            if now - last_note >= POLL_NOTE_SEC:
+                last_note = now
+                logger.info("MinerU 解析中 %s: state=%s 已等 %.1f 分钟（第 %d 次轮询）",
+                            batch_id, state or "unknown", (now - t0) / 60.0, polls)
+            if (pending_since is not None and not pending_warned
+                    and now - pending_since >= PENDING_WARN_SEC):
+                pending_warned = True
+                logger.warning(
+                    "MinerU 连续 pending %.0f 分钟未进入 running（batch %s）："
+                    "疑似该 Key/账号不被调度（坑点 67① —— 认证通过但任务不排，"
+                    "不是 auth/quota 故障，池轮换不会触发）；仍等到 %.0f 分钟总超时",
+                    (now - pending_since) / 60.0, batch_id, self.task_timeout / 60.0)
+
             if state == "done":
                 full_url = r.get("full_zip_url")
                 if not full_url:
@@ -1000,7 +1036,9 @@ class MinerUClient:
                                      "task_failed")
             time.sleep(interval)
             interval = min(interval * 1.5, self.poll_max_interval)
-        raise MinerUApiError(f"MinerU 任务轮询超时（{int(self.task_timeout)}s）", "timeout")
+        raise MinerUApiError(
+            f"MinerU 任务轮询超时（{int(self.task_timeout)}s，batch {batch_id}，"
+            f"最后 state={last_state or 'unknown'}）", "timeout")
 
     def _download_zip(self, url: str) -> bytes:
         last_err = None

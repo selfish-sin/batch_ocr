@@ -45,6 +45,63 @@ class UploadHeartbeatTests(unittest.TestCase):
         self.assertTrue(any("100%" in line for line in cm.output))
 
 
+class PollHeartbeatTests(unittest.TestCase):
+    """轮询期可观测性（2026-11-25）：等结果的几十分钟里必须能看出「在排队」还是「已死」。"""
+
+    class _Clock:
+        """假时钟：sleep 只推进时间，不真等——否则这条测试要跑满 task_timeout。"""
+
+        def __init__(self):
+            self.now = 1000.0
+
+        def time(self):
+            return self.now
+
+        def sleep(self, sec):
+            self.now += max(float(sec), 0.001)
+
+    @staticmethod
+    def _resp(state):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"data": {"extract_result": [{"state": state}]}}
+        return resp
+
+    def test_pending_logs_state_and_warns_not_scheduled(self):
+        clock = self._Clock()
+        c = MinerUClient(api_key=API_KEY, poll_interval=10,
+                         poll_max_interval=10, task_timeout=1000)
+        c._session = MagicMock()
+        c._session.get.return_value = self._resp("pending")
+        with patch("core.mineru_api.time", clock):
+            with self.assertLogs("core.mineru_api", level="INFO") as cm:
+                with self.assertRaises(MinerUApiError) as ctx:
+                    c._poll_batch("batch-abc")
+        joined = "\n".join(cm.output)
+        self.assertIn("MinerU 解析中 batch-abc", joined, "必须有周期性状态心跳")
+        self.assertIn("state=pending", joined)
+        self.assertIn("疑似该 Key/账号不被调度", joined,
+                      "连续 pending 超过 5 分钟要能指向坑点 67①，而不是干等")
+        self.assertEqual(ctx.exception.error_type, "timeout")
+        # 超时消息带 batch id 与最后状态：事后能直接拿它去查云端
+        self.assertIn("batch-abc", str(ctx.exception))
+        self.assertIn("state=pending", str(ctx.exception))
+
+    def test_running_does_not_trigger_not_scheduled_warning(self):
+        """state=running 说明确实在解析，只是慢——不能误报「不被调度」。"""
+        clock = self._Clock()
+        c = MinerUClient(api_key=API_KEY, poll_interval=10,
+                         poll_max_interval=10, task_timeout=400)
+        c._session = MagicMock()
+        c._session.get.return_value = self._resp("running")
+        with patch("core.mineru_api.time", clock):
+            with self.assertLogs("core.mineru_api", level="INFO") as cm:
+                with self.assertRaises(MinerUApiError):
+                    c._poll_batch("batch-run")
+        joined = "\n".join(cm.output)
+        self.assertIn("state=running", joined)
+        self.assertNotIn("不被调度", joined)
+
+
 class KeyRotationTests(unittest.TestCase):
     """Key 池轮换（2026-11-25）：只在 key 级故障时换，服务端故障绝不换。"""
 
