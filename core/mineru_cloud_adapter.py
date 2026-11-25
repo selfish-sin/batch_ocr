@@ -68,11 +68,23 @@ class MinerUCloudEngine:
                  qpm=30, max_concurrent=2, task_timeout=1200, cancel_check=None,
                  transient_cooldown_sec=30.0,
                  timeout_cooldown_cap_sec=1800.0,
-                 probe_task_timeout_sec=600.0):
-        self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
+                 probe_task_timeout_sec=600.0,
+                 api_keys=None):
+        # Key 池：显式 api_keys > MINERU_API_KEYS（逗号分隔） > MINERU_API_KEY（单把）。
+        # Key 只进 .env，绝不进 git 跟踪文件。
+        pool = [k.strip() for k in (api_keys or []) if k and k.strip()]
+        if not pool:
+            raw = os.getenv("MINERU_API_KEYS", "") or ""
+            pool = [k.strip() for k in raw.split(",") if k.strip()]
+        if not pool:
+            single = (api_key or os.getenv("MINERU_API_KEY") or "").strip()
+            pool = [single] if single else []
+        self.api_keys = pool
+        self.api_key = pool[0] if pool else ""
         self.model_version = model_version or "vlm"
         self.client = MinerUClient(
             api_key=self.api_key,
+            api_keys=self.api_keys,
             model_version=self.model_version,
             chunk_pages=chunk_pages,
             task_timeout=task_timeout,

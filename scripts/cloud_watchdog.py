@@ -244,6 +244,9 @@ def probe_cloud() -> tuple[bool, str]:
         except Exception as exc:
             return False, "probe pdf failed: " + repr(exc)[:120]
     try:
+        # ★Key 池轮换探针（2026-11-25）：客户端内部会在 auth_error/quota_error 时
+        # 自动换下一把 key 重试，所以「固定一把 key 探」的老缺口（那把额度用尽
+        # → 误报云端 DOWN，实际换个 key 就好）一并补上了。
         client = MinerUClient(task_timeout=90)
         pages, errors = client.parse_pdf(str(pdf), [1])
         return bool(pages), str(errors)[:120]

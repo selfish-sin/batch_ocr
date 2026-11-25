@@ -26,6 +26,66 @@ def _make_zip(payload: dict, name="content_list_v2.json") -> bytes:
         zf.writestr(name, json.dumps(payload))
     return buf.getvalue()
 
+class KeyRotationTests(unittest.TestCase):
+    """Key 池轮换（2026-11-25）：只在 key 级故障时换，服务端故障绝不换。"""
+
+    def test_pool_from_explicit_list(self):
+        c = MinerUClient(api_keys=["k1", "k2", "k3"])
+        self.assertEqual(c.api_keys, ["k1", "k2", "k3"])
+        self.assertEqual(c.api_key, "k1")
+        self.assertTrue(c.available)
+
+    def test_pool_from_env_comma_separated(self):
+        with patch.dict(os.environ, {"MINERU_API_KEYS": "a, b ,c"}):
+            c = MinerUClient()
+        self.assertEqual(c.api_keys, ["a", "b", "c"])
+
+    def test_single_key_env_still_works(self):
+        env = {"MINERU_API_KEYS": "", "MINERU_API_KEY": "solo"}
+        with patch.dict(os.environ, env):
+            c = MinerUClient()
+        self.assertEqual(c.api_keys, ["solo"])
+
+    def test_rotate_moves_to_next_key(self):
+        c = MinerUClient(api_keys=["k1", "k2"])
+        self.assertTrue(c._rotate_key("auth_error"))
+        self.assertEqual(c.api_key, "k2")
+
+    def test_rotate_wraps_around(self):
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._rotate_key("x")
+        c._rotate_key("x")
+        self.assertEqual(c.api_key, "k1")
+
+    def test_single_key_cannot_rotate(self):
+        c = MinerUClient(api_keys=["only"])
+        self.assertFalse(c._rotate_key("auth_error"))
+        self.assertEqual(c.api_key, "only")
+
+    def test_dead_key_is_skipped_and_marked(self):
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._mark_key_dead("quota_error")
+        self.assertEqual(c.api_key, "k2")
+        self.assertIn(0, c._dead_keys)
+
+    def test_all_keys_dead_means_unavailable(self):
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._dead_keys.add(0)
+        c._dead_keys.add(1)
+        self.assertFalse(c.available)
+
+    def test_key_level_errors_defined(self):
+        from core.mineru_api import _KEY_LEVEL_ERRORS
+        self.assertIn("auth_error", _KEY_LEVEL_ERRORS)
+        self.assertIn("quota_error", _KEY_LEVEL_ERRORS)
+        # 服务端级故障绝不在换 key 名单里（11-24：两把 key 同时 pending = 服务端停摆）
+        for t in ("timeout", "server_error", "rate_limited", "unknown_mineru_error"):
+            self.assertNotIn(t, _KEY_LEVEL_ERRORS)
+
+    def test_fingerprint_never_shows_full_key(self):
+        c = MinerUClient(api_keys=["sk-SECRETVALUE1234567890"])
+        self.assertNotIn("SECRETVALUE", c.key_fingerprint)
+        self.assertTrue(c.key_fingerprint.startswith("sk-SECRE"))
 
 class ParseZipTests(unittest.TestCase):
     def test_content_list_v2_real_format_list_of_lists(self):

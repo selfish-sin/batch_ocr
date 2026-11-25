@@ -31,7 +31,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from core.generation.providers import build_retry_session, classify_llm_error
 from core.text_utils import MD_IMG_REF_RE, strip_cloud_marks
@@ -47,6 +47,13 @@ MAX_FILE_PAGES = 200                # API 单文件 ≤200 页
 # 单点常量：gui.MINERU_DAILY_FILE_CAP / main._mineru_daily_cap 都引用它，
 # 口径变更只改这里（2026-10-10：原先只有 gui 有 5000，CLI 是另一份字面量）。
 DAILY_FILE_CAP = 5000
+
+# ★Key 级故障（换一把 key 有意义）与服务端级故障（换 key 没用）的分界（2026-11-25）
+# auth_error  = 401/403，key 失效或没权限 → 换一把
+# quota_error = 该账号/该 key 额度耗尽     → 换一把（不同账号才有意义）
+# ★timeout / server_error / rate_limited = 服务端或链路问题 → **绝不换 key**：
+#   11-24 夜实测两把 key 同时 pending = 服务端整体停摆，换 key 只会白烧额度。
+_KEY_LEVEL_ERRORS = frozenset({"auth_error", "quota_error"})
 
 
 class MinerUApiError(Exception):
@@ -508,8 +515,22 @@ class MinerUClient:
                  poll_interval: float = 2.0, poll_max_interval: float = 10.0,
                  task_timeout: float = TASK_TIMEOUT_SEC,
                  request_timeout: Tuple[float, float] = (10, 60),
-                 max_concurrent: int = 2, cancel_check=None):
-        self.api_key = api_key or os.getenv("MINERU_API_KEY") or ""
+                 max_concurrent: int = 2, cancel_check=None,
+                 api_keys: Optional[List[str]] = None):
+        # ── Key 池（2026-11-25）──
+        # 优先级：显式 api_keys > MINERU_API_KEYS（逗号分隔） > MINERU_API_KEY（单把，兼容旧配置）。
+        # Key 只进 .env，绝不进 git 跟踪文件。
+        pool = [k.strip() for k in (api_keys or []) if k and k.strip()]
+        if not pool:
+            raw = os.getenv("MINERU_API_KEYS", "") or ""
+            pool = [k.strip() for k in raw.split(",") if k.strip()]
+        if not pool:
+            single = (api_key or os.getenv("MINERU_API_KEY") or "").strip()
+            pool = [single] if single else []
+        self.api_keys: List[str] = pool
+        self._key_index = 0
+        # 本次进程内已判定不可用的 key（鉴权失败/额度耗尽）——不再回头用
+        self._dead_keys: set = set()
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.model_version = model_version or "vlm"
         self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
@@ -532,7 +553,57 @@ class MinerUClient:
 
     @property
     def available(self) -> bool:
-        return bool(self.api_key)
+        """还有可用的 key 吗（池里至少一把没被判死）。"""
+        return any(i not in self._dead_keys for i in range(len(self.api_keys)))
+
+    @property
+    def api_key(self) -> str:
+        """当前这把 key（保持旧接口不变，调用方无需改）。"""
+        if not self.api_keys:
+            return ""
+        return self.api_keys[self._key_index % len(self.api_keys)]
+
+    @property
+    def key_fingerprint(self) -> str:
+        """当前 key 的指纹（只露前缀，绝不打印完整 key）。"""
+        k = self.api_key
+        return (k[:8] + "…") if k else "(none)"
+
+    def _rotate_key(self, reason: str) -> bool:
+        """切到下一把可用 key。返回是否成功切换。
+
+        ★只在 **key 级故障** 时调用（auth_error / quota_error）——
+        服务端整体停摆（pending / timeout）换 key 没用，还白烧额度
+        （11-24 夜实测：两把 key 同时 pending = 服务端停摆，不是 key 的问题）。
+        池里没有别的可用 key 时返回 False，让上层按原逻辑失败/降级。
+        """
+        n = len(self.api_keys)
+        if n <= 1:
+            return False
+        cur = self._key_index % n
+        for step in range(1, n):
+            idx = (cur + step) % n
+            if idx in self._dead_keys:
+                continue
+            self._key_index = idx
+            logger.warning("MinerU 换 key：%s → %s（原因：%s）",
+                           self._fingerprint_of(cur), self._fingerprint_of(idx), reason)
+            return True
+        return False
+
+    def _fingerprint_of(self, idx: int) -> str:
+        if not self.api_keys:
+            return "(none)"
+        k = self.api_keys[idx % len(self.api_keys)]
+        return (k[:8] + "…") if k else "(none)"
+
+    def _mark_key_dead(self, reason: str) -> None:
+        """把当前 key 标记为本次进程内不可用，并尝试切到下一把。"""
+        idx = self._key_index % len(self.api_keys) if self.api_keys else -1
+        if idx >= 0:
+            self._dead_keys.add(idx)
+            logger.warning("MinerU key 判死：%s（原因：%s）", self._fingerprint_of(idx), reason)
+        self._rotate_key(reason)
 
     # ---------- 主入口 ----------
 
@@ -753,6 +824,9 @@ class MinerUClient:
         if resp.status_code >= 300:
             err = classify_llm_error(resp.status_code, resp.text,
                                      has_api_key=self.available, code_prefix="mineru")
+            # 鉴权失败 / 额度耗尽 = key 级故障 → 换一把重试（池里还有别的才换）
+            if err["error_type"] in _KEY_LEVEL_ERRORS and self._rotate_key(err["error_type"]):
+                return self._request_upload_urls(name, data_id)
             raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
         try:
             data = resp.json()
@@ -831,6 +905,10 @@ class MinerUClient:
                 continue
             if resp.status_code >= 300:
                 err = classify_llm_error(resp.status_code, resp.text, code_prefix="mineru")
+                # 鉴权失败 = key 级故障 → 换一把继续轮询（batch_id 是账号级还是 key 级？
+                # 同一 batch_id 用另一把 key 仍能取到结果——实测三把 key 各自独立建任务）
+                if err["error_type"] in _KEY_LEVEL_ERRORS and self._rotate_key(err["error_type"]):
+                    continue
                 raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
             try:
                 data = resp.json()
