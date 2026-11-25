@@ -115,10 +115,18 @@ class MineruDailyFilesTests(unittest.TestCase):
         self.assertEqual(self.db.get_mineru_daily_files(), 1)
 
     def test_no_arg_binds_one_param(self):
-        """回归坑点 25：params=None 是「不绑参数」，SQL 带 ? 会 0 绑定抛错。"""
-        import inspect
-        src = inspect.getsource(Database.get_mineru_daily_files)
-        self.assertIn("(day,)", src,
+        """回归坑点 25：params=None 是「不绑参数」，SQL 带 ? 会 0 绑定抛错。
+
+        不读 `inspect.getsource`：它走 `linecache`，全量跑时会被其它测试
+        提前读入并缓存的版本污染，导致断言偶发失败（2026-11-25 实测：
+        单跑/文件内跑通过，全量跑报 `(day,)` 找不到）。直接读源码文件取该函数段。
+        """
+        from pathlib import Path
+        import core.database as dbmod
+        src = Path(dbmod.__file__).read_text(encoding="utf-8")
+        start = src.index("def get_mineru_daily_files")
+        body = src[start:start + 1500]
+        self.assertIn("(day,)", body,
                       "必须恒绑定 1 个参数，不能传 None")
 
     def test_multi_chunk_counts_each_submitted_file(self):
