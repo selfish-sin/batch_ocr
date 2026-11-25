@@ -71,6 +71,16 @@ def save_json(path: Path, payload: dict) -> None:
         pass
 
 
+# 结构层救回（--stages output）也写同一个 batch_ocr.log；它的行没有时间戳或属另一批，
+# 混进尾部会让「最后一条云端解析开始」落在救回任务的窗口里 → 看门狗误判卡住并切本地。
+# 2026-11-25 实测：救回跑着时看门狗报「卡住 13 分钟」，而主批次正在正常出书。
+RESCUE_MARKERS = ("_rescue", "rescue_v4_", "===== v3 ")
+
+
+def _is_rescue_line(line: str) -> bool:
+    return any(m in line for m in RESCUE_MARKERS)
+
+
 def cloud_stuck_minutes(lines: list[str], now: datetime.datetime | None = None,
                         stuck_min: int = DEFAULT_STUCK_MIN) -> float | None:
     """返回「云端解析卡住多少分钟」；没有卡住返回 None。
@@ -78,16 +88,18 @@ def cloud_stuck_minutes(lines: list[str], now: datetime.datetime | None = None,
     判据只认批次自己的日志：最后一条「MinerU 云端解析开始」之后，
     若没有出现完成类标记（文档级 OCR / 降级 / 块失败 / 图片落盘），就是卡住。
     不用 DB 的 processing 行 —— 那是跨批次遗留的陈旧状态，会误报。
+    ★忽略救回/维护任务的日志行（它们与本批批次无关，见 RESCUE_MARKERS）。
     """
     now = now or datetime.datetime.now()
+    rows = [ln for ln in lines if not _is_rescue_line(ln)]
     start_idx = None
-    for i in range(len(lines) - 1, -1, -1):
-        if START_MARK in lines[i]:
+    for i in range(len(rows) - 1, -1, -1):
+        if START_MARK in rows[i]:
             start_idx = i
             break
     if start_idx is None:
         return None
-    for line in lines[start_idx + 1:]:
+    for line in rows[start_idx + 1:]:
         if any(mark in line for mark in DONE_MARKS):
             return None
     stamp = TS_RE.match(lines[start_idx])
@@ -145,7 +157,37 @@ def main_pids() -> list[int]:
                              capture_output=True, text=True, timeout=90).stdout
     except (OSError, subprocess.SubprocessError):
         return []
+    pids = [int(x) for x in out.split() if x.strip().isdigit()]
+    return [p for p in pids if not is_rescue_pid(p)]
+
+
+def rescue_pids() -> list[int]:
+    """当前跑着的救回/维护型 main.py（--stages output）。看门狗不得杀它们。"""
+    if os.name != "nt":
+        return []
+    script = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and "
+              "$_.CommandLine -match 'main\\.py' -and $_.CommandLine -match 'stages' } | "
+              "Select-Object -ExpandProperty ProcessId")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                             capture_output=True, text=True, timeout=90).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
     return [int(x) for x in out.split() if x.strip().isdigit()]
+
+
+def is_rescue_pid(pid: int) -> bool:
+    """该 PID 的 main.py 是否带 --stages（救回/重输出任务，非批次主进程）。"""
+    if os.name != "nt":
+        return False
+    script = (f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -eq {pid} -and "
+              f"$_.CommandLine -match 'stages' }} | Select-Object -ExpandProperty ProcessId")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return pid in [int(x) for x in out.split() if x.strip().isdigit()]
 
 
 def kill_pids(pids: list[int]) -> None:
@@ -283,7 +325,11 @@ def main() -> int:
         return 0
 
     mode = str(state.get("mode", "mineru"))
-    if mode == "mineru" and stuck:
+    rescue = rescue_pids()
+    if rescue:
+        log("检测到救回/维护型 main.py（PID " + ",".join(str(p) for p in rescue)
+            + "），本轮冻结模式切换：只提示，不动批次")
+    if mode == "mineru" and stuck and not rescue:
         if not probe_allowed(state, budget, now, args.probe_gap, args.probe_max_day):
             log("卡了 " + str(round(stuck)) + " 分钟，按预算暂不探（今日已探 "
                 + str(budget.get("count", 0)) + "/" + str(args.probe_max_day) + "）")
@@ -301,7 +347,7 @@ def main() -> int:
                 state["mode"] = "local"
                 state["input"] = input_dir
                 save_json(STATE_FILE, state)
-    elif mode == "local":
+    elif mode == "local" and not rescue:
         if probe_allowed(state, budget, now, 3600, args.probe_max_day):
             up, err = probe_cloud()
             record_probe(state, budget, up, err, now, today)

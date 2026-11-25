@@ -51,6 +51,17 @@ class CloudStuckDetectionTests(unittest.TestCase):
     def test_unparsable_timestamp_returns_none(self):
         lines = ["MinerU 云端解析开始：某书（没有时间戳）"]
         self.assertIsNone(cw.cloud_stuck_minutes(lines, self._now()))
+    def test_rescue_lines_are_ignored(self):
+        lines = ['2026-11-25 11:00:00 [INFO] __main__: MinerU 云端解析开始：某书，385 页',
+                 'rescue_batch.log: ===== v3 2026-11-25T09:29 | 某书 =====']
+        mins = cw.cloud_stuck_minutes(lines, self._now(), stuck_min=12)
+        self.assertAlmostEqual(mins, 60.0, delta=0.5)
+
+    def test_is_rescue_line_matches_markers(self):
+        self.assertTrue(cw._is_rescue_line('[STATUS] _rescue | 某书 | mode=llm'))
+        self.assertTrue(cw._is_rescue_line('[STATUS] rescue_v4_20261125_093000'))
+        self.assertFalse(cw._is_rescue_line('2026-11-25 11:00:00 [INFO] __main__: MinerU 云端解析开始：某书'))
+
 
 
 class ProbeBudgetTests(unittest.TestCase):
