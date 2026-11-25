@@ -33,6 +33,16 @@ class ScanDirectoryTests(unittest.TestCase):
         self.assertIn(os.path.normpath(p1), files)
         self.assertIn(os.path.normpath(p2), files)
 
+    def test_underscore_dir_is_not_scanned(self):
+        """下划线目录不参与批次（放排除件的约定位置，见坑点 63）。"""
+        sub = os.path.join(self.tmp, "_排除出批次_测试")
+        os.makedirs(sub)
+        self._touch("_排除出批次_测试/skip.pdf")
+        keep = self._touch("keep.pdf")
+        files = scan_directory(self.tmp)
+        self.assertIn(os.path.normpath(keep), files)
+        self.assertNotIn(os.path.normpath(os.path.join(sub, "skip.pdf")), files)
+
     def test_mixed_dir_and_file_with_semicolon_name(self):
         """混合：文件夹|含分号文件 → 两者都扫到。"""
         sub = os.path.join(self.tmp, "sub")

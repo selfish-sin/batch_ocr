@@ -89,8 +89,12 @@ def scan_directory(input_path: str, extensions: set = None,
     # 递归扫描
     files = []
     for root, dirs, filenames in os.walk(input_path):
-        # 跳过输出目录
-        dirs[:] = [d for d in dirs if d not in ("output", ".git", "__pycache__")]
+        # 跳过输出目录，以及下划线/点开头的目录——后者是「不参与批次」的约定
+        # （2026-11-25：把排除件挪进源目录下的 _排除出批次_* 又被递归扫回，
+        #  435+7 又变回 442，等于没排除；故下划线目录直接不扫）
+        dirs[:] = [d for d in dirs
+                   if d not in ("output", ".git", "__pycache__")
+                   and not d.startswith("_") and not d.startswith(".")]
 
         for filename in sorted(filenames):
             filepath = Path(root) / filename
