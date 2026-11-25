@@ -113,6 +113,8 @@ def _load_gui_config():
     default = {
         "tray": {"enabled": True, "close_to_tray": True},
         "notifications": {"enabled": True, "min_interval_seconds": 10},
+        # 多批次并行上限：同时跑的批次数（含「处理」页签的主批次）
+        "batches": {"max_concurrent": 4},
     }
     try:
         import yaml
@@ -123,7 +125,9 @@ def _load_gui_config():
         tray.update(gui.get("tray") or {})
         notif = dict(default["notifications"])
         notif.update(gui.get("notifications") or {})
-        return {"tray": tray, "notifications": notif}
+        batches = dict(default["batches"])
+        batches.update(gui.get("batches") or {})
+        return {"tray": tray, "notifications": notif, "batches": batches}
     except Exception:
         return default
 
@@ -702,6 +706,14 @@ class BatchOCRGUI:
 
         self.running = False
         self.process = None
+        # 多批次并行：每批一个子进程（--batch-id / --primary），云引擎进程级隔离。
+        # tasks: batch_id -> {process, input, output, primary, status, is_main, ui...}
+        self.tasks = {}
+        self._batch_queue = []          # 超并发上限后排队等待启动的 batch_id
+        self._batch_dbs = {}            # 输出目录 -> Database（只读批次进度）
+        self._batch_refreshing = False
+        self._main_batch_id = None      # 「处理」页签当前批次的 batch_id
+        self._max_concurrent_batches = 4
         self._last_settlement = None   # 上批结算快照（settlement_snapshot），「完成记录」入口用
         self._quota_line = None        # (text, level) MinerU 剩余额度行缓存，start/finish/弹窗时刷新
         self.start_time = None
@@ -726,6 +738,11 @@ class BatchOCRGUI:
         self._tray = None
         self._notifier = None
         self._gui_cfg = _load_gui_config()
+        try:
+            self._max_concurrent_batches = max(
+                1, int((self._gui_cfg.get("batches") or {}).get("max_concurrent", 4)))
+        except (TypeError, ValueError):
+            self._max_concurrent_batches = 4
         if TrayIcon is not None and self._gui_cfg["tray"].get("enabled", True):
             try:
                 self._tray = TrayIcon("批量 OCR · BatchOCR",
@@ -782,18 +799,26 @@ class BatchOCRGUI:
     def _quit_app(self):
         """真正退出：清理所有子进程后退出（托盘菜单「退出」/ 未开托盘时关闭窗口）。"""
         self._stop_requested = True
-        try:
-            # 先停止正在运行的 OCR 处理
-            if self.running and self.process:
-                try:
-                    self.process.kill()
-                    pid = self.process.pid
-                    subprocess.run(f"taskkill /F /T /PID {pid}",
-                                  shell=True, capture_output=True, timeout=5)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        # 多批次并行：主批次 + 批次页签启动的每一批都要杀进程树，避免退出后残留
+        procs, seen = [], set()
+        for proc in [self.process] + [t.get("process") for t in
+                                      getattr(self, "tasks", {}).values()]:
+            if proc is not None and id(proc) not in seen:
+                seen.add(id(proc))
+                procs.append(proc)
+        for proc in procs:
+            try:
+                pid = proc.pid
+                proc.kill()
+                subprocess.run(f"taskkill /F /T /PID {pid}",
+                               shell=True, capture_output=True, timeout=5)
+            except Exception:
+                pass
+        for db in getattr(self, "_batch_dbs", {}).values():
+            try:
+                db.close()
+            except Exception:
+                pass
 
         if self._tray is not None:
             try:
@@ -1190,6 +1215,8 @@ class BatchOCRGUI:
         self._add_tab("tab_history", "历史", "history", self._build_history_tab)
         self._add_tab("tab_usage", "用量", "chart", self._build_usage_tab)
         self._add_tab("tab_model", "模型", "chip", self._build_model_tab)
+        # 批次页签依赖模型页签的 slot_vars（引擎下拉取当前 OCR 卡），必须排在它后面
+        self._add_tab("tab_batch", "批次", "list", self._build_batch_tab)
 
     def _add_tab(self, attr, text, icon, builder):
         """加一个带图标的页签（图标不可用时退回纯文字 tab）。
@@ -2156,6 +2183,18 @@ class BatchOCRGUI:
                     "要重跑：取消「自动跳过已完成」，或用结算页「重新处理」。")
                 return
 
+        # 注册到「批次」面板：主批次也是多批次里的一行，进度/停止与其他批一致。
+        # 自动续跑沿用同一 batch_id，否则续跑那一截的进度会丢。
+        card_id_now = self.slot_vars["ocr"].get().strip() if hasattr(self, "slot_vars") else ""
+        if auto_cont and getattr(self, "_main_batch_id", None):
+            self._main_batch_id = self._register_batch_task(
+                self._main_batch_id, self.input_var.get(), self.output_var.get(),
+                card_id_now, is_main=True)
+        else:
+            self._main_batch_id = self._register_batch_task(
+                self._derive_batch_id(self.input_var.get()), self.input_var.get(),
+                self.output_var.get(), card_id_now)
+
         # 重置停止标志（stop() 设置后由 start() 清除，避免 _run_process 误判）
         self._stop_requested = False
         self.running = True; self.start_time = time.time()
@@ -2279,6 +2318,12 @@ class BatchOCRGUI:
             self.root.after(500, self.start)
             return
 
+        # 批次面板收口：主批次这一行标记结果，并放行排队中的批次
+        task = self.tasks.get(getattr(self, "_main_batch_id", None) or "")
+        if task is not None:
+            task["process"] = None
+            self._set_batch_status(task, "完成" if msg == "处理完成" else (msg or "结束"))
+
         # 全部完成，恢复 UI
         self.btn_start.config(text=" 开始处理", state="normal")
         if hasattr(self, "_file_list_frame"):
@@ -2300,6 +2345,511 @@ class BatchOCRGUI:
         m, s = divmod(elapsed, 60)
         self.time_label.config(text=f"耗时 {m:02d}:{s:02d}")
         self.root.after(1000, self._tick_timer)
+
+    # ═══════════════════════════════════════════════════════
+    #  多批次并行（每批一个子进程 / 一个 batch_id / 一个云引擎）
+    # ═══════════════════════════════════════════════════════
+
+    BATCH_STATUS_COLORS = {
+        "运行中": "#1677ff",
+        "排队中": T.WARN,
+        "完成": "#2e7d32",
+        "已停止": T.MUTED,
+        "已取消": T.MUTED,
+        "启动失败": T.DANGER,
+    }
+
+    def _build_batch_tab(self):
+        tab = self.tab_batch
+        tab.configure(bg=T.BG)
+        tk.Label(tab, text="多批次并行", bg=T.BG, fg=T.INK_SOFT,
+                 font=self._font(10, bold=True)).pack(anchor="w", pady=(0, 1))
+        tk.Label(
+            tab,
+            text="每批一份清单 + 一个云引擎，进程级隔离（额度/限流/熔断/日志各自独立）；"
+                 f"本地引擎由多批共用（排队）。并发上限 {self._max_concurrent_batches} 批。",
+            bg=T.BG, fg=T.MUTED, font=self._font(8),
+        ).pack(anchor="w", pady=(0, 6))
+
+        body = self._section(tab, "新批次", icon="play")
+        r1 = tk.Frame(body, bg=T.SURFACE); r1.pack(fill="x", pady=(0, 4))
+        tk.Label(r1, text="清单", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="left")
+        self.batch_input_var = tk.StringVar()
+        self._entry(r1, self.batch_input_var, width=40).pack(
+            side="left", padx=6, fill="x", expand=True)
+        self._btn(r1, "文件夹", self._batch_choose_folder, "ghost",
+                  icon="folder").pack(side="left", padx=1)
+        self._btn(r1, "文件", self._batch_choose_files, "ghost",
+                  icon="doc").pack(side="left", padx=1)
+
+        r2 = tk.Frame(body, bg=T.SURFACE); r2.pack(fill="x", pady=(0, 4))
+        tk.Label(r2, text="输出", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="left")
+        self.batch_output_var = tk.StringVar(value=self.output_var.get())
+        self._entry(r2, self.batch_output_var, width=40).pack(
+            side="left", padx=6, fill="x", expand=True)
+        self._btn(r2, "选择", self._batch_choose_output, "ghost",
+                  icon="folder-open").pack(side="left", padx=1)
+
+        r3 = tk.Frame(body, bg=T.SURFACE); r3.pack(fill="x")
+        tk.Label(r3, text="引擎", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="left")
+        ids = self._all_visual_ids()
+        default_engine = ""
+        if hasattr(self, "slot_vars"):
+            default_engine = self.slot_vars["ocr"].get()
+        self.batch_engine_var = tk.StringVar(value=default_engine or (ids[0] if ids else ""))
+        ttk.Combobox(r3, textvariable=self.batch_engine_var, values=ids,
+                     state="readonly", width=26).pack(side="left", padx=6)
+        self._btn(r3, "启动新批次", self._start_batch, "primary",
+                  icon="play").pack(side="left", padx=(10, 2))
+        self.batch_queue_var = tk.StringVar(value="")
+        tk.Label(r3, textvariable=self.batch_queue_var, bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="left", padx=8)
+
+        body = self._section(tab, "批次进度", icon="list", pady=(0, 4))
+        head = tk.Frame(body, bg=T.SURFACE); head.pack(fill="x")
+        for text, w in (("清单", 26), ("引擎", 20), ("页进度", 24), ("状态", 14)):
+            tk.Label(head, text=text, width=w, anchor="w", bg=T.SURFACE, fg=T.MUTED,
+                     font=self._font(8)).pack(side="left")
+        self.batch_table = tk.Frame(body, bg=T.SURFACE)
+        self.batch_table.pack(fill="x")
+        self.batch_empty_label = tk.Label(
+            self.batch_table, text="（还没有批次）", anchor="w",
+            bg=T.SURFACE, fg=T.MUTED, font=self._font(8))
+        self.batch_empty_label.pack(anchor="w", pady=2)
+
+        body = self._section(tab, "批次日志（每行带批次前缀）", icon="doc", pady=(0, 0))
+        log_wrap = tk.Frame(body, bg=T.LOG_BG, highlightthickness=0, bd=0)
+        log_wrap.pack(fill="both", expand=True)
+        self.batch_log = scrolledtext.ScrolledText(
+            log_wrap, height=9, wrap="word", font=self._font(8, mono=True),
+            bg=T.LOG_BG, fg=T.LOG_FG, insertbackground=T.ACCENT_SOFT,
+            relief="flat", bd=0, padx=8, pady=6,
+        )
+        self.batch_log.pack(fill="both", expand=True)
+        for tag, color in (("error", "#C98989"), ("success", "#8AADA0"),
+                           ("info", "#9BB0C4"), ("warning", "#C4A882"),
+                           ("dim", "#8A8680")):
+            self.batch_log.tag_configure(tag, foreground=color)
+
+        self.root.after(2000, self._tick_batch_panel)
+
+    # ─── 批次任务登记 / 行渲染 ──────────────────────────────
+
+    def _derive_batch_id(self, input_str):
+        """按输入目录名生成批次标识（与 main._derive_batch_id 同口径）。"""
+        first = next((p.strip() for p in str(input_str).split("|") if p.strip()), "")
+        p = os.path.abspath(first or ".")
+        if os.path.isfile(p):
+            p = os.path.dirname(p)
+        name = os.path.basename(p.rstrip("\\/")) or "default"
+        slug = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", name).strip("._-")[:40]
+        return slug or "default"
+
+    def _unique_batch_id(self, base):
+        if base not in self.tasks:
+            return base
+        i = 2
+        while f"{base}-{i}" in self.tasks:
+            i += 1
+        return f"{base}-{i}"
+
+    def _register_batch_task(self, batch_id, input_str, output, primary, is_main=False):
+        """登记/复位一批并画行；返回实际使用的 batch_id。"""
+        task = None
+        if is_main:
+            # 只复用「主批次」自己的行（自动续跑必须沿用同一 batch_id），
+            # 绝不接管批次页签里同名的并行批——否则会丢掉它的进程句柄。
+            existing = self.tasks.get(batch_id)
+            if existing is not None and existing.get("is_main"):
+                task = existing
+            else:
+                batch_id = self._unique_batch_id(batch_id)
+        else:
+            batch_id = self._unique_batch_id(batch_id)
+        if task is None:
+            task = {"batch_id": batch_id, "ui": {}, "is_main": is_main}
+            self.tasks[batch_id] = task
+            self._build_batch_row(task)
+        task.update({
+            "input": input_str, "output": output, "primary": primary,
+            "process": None, "queued": False, "user_stopped": False,
+            "started_at": time.time(), "elapsed": 0,
+        })
+        self._set_batch_ui(task, name=batch_id, engine=primary or "—")
+        self._set_batch_status(task, "运行中")
+        return batch_id
+
+    def _build_batch_row(self, task):
+        row = tk.Frame(self.batch_table, bg=T.SURFACE)
+        row.pack(fill="x", pady=1)
+        name = tk.Label(row, text=task["batch_id"], width=26, anchor="w",
+                        bg=T.SURFACE, fg=T.INK, font=self._font(8))
+        name.pack(side="left")
+        engine = tk.Label(row, text="—", width=20, anchor="w", bg=T.SURFACE,
+                          fg=T.MUTED, font=self._font(8))
+        engine.pack(side="left")
+        pages = tk.Label(row, text="—", width=24, anchor="w", bg=T.SURFACE,
+                         fg=T.MUTED, font=self._font(8, mono=True))
+        pages.pack(side="left")
+        status = tk.Label(row, text="等待中", width=14, anchor="w", bg=T.SURFACE,
+                          fg=T.MUTED, font=self._font(8))
+        status.pack(side="left")
+        stop_btn = self._btn(row, "停止",
+                             lambda bid=task["batch_id"]: self._stop_batch_task(bid),
+                             "danger", width=6)
+        stop_btn.pack(side="left", padx=(4, 0))
+        task["ui"] = {"row": row, "name": name, "engine": engine,
+                      "pages": pages, "status": status, "stop": stop_btn}
+        if getattr(self, "batch_empty_label", None) is not None:
+            self.batch_empty_label.pack_forget()
+
+    def _set_batch_ui(self, task, name=None, engine=None):
+        ui = task.get("ui") or {}
+        for key, value in (("name", name), ("engine", engine)):
+            lbl = ui.get(key)
+            if value is not None and lbl is not None:
+                try:
+                    lbl.config(text=value)
+                except Exception:
+                    pass
+
+    def _set_batch_status(self, task, status):
+        task["status"] = status
+        ui = task.get("ui") or {}
+        lbl = ui.get("status")
+        if lbl is not None:
+            color = self.BATCH_STATUS_COLORS.get(status, T.DANGER)
+            try:
+                lbl.config(text=status[:14], fg=color)
+            except Exception:
+                pass
+        btn = ui.get("stop")
+        if btn is not None:
+            finished = status in ("完成", "已停止", "已取消", "启动失败") \
+                or status.startswith("异常")
+            try:
+                btn.config(state="disabled" if finished else "normal")
+            except Exception:
+                pass
+
+    # ─── 启动 / 停止 / 排队 ─────────────────────────────────
+
+    def _batch_choose_folder(self):
+        p = filedialog.askdirectory()
+        if p:
+            self._append_batch_input([p])
+
+    def _batch_choose_files(self):
+        paths = filedialog.askopenfilenames(
+            title="选择本批次文件（可多选）",
+            filetypes=[("PDF/图片", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp")])
+        if paths:
+            self._append_batch_input(list(paths))
+
+    def _batch_choose_output(self):
+        p = filedialog.askdirectory()
+        if p:
+            self.batch_output_var.set(p)
+
+    def _append_batch_input(self, items):
+        cur = [p for p in self.batch_input_var.get().split("|") if p.strip()]
+        for it in items:
+            if it not in cur:
+                cur.append(it)
+        self.batch_input_var.set("|".join(cur))
+
+    def _batch_stages_formats(self):
+        """批次沿用「处理」页签的环节/格式开关（两套入口同一口径）。"""
+        stages = []
+        if self.recognize_var.get():
+            stages.append("recognize")
+        if self.output_var_stage.get():
+            stages.append("output")
+        formats = []
+        if self.out_md_var.get():
+            formats.append("md")
+        if self.out_epub_var.get():
+            formats.append("epub")
+        if self.out_txt_var.get():
+            formats.append("txt")
+        if "output" in stages and not formats:
+            formats = ["md"]
+        return stages, formats
+
+    def _active_batch_count(self):
+        n = 1 if self.running else 0
+        for task in self.tasks.values():
+            if task.get("is_main"):
+                continue
+            if task.get("process") is not None or task.get("status") == "运行中":
+                n += 1
+        return n
+
+    def _start_batch(self):
+        input_str = self.batch_input_var.get().strip()
+        if not input_str:
+            messagebox.showerror("错误", "请先为本批次选择清单（文件夹或文件）")
+            return
+        primary = self.batch_engine_var.get().strip()
+        if not primary:
+            messagebox.showerror("错误", "请选择本批次使用的 OCR 引擎")
+            return
+        stages, formats = self._batch_stages_formats()
+        if not stages:
+            messagebox.showerror(
+                "错误", "「处理」页签的环节至少要选一个（识别 / 文档生成）")
+            return
+        output = self.batch_output_var.get().strip() or self.output_var.get()
+        batch_id = self._unique_batch_id(self._derive_batch_id(input_str))
+        task = {
+            "batch_id": batch_id, "input": input_str, "output": output,
+            "primary": primary, "process": None, "queued": False,
+            "user_stopped": False, "started_at": time.time(), "elapsed": 0,
+            "is_main": False, "ui": {}, "stages": stages, "formats": formats,
+        }
+        self.tasks[batch_id] = task
+        self._build_batch_row(task)
+        self._set_batch_ui(task, name=batch_id, engine=primary)
+        # 清单已交给本批次，清空避免同一批书被再点一次造成重复跑
+        self.batch_input_var.set("")
+
+        if self._active_batch_count() >= self._max_concurrent_batches:
+            task["queued"] = True
+            self._batch_queue.append(batch_id)
+            self._set_batch_status(task, "排队中")
+            self._append_batch_log(
+                batch_id,
+                f"并发已满（上限 {self._max_concurrent_batches} 批），排队等待\n", "warning")
+            self._refresh_queue_label()
+            return
+        self._launch_batch(task)
+
+    def _launch_batch(self, task):
+        main_py = os.path.join(os.path.dirname(__file__), "main.py")
+        task["queued"] = False
+        task["started_at"] = time.time()
+        try:
+            cmd = self._build_process_cmd(
+                main_py, task.get("stages") or ["recognize", "output"],
+                task.get("formats") or ["md"],
+                input_str=task["input"], output_str=task["output"],
+                ocr_card_id=task["primary"], batch_id=task["batch_id"],
+                allow_concurrent=True)
+        except ValueError as exc:
+            self._set_batch_status(task, "启动失败")
+            self._append_batch_log(task["batch_id"], f"启动失败：{exc}\n", "error")
+            self._drain_batch_queue()
+            return
+        self._set_batch_status(task, "运行中")
+        self._append_batch_log(task["batch_id"], f"命令：{' '.join(cmd)}\n", "dim")
+        threading.Thread(target=self._run_batch_task, args=(task, cmd),
+                         daemon=True).start()
+
+    def _run_batch_task(self, task, cmd):
+        """批次子进程：抽干 stdout → 写入批次日志（带前缀），退出后收口状态。"""
+        batch_id = task["batch_id"]
+        env = os.environ.copy(); env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as exc:
+            self._append_batch_log(batch_id, f"启动失败：{exc}\n", "error")
+            self.root.after(0, lambda: self._finish_batch_task(task, "启动失败"))
+            return
+        task["process"] = proc
+        self._append_batch_log(
+            batch_id, f"PID={proc.pid} 已启动（引擎 {task['primary']}）\n", "success")
+
+        def _reader():
+            # 必须抽干到 EOF：管道写满会把子进程卡死（与主批次同一条教训）
+            try:
+                for line in proc.stdout:
+                    if line.strip():
+                        self._append_batch_log(batch_id, line)
+            except Exception:
+                pass
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+        try:
+            code = proc.wait()
+            reader_t.join(timeout=5)
+        except Exception:
+            code = -1
+        task["process"] = None
+        task["elapsed"] = int(time.time() - task.get("started_at", time.time()))
+        if task.get("user_stopped"):
+            status = "已停止"
+        elif code == 0:
+            status = "完成"
+        else:
+            status = f"异常({code})"
+        self.root.after(0, lambda: self._finish_batch_task(task, status))
+
+    def _finish_batch_task(self, task, status):
+        self._set_batch_status(task, status)
+        self._append_batch_log(
+            task["batch_id"], f"批次结束：{status}（耗时 {task.get('elapsed', 0)}s）\n",
+            "success" if status == "完成" else "error")
+        self._drain_batch_queue()
+
+    def _stop_batch_task(self, batch_id):
+        """只停这一批；主批次走原有 stop()（它还要收口任务清单与结算页）。"""
+        task = self.tasks.get(batch_id)
+        if task is None:
+            return
+        if task.get("is_main"):
+            self.stop()
+            return
+        if task.get("queued"):
+            task["queued"] = False
+            try:
+                self._batch_queue.remove(batch_id)
+            except ValueError:
+                pass
+            self._set_batch_status(task, "已取消")
+            self._refresh_queue_label()
+            self._append_batch_log(batch_id, "已从队列移除\n", "warning")
+            return
+        proc = task.get("process")
+        if proc is None:
+            return
+        task["user_stopped"] = True
+        self._append_batch_log(batch_id, f"⚠ 只停止本批次 PID={proc.pid}\n", "warning")
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                subprocess.run(f"taskkill /F /T /PID {proc.pid}", shell=True,
+                               capture_output=True, timeout=5)
+            except Exception:
+                pass
+
+    def _drain_batch_queue(self):
+        while self._batch_queue and \
+                self._active_batch_count() < self._max_concurrent_batches:
+            batch_id = self._batch_queue.pop(0)
+            task = self.tasks.get(batch_id)
+            if task is None or task.get("status") != "排队中":
+                continue
+            self._launch_batch(task)
+        self._refresh_queue_label()
+
+    def _refresh_queue_label(self):
+        if hasattr(self, "batch_queue_var"):
+            n = len(self._batch_queue)
+            self.batch_queue_var.set(f"排队 {n} 批" if n else "")
+
+    # ─── 进度刷新（DB 按 batch_id 聚合）──────────────────────
+
+    def _batch_db(self, output):
+        key = os.path.abspath(output or "output")
+        db = self._batch_dbs.get(key)
+        if db is None:
+            db = Database(os.path.join(key, "batch_ocr.db"))
+            self._batch_dbs[key] = db
+        return db
+
+    def _tick_batch_panel(self):
+        try:
+            self._refresh_batch_progress()
+        except Exception:
+            logger.debug("批次进度刷新失败", exc_info=True)
+        try:
+            self.root.after(2000, self._tick_batch_panel)
+        except Exception:
+            pass
+
+    def _refresh_batch_progress(self):
+        """后台线程读 DB（别让 SQLite 锁等阻塞主线程），回到主线程刷行。"""
+        if self._batch_refreshing or not self.tasks:
+            return
+        targets = [t for t in list(self.tasks.values()) if t.get("output")]
+        if not targets:
+            return
+        self._batch_refreshing = True
+
+        def work():
+            out = []
+            for task in targets:
+                try:
+                    summary = self._batch_db(task["output"]).get_batch_summary(
+                        task["batch_id"])
+                    out.append((task["batch_id"], summary))
+                except Exception:
+                    pass
+
+            def apply():
+                self._batch_refreshing = False
+                for bid, summary in out:
+                    task = self.tasks.get(bid)
+                    if task is not None:
+                        self._apply_batch_summary(task, summary)
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                self._batch_refreshing = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_batch_summary(self, task, summary):
+        ui = task.get("ui") or {}
+        total = int(summary.get("total_pages") or 0)
+        done = int(summary.get("processed_pages") or 0)
+        files = int(summary.get("files") or 0)
+        done_files = int(summary.get("done_files") or 0)
+        err_files = int(summary.get("error_files") or 0)
+        lbl = ui.get("pages")
+        if lbl is not None:
+            text = f"{done}/{total} 页" if total else ("—" if not files else "0 页")
+            if files:
+                text += f" · {done_files}/{files} 本"
+            if err_files:
+                text += f"（{err_files} 失败）"
+            try:
+                lbl.config(text=text)
+            except Exception:
+                pass
+        if task.get("status") == "运行中" and task.get("started_at"):
+            slbl = ui.get("status")
+            if slbl is not None:
+                m, s = divmod(int(time.time() - task["started_at"]), 60)
+                try:
+                    slbl.config(text=f"运行中 {m:02d}:{s:02d}")
+                except Exception:
+                    pass
+
+    def _append_batch_log(self, batch_id, text, tag=None):
+        """批次页签统一日志：每行加 [批次] 前缀，多批交错也能区分归属。"""
+        def do():
+            widget = getattr(self, "batch_log", None)
+            if widget is None:
+                return
+            try:
+                for line in text.splitlines(True):
+                    widget.insert(tk.END, f"[{batch_id}] ", tag)
+                    if tag:
+                        widget.insert(tk.END, line, tag)
+                    else:
+                        widget.insert(tk.END, line)
+                if int(widget.index("end-1c").split(".")[0]) > 3000:
+                    widget.delete("1.0", "500.0")
+                widget.see(tk.END)
+            except Exception:
+                pass
+        try:
+            self.root.after(0, do)
+        except Exception:
+            pass
 
     # ─── 任务清单 ───────────────────────────────────────────
     _SPINNER_STEPS = 8              # 运行中转圈：sync 图标每帧旋转 45°
@@ -2673,7 +3223,8 @@ class BatchOCRGUI:
             return
 
         try:
-            cmd = self._build_process_cmd(main_py, stages, formats)
+            cmd = self._build_process_cmd(main_py, stages, formats,
+                                          batch_id=getattr(self, "_main_batch_id", None))
         except ValueError as exc:
             self.root.after(0, lambda msg=str(exc): messagebox.showerror("模型配置错误", msg))
             self.root.after(0, lambda: self._finish(""))
@@ -2714,7 +3265,9 @@ class BatchOCRGUI:
                 if ans and "recognize" not in stages:
                     stages = ["recognize", "output"]
                     self._append_log("将先补跑识别环节再输出\n", "info")
-                    cmd = self._build_process_cmd(main_py, stages, formats)
+                    cmd = self._build_process_cmd(
+                        main_py, stages, formats,
+                        batch_id=getattr(self, "_main_batch_id", None))
 
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
@@ -2731,7 +3284,17 @@ class BatchOCRGUI:
         env = os.environ.copy(); env["PYTHONIOENCODING"] = "utf-8"
         # 同输出目录只允许一个批次（2026-11-25：3 个批次并发，互相标中断 + 重复上传）。
         # 这里只探测不占锁——子进程自己会用 is_first_instance 持有互斥体。
-        if is_busy(batch_mutex_name(self.output_var.get())):
+        # 例外：本 GUI「批次」页签已在同目录并行跑（各自独立 batch_id / 云引擎），
+        # 那是用户在界面上显式编排的，放行并补 --allow-concurrent，否则主批次会被自己的并行批挡住。
+        gui_parallel = any(
+            t.get("process") is not None and t.get("output")
+            and os.path.abspath(t["output"]) == os.path.abspath(self.output_var.get())
+            for t in getattr(self, "tasks", {}).values())
+        if gui_parallel:
+            if "--allow-concurrent" not in cmd:
+                cmd.append("--allow-concurrent")
+            self._append_log("同输出目录已有并行批，按 --allow-concurrent 继续\n", "warning")
+        elif is_busy(batch_mutex_name(self.output_var.get())):
             msg = ("同一输出目录已经有一个批次在跑。\n\n"
                    "同时跑两个会争抢 MinerU 额度、互相把运行记录标成「中断」，\n"
                    "还会重复上传同一本书。请等它结束，或换一个输出目录。")
@@ -2847,11 +3410,22 @@ class BatchOCRGUI:
             self._append_log(f"\n❌ 启动失败：{e}\n", "error")
             self.root.after(0, lambda: self._finish("启动失败"))
 
-    def _build_process_cmd(self, main_py, stages, formats):
-        """Build a reproducible CLI command from the GUI's live selections."""
-        ocr_card_id = self.slot_vars["ocr"].get().strip()
+    def _build_process_cmd(self, main_py, stages, formats, *,
+                           input_str=None, output_str=None, ocr_card_id=None,
+                           batch_id=None, allow_concurrent=False):
+        """Build a reproducible CLI command from the GUI's live selections.
+
+        关键字参数供「批次」页签复用：只覆盖输入/输出/引擎，其余（并发、环节、
+        格式、force 开关）仍取界面当前值，避免两套入口各写一遍命令行。
+        """
+        if ocr_card_id is None:
+            ocr_card_id = self.slot_vars["ocr"].get().strip()
         if not ocr_card_id:
             raise ValueError("请选择一个 OCR 模型后再开始处理")
+        if input_str is None:
+            input_str = self.input_var.get()
+        if output_str is None:
+            output_str = self.output_var.get()
 
         # GUI 以 pythonw.exe（无控制台）启动时，子进程改用同目录 python.exe。
         # main.py 有大量 print，其 stdout 已被 PIPE 重定向（不为 None，print 仍安全），
@@ -2864,14 +3438,19 @@ class BatchOCRGUI:
 
         cmd = [
             interpreter, main_py,
-            "--input", self.input_var.get(),
-            "--output", self.output_var.get(),
+            "--input", input_str,
+            "--output", output_str,
             "--workers", str(self.workers_var.get()),
             "--stages", ",".join(stages),
             "--ocr-card", ocr_card_id,
             "--ocr-workers", str(self.ocr_workers_var.get()),
             "--max-inflight", str(self.max_inflight_var.get()),
         ]
+        if batch_id:
+            # 每批独立 batch_id：落库 files.batch_id + 独立日志 batch_ocr_<slug>.log
+            cmd.extend(["--batch-id", batch_id])
+        if allow_concurrent:
+            cmd.append("--allow-concurrent")
         if formats:
             cmd.extend(["--formats", ",".join(formats)])
         if self.force_var.get():
