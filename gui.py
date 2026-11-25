@@ -1981,6 +1981,10 @@ class BatchOCRGUI:
 
         added = []
         skipped = 0
+        # 必须先初始化：下面 `elif skipped and not bad` 会在「一个文件都没新增
+        # （全是重复项或不支持的类型）」时走到，而 bad 只在 `if added:` 分支里
+        # 赋值 → 否则 UnboundLocalError，拖拽全不支持的文件时静默失效。
+        bad = []
         for f in files:
             p = str(f).strip()
             ext = os.path.splitext(p)[1].lower()
@@ -6013,7 +6017,10 @@ class BatchOCRGUI:
                 # 保留卡片 extra 的其它键（如「OCR 精度」的 render_dpi / image_quality /
                 # image_format），只覆盖本对话框负责的 qpm / max_concurrent
                 new_extra = dict(target.get("extra") or {})
-                if is_visual:
+                # 与输入框的创建条件保持一致（`is_visual and not is_local`）：
+                # 本地卡不建这两个输入框，无条件读取会 UnboundLocalError。
+                # 本地卡的 qpm / max_concurrent 由 new_extra 原样保留，不清空。
+                if is_visual and not is_local:
                     try: new_extra["qpm"] = int(qpm_var.get())
                     except ValueError: pass
                     try: new_extra["max_concurrent"] = int(conc_var.get())
