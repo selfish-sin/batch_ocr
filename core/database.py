@@ -308,6 +308,23 @@ class Database:
         row = self._exec("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
         return dict(row) if row else None
 
+    def find_done_same_name(self, filename, exclude_path=None):
+        """按文件名找「已完成」记录（跨目录重复检查用）。
+
+        2026-11-25：同一本书换了目录（重组/复制批次）会按新路径重新建档，
+        库里已有的 done 记录认不出来，于是整本重 OCR、再花一份额度。
+        只做提示，不参与跳过决策（是否跳过是用户的事）。
+        """
+        sql = ("SELECT id, path, filename, total_pages, updated_at FROM files "
+               "WHERE filename=? AND status='done'")
+        params = [filename]
+        if exclude_path:
+            sql += " AND path<>?"
+            params.append(exclude_path)
+        sql += " ORDER BY updated_at DESC"
+        rows = self._exec(sql, tuple(params)).fetchall()
+        return [dict(r) for r in rows]
+
 
     def update_file_status(self, file_id, status, error_msg=None):
         """更新文件状态"""

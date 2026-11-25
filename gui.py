@@ -81,12 +81,15 @@ except Exception:
 # 单实例：重复点击桌面图标 → 唤起已有进程的主窗口，不另开新进程
 try:
     from core.single_instance import (is_first_instance, signal_show_window,
-                                      create_show_event, wait_show_event)
+                                      create_show_event, wait_show_event,
+                                      batch_mutex_name, is_busy)
 except Exception:
     is_first_instance = lambda *a, **k: True
     signal_show_window = lambda *a, **k: None
     create_show_event = lambda *a, **k: None
     wait_show_event = lambda *a, **k: False
+    batch_mutex_name = lambda *a, **k: ""
+    is_busy = lambda *a, **k: False
 
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
 
@@ -2676,6 +2679,16 @@ class BatchOCRGUI:
         self._current_stage = ""
 
         env = os.environ.copy(); env["PYTHONIOENCODING"] = "utf-8"
+        # 同输出目录只允许一个批次（2026-11-25：3 个批次并发，互相标中断 + 重复上传）。
+        # 这里只探测不占锁——子进程自己会用 is_first_instance 持有互斥体。
+        if is_busy(batch_mutex_name(self.output_var.get())):
+            msg = ("同一输出目录已经有一个批次在跑。\n\n"
+                   "同时跑两个会争抢 MinerU 额度、互相把运行记录标成「中断」，\n"
+                   "还会重复上传同一本书。请等它结束，或换一个输出目录。")
+            self._append_log("已有批次在同一输出目录运行，本次启动已取消。\n", "warning")
+            self._ask_main_thread("已有批次在运行", msg)
+            self.root.after(0, lambda: self._finish("已取消"))
+            return
         try:
             self.process = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

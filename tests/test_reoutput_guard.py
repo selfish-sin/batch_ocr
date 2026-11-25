@@ -128,5 +128,26 @@ class ResumeTransparencyTests(unittest.TestCase):
         self.assertNotIn("续跑", "\n".join(r["message"] for r in rows))
 
 
+class CrossPathDuplicateTests(unittest.TestCase):
+    """跨目录同名重复（2026-11-25）：换目录会重新建档，已有 done 记录必须能查到。"""
+
+    def test_find_done_same_name_across_dirs(self):
+        tmp = tempfile.mkdtemp()
+        db = Database(os.path.join(tmp, "t.db"))
+        old = os.path.join(tmp, "old", "book.pdf")
+        new = os.path.join(tmp, "new", "book.pdf")
+        os.makedirs(os.path.dirname(old)); os.makedirs(os.path.dirname(new))
+        for p in (old, new):
+            open(p, "wb").write(b"pdf")
+        old_id = db.add_file(old, total_pages=10)["id"]
+        new_id = db.add_file(new, total_pages=10)["id"]
+        db.update_file_status(old_id, "done")
+
+        hits = db.find_done_same_name("book.pdf", exclude_path=new)
+        self.assertEqual([h["id"] for h in hits], [old_id])
+        # 自己的 done 记录不算重复
+        self.assertEqual(db.find_done_same_name("book.pdf", exclude_path=old), [])
+
+
 if __name__ == "__main__":
     unittest.main()

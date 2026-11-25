@@ -33,6 +33,22 @@ class TestMutex:
             assert si.is_first_instance(name=_unique("M")) is True
 
 
+class TestBatchMutex:
+    """批次互斥（2026-11-25）：同一输出目录只允许一个 main.py；不同目录互不影响。"""
+
+    def test_same_output_dir_blocks_second(self):
+        name = si.batch_mutex_name(r"D:\tmp\out_a")
+        assert si.batch_mutex_name(r"d:\TMP\out_a\\") == name   # 规范化后同名
+        assert si.is_first_instance(name=name) is True
+        assert si.is_busy(name=name) is True
+
+    def test_is_busy_free_name(self):
+        assert si.is_busy(name=_unique("B")) is False
+
+    def test_different_output_dirs_are_independent(self):
+        assert si.batch_mutex_name(r"D:\out_a") != si.batch_mutex_name(r"D:\out_b")
+
+
 class TestShowEvent:
     def test_signal_then_wait(self):
         name = _unique("E")

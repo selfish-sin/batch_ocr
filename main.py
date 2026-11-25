@@ -45,6 +45,7 @@ from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
+from core.single_instance import batch_mutex_name, is_first_instance
 
 logger = logging.getLogger(__name__)
 
@@ -1520,10 +1521,33 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         file_page_counts[f] = max(1, count)
         total_pages += file_page_counts[f]
 
+    # 跨目录重复：同一本书换了目录（重组/复制一批）就会按新路径重新建档，
+    # 库里已有的 done 记录认不出来 → 整本重 OCR、再花一份额度。2026-11-25
+    # 实测 14 组同名、22 本已有成品仍排进批次（《绝对反冲》已确认重跑）。
+    # 只提示不跳过：目录结构可能是有意为之，跳过要留给用户决定。
+    # 只对「会重新识别」的批次提示：纯输出环节不会重复花额度。
+    try:
+        dups = []
+        if "recognize" in stages:
+            for f in files:
+                hits = db.find_done_same_name(Path(f).name, exclude_path=f)
+                if hits:
+                    dups.append((f, hits[0]))
+        if dups:
+            print(f"  [重复] {len(dups)} 本同名书在库里已有成品（路径不同），本次仍会重跑：")
+            for f, row in dups[:5]:
+                print(f"         - {Path(f).name[:44]}  ← 旧: {row.get('path')}"
+                      f"（{(row.get('updated_at') or '')[:10]}）")
+            if len(dups) > 5:
+                print(f"         …另有 {len(dups) - 5} 本，详见日志")
+            logger.warning("跨路径重复：%d 本同名文件已有 done 记录，本次将重复识别", len(dups))
+    except Exception as e:
+        logger.warning("跨路径重复检查失败（不影响处理）: %s", e)
+
     # 任务开始前的批次预览 + 当日额度（用户决策 2026-08-27：不做专属 UI，写日志即可）。
-    # 免费 5000 份文件/天，**按文件计费不是按页**（2026-10-08 后台截图 + 实测：
-    # 8 页书提交扣 1 份）。MinerU 作主引擎时每本都要扣（≥1 份/本，大书按
-    # 200MB 体积二分重切还要多扣），所以不能只打印一个数字，要拿批次规模预估。
+    # 免费 5000 份/天，**按提交的 PDF 文件（块）计费，不是按本、也不是按页**：
+    # 190 页/块，966 页的书会切 6 块 = 6 份（2026-11-25 实测核对）。早期文案写的
+    # 「按文件/一本一份」会让人把预算算少一个数量级，见 CONTEXT 坑点 61。
     # 预览只写日志：算不准、读不到 DB 都不能挡住批次（同导入期体检的放行口径）。
     try:
         mineru_used = db.get_mineru_daily_files()
@@ -2326,6 +2350,8 @@ def main():
                    help="环节: recognize,output")
     p.add_argument("--repair-blank", action="store_true",
                    help="一次性维护：按 0.98 复判规则把历史「识别失败且无文本」页改判为空白页后退出")
+    p.add_argument("--allow-concurrent", action="store_true",
+                   help="允许同一输出目录并发跑多个批次（默认拒绝：会争抢额度、互相标成中断）")
     args = p.parse_args()
 
     if args.repair_blank:
@@ -2360,6 +2386,20 @@ def main():
 
     log_dir = ensure_dir(os.path.join(args.output, "logs"))
     setup_logging(log_level, os.path.join(log_dir, "batch_ocr.log"))
+
+    # 同输出目录只允许一个批次：2026-11-25 同一天起了 10 个 run，3 个同时未收尾，
+    # 互相把对方标成 interrupted，同一本书 40 秒内被上传两次。互斥体随进程退出自动
+    # 释放（崩溃/被杀也一样），不会留下需要人工清理的锁文件。
+    if not is_first_instance(name=batch_mutex_name(args.output)):
+        if not args.allow_concurrent:
+            print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
+            print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
+            print("    还会重复上传同一本书。确需并行请显式加 --allow-concurrent。")
+            logger.error("批次互斥：输出目录 %s 已有 main.py 在跑，本次退出"
+                         "（确需并行加 --allow-concurrent）", args.output)
+            sys.exit(2)
+        print("[!] 检测到已有批次在跑，按 --allow-concurrent 继续并行（额度/运行记录可能互相干扰）")
+        logger.warning("批次互斥已放行：输出目录 %s 仍有另一个批次在跑", args.output)
 
     print("\n" + "=" * 60)
     print("  批量OCR处理系统 v4.0")

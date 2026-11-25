@@ -12,6 +12,8 @@
 """
 
 import ctypes
+import hashlib
+import os
 import sys
 
 _MUTEX_NAME = r"Local\BatchOCR_SingleInstance"
@@ -58,6 +60,35 @@ def is_first_instance(name=None):
         return False
     _held_mutex = handle  # 持有句柄，进程存活期间互斥体不释放
     return True
+
+
+def batch_mutex_name(output_dir):
+    """按输出目录生成「批次互斥体」名：同一输出目录只允许一个 main.py 在跑。
+
+    2026-11-25 事故：同一目录先后/并发起了 10 个批次，3 个 run 同时未收尾，
+    各自重启时把对方标成 interrupted，还会重复上传同一本书、争抢 MinerU 额度。
+    以输出目录作键（而不是全局名）是为了让「不同 output」仍可并行。
+    """
+    norm = os.path.normcase(os.path.abspath(output_dir or "."))
+    digest = hashlib.md5(norm.encode("utf-8", "ignore")).hexdigest()[:12]
+    return rf"Local\BatchOCR_BatchWorker_{digest}"
+
+
+def is_busy(name=None):
+    """只探测、不持有互斥体：GUI 在拉起子进程前用。
+
+    is_first_instance 会把句柄留在模块全局（进程存活期间一直占着），
+    GUI 若直接用它判断，子进程反而会被自己挡在门外，所以单独给一个探测函数。
+    """
+    if sys.platform != "win32":
+        return False
+    k32 = _k32()
+    handle = k32.CreateMutexW(None, False, name or _MUTEX_NAME)
+    if not handle:
+        return False
+    busy = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    k32.CloseHandle(handle)
+    return busy
 
 
 def signal_show_window(name=None):
