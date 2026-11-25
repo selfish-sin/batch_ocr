@@ -307,6 +307,7 @@ python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归�
   **对策＝失败即停手**：批次卡在云端解析超过 12 分钟就切本地链，**不再往云端塞新任务**——每本书提交 1~6 个块、超时又不回收，僵尸占槽会让队列越来越堵（正反馈），这正是「一次停摆被放大成整夜空转」的放大器；切本地后 60 分钟再探，探到活立刻切回。
   **探针按需 + 预算**：平时**零云端请求**（只读本地日志与状态库）；仅判定卡住时探 1 次；两次间隔 ≥30 分钟、每天 ≤6 次（6/5000 = 0.12%），记账 output/logs/probe_budget.json。固定频率探测会在服务端拥堵时平白往队列塞任务。
   ★**判卡住只认批次日志**（最后一条「MinerU 云端解析开始」之后没有完成标记即算卡住），**不要看 DB 的 processing 行**——那是跨批次陈旧状态，会误报成「卡了 488 分钟」（11-25 上午真发生过，还白耗一次探针）。
+  ★★**但批次日志是多进程共享的**：结构层救回/维护任务（`main.py --stages output`）也往同一个 `batch_ocr.log` 追加，会把「最后一条开始」顶进救回任务的窗口里，看门狗于是误判并切本地（11-25 09:2x 实测：救回跑着时报「卡住 13 分钟」，而主批次正在正常出书）。已修三处：① `cloud_stuck_minutes` 先过滤救回/维护行（`RESCUE_MARKERS`）；② 检测到 `--stages` 的 main.py 在跑时**冻结模式切换**（只提示不动批次）；③ `main_pids()` 排除 `--stages` 进程，避免看门狗把救回当批次重启（tests/test_cloud_watchdog.py 加 2 例，坑点 62⑦）。**长期解法仍是让维护任务写自己的日志**（如 `output/logs/rescue_*.log`，本批已改）。
   实现：scripts/cloud_watchdog.py（只读探针 + 模式切换 + 预算，tests/test_cloud_watchdog.py 13 例）；完整时间线与证据见 docs/mineru_incident_2026-11-24.md |
 | 60 | **monitor_check.py 的 done/error 是「全库累计」不是「本批进度」（11-24 实测，差点据此报错规模）** |
   files 表 414 行里 **317 行来自 C:/Users/21886/Downloads、74 行来自 D:/BaiduNetdiskDownload、只有 22 行属于本批源目录 D:/个人图书馆/30_待OCR**。所以「done=355 / error=56」看着漂亮，本批当时其实只碰过 22 本。
