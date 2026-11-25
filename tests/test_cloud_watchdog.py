@@ -62,6 +62,21 @@ class CloudStuckDetectionTests(unittest.TestCase):
         self.assertTrue(cw._is_rescue_line('[STATUS] rescue_v4_20261125_093000'))
         self.assertFalse(cw._is_rescue_line('2026-11-25 11:00:00 [INFO] __main__: MinerU 云端解析开始：某书'))
 
+    def test_chunk_level_mark_does_not_reset_book_timer(self):
+        """单块回来（图片落盘）不算整本有结论：3 块书只回 1 块，其余卡住时仍要判卡住。"""
+        lines = ['2026-11-25 10:05:11 [INFO] __main__: MinerU 云端解析开始：某书，390 页',
+                 '2026-11-25 10:10:09 [INFO] core.mineru_api: MinerU 图片落盘 4 张']
+        now = datetime.datetime(2026, 11, 25, 11, 0, 0)
+        mins = cw.cloud_stuck_minutes(lines, now, stuck_min=12)
+        self.assertIsNotNone(mins)
+        self.assertAlmostEqual(mins, 54.8, delta=0.5)
+
+    def test_book_done_mark_still_clears(self):
+        lines = ['2026-11-25 10:05:11 [INFO] __main__: MinerU 云端解析开始：某书，390 页',
+                 '2026-11-25 10:10:09 [INFO] core.mineru_api: MinerU 图片落盘 4 张',
+                 '2026-11-25 10:20:00 [INFO] __main__: MinerU 文档级 OCR: 成功 388 页，失败 0 页']
+        self.assertIsNone(cw.cloud_stuck_minutes(lines, self._now(), stuck_min=12))
+
 
 
 class ProbeBudgetTests(unittest.TestCase):

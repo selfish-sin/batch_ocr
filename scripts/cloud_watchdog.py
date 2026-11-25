@@ -40,7 +40,14 @@ DEFAULT_STUCK_MIN = 12
 
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 START_MARK = "MinerU 云端解析开始"
+# 整本完成类标记（出现即说明这本书的云端解析有结论）
 DONE_MARKS = ("MinerU 文档级 OCR", "云端解析降级", "块失败", "MinerU 图片落盘")
+# ★块级标记（单块回来）**不能**用来判定整本不卡：
+# 一本 3 块的书只要有 1 块回来就会打印「图片落盘」，用它重置计时 = 永远判不出卡住。
+# 2026-11-25 10:05 实测：390 页书切 3 块，2 块回来后第 3 块卡住 19 分钟，
+# 看门狗一直报「卡住: 无」（11-25 上午同一现象的成因）。
+# 判整本是否卡住，只认「MinerU 文档级 OCR / 云端解析降级 / 块失败」这三个**整本级**标记。
+BOOK_DONE_MARKS = ("MinerU 文档级 OCR", "云端解析降级", "块失败")
 
 
 def log(message: str) -> None:
@@ -100,7 +107,7 @@ def cloud_stuck_minutes(lines: list[str], now: datetime.datetime | None = None,
     if start_idx is None:
         return None
     for line in rows[start_idx + 1:]:
-        if any(mark in line for mark in DONE_MARKS):
+        if any(mark in line for mark in BOOK_DONE_MARKS):
             return None
     stamp = TS_RE.match(lines[start_idx])
     if not stamp:
