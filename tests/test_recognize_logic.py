@@ -94,6 +94,45 @@ class ClassifyPdfPagesTests(unittest.TestCase):
         self.assertEqual(reason, "scanned_or_image_pdf")
         self.assertEqual(fallback, {})
 
+class ThinTextLayerTests(unittest.TestCase):
+    """稀薄文本层（2026-11-25）：空心文本层必须整本转 OCR。 """
+
+    def _make_pdf(self, tmp, chars_per_page, pages=25):
+        import fitz
+        pdf = Path(tmp) / "thin.pdf"
+        # 用 insert_textbox 铺满整页：insert_text 单行超页宽会被裁掉（800 字符只剩 96 个），
+        # 造不出「正常密度文本层」，测试就失去对照意义。
+        body = ("abcde " * 600)[:chars_per_page]
+        with fitz.open() as doc:
+            for _ in range(pages):
+                pg = doc.new_page()
+                pg.insert_textbox(fitz.Rect(50, 50, 545, 790), body, fontsize=10)
+            doc.save(str(pdf))
+        return pdf
+
+    def test_thin_text_layer_goes_full_ocr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._make_pdf(tmp, 30)
+            tb, ocr_pages, reason, ratio, fb = _classify_pdf_pages(str(pdf), 25)
+            self.assertEqual(len(tb), 0)
+            self.assertEqual(len(ocr_pages), 25)
+            self.assertIn("thin_text_layer", reason)
+
+    def test_normal_text_layer_still_uses_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._make_pdf(tmp, 800)
+            tb, ocr_pages, reason, ratio, fb = _classify_pdf_pages(str(pdf), 25)
+            self.assertEqual(len(tb), 25)
+            self.assertEqual(len(ocr_pages), 0)
+            self.assertNotIn("thin_text_layer", reason)
+
+    def test_short_pdf_is_not_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = self._make_pdf(tmp, 30, pages=5)
+            tb, ocr_pages, reason, ratio, fb = _classify_pdf_pages(str(pdf), 5)
+            self.assertEqual(len(tb), 5)
+            self.assertNotIn("thin_text_layer", reason)
+
 
 class RepairBlankPagesTests(unittest.TestCase):
     def _repair_pdf(self, tmp, *, hidden_title=False, first_status="done"):

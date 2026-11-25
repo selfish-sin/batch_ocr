@@ -301,6 +301,13 @@ def repair_blank_error_pages(db, dpi=150):
     return fixed
 
 
+# 稀薄文本层阈值（2026-11-25）：整本文本层平均字符/页低于此值 → 判为「空心文本层」，全本转 OCR。
+# 实测坏例：25~53 字符/页；正常可复制文本层是 700~2900 字符/页。
+# 页数下限：只对成规模的书生效，避免把 1~2 页的小文件误判。
+_THIN_TEXT_LAYER_AVG_CHARS = 120
+_THIN_TEXT_LAYER_MIN_PAGES = 20
+
+
 def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
     """把 PDF 每一页分成「可抽文本」与「需要 OCR」。
 
@@ -342,6 +349,21 @@ def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
 
     n = max(total_pages, 1)
     text_ratio = round(len(text_by_page) / n, 3)
+    # ★稀薄文本层检测（2026-11-25）：有些扫描件 PDF 带**残缺文本层**——
+    # 每页只有几十个字符（页码/水印/半个标题），has_text 的 20 字符门槛刚好越过，
+    # 于是整本被判「可抽文本层」→ 图像内容整本丢失，实测 4 本：
+    # 《零基础学单片机》25 字符/页、中医临床家·丁光迪 47、SSReader Print 49、wakeman 53
+    # （正常页是 700~2900 字符/页）。**宁可多花一次 OCR 也不能交付空心书**。
+    if text_by_page and not force_ocr:
+        avg = sum(len(t) for t in text_by_page.values()) / len(text_by_page)
+        if avg < _THIN_TEXT_LAYER_AVG_CHARS and len(text_by_page) >= _THIN_TEXT_LAYER_MIN_PAGES:
+            ocr_pages = set(range(1, total_pages + 1))
+            text_by_page = {}
+            text_ratio = 0.0
+            reason_extra = "thin_text_layer(avg=%.0f)" % avg
+            logger.info("PDF 文本层稀薄（均 %.0f 字符/页 < %d）→ 全本转 OCR: %s",
+                        avg, _THIN_TEXT_LAYER_AVG_CHARS, filepath)
+            return {}, ocr_pages, reason_extra, text_ratio, text_fallback
     if not ocr_pages:
         reason = "text_pdf"
     elif not text_by_page:
