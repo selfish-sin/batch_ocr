@@ -73,29 +73,21 @@
   "struct_cards": {
     "layers": [
       {
-        "base_url": "https://token.sensenova.cn/v1",
-        "model": "glm-5.2",
-        "enabled": true,
-        "name": "glm-5.2 (SenseNova)",
-        "reasoning_effort": "none",
-        "qpm": 30,
-        "max_concurrent": 2
-      },
-      {
-        "base_url": "https://token.sensenova.cn/v1",
-        "model": "deepseek-v4-flash",
-        "enabled": true,
-        "name": "v4-flash (SenseNova)",
-        "reasoning_effort": "none",
-        "qpm": 30,
-        "max_concurrent": 2
-      },
-      {
         "base_url": "https://tokenrhythm.studio/v1",
         "api_key_env": "STRUCT_LLM_KEY_TOKENRHYTHM",
+        "model": "hy4",
+        "enabled": true,
+        "name": "纪元律动",
+        "reasoning_effort": "none",
+        "api_key": ""
+      },
+      {
+        "base_url": "https://api.deepseek.com",
+        "api_key_env": "STRUCT_LLM_KEY_DEEPSEEK",
         "model": "deepseek-flash",
         "enabled": true,
-        "name": "纪元律动"
+        "name": "DeepSeek官网V4.1-Flash",
+        "reasoning_effort": "low"
       }
     ]
   }
