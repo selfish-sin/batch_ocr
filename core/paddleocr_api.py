@@ -1,0 +1,311 @@
+"""PaddleOCR 云 OCR 客户端（AI Studio PP-StructureV3）。
+
+与 MinerU 同属「文档级」：上传 PDF，云端按页返回 markdown。差异（2026-11-25 实测）：
+
+- **单文件 ≤100 页，超出部分云端静默忽略**（不报错、也不计费）——必须自己切块，
+  否则后半本书会凭空消失，而且交付层看不出来（每页都"有内容"只是缺页）。
+- 计费按**页**（免费档 20,000 页/天），不是 MinerU 那套「按提交块计份」。
+- 轮询能拿到 `extractProgress`（extractedPages / totalPages），可以做真进度心跳；
+  MinerU 只有 pending/running，没有页级进度。
+- 结果 JSONL 每行一页，正文在 `result.layoutParsingResults[0].markdown.text`，
+  图片是 **URL**（`markdown.images` 里 引用路径→url），落盘时按内容 sha256 重命名，
+  与 MinerU 的 `<assets>/images/<hash>` 约定保持一致。
+
+Key 只进 .env（`PADDLEOCR_API_TOKEN`），绝不写进 model_cards.json / 代码。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from core.mineru_api import (POLL_NOTE_SEC, _ProgressFile, _build_chunk_pdf,
+                             _chunk_ranges, _looks_like_image, _safe_remove)
+
+logger = logging.getLogger(__name__)
+
+JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+DEFAULT_MODEL = "PP-StructureV3"
+# 官方硬限制：单文件超 100 页的部分**不会被解析**（也不报错），所以切块上限就是 100。
+MAX_PAGES_PER_JOB = 100
+DAILY_PAGE_CAP = 20000
+
+_OPTIONAL_PAYLOAD = {
+    "useDocOrientationClassify": False,
+    "useDocUnwarping": False,
+    "useChartRecognition": False,
+}
+
+
+class PaddleApiError(Exception):
+    """错误类型与项目约定一致（error_type 供路由器/适配器判定冷却）。"""
+
+    def __init__(self, message: str, error_type: str = "unknown",
+                 error_code: str | None = None):
+        super().__init__(message)
+        self.error_type = error_type
+        self.error_code = error_code
+
+
+def _status_error_type(status: int) -> str:
+    if status in (401, 403):
+        return "auth_error"
+    if status == 429:
+        # 官方说明：达到当日解析上限后返回 429（不是 QPS 限流）
+        return "quota_error"
+    if status >= 500:
+        return "server_error"
+    return "bad_request"
+
+
+class PaddleOCRClient:
+    """单 Key（token）的文档级客户端；线程安全由外层（单 worker）保证。"""
+
+    def __init__(self, token: str = "", model: str = DEFAULT_MODEL,
+                 chunk_pages: int = MAX_PAGES_PER_JOB,
+                 poll_interval: float = 5.0, task_timeout: float = 1800.0,
+                 request_timeout: Tuple[float, float] = (15, 600),
+                 cancel_check=None):
+        self.token = (token or os.getenv("PADDLEOCR_API_TOKEN") or "").strip()
+        self.model = model or DEFAULT_MODEL
+        # 超过 100 页云端直接忽略，故这里强制封顶（只下压、不上抬）
+        self.chunk_pages = max(1, min(int(chunk_pages or MAX_PAGES_PER_JOB),
+                                      MAX_PAGES_PER_JOB))
+        self.poll_interval = max(1.0, float(poll_interval))
+        self.task_timeout = max(30.0, float(task_timeout))
+        self.request_timeout = request_timeout
+        self._cancel_check = cancel_check
+        # 本次 parse_pdf 实际提交了几个文件块（每块 1 次 job）——按块记账用
+        self.submissions_this_call = 0
+        import requests  # 延迟导入：只读代码/跑单测的环境不该被网络库绑架
+        self._session = requests.Session()
+
+    @property
+    def available(self) -> bool:
+        return bool(self.token)
+
+    # ---------- 对外 ----------
+
+    def parse_pdf(self, pdf_path: str, page_nums: List[int],
+                  assets_dir: Optional[str] = None) -> Tuple[Dict[int, str], Dict[int, str]]:
+        """按需识别指定页，返回 ({原页码: md}, {原页码: 错误})。
+
+        单块失败只记 errors，不中断其他块（与 MinerUClient 同语义）。
+        """
+        if not self.available:
+            raise PaddleApiError("PaddleOCR API token 未配置", "missing_api_key")
+        if not page_nums:
+            return {}, {}
+        self.submissions_this_call = 0
+        pages: Dict[int, str] = {}
+        errors: Dict[int, str] = {}
+        for chunk in _chunk_ranges(sorted(page_nums), self.chunk_pages):
+            try:
+                pages.update(self._parse_chunk(pdf_path, chunk, assets_dir))
+            except PaddleApiError as e:
+                for pn in chunk:
+                    errors[pn] = f"{e.error_type}: {e}"
+            except Exception as e:  # 未知异常也要带类型：上层靠前缀判冷却
+                logger.exception("PaddleOCR 块 %s 异常", chunk[:1])
+                for pn in chunk:
+                    errors[pn] = f"internal_error: {e}"
+        return pages, errors
+
+    # ---------- 内部 ----------
+
+    def _headers(self) -> Dict[str, str]:
+        return {"Authorization": f"bearer {self.token}"}
+
+    def _parse_chunk(self, pdf_path: str, chunk: List[int],
+                     assets_dir: Optional[str]) -> Dict[int, str]:
+        # 只导出需要 OCR 的页：文本层页不传，省页数额度
+        tmp = _build_chunk_pdf(pdf_path, chunk)
+        try:
+            name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
+            job_id = self._submit(tmp, name, len(chunk))
+            self.submissions_this_call += 1
+            results = self._poll(job_id)
+            return self._to_pages(results, chunk, assets_dir)
+        finally:
+            _safe_remove(tmp)
+
+    def _submit(self, pdf_path: str, name: str, pages: int = 0) -> str:
+        import requests
+        size = max(1, os.path.getsize(pdf_path))
+        data = {"model": self.model,
+                "optionalPayload": json.dumps(_OPTIONAL_PAYLOAD)}
+        try:
+            with open(pdf_path, "rb") as fh:
+                body = _ProgressFile(fh, size, name, tag="PaddleOCR 上传中")
+                resp = self._session.post(
+                    JOB_URL, headers=self._headers(), data=data,
+                    files={"file": (name, body, "application/pdf")},
+                    timeout=self.request_timeout,
+                    proxies={"http": None, "https": None})
+        except Exception as e:
+            raise PaddleApiError(f"上传失败（{size / 1048576:.0f}MB）: {e}",
+                                 "network_error")
+        if resp.status_code >= 300:
+            raise PaddleApiError(
+                f"提交失败 HTTP {resp.status_code}: {resp.text[:200]}",
+                _status_error_type(resp.status_code))
+        try:
+            payload = resp.json()
+        except Exception:
+            raise PaddleApiError("提交响应不是 JSON", "invalid_response")
+        job_id = ((payload.get("data") or {}).get("jobId") or "").strip()
+        if not job_id:
+            raise PaddleApiError(f"响应缺少 jobId: {str(payload)[:200]}",
+                                 "invalid_response")
+        logger.info("PaddleOCR 任务已提交 %s（%d 页，%.1fMB）",
+                    job_id, pages or 0, size / 1048576)
+        return job_id
+
+    def _poll(self, job_id: str) -> List[Dict]:
+        t0 = time.time()
+        last_note = t0
+        last_state = ""
+        last_prog = ""
+        calls = 0
+        while time.time() - t0 < self.task_timeout:
+            if self._cancel_check is not None:
+                try:
+                    if self._cancel_check():
+                        raise PaddleApiError("用户请求跳过/停止，已中断云端解析",
+                                             "cancelled")
+                except PaddleApiError:
+                    raise
+                except Exception:
+                    pass
+            try:
+                resp = self._session.get(f"{JOB_URL}/{job_id}",
+                                         headers=self._headers(),
+                                         timeout=self.request_timeout,
+                                         proxies={"http": None, "https": None})
+            except Exception as e:
+                raise PaddleApiError(f"轮询失败: {e}", "network_error")
+            if resp.status_code == 429:
+                raise PaddleApiError("PaddleOCR 当日页数额度已用尽（HTTP 429）",
+                                     "quota_error")
+            if resp.status_code >= 500:
+                time.sleep(self.poll_interval * 2)
+                continue
+            if resp.status_code >= 300:
+                raise PaddleApiError(
+                    f"轮询失败 HTTP {resp.status_code}: {resp.text[:200]}",
+                    _status_error_type(resp.status_code))
+            try:
+                data = resp.json().get("data") or {}
+            except Exception:
+                data = {}
+            state = (data.get("state") or "").lower()
+            if state:
+                last_state = state
+            prog = data.get("extractProgress") or {}
+            done, total = prog.get("extractedPages"), prog.get("totalPages")
+            calls += 1
+            now = time.time()
+            # 页级进度心跳：这是它比 MinerU 强的地方，别只写 state
+            if now - last_note >= POLL_NOTE_SEC:
+                last_note = now
+                logger.info("PaddleOCR 解析中 %s: state=%s %s/%s 页，已等 %.1f 分钟",
+                            job_id, state or "unknown",
+                            done if done is not None else "?",
+                            total if total is not None else "?",
+                            (now - t0) / 60.0)
+            if state == "done":
+                url = ((data.get("resultUrl") or {}).get("jsonUrl") or "").strip()
+                if not url:
+                    raise PaddleApiError("任务完成但缺少 jsonUrl", "invalid_response")
+                return self._download_jsonl(url)
+            if state == "failed":
+                raise PaddleApiError(
+                    f"PaddleOCR 任务失败: {data.get('errorMsg') or 'unknown'}",
+                    "task_failed")
+            prog_key = f"{done}/{total}"
+            if prog_key != last_prog:
+                last_prog = prog_key
+                logger.debug("PaddleOCR 进度 %s: %s", job_id, prog_key)
+            time.sleep(self.poll_interval)
+        raise PaddleApiError(
+            f"PaddleOCR 轮询超时（{int(self.task_timeout)}s，job {job_id}，"
+            f"最后 state={last_state or 'unknown'}，已轮询 {calls} 次）", "timeout")
+
+    def _download_jsonl(self, url: str) -> List[Dict]:
+        try:
+            resp = self._session.get(url, timeout=(10, 300),
+                                     proxies={"http": None, "https": None})
+        except Exception as e:
+            raise PaddleApiError(f"结果下载失败: {e}", "network_error")
+        if resp.status_code >= 300:
+            raise PaddleApiError(f"结果下载失败 HTTP {resp.status_code}",
+                                 "invalid_response")
+        results: List[Dict] = []
+        for line in resp.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                results.append(json.loads(line).get("result") or {})
+            except Exception as e:
+                raise PaddleApiError(f"结果 JSONL 解析失败: {e}", "invalid_response")
+        return results
+
+    def _to_pages(self, results: List[Dict], chunk: List[int],
+                  assets_dir: Optional[str]) -> Dict[int, str]:
+        # 页号靠「行序 = 上传页序」对齐：数量不符就整块失败，
+        # 绝不按错位的位置关系交付（比照 MinerU 的 content_list_v2 页数校验）。
+        if len(results) != len(chunk):
+            raise PaddleApiError(
+                f"返回 {len(results)} 页，与上传 {len(chunk)} 页不符，页码无法确定",
+                "invalid_response")
+        return {pn: self._page_markdown(res, assets_dir)
+                for pn, res in zip(chunk, results)}
+
+    def _page_markdown(self, res: Dict, assets_dir: Optional[str]) -> str:
+        items = res.get("layoutParsingResults") or []
+        if not items:
+            return ""
+        first = items[0] or {}
+        md_block = first.get("markdown") or {}
+        md = md_block.get("text") or ""
+        images = md_block.get("images") or {}
+        if not images:
+            return md
+        if not assets_dir:
+            # 不落盘就别留外链：EPUB 里指向 http 的图片是坏引用
+            for ref in images:
+                md = md.replace(f"![]({ref})", "").replace(ref, "")
+            return md
+        out_dir = Path(assets_dir) / "images"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        kept = 0
+        for ref, img_url in images.items():
+            if not img_url:
+                continue
+            try:
+                blob = self._session.get(img_url, timeout=(10, 60),
+                                         proxies={"http": None, "https": None}).content
+            except Exception as e:
+                logger.warning("PaddleOCR 图片下载失败 %s: %s", ref, e)
+                continue
+            if not _looks_like_image(blob):
+                logger.warning("PaddleOCR 图片 %s 内容不是图片，已丢弃", ref)
+                continue
+            ext = ".png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg"
+            name = hashlib.sha256(blob).hexdigest()[:32] + ext
+            target = out_dir / name
+            if not target.is_file() or target.stat().st_size != len(blob):
+                tmp = target.with_suffix(target.suffix + ".part")
+                tmp.write_bytes(blob)
+                os.replace(tmp, target)
+            md = md.replace(ref, f"images/{name}")
+            kept += 1
+        if kept:
+            logger.info("PaddleOCR 图片落盘 %d 张 → %s", kept, assets_dir)
+        return md

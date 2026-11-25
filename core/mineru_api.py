@@ -507,10 +507,12 @@ class _ProgressFile:
     实现 __len__ 让 requests 照常算出 Content-Length，不改变上传语义。
     """
 
-    def __init__(self, fh, size: int, label: str, every_sec: float = 30.0):
+    def __init__(self, fh, size: int, label: str, every_sec: float = 30.0,
+                 tag: str = "MinerU 上传中"):
         self._fh = fh
         self._size = max(1, int(size))
         self._label = label
+        self._tag = tag
         self._every = every_sec
         self._sent = 0
         self._t0 = time.time()
@@ -524,8 +526,8 @@ class _ProgressFile:
             if now - self._last >= self._every or self._sent >= self._size:
                 self._last = now
                 elapsed = max(0.01, now - self._t0)
-                logger.info("MinerU 上传中 %s: %.0f%%（%.1f/%.1fMB，%.0fs，%.1fMB/s）",
-                            self._label, self._sent * 100.0 / self._size,
+                logger.info("%s %s: %.0f%%（%.1f/%.1fMB，%.0fs，%.1fMB/s）",
+                            self._tag, self._label, self._sent * 100.0 / self._size,
                             self._sent / 1048576, self._size / 1048576,
                             elapsed, (self._sent / 1048576) / elapsed)
         return data

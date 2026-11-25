@@ -43,6 +43,8 @@ from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
+from core.paddleocr_cloud_adapter import PaddleCloudEngine
+from core.xf_ocr_adapter import XFOCREngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
 from core.single_instance import batch_mutex_name, is_first_instance
@@ -405,9 +407,9 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
 
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, output_dir=None):
-    """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
+    """文档级 OCR（MinerU 云 / PaddleOCR 云）：整 PDF 上传解析，成功页直接落库。
 
-    engine: 文档级引擎（MinerUCloudEngine，须有 ocr_document()）。
+    engine: 文档级引擎（MinerUCloudEngine / PaddleCloudEngine，须有 ocr_document()）。
     空 md 页不写（留给逐页兜底做 blank 0.98 终判/降级 OCR）。返回已写入页码集合。
     """
     if engine is None or not getattr(engine, "ocr_document", None):
@@ -422,15 +424,23 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         done_before = int(already.get("processed_pages") or 0)
     except Exception:
         done_before = 0
+    _eng_tag = str(getattr(engine, "engine_id", "") or "cloud")
     if done_before > 0:
         from core.mineru_api import DEFAULT_CHUNK_PAGES
         chunk_pages = int(getattr(getattr(engine, "client", None), "chunk_pages", 0)
                           or DEFAULT_CHUNK_PAGES)
         chunks = -(-len(pnums) // chunk_pages)
-        msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
-               f"（已识别 {done_before}/{total_pages} 页跳过）；"
-               f"按 {chunk_pages} 页/块计约 {chunks} 份额度"
-               f"（单块超 200MB 会二分，实际可能更多）")
+        if _eng_tag == "paddle-cloud":
+            # PaddleOCR 云按**页**计费（20,000 页/天），不是按份
+            msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
+                   f"（已识别 {done_before}/{total_pages} 页跳过）；"
+                   f"按 {chunk_pages} 页/块切成 {chunks} 块，"
+                   f"云端按页计费约 {len(pnums)} 页额度")
+        else:
+            msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
+                   f"（已识别 {done_before}/{total_pages} 页跳过）；"
+                   f"按 {chunk_pages} 页/块计约 {chunks} 份额度"
+                   f"（单块超 200MB 会二分，实际可能更多）")
         logger.warning("%s: %s", filename, msg)
         db.add_log(fid, "INFO", msg)
     # 云端解析是一段**无输出**的长阻塞（正常几分钟到大半小时），期间 GUI 收不到
@@ -438,10 +448,12 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     # 也不带任何有用信息。这里先把「在干什么、大概多久」讲清楚，
     # GUI 据此显示「云端解析中」而不是干等（2026-10-10 用户反馈）。
     _est = max(1, round(len(pnums) / 3))  # 实测约 3 页/秒（vlm），仅作量级提示
-    _status(file=filename, stage="云端解析", engine="mineru",
+    # 文档级引擎不只 MinerU 一家了（2026-11-25 接入 PaddleOCR 云）：状态与日志都要
+    # 用引擎自己的名字，否则 GUI 会把 PaddleOCR 的任务标成 "MinerU"。
+    _status(file=filename, stage="云端解析", engine=_eng_tag,
             pages=f"0/{len(pnums)}", scan="上传未完成页解析中", conf="")
-    logger.info("MinerU 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
-                filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
+    logger.info("%s 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
+                _eng_tag, filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
     # 图片资产目录：内容寻址共享库 `<output_dir>/assets/images/<sha>.<ext>`——文件名就是
     # 内容哈希，所有书共用一份，重复图天然去重。共享而非按 fid 分目录，是为了让
     # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
@@ -1479,6 +1491,15 @@ def format_batch_preview(plan, top=5) -> list[str]:
             lines.append(eta_line)
         return lines
 
+    # PaddleOCR 云按页计费，没有「份」这个概念——写「预计 N 份」会误导预算
+    if plan.get("billing") == "pages":
+        lines = [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
+                 f" / 云端按页计费 ≈ {plan['total_pages']} 页"
+                 f"（单文件 ≤{plan.get('chunk_pages', 100)} 页，超出会切块）"]
+        if eta_line:
+            lines.append(eta_line)
+        return lines
+
     lines = [f"  [预览] 本批 {plan['books']} 本 / 共 {plan['total_pages']} 页"
              f" / 预计提交约 {plan['est_submissions']} 份"
              f"（按 {plan['chunk_pages']} 页·{plan['max_bytes_mb']}MB 粗估，"
@@ -1552,32 +1573,49 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     try:
         mineru_used = db.get_mineru_daily_files()
         mineru_cap = _mineru_daily_cap()
-        # 当前唯一的文档级引擎是 MinerU（router.primary_engine_id == "mineru"）；
-        # 逐页引擎不上传云端、不扣份数。
+        # 文档级引擎有两家（MinerU / PaddleOCR 云），计费口径不同：
+        # MinerU 按提交块计份（190 页/块），Paddle 按页计（单文件 ≤100 页）。
+        # 逐页引擎不上传云端、不扣额度。
         primary_id = str(getattr(ocr, "primary_engine_id", "") or "").lower()
+        is_paddle_cloud = "paddle-cloud" in primary_id
         sec_per_page, hist_runs = history_sec_per_page(db)
+        # 切块页数取主引擎自己的 client（MinerU 190 / Paddle 100），
+        # 不然预览会拿 190 去解释一个 100 页上限的引擎
+        _chunk_pages = int(getattr(
+            getattr(getattr(ocr, "primary", None), "client", None),
+            "chunk_pages", 0) or 0)
         plan = estimate_batch_plan(
             files, file_page_counts,
-            document_level=("mineru" in primary_id),
+            document_level=("mineru" in primary_id or is_paddle_cloud),
             cap=mineru_cap, used=mineru_used,
+            chunk_pages=_chunk_pages or None,
             sec_per_page=sec_per_page, history_runs=hist_runs)
+        plan["billing"] = ("pages" if is_paddle_cloud
+                           else ("chunks" if "mineru" in primary_id else None))
         for line in format_batch_preview(plan):
             print(line, flush=True)
-        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
-              f"（免费额度，按提交文件计费——190 页/块、大书切多块，每块 1 份）", flush=True)
-        remaining = plan["remaining"]
-        need = plan["est_submissions"]
-        if remaining <= 0:
-            print("  [额度] ★今日额度已用尽，云端解析不再上传"
-                  "（失败页改走本地逐页链）", flush=True)
-            logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本不走云端",
-                           mineru_used, mineru_cap, len(files))
-        elif plan["document_level"] and need > remaining:
-            print(f"  [额度] ★注意：本批预计需 {need} 份、剩余仅 {remaining} 份，"
-                  f"预计差 {plan['shortfall']} 份，靠后的书会降级本地逐页链"
-                  f"（慢很多；二分重切与重试还会多扣）", flush=True)
-            logger.warning("MinerU 额度不足：本批预计 %d 份，剩余 %d 份，缺口 %d 份",
-                           need, remaining, plan["shortfall"])
+        if is_paddle_cloud:
+            _chunk = max(1, int(plan.get("chunk_pages") or 100))
+            print(f"  [额度] PaddleOCR 云 20,000 页/天（按页计费）；"
+                  f"本批约 {plan['total_pages']} 页、切成约 "
+                  f"{-(-plan['total_pages'] // _chunk)} 块提交"
+                  f"（单文件 ≤{_chunk} 页，超出会被云端忽略）", flush=True)
+        else:
+            print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
+                  f"（免费额度，按提交文件计费——190 页/块、大书切多块，每块 1 份）", flush=True)
+            remaining = plan["remaining"]
+            need = plan["est_submissions"]
+            if remaining <= 0:
+                print("  [额度] ★今日额度已用尽，云端解析不再上传"
+                      "（失败页改走本地逐页链）", flush=True)
+                logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本不走云端",
+                               mineru_used, mineru_cap, len(files))
+            elif plan["document_level"] and need > remaining:
+                print(f"  [额度] ★注意：本批预计需 {need} 份、剩余仅 {remaining} 份，"
+                      f"预计差 {plan['shortfall']} 份，靠后的书会降级本地逐页链"
+                      f"（慢很多；二分重切与重试还会多扣）", flush=True)
+                logger.warning("MinerU 额度不足：本批预计 %d 份，剩余 %d 份，缺口 %d 份",
+                               need, remaining, plan["shortfall"])
     except Exception as e:
         logger.warning("批次预览 / 当日 MinerU 用量读取失败（不影响处理）: %s", e)
 
@@ -1855,6 +1893,30 @@ def _resolve_ocr_card(cards, requested_card_id=None):
             "extra": {"model_version": "vlm", "chunk_pages": 190, "qpm": 30,
                       "max_concurrent": 2, "task_timeout": 1200},
         }
+    if card is None and card_id == "paddle-cloud":
+        # 2026-11-25：MinerU 整夜 pending 的替补。100 页是云端硬上限（超出静默忽略），
+        # 别照抄 MinerU 的 190——那样每块只有前 100 页会被解析。
+        card = {
+            "id": "paddle-cloud",
+            "name": "PaddleOCR 云（文档级 / PP-StructureV3）",
+            "provider": "PaddleOCR AI Studio",
+            "type": "visual",
+            "builtin": True,
+            "model_id": "PP-StructureV3",
+            "extra": {"model": "PP-StructureV3", "chunk_pages": 100,
+                      "task_timeout": 1800},
+        }
+    if card is None and card_id == "xf-ocr":
+        card = {
+            "id": "xf-ocr",
+            "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）",
+            "provider": "讯飞星辰 MaaS",
+            "type": "visual",
+            "builtin": True,
+            "model_id": "xoppaddleocrv16",
+            "extra": {"base_url":
+                      "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"},
+        }
     if card is None:
         available = ", ".join(
             str(item.get("id"))
@@ -2041,6 +2103,69 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                 logger.error("MinerU OCR engine construction failed: %s", exc, exc_info=True)
         else:
             logger.info("MinerU-OCR 未配置 API Key（卡片与环境变量均为空），跳过")
+
+    # PaddleOCR 云（文档级 / PP-StructureV3）：2026-11-25 MinerU 整夜 pending 后接入。
+    # 单文件 ≤100 页（超出云端静默忽略），额度按页 20,000/天。Key 只认 .env。
+    paddle_cloud_engine = None
+    paddle_cloud_cfg = (ocr_eng_cfg.get("paddle_cloud", {}) or {})
+    if paddle_cloud_cfg.get("enabled", True):
+        pc_card = next(
+            (c for c in (cards or {}).get("visual_cards", [])
+             if c.get("id") == "paddle-cloud"), None,
+        ) or (card if card_id == "paddle-cloud" else {})
+        pc_token = ((pc_card.get("api_key") or "").strip()
+                    or os.getenv("PADDLEOCR_API_TOKEN") or "")
+        if pc_token:
+            try:
+                pc_extra = pc_card.get("extra") or {}
+                paddle_cloud_engine = PaddleCloudEngine(
+                    token=pc_token,
+                    model=pc_extra.get("model", "PP-StructureV3"),
+                    chunk_pages=pc_extra.get("chunk_pages", 100),
+                    task_timeout=float(pc_extra.get("task_timeout", 1800) or 1800),
+                    transient_cooldown_sec=float(
+                        paddle_cloud_cfg.get("transient_cooldown_seconds", 30.0) or 30.0),
+                    timeout_cooldown_cap_sec=float(
+                        paddle_cloud_cfg.get("timeout_cooldown_cap_seconds", 1800.0) or 1800.0),
+                    probe_task_timeout_sec=float(
+                        paddle_cloud_cfg.get("probe_task_timeout_seconds", 600.0) or 600.0),
+                    cancel_check=_skip_requested,
+                )
+                engine_map["paddle-cloud"] = ("paddle-cloud", paddle_cloud_engine)
+            except Exception as exc:
+                logger.error("PaddleOCR cloud engine construction failed: %s",
+                             exc, exc_info=True)
+        else:
+            logger.info("PaddleOCR 云未配置 token（卡片与环境变量均为空），跳过")
+
+    # 讯飞星辰 MaaS 逐页 OCR（xoppaddleocrv16，限免至 2026-12-31 10:00）：
+    # 纯文本、无版面/无图，定位「逐页兜底」；不进默认 fallback_order，需显式指定。
+    xf_engine = None
+    xf_cfg = (ocr_eng_cfg.get("xf_ocr", {}) or {})
+    if xf_cfg.get("enabled", True):
+        xf_card = next(
+            (c for c in (cards or {}).get("visual_cards", [])
+             if c.get("id") == "xf-ocr"), None,
+        ) or (card if card_id == "xf-ocr" else {})
+        xf_key = ((xf_card.get("api_key") or "").strip()
+                  or os.getenv("XF_MAAS_API_KEY") or "")
+        if xf_key:
+            try:
+                xf_extra = xf_card.get("extra") or {}
+                xf_engine = XFOCREngine(
+                    api_key=xf_key,
+                    base_url=xf_extra.get("base_url")
+                    or "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions",
+                    model=xf_extra.get("model", "xoppaddleocrv16"),
+                    prompt=xf_extra.get("prompt", "") or "",
+                    cancel_check=_skip_requested,
+                )
+                engine_map["xf-ocr"] = ("xf-ocr", xf_engine)
+            except Exception as exc:
+                logger.error("XF MaaS OCR engine construction failed: %s",
+                             exc, exc_info=True)
+        else:
+            logger.info("讯飞 MaaS OCR 未配置 Key（卡片与环境变量均为空），跳过")
 
     # Xiaomi-OCR-0 本地（llama.cpp 常驻服务，无需 key）：paddle 之前的本地兜底（09-30）
     xiaomi_engine = None
