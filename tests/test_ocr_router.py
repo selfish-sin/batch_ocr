@@ -777,6 +777,19 @@ class OCREngineRouterTests(unittest.TestCase):
         self.assertEqual(router._cb_open_until, 0.0)
         self.assertEqual(primary.calls, 10, "主引擎仍应每页都被调用")
 
+    def test_empty_result_does_not_trip_breaker(self):
+        """逐页引擎「这页没吐字」(empty_result) 同 empty_response 口径，不计熔断。"""
+        primary = FakeEngine({"text": "", "error": "no text", "error_type": "empty_result"})
+        router = OCREngineRouter(primary_engine=primary, primary_engine_id="xf-ocr")
+        router._cb_threshold = 2
+
+        for _ in range(5):
+            router.ocr_image(object())
+
+        self.assertEqual(router._cb_fail_count, 0)
+        self.assertEqual(router._cb_open_until, 0.0)
+        self.assertEqual(primary.calls, 5)
+
     def test_low_quality_burst_eventually_trips_breaker(self):
         """整本持续崩坏仍是引擎问题：连续达到 quality_failure_limit 才熔断。"""
         primary = FakeEngine({"text": "乱" * 40, "confidence": 0.95})

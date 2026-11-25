@@ -695,10 +695,12 @@ class OCREngineRouter:
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
             error_type = primary_result.get("error_type", "")
             with self._cb_lock:
-                if error_type in ("sensitive_content", "empty_response"):
+                if error_type in ("sensitive_content", "empty_response", "empty_result"):
                     # 内容拒绝（敏感拦截/返回200但正文空）是页面内容问题，
                     # 不是引擎故障，不触发熔断——否则敏感书一页接一页被拒
-                    # 会瞬间打满熔断，误判引擎挂了来回抖动（实测 30 次熔断/197 次探针）
+                    # 会瞬间打满熔断，误判引擎挂了来回抖动（实测 30 次熔断/197 次探针）。
+                    # empty_result：讯飞等逐页引擎「这页没吐字」也走同一口径
+                    # （2026-11-25：xf-ocr 全标记输出已归到这里，别再算基础设施故障）。
                     if half_open_probe:
                         self._cb_half_open = False
                 elif error_type == "low_quality":
