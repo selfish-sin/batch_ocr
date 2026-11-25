@@ -412,18 +412,24 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     if engine is None or not getattr(engine, "ocr_document", None):
         logger.warning("document_level 引擎缺少 ocr_document()，跳过文档级 OCR")
         return set()
-    # 续跑透明化：文档级引擎上传的是**整本** PDF，pnums 只决定哪些页落库。
-    # 所以断点续跑并不会「只传剩下的页」，而是照旧整本上传、按文件再计一份额度
-    # （MinerU 免费额度 5000 份/天）。不说清楚，用户会以为续跑很便宜。
+    # 续跑透明化：文档级引擎按 pnums 只导出/上传**未完成的页**
+    # （core/mineru_api.parse_pdf → _chunk_ranges(page_nums)），已识别页不重传。
+    # 但云端按**块**计费（默认 190 页/块；单块超 200MB 还会二分重切），不是按本、
+    # 也不是「剩余页数就算 1 份」。份数讲错，用户会拿错口径做预算（2026-11-25）。
     try:
         already = db.get_file_by_id(fid) or {}
         done_before = int(already.get("processed_pages") or 0)
     except Exception:
         done_before = 0
     if done_before > 0:
-        msg = (f"续跑：本次仍整本上传云端解析并计 1 份额度"
-               f"（已识别 {done_before}/{total_pages} 页不会重复落库，"
-               f"但云端按文件计费、不按剩余页数）")
+        from core.mineru_api import DEFAULT_CHUNK_PAGES
+        chunk_pages = int(getattr(getattr(engine, "client", None), "chunk_pages", 0)
+                          or DEFAULT_CHUNK_PAGES)
+        chunks = -(-len(pnums) // chunk_pages)
+        msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
+               f"（已识别 {done_before}/{total_pages} 页跳过）；"
+               f"按 {chunk_pages} 页/块计约 {chunks} 份额度"
+               f"（单块超 200MB 会二分，实际可能更多）")
         logger.warning("%s: %s", filename, msg)
         db.add_log(fid, "INFO", msg)
     # 云端解析是一段**无输出**的长阻塞（正常几分钟到大半小时），期间 GUI 收不到
@@ -432,7 +438,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     # GUI 据此显示「云端解析中」而不是干等（2026-10-10 用户反馈）。
     _est = max(1, round(len(pnums) / 3))  # 实测约 3 页/秒（vlm），仅作量级提示
     _status(file=filename, stage="云端解析", engine="mineru",
-            pages=f"0/{len(pnums)}", scan="整本上传解析中", conf="")
+            pages=f"0/{len(pnums)}", scan="上传未完成页解析中", conf="")
     logger.info("MinerU 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
                 filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
     # 图片资产目录：内容寻址共享库 `<output_dir>/assets/images/<sha>.<ext>`——文件名就是
@@ -1534,7 +1540,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         for line in format_batch_preview(plan):
             print(line, flush=True)
         print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
-              f"（免费额度，按文件计费、按自然日重置）", flush=True)
+              f"（免费额度，按提交文件计费——190 页/块、大书切多块，每块 1 份）", flush=True)
         remaining = plan["remaining"]
         need = plan["est_submissions"]
         if remaining <= 0:
@@ -2210,8 +2216,8 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         token_note = "" if e["total"] is not None else "  (API 未提供 token)"
         print(f"  [{eng:>9}]  {calls:>4} 次调用  耗时 {_fmt_seconds(elapsed):>8}"
               f"  prompt {pt} / completion {ct} / total {tt}{token_note}{err_str}")
-    # MinerU 额度单独示出：一条 usage = 一次任务提交（=1 份文件），token 列对它无意义，
-    # 真正要回答的是「免费 5000 份/天还剩多少」（按文件计费，不是页数）
+    # MinerU 额度单独示出：一条 usage = 一次文档级调用，但实际提交份数 = extra.chunks
+    # （190 页/块，大书切多块），真正要回答的是「免费 5000 份/天还剩多少」
     mineru_files = None
     try:
         mineru_files = db.get_mineru_daily_files()
@@ -2219,7 +2225,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         logger.warning("MinerU 当日用量聚合失败: %s", e)
     if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_files is not None:
         print(f"  [今日 MinerU] 已用 {mineru_files} / 5000 份"
-              f"（免费额度，按文件计费、按自然日重置）")
+              f"（免费额度，按提交文件计费——190 页/块，每块 1 份）")
     if elapsed_str:
         print(f"  本次总计耗时: {elapsed_str}")
     print(f"  状态: {run.get('status', '?')}")
@@ -2255,7 +2261,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
                         f"{_fmt_int(e['total'])} | {token_src} |")
     if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_files is not None:
         md_lines.append(f"今日 MinerU 已用 {mineru_files} / 5000 份"
-                        f"（免费额度，按文件计费、按自然日重置）。")
+                        f"（免费额度，按提交文件计费——190 页/块，每块 1 份）。")
     md_lines.append("")
 
     errs = [c for c in calls_all if c.get("status") == "error"]

@@ -233,7 +233,7 @@ class UsageSummaryReportTests(unittest.TestCase):
         self.assertIsNotNone(path, "用过 MinerU 的运行必须能正常写出报告")
         report = open(path, encoding="utf-8").read()
         self.assertIn("5000 份", report)
-        self.assertIn("按文件计费", report)
+        self.assertIn("190 页/块", report, "必须说清按块计份，否则预算会算少（2026-11-25）")
         self.assertNotIn("今日 MinerU 页数", report,
                          "口径已改为份数，报告里不得再出现按页计费的 MinerU 行")
 

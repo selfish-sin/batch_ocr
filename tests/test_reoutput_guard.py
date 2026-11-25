@@ -6,8 +6,8 @@
    pending/error 页）且不检查文件整体状态，93 页没识别的书照样"重输出成功"、
    还会标 output=done，用户拿到一本缺九成的书。这与项目既有的硬交付线第④条
    「识别完整（pending/error 均为 0）才算 pass」是同一口径。
-2. **续跑仍整本重解析、照扣额度**——文档级引擎上传的是整本 PDF，pnums 只决定
-   哪些页落库；不说清楚，用户会以为续跑很便宜。
+2. **续跑成本口径**——文档级引擎只上传未完成页，但按**块**（190 页/块）计份；
+   早期文案写成「整本上传、计 1 份」，预算会算少一个数量级（2026-11-25 修正）。
 """
 
 import os
@@ -89,8 +89,8 @@ class ResumeTransparencyTests(unittest.TestCase):
             fh.write(b"pdf")
         self.fid = self.db.add_file(source, total_pages=112)["id"]
 
-    def test_resume_logs_that_whole_book_is_reuploaded(self):
-        """续跑时要明说「仍整本上传、按文件计费」，别让用户误以为只传剩余页。"""
+    def test_resume_logs_only_remaining_pages_and_chunk_cost(self):
+        """续跑只上传未完成页；提示要按「块」讲份数，别再说整本/1 份（2026-11-25 修正）。"""
         class _Engine:
             def ocr_document(self, filepath, page_nums, assets_dir=None):
                 return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru"}
@@ -107,8 +107,10 @@ class ResumeTransparencyTests(unittest.TestCase):
         ).fetchall()]
         joined = "\n".join(r["message"] for r in rows)
         self.assertIn("续跑", joined)
-        self.assertIn("整本上传", joined)
+        self.assertIn("只上传未完成的 3 页", joined)
         self.assertIn("19/112", joined)
+        self.assertIn("约 1 份额度", joined)
+        self.assertNotIn("整本上传", joined)
 
     def test_fresh_run_does_not_log_resume_notice(self):
         """首次识别不该出现续跑提示（processed_pages=0）。"""
