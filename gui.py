@@ -162,6 +162,67 @@ def _local_ocr_ids():
     return _local_ocr_cache
 
 
+# 云端端点已知的「具体接口后缀」：测试/取列表前收敛成根地址，
+# 否则会拼出 /v1/chat/completions/models 这类不存在的路径。
+_ENDPOINT_SUFFIXES = ("/layout_parsing", "/document-parse",
+                      "/chat/completions", "/completions")
+
+
+def _card_base_url(card):
+    """卡片的 Base URL：顶层优先，历史卡片只写在 extra.base_url。
+
+    xf-ocr / paddle-cloud 等卡片没有顶层 base_url，旧代码直接
+    card.get("base_url", "") 拿到空串，再拼成 "/layout_parsing"，
+    requests 抛 Invalid URL: No scheme supplied，被误报成网络故障。
+    """
+    for value in (card.get("base_url"), (card.get("extra") or {}).get("base_url")):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _normalize_url(url):
+    """补 scheme、去尾斜杠；空串原样返回空串。
+
+    漏写 https:// 时 requests 同样报 No scheme supplied，这里自动补全，
+    让诊断落在真实的连接/鉴权问题上，而不是「检查代理/VPN」。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if text.startswith("//"):
+        return "https:" + text
+    if "://" not in text:
+        return "https://" + text
+    return text.rstrip("/")
+
+
+def _api_root(url):
+    """把具体接口端点（chat/completions、layout_parsing 等）收敛成根地址。"""
+    text = _normalize_url(url)
+    for suffix in _ENDPOINT_SUFFIXES:
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def _ocr_engine_cfg():
+    """config.yaml 的 ocr.engines：与 main.py / extra_engines 同一事实源。
+
+    siliconflow / modelbest 实际运行读的是这里（卡片上的 Base URL 只是展示），
+    连接测试必须打同一个端点，否则测通了跑起来照样 404。
+    """
+    try:
+        import yaml
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        engines = (cfg.get("ocr") or {}).get("engines") or {}
+        return engines if isinstance(engines, dict) else {}
+    except Exception:
+        return {}
+
+
 def normalize_key_pool(items):
     """收敛 API Key 池：接受 .env 原始串或字符串列表，去空白/去重、保序。
 
@@ -5533,6 +5594,10 @@ class BatchOCRGUI:
         # 2026-11-25 新增两个云引擎：Key 同样只进 .env
         "paddle-cloud": ("PADDLEOCR_API_TOKEN",),
         "xf-ocr": ("XF_MAAS_API_KEY",),
+        # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读这两个 env，
+        # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
+        "siliconflow-ocr": ("SILICONFLOW_API_KEY",),
+        "modelbest-ocr": ("MODELBEST_API_KEY",),
     }
 
     def _env_value(self, name):
@@ -6237,7 +6302,7 @@ class BatchOCRGUI:
 
         def _run():
             import requests as _req
-            base = (layer.get("base_url") or "").rstrip("/")
+            base = _normalize_url(layer.get("base_url"))
             endpoint = base if base.endswith("/chat/completions") \
                 else base + "/chat/completions"
             key = self._struct_layer_key(layer)
@@ -6679,8 +6744,8 @@ class BatchOCRGUI:
 
             self._plain_btn(w, "获取", icon="download", font=("Microsoft YaHei", 8),
                             width=8,
-                            command=lambda c=card, d=w, mv=fields["model_id"]:
-                                self._list_models_from_dialog(c, _current_key(), d, mv)
+                            command=lambda d=w, mv=fields["model_id"]:
+                                self._list_models_from_dialog(_snapshot_card(), _current_key(), d, mv)
                             ).grid(row=model_row, column=3, padx=2, sticky="w")
 
             if pool_env:
@@ -6823,6 +6888,17 @@ class BatchOCRGUI:
                     except ValueError: pass
                 target["extra"] = new_extra
 
+        def _snapshot_card():
+            """测试/取列表用「当前输入框」的值，而不是上次保存的卡片。
+
+            用户改了 Base URL 直接点「测试连接」时，旧代码测的还是空/旧地址，
+            于是出现 Invalid URL '/layout_parsing' 这种假网络故障。
+            """
+            temp = dict(card)
+            temp["extra"] = dict(card.get("extra") or {})
+            _apply_fields(temp)
+            return temp
+
         def _save():
             _apply_fields(card)
             env_names = self._card_env_names(card)
@@ -6864,12 +6940,12 @@ class BatchOCRGUI:
         btn_row = tk.Frame(w); btn_row.grid(row=row, column=0, columnspan=4, pady=14)
         if not is_local:
             self._plain_btn(btn_row, "测试连接", icon="globe",
-                            command=lambda c=card, d=w:
-                                self._test_card_from_dialog(c, _current_key(), d),
+                            command=lambda d=w:
+                                self._test_card_from_dialog(_snapshot_card(), _current_key(), d),
                             font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
             self._plain_btn(btn_row, "获取模型列表", icon="list",
-                            command=lambda c=card, d=w:
-                                self._list_models_from_dialog(c, _current_key(), d),
+                            command=lambda d=w:
+                                self._list_models_from_dialog(_snapshot_card(), _current_key(), d),
                             font=("Microsoft YaHei", 9), width=16).pack(side="left", padx=4)
         tk.Button(btn_row, text="保存", command=_save,
                   bg=T.PRIMARY, fg=T.PRIMARY_FG, font=("Microsoft YaHei", 9),
@@ -6931,11 +7007,29 @@ class BatchOCRGUI:
         if not api_key:
             messagebox.showwarning("提示", f"{card['name']}\n请先填写 API Key", parent=dialog)
             return
+        if self._pool_env_for_card(card):
+            # 池变量 "k1,k2" 不能整串进 Authorization（同 _do_test_connection）
+            api_key = (normalize_key_pool(api_key) or [""])[0]
+            if not api_key:
+                messagebox.showwarning("提示", f"{card['name']}\nKey 池为空", parent=dialog)
+                return
 
-        base_url = card.get("base_url", "")
-        sdk_base = base_url
-        if sdk_base.endswith("/layout_parsing"):
-            sdk_base = sdk_base[: -len("/layout_parsing")]
+        # 这两家只有固定任务端点，没有 OpenAI 风格的 /models
+        if card.get("id") in ("mineru-ocr", "paddle-cloud"):
+            messagebox.showinfo(
+                "模型列表",
+                f"{card['name']}\n该引擎不提供 /models 模型列表接口，请用「测试连接」验证 Key/端点",
+                parent=dialog)
+            return
+
+        sdk_base = _api_root(_card_base_url(card))
+        if not sdk_base:
+            messagebox.showwarning(
+                "提示",
+                f"{card['name']}\n未配置 Base URL，无法获取模型列表\n"
+                "请先在「编辑模型」里填写 Base URL（形如 https://api.example.com/v1）",
+                parent=dialog)
+            return
 
         self._update_status(f"正在获取 {card['name']} 模型列表...")
 
@@ -6948,6 +7042,8 @@ class BatchOCRGUI:
             try:
                 parsed = urlparse(sdk_base)
                 host = parsed.hostname
+                if not host:
+                    raise RuntimeError(f"Base URL 缺少主机名: {sdk_base}")
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
                 lines.append(f"[1] DNS 解析 {host}")
                 ip = socket.gethostbyname(host)
@@ -6959,7 +7055,7 @@ class BatchOCRGUI:
             except Exception as e:
                 lines.append(f"    ❌ 网络不通: {e}")
                 lines.append("")
-                lines.append("建议：检查网络/代理/VPN")
+                lines.append("建议：检查 Base URL（须含主机名）/ 网络 / 代理 / VPN")
                 self.root.after(0, lambda: self._show_test_result(
                     False, card['name'], "\n".join(lines), dialog))
                 return
@@ -7103,30 +7199,100 @@ class BatchOCRGUI:
             else:
                 self._update_status(msg)
             return
+        if self._pool_env_for_card(card):
+            # 池变量是 "k1,k2,k3"：直接塞进 Authorization 会 401，
+            # 与运行期「第一把 Key 为主」同口径，只测第一把。
+            api_key = (normalize_key_pool(api_key) or [""])[0]
+            if not api_key:
+                self._update_status(f"{card['name']} 的 Key 池为空，跳过测试")
+                return
 
         is_visual = card.get("type") == "visual"
-        base_url = card.get("base_url", "")
+        card_id = str(card.get("id") or "")
+        base_url = _card_base_url(card)
         model_id = card.get("model_id", "")
+        extra = card.get("extra") or {}
+        engines = _ocr_engine_cfg()
 
-        if card.get("id") == "mineru-ocr":
+        if card_id == "mineru-ocr":
             # MinerU 走 /api/v4 批量上传契约，不是 OpenAI 风格 layout_parsing
             self._update_status(f"正在测试 {card['name']}（MinerU 上传接口）...")
             self._test_mineru_card(card, api_key, base_url, dialog)
+        elif card_id == "paddle-cloud":
+            # AI Studio 只认固定任务端点，卡片本来就不带 Base URL
+            self._update_status(f"正在测试 {card['name']}（AI Studio 任务接口）...")
+            self._test_paddle_cloud_card(card, api_key, dialog)
+        elif card_id == "modelbest-ocr":
+            cfg = engines.get("modelbest") or {}
+            endpoint = _normalize_url(cfg.get("base_url") or base_url)
+            if endpoint.endswith("/chat/completions"):
+                endpoint = endpoint[: -len("/chat/completions")]
+            if endpoint and not endpoint.endswith("/document-parse"):
+                endpoint = endpoint.rstrip("/") + "/document-parse"
+            model = cfg.get("model") or model_id or "MiniCPM-OCR-1.0"
+            if not endpoint:
+                self._show_missing_base(card, dialog, "ModelBest 文档解析端点")
+                return
+            self._update_status(f"正在测试 {card['name']}（document-parse 接口）...")
+            self._test_modelbest_card(card, api_key, endpoint, model, dialog)
+        elif card_id == "xf-ocr":
+            endpoint = _normalize_url(extra.get("base_url") or base_url)
+            if not endpoint:
+                self._show_missing_base(card, dialog, "讯飞 MaaS chat/completions 端点")
+                return
+            self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
+            self._test_openai_vision_card(
+                card, api_key, endpoint, model_id or extra.get("model")
+                or "xoppaddleocrv16", dialog, "讯飞 MaaS")
+        elif card_id == "siliconflow-ocr":
+            cfg = engines.get("siliconflow") or {}
+            endpoint = _normalize_url(cfg.get("base_url") or base_url)
+            if not endpoint:
+                self._show_missing_base(card, dialog, "硅基流动 chat/completions 端点")
+                return
+            self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
+            self._test_openai_vision_card(
+                card, api_key, endpoint, cfg.get("model") or model_id,
+                dialog, "SiliconFlow")
         elif is_visual:
-            self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
-            self._test_visual_card(card, api_key, base_url, model_id, dialog)
+            if not base_url:
+                self._show_missing_base(card, dialog, "视觉模型 Base URL")
+                return
+            if _normalize_url(base_url).endswith("/chat/completions"):
+                # 自定义 OpenAI 兼容视觉卡：不能用 layout_parsing 探针
+                self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
+                self._test_openai_vision_card(
+                    card, api_key, _normalize_url(base_url), model_id, dialog, "")
+            else:
+                self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
+                self._test_visual_card(card, api_key, base_url, model_id, dialog)
         else:
+            if not base_url:
+                self._show_missing_base(card, dialog, "文本模型 Base URL")
+                return
             self._update_status(f"正在测试 {card['name']} ...")
             self._test_text_card(card, api_key, base_url, model_id, dialog)
 
+    def _show_missing_base(self, card, dialog, what):
+        """缺 Base URL 时立刻给出可执行提示，不发请求（避免 Invalid URL 误报网络故障）。"""
+        detail = "\n".join([
+            f"❌ 未配置可用的{what}",
+            "   → 打开「编辑模型」填写 Base URL（形如 https://api.example.com/v1）",
+            "   → 历史卡片也可能把地址只写在 extra.base_url，请确认字段没填错位置",
+        ])
+        self._show_test_result(False, card.get("name") or card.get("id", "模型"),
+                               detail, dialog)
+
     def _test_text_card(self, card, api_key, base_url, model_id, dialog):
+        sdk_base = _api_root(base_url)
+
         def _run():
             from openai import OpenAI
             import httpx
 
             lines = [f"🔍 {card['name']} 连接测试", ""]
             try:
-                client = OpenAI(api_key=api_key, base_url=base_url, max_retries=0,
+                client = OpenAI(api_key=api_key, base_url=sdk_base, max_retries=0,
                                 timeout=httpx.Timeout(15.0, connect=5.0))
                 resp = client.chat.completions.create(
                     model=model_id,
@@ -7135,6 +7301,7 @@ class BatchOCRGUI:
                 )
                 reply = resp.choices[0].message.content[:60]
                 lines.append(f"✅ 连接成功！")
+                lines.append(f"   Base URL: {sdk_base}")
                 lines.append(f"   模型: {model_id}")
                 lines.append(f"   回复: {reply}")
                 self.root.after(0, lambda: self._show_test_result(
@@ -7142,7 +7309,7 @@ class BatchOCRGUI:
             except Exception as e:
                 err_str = str(e)
                 lines.append(f"❌ 连接失败")
-                lines.append(f"   Base URL: {base_url}")
+                lines.append(f"   Base URL: {sdk_base}")
                 lines.append(f"   模型: {model_id}")
                 lines.append(f"   错误: {err_str[:300]}")
                 lines.append("")
@@ -7152,23 +7319,28 @@ class BatchOCRGUI:
 
         threading.Thread(target=_run, daemon=True).start()
 
+    @staticmethod
+    def _test_image_data_uri():
+        """生成 32x32 空白 JPEG 的 data URI；Pillow 缺失时抛 ImportError。"""
+        import base64 as _b64
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (255, 255, 255)).save(buf, format="JPEG", quality=90)
+        return "data:image/jpeg;base64," + _b64.b64encode(buf.getvalue()).decode("ascii")
+
     def _test_visual_card(self, card, api_key, base_url, model_id, dialog):
         def _run():
-            import base64 as _b64
-            import io
             import requests as _req
             try:
-                from PIL import Image
+                data_uri = self._test_image_data_uri()
             except ImportError:
                 self.root.after(0, lambda: self._show_test_result(
                     False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
                 return
 
-            buf = io.BytesIO()
-            Image.new("RGB", (32, 32), (255, 255, 255)).save(buf, format="JPEG", quality=90)
-            img_b64 = _b64.b64encode(buf.getvalue()).decode("ascii")
-
-            endpoint = base_url
+            endpoint = _normalize_url(base_url)
             if not endpoint.endswith("/layout_parsing"):
                 endpoint = endpoint.rstrip("/") + "/layout_parsing"
 
@@ -7178,7 +7350,7 @@ class BatchOCRGUI:
             try:
                 resp = _req.post(
                     endpoint,
-                    json={"model": model_id, "file": f"data:image/jpeg;base64,{img_b64}"},
+                    json={"model": model_id, "file": data_uri},
                     headers={"Authorization": f"Bearer {api_key}",
                              "Content-Type": "application/json"},
                     timeout=30,
@@ -7186,7 +7358,10 @@ class BatchOCRGUI:
                 )
                 code = resp.status_code
                 if code == 200:
-                    body = resp.json() if resp.text else {}
+                    try:
+                        body = resp.json() if resp.text else {}
+                    except ValueError:
+                        body = {}
                     md = (body.get("md_results") or "") if isinstance(body, dict) else ""
                     if md.strip():
                         lines.append(f"✅ 连接成功！OCR 接口可正常调用")
@@ -7196,15 +7371,281 @@ class BatchOCRGUI:
                         lines.append(f"✅ 端点可达（HTTP 200，但测试图为空白，无 OCR 内容）")
                         lines.append(f"   → 端点和 Key 正常，正式图能识别")
                         ok = True
-                elif code in (400, 404, 422):
+                elif code in (400, 422):
                     lines.append(f"✅ 端点可达（HTTP {code}，测试图被模型拒收，属正常）")
                     lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                elif code == 404:
+                    lines.append(f"❌ 端点不存在（HTTP 404）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → 检查 Base URL 是否多了/少了路径段")
+                    ok = False
+                elif code in (401, 403):
+                    lines.append(f"❌ 鉴权失败（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → API Key 无效或权限不足")
+                    ok = False
+                elif code == 429:
+                    lines.append(f"✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                else:
+                    lines.append(f"❌ HTTP {code}")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+            except Exception as e:
+                err = str(e)
+                if "No scheme" in err or "Invalid URL" in err:
+                    lines.append(f"❌ Base URL 无效: {base_url}")
+                    lines.append("   → 需要形如 https://host/v1 的完整地址")
+                else:
+                    lines.append(f"❌ 网络异常: {err}")
+                    lines.append("   → 检查代理/VPN/网络")
+                ok = False
+
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_openai_vision_card(self, card, api_key, endpoint, model_id, dialog,
+                                 engine_label=""):
+        """OpenAI 兼容 chat/completions + 图片（硅基流动 / 讯飞 / 自定义视觉卡）。"""
+        def _run():
+            import requests as _req
+            try:
+                data_uri = self._test_image_data_uri()
+            except ImportError:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
+                return
+
+            title = "连接测试"
+            if engine_label:
+                title += f"（{engine_label} chat/completions 接口）"
+            lines = [f"🔍 {card['name']} {title}", ""]
+            lines.append(f"   端点: {endpoint}")
+            lines.append(f"   模型: {model_id or '（未填写）'}")
+            body = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "OCR:"},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ]}],
+                "max_tokens": 64,
+                "temperature": 0,
+                "stream": False,
+            }
+            try:
+                resp = _req.post(
+                    endpoint, json=body,
+                    headers={"Authorization": f"Bearer {api_key}",
+                             "Content-Type": "application/json"},
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+                code = resp.status_code
+                if code == 200:
+                    text = ""
+                    try:
+                        payload = resp.json()
+                        choice = (payload.get("choices") or [{}])[0]
+                        text = ((choice.get("message") or {}).get("content") or "").strip()
+                    except Exception:
+                        pass
+                    if text:
+                        lines.append("✅ 连接成功！模型返回了识别内容")
+                        lines.append(f"   返回前 60 字: {text[:60]}")
+                    else:
+                        lines.append("✅ 端点与 Key 正常（HTTP 200，测试图为空白，无 OCR 内容）")
                     ok = True
                 elif code in (401, 403):
                     lines.append(f"❌ 鉴权失败（HTTP {code}）")
                     lines.append(f"   详情: {resp.text[:200]}")
                     lines.append("   → API Key 无效或权限不足")
                     ok = False
+                elif code == 404:
+                    lines.append(f"❌ 端点不存在（HTTP 404）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → Base URL 应填 SDK 根地址（如 .../v1），不要漏 / 或写错路径")
+                    ok = False
+                elif code == 429:
+                    lines.append("✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                elif code in (400, 422):
+                    detail = resp.text[:200]
+                    low = detail.lower()
+                    if "model" in low and any(
+                            k in low for k in ("not found", "not exist", "invalid", "unknown")):
+                        lines.append(f"❌ 模型 ID 可能无效（HTTP {code}）")
+                        lines.append(f"   详情: {detail}")
+                        lines.append("   → 检查模型 ID 是否与供应商一致")
+                        ok = False
+                    else:
+                        lines.append(f"✅ 端点可达（HTTP {code}，测试图被模型拒收，属正常）")
+                        lines.append(f"   详情: {detail}")
+                        ok = True
+                else:
+                    lines.append(f"❌ HTTP {code}")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+            except Exception as e:
+                err = str(e)
+                if "No scheme" in err or "Invalid URL" in err:
+                    lines.append(f"❌ 端点地址无效: {endpoint}")
+                    lines.append("   → 需要形如 https://host/v1/chat/completions 的完整地址")
+                else:
+                    lines.append(f"❌ 网络异常: {err}")
+                    lines.append("   → 检查代理/VPN/网络")
+                ok = False
+
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_modelbest_card(self, card, api_key, endpoint, model_id, dialog):
+        """ModelBest 文档解析：POST /v1/document-parse（body 是 image，不是 messages）。"""
+        def _run():
+            import requests as _req
+            try:
+                data_uri = self._test_image_data_uri()
+            except ImportError:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
+                return
+
+            lines = [f"🔍 {card['name']} 连接测试（document-parse 接口）", ""]
+            lines.append(f"   端点: {endpoint}")
+            lines.append(f"   模型: {model_id}")
+            body = {"model": model_id, "image": data_uri,
+                    "upright": True, "recognize_seal": False}
+            try:
+                resp = _req.post(
+                    endpoint, json=body,
+                    headers={"Authorization": f"Bearer {api_key}",
+                             "Content-Type": "application/json"},
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+                code = resp.status_code
+                if code == 200:
+                    text = ""
+                    try:
+                        payload = resp.json()
+                        choice = (payload.get("choices") or [{}])[0]
+                        text = ((choice.get("message") or {}).get("content") or "").strip()
+                    except Exception:
+                        pass
+                    if text:
+                        lines.append("✅ 连接成功！文档解析接口可正常调用")
+                        lines.append(f"   返回前 60 字: {text[:60]}")
+                    else:
+                        lines.append("✅ 端点与 Key 正常（HTTP 200，测试图为空白，无识别内容）")
+                    ok = True
+                elif code in (401, 403):
+                    lines.append(f"❌ 鉴权失败（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → API Key 无效或权限不足")
+                    ok = False
+                elif code == 404:
+                    lines.append(f"❌ 端点不存在（HTTP 404）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → 运行期读 config.yaml ocr.engines.modelbest.base_url")
+                    lines.append("     （应为 https://api.modelbest.cn/v1/document-parse）")
+                    ok = False
+                elif code == 429:
+                    lines.append("✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                elif code in (400, 422):
+                    detail = resp.text[:200]
+                    low = detail.lower()
+                    if "model" in low and any(
+                            k in low for k in ("not found", "not exist", "invalid", "unknown")):
+                        lines.append(f"❌ 模型 ID 可能无效（HTTP {code}）")
+                        lines.append(f"   详情: {detail}")
+                        lines.append("   → 检查模型 ID（默认 MiniCPM-OCR-1.0）")
+                        ok = False
+                    else:
+                        lines.append(f"✅ 端点可达（HTTP {code}，测试图被模型拒收，属正常）")
+                        lines.append(f"   详情: {detail}")
+                        ok = True
+                elif code >= 500:
+                    lines.append(f"❌ 服务端错误（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+                else:
+                    lines.append(f"❌ HTTP {code}")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+            except Exception as e:
+                err = str(e)
+                if "No scheme" in err or "Invalid URL" in err:
+                    lines.append(f"❌ 端点地址无效: {endpoint}")
+                else:
+                    lines.append(f"❌ 网络异常: {err}")
+                    lines.append("   → 检查代理/VPN/网络")
+                ok = False
+
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_paddle_cloud_card(self, card, api_key, dialog):
+        """PaddleOCR AI Studio：提交不带文件的任务探测 Key 有效性。
+
+        AI Studio 只认固定任务端点，没有 /models 与 layout_parsing；
+        缺文件会被 400/422 拒绝，据此区分「Key 无效/401」与「端点可达」。
+        """
+        def _run():
+            import requests as _req
+
+            try:
+                from core.paddleocr_api import JOB_URL
+            except Exception as e:
+                # 异常变量在 except 结束时销毁：先转成字符串再进 lambda，
+                # 否则回调执行时 NameError（坑点 48：显示层拖垮主流程）。
+                err = f"无法加载 PaddleOCR 云客户端: {e}"
+                self.root.after(0, lambda m=err: self._show_test_result(
+                    False, card['name'], m, dialog))
+                return
+
+            model = ((card.get("extra") or {}).get("model")
+                     or card.get("model_id") or "PP-StructureV3")
+            lines = [f"🔍 {card['name']} 连接测试（AI Studio 任务接口）", ""]
+            lines.append(f"   端点: {JOB_URL}")
+            lines.append(f"   模型: {model}")
+            try:
+                resp = _req.post(
+                    JOB_URL,
+                    data={"model": model},
+                    headers={"Authorization": f"bearer {api_key}"},
+                    timeout=30,
+                    proxies={"http": None, "https": None},
+                )
+                code = resp.status_code
+                if code in (401, 403):
+                    lines.append(f"❌ 鉴权失败（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → PADDLEOCR_API_TOKEN 无效或已过期")
+                    ok = False
+                elif code in (400, 422):
+                    lines.append(f"✅ Key 有效，端点可达（HTTP {code}，缺文件被拒属正常）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = True
+                elif code == 429:
+                    lines.append("✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
+                    ok = True
+                elif code in (404, 405):
+                    lines.append(f"❌ 任务端点不可用（HTTP {code}）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    ok = False
+                elif code == 200:
+                    lines.append("✅ 端点与 Key 正常（HTTP 200）")
+                    ok = True
                 else:
                     lines.append(f"❌ HTTP {code}")
                     lines.append(f"   详情: {resp.text[:200]}")
@@ -7228,7 +7669,8 @@ class BatchOCRGUI:
         def _run():
             import requests as _req
 
-            endpoint = (base_url or "https://mineru.net").rstrip("/") + "/api/v4/file-urls/batch"
+            endpoint = (_normalize_url(base_url) or "https://mineru.net")
+            endpoint += "/api/v4/file-urls/batch"
             lines = [f"🔍 {card['name']} 连接测试（MinerU 批量上传接口）", ""]
             lines.append(f"   端点: {endpoint}")
             try:
@@ -7247,11 +7689,19 @@ class BatchOCRGUI:
                     lines.append(f"   详情: {resp.text[:200]}")
                     lines.append("   → API Key 无效或权限不足")
                     ok = False
-                elif code in (200, 400, 404, 422):
+                elif code in (200, 400, 422):
                     # 空文件列表被拒属正常，端点可达 + 非鉴权错误 = Key 有效
                     lines.append(f"✅ Key 有效，端点可达（HTTP {code}，空文件列表被拒属正常）")
                     lines.append(f"   详情: {resp.text[:200]}")
                     ok = True
+                elif code == 429:
+                    lines.append("✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
+                    ok = True
+                elif code == 404:
+                    lines.append("❌ 端点不存在（HTTP 404）")
+                    lines.append(f"   详情: {resp.text[:200]}")
+                    lines.append("   → Base URL 填 https://mineru.net 即可（路径由程序拼接）")
+                    ok = False
                 else:
                     lines.append(f"❌ HTTP {code}")
                     lines.append(f"   详情: {resp.text[:200]}")
