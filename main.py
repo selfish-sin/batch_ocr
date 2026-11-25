@@ -1901,6 +1901,13 @@ def _resolve_ocr_card(cards, requested_card_id=None):
     if not card_id:
         raise ValueError(f"{source} 未指定 OCR 模型卡")
 
+    # 短名 → 卡片 id（--primary rapid 这类简写；CLI 示例与手动调用都按短名）
+    _short = {"rapid": "rapid-ocr", "xiaomi": "xiaomi-ocr", "xf": "xf-ocr",
+              "paddle": "paddleocr", "siliconflow": "siliconflow-ocr",
+              "modelbest": "modelbest-ocr"}
+    if card_id in _short:
+        card_id = _short[card_id]
+
     # 旧 VL / MinerU 槽位 → 经典 PaddleOCR 中层
     if card_id in {"paddleocr-vl", "paddleocr-vl-1.5", "mineru", "mineru-pipeline"}:
         logger.warning("OCR 卡片 %s 已退役，解析为 paddleocr（经典中层）", card_id)
@@ -1985,6 +1992,26 @@ def _resolve_ocr_card(cards, requested_card_id=None):
             "model_id": "xoppaddleocrv16",
             "extra": {"base_url":
                       "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"},
+        }
+    if card is None and card_id == "siliconflow-ocr":
+        card = {
+            "id": "siliconflow-ocr",
+            "name": "硅基流动 PaddleOCR-VL-1.5（逐页 / OpenAI 兼容）",
+            "provider": "硅基流动",
+            "type": "visual",
+            "builtin": True,
+            "model_id": "PaddlePaddle/PaddleOCR-VL-1.5",
+            "extra": {},
+        }
+    if card is None and card_id == "modelbest-ocr":
+        card = {
+            "id": "modelbest-ocr",
+            "name": "ModelBest MiniCPM-OCR-1.0（逐页 / Markdown）",
+            "provider": "ModelBest",
+            "type": "visual",
+            "builtin": True,
+            "model_id": "MiniCPM-OCR-1.0",
+            "extra": {},
         }
     if card is None:
         available = ", ".join(
@@ -2288,6 +2315,25 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         except Exception as exc:
             logger.error("PaddleOCR classic engine construction failed: %s", exc, exc_info=True)
 
+    # --- 可插拔云引擎（Agent B 工厂）：config 开关 + 环境变量决定是否构建 ---
+    # 未安装/未配置时静默跳过，不阻断内置链（ImportError 兜住 B 尚未交付的情况）。
+    try:
+        from core.extra_engines import build_extra_engines
+        # 卡片 id 带 -ocr 后缀，engine_id 不带：落库统计用 engine_id，
+        # 主引擎解析用 card_id，两个键都注册到 engine_map。
+        _extra_card_keys = {"siliconflow": "siliconflow-ocr",
+                            "modelbest": "modelbest-ocr"}
+        for _eid, _eng in (build_extra_engines(
+                ocr_eng_cfg, cancel_check=_skip_requested) or {}).items():
+            engine_map[_eid] = (_eid, _eng)
+            _card_key = _extra_card_keys.get(_eid)
+            if _card_key:
+                engine_map[_card_key] = (_eid, _eng)
+    except ImportError:
+        logger.info("core.extra_engines 不存在，跳过可插拔云引擎")
+    except Exception as exc:
+        logger.error("可插拔云引擎构建失败: %s", exc, exc_info=True)
+
     # --- Resolve primary ---
     primary = None
     primary_id = "none"
@@ -2548,12 +2594,28 @@ def _parse_formats(s: str) -> list[str]:
     return parts or ["md"]
 
 
+def _derive_batch_id(input_path) -> str:
+    """未显式给 --batch-id 时按输入目录名生成（文件输入取父目录名）。"""
+    p = os.path.abspath(str(input_path or "."))
+    if os.path.isfile(p):
+        p = os.path.dirname(p)
+    name = os.path.basename(p.rstrip("\\/"))
+    return name or "default"
+
+
+def _safe_batch_slug(batch_id: str, limit: int = 60) -> str:
+    """批次标识 → 可用作日志文件名的 slug（保留中文/字母/数字/._-）。"""
+    slug = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "_", str(batch_id or ""))
+    slug = slug.strip("._-")[:limit]
+    return slug or "default"
+
+
 # ═══════════════════════════════════════════════════════════
 #  命令行入口
 # ═══════════════════════════════════════════════════════════
 def main():
     p = argparse.ArgumentParser(description="批量OCR处理系统 v4.0")
-    p.add_argument("--input", "-i", required=True, help="输入文件夹或文件")
+    p.add_argument("--input", "-i", default=None, help="输入文件夹或文件")
     p.add_argument("--output", "-o", default="./output", help="输出目录")
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
     p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：Rapid→2，本地→1）")
@@ -2561,6 +2623,12 @@ def main():
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
+    p.add_argument("--primary", help="覆盖 slots.ocr 的 OCR 卡片 ID，仅影响本进程（等价 --ocr-card，优先级更高）")
+    p.add_argument("--batch-id", help="批次标识（默认按输入目录名生成）；落库 files.batch_id 并隔离日志文件")
+    p.add_argument("--list-batches", action="store_true",
+                   help="打印各批次进度后退出（不处理文件）")
+    p.add_argument("--json", action="store_true",
+                   help="配合 --list-batches 以 JSON 输出，便于 GUI 画进度")
     p.add_argument("--formats", default="md", type=_parse_formats,
                    help="输出格式: md/epub/txt 任意组合，逗号分隔（默认 md）")
     p.add_argument("--stages", default="recognize,output",
@@ -2570,6 +2638,33 @@ def main():
     p.add_argument("--allow-concurrent", action="store_true",
                    help="允许同一输出目录并发跑多个批次（默认拒绝：会争抢额度、互相标成中断）")
     args = p.parse_args()
+
+    if args.list_batches:
+        db_path = os.path.join(args.output, "batch_ocr.db")
+        if not os.path.exists(db_path):
+            p.error(f"数据库不存在: {db_path}")
+        db = Database(db_path)
+        try:
+            rows = db.list_batches()
+        finally:
+            db.close()
+        if args.json:
+            print(_json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            if not rows:
+                print("（暂无批次记录）")
+            else:
+                print(f"{'批次':<24}{'文件':>6}{'完成':>6}{'失败':>6}  页进度        最近更新")
+                for r in rows:
+                    label = r.get("batch_id") or "(未标记)"
+                    print(f"{label:<24}{r.get('files', 0):>6}{r.get('done_files', 0):>6}"
+                          f"{r.get('error_files', 0):>6}  "
+                          f"{r.get('processed_pages', 0):>6}/{r.get('total_pages', 0):<6}  "
+                          f"{r.get('updated_at') or ''}")
+        return
+
+    if not args.input:
+        p.error("--input/-i 必填（查看批次进度用 --list-batches）")
 
     if args.repair_blank:
         # 独立维护模式：不跑 recognize/output，修完即退
@@ -2601,8 +2696,12 @@ def main():
     if args.workers is None:
         args.workers = default_workers
 
+    batch_id = args.batch_id or _derive_batch_id(args.input)
     log_dir = ensure_dir(os.path.join(args.output, "logs"))
-    setup_logging(log_level, os.path.join(log_dir, "batch_ocr.log"))
+    # 多批次并行：每批独立日志文件，避免两个进程往同一个 batch_ocr.log 交错写。
+    # 文件名沿用 --batch-id（未显式给时按输入目录名），保证同一批重启可续看历史。
+    log_file = os.path.join(log_dir, f"batch_ocr_{_safe_batch_slug(batch_id)}.log")
+    setup_logging(log_level, log_file)
 
     # 同输出目录只允许一个批次：2026-11-25 同一天起了 10 个 run，3 个同时未收尾，
     # 互相把对方标成 interrupted，同一本书 40 秒内被上传两次。互斥体随进程退出自动
@@ -2649,7 +2748,7 @@ def main():
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
     try:
         ocr, engine_meta = _create_ocr_router(
-            ocr_eng_cfg, cards, requested_card_id=args.ocr_card,
+            ocr_eng_cfg, cards, requested_card_id=(args.primary or args.ocr_card),
             circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
             document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
             quality_gate_enabled=bool((ocr_cfg.get("quality_gate", {}) or {}).get("enabled", True)),
@@ -2735,9 +2834,21 @@ def main():
     db.start_run(_CURRENT_RUN_ID,
                  cli_args={"input": args.input, "output": args.output,
                            "formats": args.formats,
-                           "workers": args.workers, "force": args.force},
+                           "workers": args.workers, "force": args.force,
+                           "batch_id": batch_id,
+                           "primary": args.primary or args.ocr_card},
                  stages=stages, file_count=len(files))
-    print(f"    本次运行 ID: {_CURRENT_RUN_ID}")
+    # 批次维度落库：识别开始前先把本批文件登记好（add_file 幂等），
+    # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
+    try:
+        for _fp in files:
+            _fr = db.add_file(_fp)
+            if _fr and _fr.get("id"):
+                db.set_file_batch(_fr["id"], batch_id)
+    except Exception as e:
+        logger.warning("写入批次标识失败（不影响处理）: %s", e)
+    logger.info("批次标识: %s（日志: %s）", batch_id, log_file)
+    print(f"    批次: {batch_id}  ·  本次运行 ID: {_CURRENT_RUN_ID}")
 
     tm = Timer().start()
     err_cfg = (cfg.get("error_handling", {}) or {})

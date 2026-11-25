@@ -57,6 +57,7 @@ class Database:
                 processed_pages INTEGER DEFAULT 0,
                 error_msg TEXT,
                 stage_status TEXT DEFAULT '{}',
+                batch_id TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -134,6 +135,9 @@ class Database:
         migrations = {
             "files": {
                 "stage_status": "TEXT DEFAULT '{}'",
+                # 多批次并行：一条文件记录归属哪个批次（--batch-id）。
+                # 老库补列后历史行是 NULL，list_batches 归到空批次。
+                "batch_id": "TEXT",
             },
             "pages": {
                 "ocr_words_json": "TEXT",
@@ -180,6 +184,7 @@ class Database:
         """
         wanted = {
             "usage_calls": [("idx_usage_calls_run", "run_id")],
+            "files": [("idx_files_batch", "batch_id")],
         }
         for table, specs in wanted.items():
             existing = {
@@ -325,6 +330,56 @@ class Database:
         rows = self._exec(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
+
+    # ===== 批次维度（多批次并行） =====
+
+    def set_file_batch(self, file_id, batch_id):
+        """给一条文件记录打批次标识（--batch-id）。"""
+        self._exec(
+            "UPDATE files SET batch_id=?, updated_at=? WHERE id=?",
+            (batch_id, datetime.now().isoformat(), int(file_id))
+        )
+
+    def list_batches(self):
+        """按批次聚合进度（未打标识的历史行归到空批次 ''）。
+
+        以 processed_pages / total_pages 作为进度口径，与 GUI 任务清单一致；
+        计数为 0 的批次（只有历史 NULL 行）也会出现，方便用户辨认旧数据。
+        """
+        rows = self._exec(
+            "SELECT COALESCE(batch_id,'') AS batch_id, "
+            " COUNT(*) AS files, "
+            " SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_files, "
+            " SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS error_files, "
+            " SUM(CASE WHEN status IN ('pending','processing') THEN 1 ELSE 0 END) AS pending_files, "
+            " COALESCE(SUM(total_pages),0) AS total_pages, "
+            " COALESCE(SUM(processed_pages),0) AS processed_pages, "
+            " MAX(updated_at) AS updated_at "
+            "FROM files GROUP BY COALESCE(batch_id,'') "
+            "ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_batch_summary(self, batch_id):
+        """单个批次的进度摘要；不存在时返回零值结构而不是 None。"""
+        row = self._exec(
+            "SELECT COALESCE(batch_id,'') AS batch_id, "
+            " COUNT(*) AS files, "
+            " SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_files, "
+            " SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS error_files, "
+            " SUM(CASE WHEN status IN ('pending','processing') THEN 1 ELSE 0 END) AS pending_files, "
+            " COALESCE(SUM(total_pages),0) AS total_pages, "
+            " COALESCE(SUM(processed_pages),0) AS processed_pages, "
+            " MAX(updated_at) AS updated_at "
+            "FROM files WHERE COALESCE(batch_id,'')=?",
+            (batch_id or "",)
+        ).fetchone()
+        summary = dict(row) if row else {}
+        summary["batch_id"] = batch_id or ""
+        for key in ("files", "done_files", "error_files", "pending_files",
+                    "total_pages", "processed_pages"):
+            summary[key] = int(summary.get(key) or 0)
+        return summary
 
     def update_file_status(self, file_id, status, error_msg=None):
         """更新文件状态"""

@@ -1,0 +1,96 @@
+"""多批次并行（批次维度 + 引擎绑定）测试。"""
+
+import os
+from unittest.mock import patch
+
+import main
+from core.database import Database
+
+
+class StubEngine:
+    def __init__(self, *args, **kwargs):
+        self.available = True
+        self.init_error = None
+
+
+def _db(tmp_path):
+    return Database(str(tmp_path / "batch_ocr.db"))
+
+
+def test_files_table_has_batch_id_and_index(tmp_path):
+    db = _db(tmp_path)
+    try:
+        cols = {row[1] for row in db._exec("PRAGMA table_info(files)").fetchall()}
+        assert "batch_id" in cols
+        indexes = {row[1] for row in db._exec("PRAGMA index_list(files)").fetchall()}
+        assert "idx_files_batch" in indexes
+    finally:
+        db.close()
+
+
+def test_set_file_batch_and_batch_summary(tmp_path):
+    db = _db(tmp_path)
+    try:
+        a = db.add_file("a.pdf", 10)
+        b = db.add_file("b.pdf", 5)
+        db.set_file_batch(a["id"], "batchA")
+        db.set_file_batch(b["id"], "batchB")
+        db.update_file_status(a["id"], "done")
+        db.increment_processed(a["id"])
+
+        rows = {r["batch_id"]: r for r in db.list_batches()}
+        assert rows["batchA"]["files"] == 1
+        assert rows["batchA"]["done_files"] == 1
+        assert rows["batchB"]["pending_files"] == 1
+
+        summary = db.get_batch_summary("batchA")
+        assert summary["files"] == 1
+        assert summary["total_pages"] == 10
+        assert summary["processed_pages"] == 1
+
+        empty = db.get_batch_summary("missing")
+        assert empty["files"] == 0
+        assert empty["batch_id"] == "missing"
+    finally:
+        db.close()
+
+
+def test_derive_batch_id_from_dir_and_file(tmp_path):
+    d = tmp_path / "books_甲"
+    d.mkdir()
+    f = d / "book.pdf"
+    f.write_bytes(b"x")
+    assert main._derive_batch_id(str(d)) == "books_甲"
+    assert main._derive_batch_id(str(f)) == "books_甲"
+
+
+def test_safe_batch_slug_keeps_chinese_and_replaces_separators():
+    assert main._safe_batch_slug("A/B C") == "A_B_C"
+    assert main._safe_batch_slug("批次-01") == "批次-01"
+    assert main._safe_batch_slug("") == "default"
+
+
+@patch("main.PaddleOCREngine", StubEngine)
+@patch("main.XiaomiOCREngine", StubEngine)
+@patch("main.RapidOCREngine", StubEngine)
+def test_primary_flag_binds_extra_cloud_engine(monkeypatch):
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "unit-key")
+    config = {
+        "rapid": {"enabled": True},
+        "xiaomi": {"enabled": False},
+        "paddleocr": {"enabled": True},
+        "siliconflow": {"enabled": True, "rpm": 6000},
+    }
+    cards = {"slots": {"ocr": "rapid-ocr"},
+             "visual_cards": [{"id": "rapid-ocr", "extra": {}}]}
+    router, meta = main._create_ocr_router(
+        config, cards, requested_card_id="siliconflow")
+    assert router.primary_engine_id == "siliconflow"
+    assert meta["card"]["id"] == "siliconflow-ocr"
+
+
+def test_extra_engines_absent_when_config_omits_them(tmp_path):
+    """默认 config 不含新引擎时，工厂返回空，不影响原有主引擎解析。"""
+    config = {"rapid": {"enabled": True}}
+    from core.extra_engines import build_extra_engines
+    assert build_extra_engines(config) == {}
