@@ -41,6 +41,24 @@ ocr:
       # 排队不会因为多等而变快：2026-11-25 两批 pending 12+ 分钟，期间主线程
       # 同步阻塞、进程最后直接消失。0/负数 = 退回旧行为（只告警、等满总超时）。
       pending_abort_seconds: 300
+    # ── 可插拔云引擎（Agent B 新增；Key 只认 .env，缺 Key 自动跳过）──
+    # 逐页引擎，由 core/extra_engines.py 按开关 + 环境变量构建。
+    siliconflow:
+      enabled: true
+      api_key_env: SILICONFLOW_API_KEY
+      base_url: "https://api.siliconflow.cn/v1/chat/completions"
+      model: "PaddlePaddle/PaddleOCR-VL-1.5"
+      # ★官方推荐极简提示词：长中文指令会让模型复读，跑到 max_tokens 截断
+      prompt: "OCR:"
+      max_tokens: 4096
+      rpm: 60                        # 进程内按 engine_id 共享令牌桶
+      strip_marks: true              # 剥 <|LOC_n|> 结构标记
+    modelbest:
+      enabled: true
+      api_key_env: MODELBEST_API_KEY
+      base_url: "https://api.modelbest.cn/v1/document-parse"
+      model: "MiniCPM-OCR-1.0"
+      rpm: 60
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）
@@ -51,9 +69,10 @@ ocr:
 
   # 熔断器：**逐页主引擎**连续失败 failure_threshold 次后直接走 fallback；
   # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
-  # ★仅对逐页主引擎生效（xiaomi/paddle/rapid 作主引擎时）。当前主引擎是文档级的
-  #   MinerU：它声明 per_page_supported=False，逐页路径不进熔断状态机，
-  #   故这三个键对当前配置全程无效——MinerU 自己的止损见 engines.mineru.transient_cooldown_seconds。
+  # ★仅对逐页主引擎生效（xiaomi/paddle/rapid/xf/siliconflow/modelbest 作主引擎时）。
+  #   当前 slots.ocr = xf-ocr（逐页），这三个键对它生效；
+  #   文档级主引擎（MinerU / Paddle 云）不走这个状态机，止损见各自
+  #   engines.<name>.transient_cooldown_seconds / pending_abort_seconds。
   circuit_breaker:
     failure_threshold: 5
     cooldown_seconds: 30
