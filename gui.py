@@ -126,6 +126,27 @@ def _load_gui_config():
     except Exception:
         return default
 
+def normalize_key_pool(items):
+    """收敛 API Key 池：接受 .env 原始串或字符串列表，去空白/去重、保序。
+
+    池顺序就是轮换顺序（第一位是主 key），所以只去重、绝不排序。
+    同一把 Key 出现两次只会让轮换白跳一格，重复项直接丢弃。
+    """
+    if isinstance(items, str):
+        parts = re.split(r"[,;\r\n]+", items)
+    else:
+        parts = []
+        for item in items or []:
+            parts.extend(re.split(r"[,;\r\n]+", str(item)))
+    out, seen = [], set()
+    for part in parts:
+        key = part.strip().strip('"').strip("'")
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
 # F4：LLM/引擎 error_type → 人话（日志分类呈现，用户是非工程师）
 _ERROR_TYPE_HUMAN = {
     "missing_api_key": "未配置 API Key",
@@ -4672,18 +4693,62 @@ class BatchOCRGUI:
             pass
         return ""
 
+    def _card_env_names(self, card):
+        """卡片对应的 .env 变量名（有序：池变量在前，单 Key 兜底在后）。"""
+        names = self._ENV_KEY_FOR_CARD.get(card.get("id")) or ()
+        return (names,) if isinstance(names, str) else tuple(names)
+
+    def _pool_env_for_card(self, card):
+        """卡片支持 Key 池时返回池变量名，否则空串（目前只有 MinerU）。"""
+        for name in self._card_env_names(card):
+            if name.endswith("_KEYS"):
+                return name
+        return ""
+
+    def _pool_fallback_env(self, card):
+        """池为空时回落的单 Key 变量名（旧配置兼容），无则空串。"""
+        names = self._card_env_names(card)
+        return names[1] if len(names) > 1 else ""
+
     def _card_env_key(self, card):
-        """卡片在 .env 中对应的 API Key（无映射则为空串）。"""
-        env_names = self._ENV_KEY_FOR_CARD.get(card.get("id"))
-        if not env_names:
-            return ""
-        if isinstance(env_names, str):
-            env_names = (env_names,)
-        for name in env_names:
+        """卡片在 .env 中对应的 API Key（无映射则为空串）。
+
+        池优先：MINERU_API_KEYS 有值就直接返回原始池串，调用方按需再拆。
+        """
+        for name in self._card_env_names(card):
             value = self._env_value(name)
             if value:
                 return value
         return ""
+
+    def _write_env(self, updates):
+        """把 {变量名: 值} 写进项目根 .env：其它行与注释原样保留，命中则原地替换。
+
+        Key 只存 .env：.env 不入 Git，model_cards.json 是 git 跟踪文件，
+        把 Key 写进卡片等于把它提交了（2026-11-25 之前的明文 Key 事故）。
+        """
+        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        lines = []
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        for name, value in updates.items():
+            prefix = f"{name}="
+            for i, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped.startswith(prefix) or stripped.startswith(f"# {prefix}"):
+                    lines[i] = f"{name}={value}"
+                    break
+            else:
+                lines.append(f"{name}={value}")
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        # 本进程 os.environ 同步：否则「测试连接」判定仍看启动时的旧值
+        for name, value in updates.items():
+            if value:
+                os.environ[name] = value
+            else:
+                os.environ.pop(name, None)
 
     def _card_has_key(self, card):
         """卡片是否已配置 Key：本地引擎恒有；卡片 api_key 或 .env 中命中即算已配置。"""
@@ -5440,6 +5505,13 @@ class BatchOCRGUI:
             is_local = card.get("is_local", False)
             has_key = self._card_has_key(card)
 
+            # 池卡多把 Key 时状态直接写「池 N 把」：只显示「已填」会掩盖轮换过期
+            pool_n = 0
+            if not is_local:
+                _pe = self._pool_env_for_card(card)
+                if _pe:
+                    pool_n = len(normalize_key_pool(self._env_value(_pe)))
+
             if is_active:
                 bg, fg_active, border = T.ACTIVE, T.INK, T.ACCENT
             elif is_local:
@@ -5470,7 +5542,8 @@ class BatchOCRGUI:
             if is_local:
                 status_text, status_color = "本地引擎 · 免 Key", T.SUCCESS
             elif has_key:
-                status_text, status_color = "已填 API Key", T.SUCCESS
+                status_text = f"API Key 池 {pool_n} 把" if pool_n > 1 else "已填 API Key"
+                status_color = T.SUCCESS
             else:
                 status_text, status_color = " 未填 API Key", T.WARN
             status_label = tk.Label(
@@ -5700,12 +5773,15 @@ class BatchOCRGUI:
     def _edit_card_dialog(self, card):
         w = tk.Toplevel(self.root)
         w.title(f"编辑模型 - {card.get('name', card['id'])}")
-        w.geometry("480x420")
+        is_local = card.get("is_local", False)
+        is_visual = card.get("type") == "visual"
+        pool_env = self._pool_env_for_card(card)
+        w.geometry("480x560" if pool_env else "480x420")
         w.transient(self.root)
         w.grab_set()
 
-        is_local = card.get("is_local", False)
-        is_visual = card.get("type") == "visual"
+        pool_rows = []          # [(StringVar, Frame, Entry)]，顺序即轮换顺序
+        key_var = tk.StringVar(value=card.get("api_key", ""))   # 非池卡的单 Key
 
         fields = {}
         row = 0
@@ -5726,20 +5802,112 @@ class BatchOCRGUI:
         if not is_local:
             fields["provider"], _ = _add_field("提供商", "provider")
             fields["model_id"], model_id_entry = _add_field("模型ID", "model_id")
+            model_row = row - 1
             fields["base_url"], _ = _add_field("Base URL", "base_url")
-            key_var, key_entry = _add_field("API Key", "api_key", show="*")
 
             self._plain_btn(w, "获取", icon="download", font=("Microsoft YaHei", 8),
                             width=8,
-                            command=lambda kv=key_var, c=card, d=w, mv=fields["model_id"]:
-                                self._list_models_from_dialog(c, kv.get(), d, mv)
-                            ).grid(row=2, column=3, padx=2, sticky="w")
+                            command=lambda c=card, d=w, mv=fields["model_id"]:
+                                self._list_models_from_dialog(c, _current_key(), d, mv)
+                            ).grid(row=model_row, column=3, padx=2, sticky="w")
 
-            show_key_var = tk.BooleanVar(value=False)
-            def _toggle_key():
-                key_entry.config(show="" if show_key_var.get() else "*")
-            tk.Checkbutton(w, text="显示", variable=show_key_var, command=_toggle_key,
-                           font=("Microsoft YaHei", 8)).grid(row=row-1, column=3, padx=2)
+            if pool_env:
+                # Key 池（MinerU 多 Key 轮换）：一个池写多把 Key，顺序即优先级。
+                # Key 只进 .env——卡片 api_key 恒为空，否则会随 model_cards.json 提交。
+                tk.Label(w, text=f"Key 池（{pool_env}，顺序即轮换顺序、第一位为主）：",
+                         font=("Microsoft YaHei", 9), anchor="w").grid(
+                    row=row, column=0, columnspan=4, padx=8, pady=(6, 2), sticky="w")
+                row += 1
+                pool_frame = tk.Frame(w)
+                pool_frame.grid(row=row, column=0, columnspan=4, padx=8, sticky="we")
+                row += 1
+
+                def _repack_pool():
+                    for _v, fr, _e in pool_rows:
+                        fr.pack_forget()
+                    for _v, fr, _e in pool_rows:
+                        fr.pack(fill="x", pady=1)
+
+                def _pool_remove(fr):
+                    for i, (_v, f, _e) in enumerate(pool_rows):
+                        if f is fr:
+                            pool_rows.pop(i)
+                            break
+                    fr.destroy()
+                    _repack_pool()
+
+                def _pool_move(fr, delta):
+                    frames = [f for _v, f, _e in pool_rows]
+                    if fr not in frames:
+                        return
+                    i = frames.index(fr)
+                    j = i + delta
+                    if 0 <= j < len(pool_rows):
+                        pool_rows[i], pool_rows[j] = pool_rows[j], pool_rows[i]
+                        _repack_pool()
+
+                def _pool_add(value=""):
+                    fr = tk.Frame(pool_frame)
+                    var = tk.StringVar(value=value)
+                    ent = tk.Entry(fr, textvariable=var, width=32,
+                                   font=("Microsoft YaHei", 9), show="*")
+                    ent.pack(side="left")
+                    # 池顺序 = 轮换顺序，所以给上下移动；删掉的行不回收 Key
+                    for text, delta in (("↑", -1), ("↓", 1)):
+                        tk.Button(fr, text=text, width=2, font=("Microsoft YaHei", 8),
+                                  command=lambda f=fr, d=delta: _pool_move(f, d)
+                                  ).pack(side="left", padx=(2, 0))
+                    tk.Button(fr, text="删", width=2, font=("Microsoft YaHei", 8),
+                              command=lambda f=fr: _pool_remove(f)
+                              ).pack(side="left", padx=(2, 0))
+                    pool_rows.append((var, fr, ent))
+                    _repack_pool()
+                    return var
+
+                existing_keys = normalize_key_pool(self._env_value(pool_env))
+                if not existing_keys:
+                    # 旧配置迁移：单 Key 变量 / 卡片里残留的明文 Key
+                    existing_keys = normalize_key_pool(
+                        self._env_value(self._pool_fallback_env(card))
+                        or card.get("api_key", ""))
+                for key in existing_keys:
+                    _pool_add(key)
+                if not existing_keys:
+                    _pool_add("")
+
+                pool_actions = tk.Frame(w)
+                pool_actions.grid(row=row, column=0, columnspan=4,
+                                  padx=8, pady=(3, 0), sticky="w")
+                row += 1
+                tk.Button(pool_actions, text="＋ 添加 Key", font=("Microsoft YaHei", 8),
+                          command=lambda: _pool_add("")).pack(side="left")
+                show_pool_var = tk.BooleanVar(value=False)
+
+                def _toggle_pool():
+                    for _v, _fr, ent in pool_rows:
+                        ent.config(show="" if show_pool_var.get() else "*")
+
+                tk.Checkbutton(pool_actions, text="显示", variable=show_pool_var,
+                               command=_toggle_pool,
+                               font=("Microsoft YaHei", 8)).pack(side="left", padx=6)
+                tk.Label(pool_actions, text="只写 .env（不进 Git）",
+                         font=("Microsoft YaHei", 8), fg="#888").pack(side="left")
+            else:
+                key_var, key_entry = _add_field("API Key", "api_key", show="*")
+
+                show_key_var = tk.BooleanVar(value=False)
+                def _toggle_key():
+                    key_entry.config(show="" if show_key_var.get() else "*")
+                tk.Checkbutton(w, text="显示", variable=show_key_var, command=_toggle_key,
+                               font=("Microsoft YaHei", 8)).grid(row=row-1, column=3, padx=2)
+
+        def _current_key():
+            """测试连接 / 取模型列表用：池里第一把非空 Key（非池卡用单 Key 输入框）。"""
+            for var, _fr, _ent in pool_rows:
+                key = var.get().strip()
+                if key:
+                    return key
+            return key_var.get().strip()
 
         tk.Label(w, text="── 高级参数 ──", font=("Microsoft YaHei", 9, "bold"),
                  fg="#888").grid(row=row, column=0, columnspan=3, pady=(10, 4), sticky="w")
@@ -5761,7 +5929,8 @@ class BatchOCRGUI:
                 target["provider"] = fields.get("provider", tk.StringVar(value="")).get()
                 target["model_id"] = fields.get("model_id", tk.StringVar(value="")).get()
                 target["base_url"] = fields.get("base_url", tk.StringVar(value="")).get()
-                target["api_key"] = key_var.get()
+                # 池卡：Key 全部写 .env，卡片恒为空串（model_cards.json 是 git 文件）
+                target["api_key"] = "" if pool_env else key_var.get()
                 # 保留卡片 extra 的其它键（如「OCR 精度」的 render_dpi / image_quality /
                 # image_format），只覆盖本对话框负责的 qpm / max_concurrent
                 new_extra = dict(target.get("extra") or {})
@@ -5779,6 +5948,14 @@ class BatchOCRGUI:
             }
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            if pool_env:
+                keys = normalize_key_pool([v.get() for v, _fr, _ent in pool_rows])
+                updates = {pool_env: ",".join(keys)}
+                fallback = self._pool_fallback_env(card)
+                if fallback:
+                    # 单 Key 变量同步成池首位：老代码/老配置只读这一个
+                    updates[fallback] = keys[0] if keys else ""
+                self._write_env(updates)
             self._render_card_pools()
             self._update_status(f"已保存 {card['name']}")
             w.destroy()
@@ -5786,12 +5963,12 @@ class BatchOCRGUI:
         btn_row = tk.Frame(w); btn_row.grid(row=row, column=0, columnspan=4, pady=14)
         if not is_local:
             self._plain_btn(btn_row, "测试连接", icon="globe",
-                            command=lambda kv=key_var, c=card, d=w:
-                                self._test_card_from_dialog(c, kv.get(), d),
+                            command=lambda c=card, d=w:
+                                self._test_card_from_dialog(c, _current_key(), d),
                             font=("Microsoft YaHei", 9), width=12).pack(side="left", padx=4)
             self._plain_btn(btn_row, "获取模型列表", icon="list",
-                            command=lambda kv=key_var, c=card, d=w:
-                                self._list_models_from_dialog(c, kv.get(), d),
+                            command=lambda c=card, d=w:
+                                self._list_models_from_dialog(c, _current_key(), d),
                             font=("Microsoft YaHei", 9), width=16).pack(side="left", padx=4)
         tk.Button(btn_row, text="保存", command=_save,
                   bg=T.PRIMARY, fg=T.PRIMARY_FG, font=("Microsoft YaHei", 9),
