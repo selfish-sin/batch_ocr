@@ -1610,8 +1610,18 @@ class BatchOCRGUI:
             task_hdr, "全部跟随默认", self._reset_row_cards, "ghost")
         self.btn_row_default.pack(side="right", padx=(0, 6))
         self.task_progress_var = tk.StringVar(value="")
-        tk.Label(left, textvariable=self.task_progress_var, bg=T.SURFACE,
-                 fg=T.MUTED, font=self._font(8)).pack(anchor="w", pady=(1, 3))
+        prog_row = tk.Frame(left, bg=T.SURFACE)
+        prog_row.pack(fill="x", pady=(1, 3))
+        tk.Label(prog_row, textvariable=self.task_progress_var, bg=T.SURFACE,
+                 fg=T.MUTED, font=self._font(8)).pack(side="left")
+        # 提交窗口：只把前 N 本交给子进程并锁定，其余行仍可改模型（运行中可继续选）
+        self._submit_chunk_var = tk.StringVar(value="4 本")
+        self._submit_chunk_combo = ttk.Combobox(
+            prog_row, textvariable=self._submit_chunk_var,
+            values=["2 本", "4 本", "全部"], state="readonly", width=6)
+        self._submit_chunk_combo.pack(side="right")
+        tk.Label(prog_row, text="每批提交", bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8)).pack(side="right", padx=(0, 3))
         self.task_progress_bar = ttk.Progressbar(
             left, mode="determinate",
             style="Horizontal.TProgressbar")
@@ -1638,6 +1648,9 @@ class BatchOCRGUI:
         # 任务清单状态
         self._task_items = {}   # filename -> {"label": widget, "status": str}
         self._task_order = []   # 文件名顺序
+        # 路径 -> 卡片 id：_init_task_list 每批重建行时用它恢复用户选择
+        self._card_by_path = {}
+        self._submit_paths = []  # 本次子进程实际提交的书（其余留在清单里可编辑）
         self._spinner_id = None
         # 失败原因档案 filename -> [原因…]（按时间序，首条＝根因，坑点 52）
         self._file_reasons = {}
@@ -2292,6 +2305,16 @@ class BatchOCRGUI:
                     "要重跑：取消「自动跳过已完成」，或用结算页「重新处理」。")
                 return
 
+        # 提交窗口：只把前 N 本交给子进程并锁定，其余留在清单里继续选模型。
+        # 每批跑完 _finish 会把剩余 pending 自动续跑（沿用同一 batch_id）。
+        all_paths = [p.strip() for p in self.input_var.get().split("|") if p.strip()]
+        _n = self._submit_chunk_size()
+        self._submit_paths = all_paths if _n is None else all_paths[:_n]
+        if _n is not None and len(all_paths) > _n:
+            self._append_log(
+                f"提交窗口：本批先跑 {len(self._submit_paths)} 本，"
+                f"其余 {len(all_paths) - _n} 本留在清单里（可继续改模型）\n", "info")
+
         # 主批次也过同一道闸：同引擎并发 = 抢额度，同目录清单重叠 = 重复上传。
         # 检查在建行/置 running 之前做，被拦下时界面保持「未启动」，不出现假运行态。
         card_id_now = self.slot_vars["ocr"].get().strip() if hasattr(self, "slot_vars") else ""
@@ -2340,8 +2363,6 @@ class BatchOCRGUI:
         self.btn_start.config(text=" 加入队列", state="normal")
         self.btn_stop.config(state="normal")
         self.btn_pause.config(state="normal", text="暂停")
-        self._batch_card_combo.configure(state="disabled")
-        self.btn_row_default.configure(state="disabled")
         self.btn_skip.config(state="normal")
         # 隐藏文件列表区
         if hasattr(self, "_file_list_frame"):
@@ -2351,6 +2372,7 @@ class BatchOCRGUI:
         if getattr(self, "_auto_continue", False):
             self._auto_continue = False
         else:
+            self._snapshot_card_choices()
             self._init_task_list()
         self.log.delete("1.0", tk.END)
         for v in self.stage_labels.values(): v.set("· 等待中")
@@ -3256,11 +3278,17 @@ class BatchOCRGUI:
         progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
                                 fg=T.MUTED, font=self._font(8))
         progress_lbl.pack(side="right", padx=(0, 6))
-        # 行级 OCR 卡片：默认「跟随默认」；运行中禁用（批次已交给子进程）
+        # 行级 OCR 卡片：默认「跟随默认」；只锁已提交给子进程的行。
         opts = self._task_card_options()
-        card_var = tk.StringVar(value=opts[0][0])
+        label_by_id = {cid: label for label, cid in opts}
+        saved = getattr(self, "_card_by_path", {}).get(
+            os.path.normpath(path), "")
+        card_var = tk.StringVar(value=label_by_id.get(saved, opts[0][0]))
+        submitted = getattr(self, "_batch_paths", set())
+        locked = (getattr(self, "running", False)
+                  and os.path.normpath(path) in submitted)
         card_combo = ttk.Combobox(row, textvariable=card_var, values=[o[0] for o in opts],
-                                  state="disabled" if getattr(self, "running", False) else "readonly",
+                                  state="disabled" if locked else "readonly",
                                   width=18)
         card_combo.pack(side="right", padx=(0, 6))
         # ★先 pack 右侧控件、最后 pack 书名：书名很长时 Label 的请求宽度会把
@@ -3283,20 +3311,56 @@ class BatchOCRGUI:
             return
         label = item["card_var"].get()
         cid = dict(self._task_card_options()).get(label, "")
+        # 持久化到路径：_init_task_list 重建行、分批续跑都要靠它
+        self._card_by_path[os.path.normpath(item["path"])] = cid
         if cid:
             self._update_status(f"{filename}: 本卡 {cid}")
 
-    def _reset_row_cards(self):
-        """全部跟随默认：清掉所有行级卡片覆盖。"""
-        if self.running:
-            return
-        first = self._task_card_options()[0][0]
+    def _snapshot_card_choices(self):
+        """重建行之前，把当前下拉选择快照到 _card_by_path。"""
+        label2id = dict(self._task_card_options())
+        for item in getattr(self, "_task_items", {}).values():
+            var = item.get("card_var")
+            if var is None:
+                continue
+            self._card_by_path[os.path.normpath(item["path"])] = \
+                label2id.get(var.get(), "")
+
+    def _submit_chunk_size(self):
+        """每批提交几本；None = 全部。"""
+        txt = self._submit_chunk_var.get() if hasattr(self, "_submit_chunk_var") else "4 本"
+        if txt.startswith("2"):
+            return 2
+        if txt.startswith("4"):
+            return 4
+        return None
+
+    def _lock_task_rows(self):
+        """只锁已提交给子进程的行；队列里的行保持可编辑。"""
+        submitted = getattr(self, "_batch_paths", set())
         for item in self._task_items.values():
+            combo = item.get("card_combo")
+            if combo is None:
+                continue
+            locked = os.path.normpath(item["path"]) in submitted
             try:
-                item["card_var"].set(first)
+                combo.configure(state="disabled" if locked else "readonly")
             except Exception:
                 pass
-        self._update_status("已把用户清单全部设为「跟随默认」")
+
+    def _reset_row_cards(self):
+        """全部跟随默认：清掉未提交行的卡片覆盖（已提交行不改）。"""
+        first = self._task_card_options()[0][0]
+        submitted = getattr(self, "_batch_paths", set()) if self.running else set()
+        for item in self._task_items.values():
+            if os.path.normpath(item["path"]) in submitted:
+                continue
+            try:
+                item["card_var"].set(first)
+                self._card_by_path[os.path.normpath(item["path"])] = ""
+            except Exception:
+                pass
+        self._update_status("已把未提交的行设为「跟随默认」")
 
     def _set_task_icon(self, item, status, angle=0):
         """刷新某行的状态图标（不可用时退回字符符号）。"""
@@ -3333,6 +3397,8 @@ class BatchOCRGUI:
         self._review_books = []
         self._v2_stats = None
         self._batch_paths = set()
+        self._card_by_path = {}
+        self._submit_paths = []
         self._recount_task_header()
         self._update_status("已清空用户清单")
 
@@ -3342,6 +3408,8 @@ class BatchOCRGUI:
             w.destroy()
         self._task_items = {}
         self._task_order = []
+        # 上一批的「已提交」集合不能带到新一批，否则同路径行会被误锁
+        self._batch_paths = set()
         # 失败原因档案随批次重置：上一批的原因不该挂到这一批的书上
         self._file_reasons = {}
         self._stop_spinner()
@@ -3369,6 +3437,7 @@ class BatchOCRGUI:
         item["row"].destroy()
         del self._task_items[filename]
         self._task_order.remove(filename)
+        self._card_by_path.pop(os.path.normpath(path), None)
         self._recount_task_header()
         self._refresh_file_list()
 
@@ -3619,9 +3688,16 @@ class BatchOCRGUI:
             self.root.after(0, lambda: self._finish(""))
             return
 
+        # 只把「提交窗口」内的书交给子进程；其余留在清单里可继续选模型
+        submit_paths = getattr(self, "_submit_paths", None) or [
+            p.strip() for p in self.input_var.get().split("|") if p.strip()]
+        input_arg = "|".join(submit_paths)
+
         try:
             cmd = self._build_process_cmd(main_py, stages, formats,
-                                          batch_id=getattr(self, "_main_batch_id", None))
+                                          input_str=input_arg,
+                                          batch_id=getattr(self, "_main_batch_id", None),
+                                          allow_row_cards=True)
         except ValueError as exc:
             self.root.after(0, lambda msg=str(exc): messagebox.showerror("模型配置错误", msg))
             self.root.after(0, lambda: self._finish(""))
@@ -3664,7 +3740,9 @@ class BatchOCRGUI:
                     self._append_log("将先补跑识别环节再输出\n", "info")
                     cmd = self._build_process_cmd(
                         main_py, stages, formats,
-                        batch_id=getattr(self, "_main_batch_id", None))
+                        input_str=input_arg,
+                        batch_id=getattr(self, "_main_batch_id", None),
+                        allow_row_cards=True)
 
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
@@ -3715,8 +3793,10 @@ class BatchOCRGUI:
             # 记录本批次实际发给子进程的文件（用于 _finish 续跑判断和 × 删除限制）
             self._batch_paths = {
                 os.path.normpath(p.strip())
-                for p in self.input_var.get().split("|") if p.strip()
+                for p in input_arg.split("|") if p.strip()
             }
+            # 只锁已提交的行；队列中的行保持可编辑
+            self.root.after(0, self._lock_task_rows)
 
             import queue
             output_queue = queue.Queue()
@@ -3823,7 +3903,8 @@ class BatchOCRGUI:
 
     def _build_process_cmd(self, main_py, stages, formats, *,
                            input_str=None, output_str=None, ocr_card_id=None,
-                           batch_id=None, allow_concurrent=False):
+                           batch_id=None, allow_concurrent=False,
+                           allow_row_cards=False):
         """Build a reproducible CLI command from the GUI's live selections.
 
         关键字参数供「批次」页签复用：只覆盖输入/输出/引擎，其余（并发、环节、
@@ -3870,13 +3951,18 @@ class BatchOCRGUI:
             cmd.append("--force-ocr")
 
         # 按书选模型：行级覆盖写 manifest；未选的行跟随「本批模型」（缺省=槽位）
-        label2id = dict(self._task_card_options())
-        batch_card = label2id.get(
-            self.batch_card_var.get() if hasattr(self, "batch_card_var") else "", "")
+        # 只对主批次启用（批次页签有自己的 --ocr-card，不能被主界面清单污染）
+        label2id = dict(self._task_card_options()) if allow_row_cards else {}
+        batch_card = ""
+        if allow_row_cards:
+            batch_card = label2id.get(
+                self.batch_card_var.get() if hasattr(self, "batch_card_var") else "", "")
         wanted = {os.path.normcase(os.path.abspath(p))
                   for p in str(input_str).split("|") if p.strip()}
         row_cards = {}
         for item in (getattr(self, "_task_items", {}) or {}).values():
+            if not allow_row_cards:
+                break
             path = item.get("path")
             if not path:
                 continue
