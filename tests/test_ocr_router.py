@@ -758,22 +758,53 @@ class OCREngineRouterTests(unittest.TestCase):
 
         self.assertEqual(result["text"], text)
 
-    def test_low_quality_counts_toward_circuit_breaker(self):
-        """连续乱码页视同引擎质量故障计入熔断：阈值到达后跳过主引擎。"""
+    def test_low_quality_alone_does_not_trip_infra_breaker(self):
+        """质检不过首先是**页面**属性，不许直接推进基础设施熔断。
+
+        2026-11-25 实测：xf-ocr 15 秒内 10 次 repetition_loop → 2 次熔断，
+        后面正常页全被跳过，最后为救 1 页又整本重烧 MinerU 额度；而同一页
+        xiaomi/paddleocr/rapid 三个独立引擎也全判复读——这是页面问题。
+        """
         primary = FakeEngine({"text": "乱" * 40, "confidence": 0.95})
         router = OCREngineRouter(primary_engine=primary, primary_engine_id="glm")
         router._cb_threshold = 2
 
-        router.ocr_image(object())  # fail 1
-        router.ocr_image(object())  # fail 2 → 熔断
-        self.assertEqual(router._cb_fail_count, 2)
-        self.assertGreater(router._cb_open_until, 0)
+        for _ in range(10):
+            result = router.ocr_image(object())
+            self.assertEqual(result.get("error_type"), "low_quality")
 
-        # 熔断开 → 不再调主引擎，直接返回失败（无文档级兜底时走 fallback 链）
-        primary.result = {"text": "第3次 内容", "confidence": 0.95}
-        result = router.ocr_image(object())
-        self.assertEqual(primary.calls, 2, "熔断开后不应再调主引擎")
-        self.assertEqual(result["error_type"], "circuit_breaker")
+        self.assertEqual(router._cb_fail_count, 0, "质检不过不计入基础设施熔断")
+        self.assertEqual(router._cb_open_until, 0.0)
+        self.assertEqual(primary.calls, 10, "主引擎仍应每页都被调用")
+
+    def test_low_quality_burst_eventually_trips_breaker(self):
+        """整本持续崩坏仍是引擎问题：连续达到 quality_failure_limit 才熔断。"""
+        primary = FakeEngine({"text": "乱" * 40, "confidence": 0.95})
+        router = OCREngineRouter(primary_engine=primary, primary_engine_id="glm")
+        router._cb_quality_limit = 3
+
+        for _ in range(3):
+            router.ocr_image(object())
+        self.assertGreater(router._cb_open_until, 0)
+        self.assertEqual(primary.calls, 3)
+
+        router.ocr_image(object())
+        self.assertEqual(primary.calls, 3, "熔断后不应再调主引擎")
+
+    def test_success_resets_quality_failure_streak(self):
+        """中间有成功页就说明引擎没坏：连续质检失败计数清零。"""
+        primary = FakeEngine({"text": "乱" * 40, "confidence": 0.95})
+        router = OCREngineRouter(primary_engine=primary, primary_engine_id="glm")
+        router._cb_quality_limit = 3
+
+        router.ocr_image(object())
+        router.ocr_image(object())
+        self.assertEqual(router._cb_quality_fails, 2)
+
+        primary.result = {"text": "正常的一页正文内容", "confidence": 0.9}
+        router.ocr_image(object())
+        self.assertEqual(router._cb_quality_fails, 0)
+        self.assertEqual(router._cb_open_until, 0.0)
 
 
 class PreheatLocalServersTests(unittest.TestCase):

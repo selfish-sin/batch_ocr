@@ -47,6 +47,12 @@ ocr:
     failure_threshold: 5
     cooldown_seconds: 30
     max_cooldown_seconds: 300
+    # 连续「质检不过」多少次才熔断（默认 20，≈7 页重试穷尽）。
+    # ★质量门失败（复读/乱码）首先是页面属性：2026-11-25 实测同一页
+    #   xiaomi/paddleocr/rapid 三引擎全判 repetition_loop，xf-ocr 15 秒 10 次
+    #   质量门就熔断两次、正常页被拖死。故它单列计数、不占 failure_threshold；
+    #   只有连续这么多页仍不过才判引擎整体不可用。
+    quality_failure_limit: 20
 
   # 主引擎冷却/熔断时，整本切 MinerU 前先轮询等待恢复的上限（秒）；
   # 恢复即提前继续；预计超时不等待直接走文档级兜底

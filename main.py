@@ -197,6 +197,7 @@ def _thread_local_ocr_router(base):
         cb_failure_threshold=base._cb_threshold,
         cb_cooldown_sec=base._cb_cooldown_sec,
         cb_cooldown_cap=base._cb_cooldown_cap,
+        cb_quality_failure_limit=base._cb_quality_limit,
         # 文档级兜底（MinerU）必须随镜像携带：漏传则多 worker 下逐页链丢
         # 掉 MinerU 前置补漏，直接退化成 paddle→rapid
         document_fallback=base.document_fallback,
@@ -974,6 +975,10 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
 
                 max_inflight = max(1, max_inflight) if max_inflight > 0 else max(1, ocr_workers * 2)
                 ocr_planned = max(1, len(pnums))
+                # 逐页链进度心跳：2026-11-25 实测 235 页静默跑了近 1 小时、日志一行
+                # 没有（成功页原先不落日志），从外部看与卡死无法区分。
+                ocr_started_at = time.time()
+                ocr_last_beat = ocr_started_at
                 page_t0 = {}  # future -> 提交时间
                 with ThreadPoolExecutor(max_workers=ocr_workers) as ocr_pool:
                     futs = {}
@@ -1019,6 +1024,15 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             with ocr_lock:
                                 completed_ocr += 1
                                 pn = r["page_num"]
+                                _now = time.time()
+                                if completed_ocr % 20 == 0 or _now - ocr_last_beat >= 60:
+                                    ocr_last_beat = _now
+                                    logger.info(
+                                        "逐页识别进度: %d/%d 页（失败 %d，当前引擎 %s，"
+                                        "已用 %.1f 分钟）",
+                                        completed_ocr, ocr_planned,
+                                        len(error_pages), used_engine,
+                                        (_now - ocr_started_at) / 60.0)
                                 if r.get("ok"):
                                     db.update_page_ocr(
                                         fid, pn, "done",
@@ -2308,6 +2322,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             (circuit_breaker_cfg or {}).get("cooldown_seconds", 30.0) or 30.0),
         cb_cooldown_cap=float(
             (circuit_breaker_cfg or {}).get("max_cooldown_seconds", 300.0) or 300.0),
+        # 连续质检不过多少次才熔断（默认 20；单页复读只走兜底，不推引擎熔断）
+        cb_quality_failure_limit=int(
+            (circuit_breaker_cfg or {}).get("quality_failure_limit", 20) or 20),
         # 主引擎冷却/熔断时先等恢复的上限（config ocr.document_fallback_wait_seconds）
         document_fallback_wait_seconds=float(document_fallback_wait_seconds or 120.0),
         # OCR 质量门（config ocr.quality_gate.enabled，默认开）：乱码页视同失败走兜底

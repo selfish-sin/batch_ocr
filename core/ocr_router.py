@@ -159,6 +159,10 @@ class _CircuitState:
     open_count: int = 0
     open_until: float = 0.0
     half_open: bool = False
+    # 「连续质检不过」独立计数：质量门失败是**页面**属性（复读/乱码），
+    # 不能和基础设施故障（网络/鉴权/5xx）共用 fail_count，否则 1~3 张坏页
+    # 就能打爆熔断、正常页被一起拖死（2026-11-25 实测）。
+    quality_fails: int = 0
     lock: Any = field(default_factory=threading.Lock)
 
 
@@ -185,6 +189,7 @@ class OCREngineRouter:
         cb_failure_threshold: int = 5,
         cb_cooldown_sec: float = 30.0,
         cb_cooldown_cap: float = 300.0,
+        cb_quality_failure_limit: int = 20,
         document_fallback_wait_seconds: float = 120.0,
         quality_gate_enabled: bool = True,
     ) -> None:
@@ -241,6 +246,9 @@ class OCREngineRouter:
         self._cb_threshold = cb_failure_threshold
         self._cb_cooldown_sec = cb_cooldown_sec
         self._cb_cooldown_cap = cb_cooldown_cap
+        # 连续多少页「质检不过」才按引擎整体不可用熔断（默认 20 次 ≈ 7 页重试穷尽）。
+        # 单页复读只走兜底，不推熔断——见 _CircuitState.quality_fails 注释。
+        self._cb_quality_limit = max(1, int(cb_quality_failure_limit or 20))
         # 「主引擎不提供逐页接口」只说一次：逐页路径每页都会撞上同一个结构性事实，
         # 每次都打一行会把真正的错误刷没（2026-10-11：162 页刷 162 行同样的字）
         self._per_page_skip_logged = False
@@ -289,6 +297,14 @@ class OCREngineRouter:
     def _cb_half_open(self, value: bool) -> None:
         self._breaker.half_open = value
 
+    @property
+    def _cb_quality_fails(self) -> int:
+        return self._breaker.quality_fails
+
+    @_cb_quality_fails.setter
+    def _cb_quality_fails(self, value: int) -> None:
+        self._breaker.quality_fails = value
+
     def share_worker_state(self, base: "OCREngineRouter") -> None:
         """Share accounting and the breaker for a common primary engine."""
         with base._usage_state.lock:
@@ -298,6 +314,7 @@ class OCREngineRouter:
         if self.primary is base.primary:
             self._breaker = base._breaker
             self._cb_lock = base._cb_lock
+            self._cb_quality_limit = base._cb_quality_limit
 
     def preheat_local_servers(self) -> None:
         """后台预热本地常驻服务（Xiaomi-OCR-0 / 历史 HunyuanOCR 的 llama-server）。
@@ -662,7 +679,7 @@ class OCREngineRouter:
                 return primary_result
 
             if primary_result.get("text") and not primary_result.get("error"):
-                # 主引擎成功 → 重置熔断计数
+                # 主引擎成功 → 重置熔断计数与「连续质检不过」计数
                 with self._cb_lock:
                     if self._cb_fail_count > 0 or self._cb_half_open:
                         logger.info(
@@ -672,6 +689,7 @@ class OCREngineRouter:
                         self._cb_fail_count = 0
                         self._cb_half_open = False
                         self._cb_open_count = 0
+                    self._cb_quality_fails = 0
                 return primary_result
 
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
@@ -683,6 +701,28 @@ class OCREngineRouter:
                     # 会瞬间打满熔断，误判引擎挂了来回抖动（实测 30 次熔断/197 次探针）
                     if half_open_probe:
                         self._cb_half_open = False
+                elif error_type == "low_quality":
+                    # 质检不过（复读/乱码）首先是**页面**属性，不是基础设施故障：
+                    # 2026-11-25 实测同一页 xiaomi/paddleocr/rapid 三个独立引擎全判
+                    # repetition_loop——把它算进 fail_count 会让 1~3 张坏页打爆熔断，
+                    # 后面正常页反而没机会识别（xf-ocr 15 秒 10 次质量门 → 2 次熔断，
+                    # 最后为救 1 页又整本重烧 MinerU 额度）。
+                    # 单列计数：连续 _cb_quality_limit 次仍不过，才判引擎整体不可用。
+                    if half_open_probe:
+                        # 半开试探拿到坏页：不能算「引擎已恢复」（保持熔断），
+                        # 但页面问题不该让冷却翻倍——按基础冷却重开等待下一次试探。
+                        self._cb_half_open = False
+                        self._cb_open_until = time.monotonic() + self._cb_cooldown_sec
+                    self._cb_quality_fails += 1
+                    if self._cb_quality_fails >= self._cb_quality_limit:
+                        self._cb_quality_fails = 0
+                        self._cb_open_count += 1
+                        self._cb_open_until = time.monotonic() + self._cb_next_cooldown()
+                        logger.warning(
+                            "OCR 质量熔断: engine=%s 连续 %d 次质检不过，"
+                            "按引擎整体不可用处理，暂停%.0fs（第%d次熔断）",
+                            primary_id, self._cb_quality_limit,
+                            self._cb_next_cooldown(), self._cb_open_count)
                 elif half_open_probe:
                     # 半开状态下试探失败 → 立即重新熔断，冷却翻倍（指数退避）
                     self._cb_half_open = False
