@@ -78,6 +78,26 @@ def save_json(path: Path, payload: dict) -> None:
         pass
 
 
+def reload_state(state: dict) -> dict:
+    """以状态文件为准刷新内存状态。
+
+    外部 `--set-mode` 是**另一个进程**执行的，它只改文件；常驻看门狗内存里的
+    mode 会停留在旧值。2026-11-25 实测：文件=mineru、内存=local → 批次一掉就被
+    按 local 拉起，云端批次被降级成本地链（坑点 63 的反向复发）。
+    """
+    return load_json(STATE_FILE, state)
+
+
+def pick_mode(state: dict) -> str:
+    """当前应生效的模式：状态文件优先，其次内存默认值。
+
+    这是「文件与内存不同步」的唯一权威判据——动手重启批次前必须走它，
+    不能直接读内存里的 mode。
+    """
+    fresh = reload_state(state)
+    return str(fresh.get("mode") or state.get("mode") or "mineru")
+
+
 # 结构层救回（--stages output）也写同一个 batch_ocr.log；它的行没有时间戳或属另一批，
 # 混进尾部会让「最后一条云端解析开始」落在救回任务的窗口里 → 看门狗误判卡住并切本地。
 # 2026-11-25 实测：救回跑着时看门狗报「卡住 13 分钟」，而主批次正在正常出书。
@@ -323,64 +343,73 @@ def main() -> int:
         save_json(STATE_FILE, state)
         return 0
 
-    now = datetime.datetime.now().timestamp()
-    if not main_pids():
-        if not input_dir:
-            log("main.py 未运行且无法确定输入目录，跳过")
-            return 2
-        log("main.py 未运行，按当前模式拉起: " + str(state.get("mode", "mineru")))
-        relaunch(str(state.get("mode", "mineru")), input_dir)
-        state["input"] = input_dir
-        save_json(STATE_FILE, state)
-        return 0
-
-    mode = str(state.get("mode", "mineru"))
-    rescue = rescue_pids()
-    if rescue:
-        log("检测到救回/维护型 main.py（PID " + ",".join(str(p) for p in rescue)
-            + "），本轮冻结模式切换：只提示，不动批次")
-    if mode == "mineru" and stuck and not rescue:
-        if not probe_allowed(state, budget, now, args.probe_gap, args.probe_max_day):
-            log("卡了 " + str(round(stuck)) + " 分钟，按预算暂不探（今日已探 "
-                + str(budget.get("count", 0)) + "/" + str(args.probe_max_day) + "）")
-        else:
-            up, err = probe_cloud()
-            record_probe(state, budget, up, err, now, today)
-            save_json(STATE_FILE, state)
-            save_json(BUDGET_FILE, budget)
-            if up:
-                log("卡了 " + str(round(stuck)) + " 分钟，探针 UP → 云端只是慢，继续等")
-            else:
-                log("卡了 " + str(round(stuck)) + " 分钟，探针 DOWN（" + err + "）→ 切本地链")
-                if input_dir:
-                    relaunch("local", input_dir)
-                state["mode"] = "local"
-                state["input"] = input_dir
-                save_json(STATE_FILE, state)
-    elif mode == "local" and not rescue:
-        if probe_allowed(state, budget, now, 3600, args.probe_max_day):
-            up, err = probe_cloud()
-            record_probe(state, budget, up, err, now, today)
-            save_json(STATE_FILE, state)
-            save_json(BUDGET_FILE, budget)
-            if up:
-                log("本地模式探针 UP → 切回云端 MinerU")
-                if input_dir:
-                    relaunch("mineru", input_dir)
-                state["mode"] = "mineru"
-                state["input"] = input_dir
-                save_json(STATE_FILE, state)
-            else:
-                log("本地模式探针 DOWN → 继续本地，60 分钟后再看")
-    save_json(BUDGET_FILE, budget)
-    if args.once:
-        return 0
     import time
     while True:
+        # ★整个决策周期（卡住判定 → 探针 → 切链 → 拉起批次）必须**每轮都跑**。
+        # 11-25 实测：项目版曾把这段逻辑放在循环之外只跑一次，之后 while 里只剩
+        # 「批次掉了就拉起」——「失败即停手」「云端恢复自动切回」这两条纪律等于没生效。
+        # ★每轮重读状态/预算文件：外部 --set-mode 是另一个进程执行的、只改文件，
+        #   常驻看门狗内存里的 mode 会停在旧值（文件=mineru、内存=local → 批次一掉
+        #   就被按 local 拉起，云端批次被降级成本地链，坑点 63 的反向复发）。
+        state = reload_state(state)
+        budget = load_json(BUDGET_FILE, budget)
+        today = datetime.date.today().isoformat()
+        if budget.get("day") != today:
+            budget = {"day": today, "count": 0, "history": []}
+        now = datetime.datetime.now().timestamp()
+        stuck = cloud_stuck_minutes(read_batch_log_tail(), stuck_min=args.stuck_min)
+        mode = pick_mode(state)
+
+        if not main_pids():
+            if not input_dir:
+                log("main.py 未运行且无法确定输入目录，跳过")
+                return 2
+            log("main.py 未运行，按当前模式拉起: " + mode)
+            relaunch(mode, input_dir)
+            state["input"] = input_dir
+            save_json(STATE_FILE, state)
+        else:
+            rescue = rescue_pids()
+            if rescue:
+                log("检测到救回/维护型 main.py（PID " + ",".join(str(p) for p in rescue)
+                    + "），本轮冻结模式切换：只提示，不动批次")
+            if mode == "mineru" and stuck and not rescue:
+                if not probe_allowed(state, budget, now, args.probe_gap, args.probe_max_day):
+                    log("卡了 " + str(round(stuck)) + " 分钟，按预算暂不探（今日已探 "
+                        + str(budget.get("count", 0)) + "/" + str(args.probe_max_day) + "）")
+                else:
+                    up, err = probe_cloud()
+                    record_probe(state, budget, up, err, now, today)
+                    save_json(STATE_FILE, state)
+                    save_json(BUDGET_FILE, budget)
+                    if up:
+                        log("卡了 " + str(round(stuck)) + " 分钟，探针 UP → 云端只是慢，继续等")
+                    else:
+                        log("卡了 " + str(round(stuck)) + " 分钟，探针 DOWN（" + err + "）→ 切本地链")
+                        if input_dir:
+                            relaunch("local", input_dir)
+                        state["mode"] = "local"
+                        state["input"] = input_dir
+                        save_json(STATE_FILE, state)
+            elif mode == "local" and not rescue:
+                if probe_allowed(state, budget, now, 3600, args.probe_max_day):
+                    up, err = probe_cloud()
+                    record_probe(state, budget, up, err, now, today)
+                    save_json(STATE_FILE, state)
+                    save_json(BUDGET_FILE, budget)
+                    if up:
+                        log("本地模式探针 UP → 切回云端 MinerU")
+                        if input_dir:
+                            relaunch("mineru", input_dir)
+                        state["mode"] = "mineru"
+                        state["input"] = input_dir
+                        save_json(STATE_FILE, state)
+                    else:
+                        log("本地模式探针 DOWN → 继续本地，60 分钟后再看")
+        save_json(BUDGET_FILE, budget)
+        if args.once:
+            return 0
         time.sleep(60)
-        if not main_pids() and input_dir:
-            log("main.py 掉了，按当前模式拉起: " + str(state.get("mode", "mineru")))
-            relaunch(str(state.get("mode", "mineru")), input_dir)
 
 
 if __name__ == "__main__":

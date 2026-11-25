@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import datetime
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("cloud_watchdog", ROOT / "scripts" / "cloud_watchdog.py")
@@ -119,6 +122,59 @@ class ResolveInputTests(unittest.TestCase):
 
     def test_state_used_when_no_explicit(self):
         self.assertEqual(cw.resolve_input(None, {"input": "D:/y"}), "D:/y")
+
+
+class StateFileAuthorityTests(unittest.TestCase):
+    """坑点 63 反向复发（11-25 实测）：状态文件与看门狗内存里的 mode 不同步。
+
+    外部 `--set-mode` 是**另一个进程**执行的、只改文件；常驻看门狗内存里的 mode
+    停在旧值 → 批次一掉就被按旧模式拉起（实测：文件=mineru、内存=local，
+    云端批次被降级成本地链）。判据必须以文件为准。
+    """
+
+    def _state_file(self, tmp, payload):
+        p = Path(tmp) / "state.json"
+        p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    def test_pick_mode_prefers_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._state_file(tmp, {"mode": "mineru"})
+            with patch.object(cw, "STATE_FILE", p):
+                self.assertEqual(cw.pick_mode({"mode": "local"}), "mineru")
+
+    def test_pick_mode_falls_back_to_memory_when_file_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cw, "STATE_FILE", Path(tmp) / "missing.json"):
+                self.assertEqual(cw.pick_mode({"mode": "local"}), "local")
+
+    def test_pick_mode_defaults_to_mineru(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(cw, "STATE_FILE", Path(tmp) / "missing.json"):
+                self.assertEqual(cw.pick_mode({}), "mineru")
+
+    def test_reload_state_keeps_other_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._state_file(tmp, {"mode": "mineru", "input": "D:/x"})
+            with patch.object(cw, "STATE_FILE", p):
+                got = cw.reload_state({"mode": "local", "last_probe": 5})
+        self.assertEqual(got["mode"], "mineru")
+        self.assertEqual(got["input"], "D:/x")
+
+    def test_decision_cycle_must_run_inside_the_loop(self):
+        """回归锁：卡住判定/探针/切链必须**每轮**跑，不能只在启动时跑一次。
+
+        项目版曾把这段逻辑放在循环之外，之后 while 里只剩「批次掉了就拉起」，
+        「失败即停手」「云端恢复自动切回」两条纪律等于没生效。
+        """
+        src = (ROOT / "scripts" / "cloud_watchdog.py").read_text(encoding="utf-8")
+        loop_at = src.rindex("while True:")
+        for marker in ("cloud_stuck_minutes(read_batch_log_tail()",
+                       "pick_mode(state)",
+                       "relaunch(mode, input_dir)"):
+            hits = [i for i in range(len(src)) if src.startswith(marker, i)]
+            self.assertTrue(any(i > loop_at for i in hits),
+                            marker + " 必须落在 while 循环内至少出现一次")
 
 
 if __name__ == "__main__":
