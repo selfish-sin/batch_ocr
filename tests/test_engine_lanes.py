@@ -7,12 +7,13 @@ import threading
 import time
 import unittest
 
-from core.engine_lanes import (DocumentWindow, OutputPool, PauseController,
-                               WindowRegistry, WindowStopped, assign_books_to_engines,
-                               auto_card_ready, auto_pool_cards,
-                               group_files_by_card, norm_file_key,
-                               read_engine_manifest, ready_auto_pool,
-                               resolve_card_for)
+from core.engine_lanes import (AUTO_LANE_PAGE_CAP, AutoBookQueue, DocumentWindow,
+                               OutputPool, PauseController, WindowRegistry,
+                               WindowStopped, assign_books_to_engines,
+                               auto_card_ready, auto_lane_page_cap,
+                               auto_pool_cards, group_files_by_card,
+                               norm_file_key, read_engine_manifest,
+                               ready_auto_pool, resolve_card_for)
 
 
 class DocumentWindowTests(unittest.TestCase):
@@ -219,6 +220,8 @@ class AutoDispatchTests(unittest.TestCase):
     CARDS = {"visual_cards": [
         {"id": "mineru-ocr", "is_local": False},
         {"id": "xf-ocr", "is_local": False},
+        {"id": "modelbest-ocr", "is_local": False},
+        {"id": "siliconflow-ocr", "is_local": False},
         {"id": "xiaomi-ocr", "is_local": True,
          "extra": {"local_server": True}},
         {"id": "paddleocr", "is_local": True},
@@ -250,7 +253,7 @@ class AutoDispatchTests(unittest.TestCase):
         self.assertEqual(mapping[norm_file_key("c.pdf")], "mineru-ocr")
 
     def test_pool_truncates_to_max_lanes(self):
-        self.assertEqual(auto_pool_cards(max_lanes=2), ["mineru-ocr"])
+        self.assertEqual(auto_pool_cards(max_lanes=2), ["mineru-ocr", "xf-ocr"])
         self.assertEqual(len(auto_pool_cards(max_lanes=0)), 1,
                          "max_lanes 非法/0 时至少保留一条")
 
@@ -264,28 +267,36 @@ class AutoDispatchTests(unittest.TestCase):
                                         env={"XF_MAAS_API_KEY": "k"}))
         self.assertFalse(auto_card_ready("no-such-card", self.CARDS, env={}))
 
-    def test_ready_pool_drops_keyless_cards(self):
-        """默认池只有文档级云端：只给逐页云的 Key 时不会凭空多出 lane。"""
+    def test_ready_pool_keeps_quality_order(self):
+        """有 Key 的卡按质量顺位保留：缺 Key 的直接跳过。"""
         self.assertEqual(
             ready_auto_pool(max_lanes=7, cards=self.CARDS,
                             env={"XF_MAAS_API_KEY": "k"}),
-            [])
+            ["xf-ocr"])
         self.assertEqual(
             ready_auto_pool(max_lanes=7, cards=self.CARDS,
                             env={"MINERU_API_KEYS": "k"}),
             ["mineru-ocr"])
+        self.assertEqual(
+            ready_auto_pool(max_lanes=7, cards=self.CARDS,
+                            env={"MINERU_API_KEYS": "k",
+                                 "XF_MAAS_API_KEY": "k",
+                                 "MODELBEST_API_KEY": "k",
+                                 "SILICONFLOW_API_KEY": "k"}),
+            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "siliconflow-ocr"],
+            "顺位必须是 MinerU → 讯飞 → ModelBest → 硅基流动")
 
-    def test_default_pool_is_document_level_only(self):
-        """书级分派只给文档级云端。
+    def test_default_pool_order_is_quality_first(self):
+        """4 家云按质量排位（用户 2026-11-26 指定）。"""
+        self.assertEqual(
+            auto_pool_cards(max_lanes=10),
+            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "siliconflow-ocr"])
 
-        逐页卡进池的代价（2026-11-26 实测）：一本千页书按逐页 2~3s/页要 45 分钟，
-        且请求挂住时整条 lane 被一个超时钉死——4 本分 4 家、2 家 40 分钟零产出。
-        """
-        pool = auto_pool_cards(max_lanes=10)
-        self.assertEqual(pool, ["mineru-ocr"])
-        for cid in ("xf-ocr", "xiaomi-ocr", "siliconflow-ocr",
-                    "modelbest-ocr", "paddleocr", "rapid-ocr"):
-            self.assertNotIn(cid, pool)
+    def test_page_cap_only_for_per_page_clouds(self):
+        self.assertEqual(auto_lane_page_cap("mineru-ocr"), 0,
+                         "文档级云不限页数")
+        for cid in ("xf-ocr", "modelbest-ocr", "siliconflow-ocr"):
+            self.assertEqual(auto_lane_page_cap(cid), AUTO_LANE_PAGE_CAP)
 
     def test_lane_order_override_still_accepts_page_engines(self):
         """config lane_order 覆盖仍生效：临时救急可以把某张逐页卡塞回来。"""
@@ -300,6 +311,53 @@ class AutoDispatchTests(unittest.TestCase):
             {"big.pdf": 900, "small.pdf": 40})
         self.assertEqual(mapping[norm_file_key("big.pdf")], "mineru-ocr")
         self.assertEqual(mapping[norm_file_key("small.pdf")], "xf-ocr")
+
+
+class AutoBookQueueTests(unittest.TestCase):
+    """动态取书：跑完一本领下一本；逐页云只领小额书。"""
+
+    def test_takes_biggest_first(self):
+        q = AutoBookQueue(["a.pdf", "b.pdf", "c.pdf"],
+                          {"a.pdf": 50, "b.pdf": 900, "c.pdf": 300})
+        self.assertEqual(q.take("mineru-ocr"), "b.pdf")
+        self.assertEqual(q.take("mineru-ocr"), "c.pdf")
+        self.assertEqual(q.take("mineru-ocr"), "a.pdf")
+        self.assertIsNone(q.take("mineru-ocr"))
+        self.assertEqual(q.total, 3)
+
+    def test_page_engine_skips_oversized_books(self):
+        q = AutoBookQueue(["big.pdf", "small.pdf"],
+                          {"big.pdf": AUTO_LANE_PAGE_CAP + 1, "small.pdf": 40})
+        self.assertEqual(q.take("xf-ocr"), "small.pdf",
+                         "逐页云跳过超限的大书，先领能领的")
+        self.assertIsNone(q.take("xf-ocr"),
+                          "只剩大书时逐页云收工，不能硬领")
+        self.assertEqual(q.take("mineru-ocr"), "big.pdf")
+
+    def test_cap_boundary_is_inclusive(self):
+        q = AutoBookQueue(["edge.pdf"], {"edge.pdf": AUTO_LANE_PAGE_CAP})
+        self.assertEqual(q.take("modelbest-ocr"), "edge.pdf")
+
+    def test_two_lanes_never_take_same_book(self):
+        files = [f"book{i}.pdf" for i in range(20)]
+        q = AutoBookQueue(files, {p: 10 for p in files})
+        got, lock = [], threading.Lock()
+
+        def _worker():
+            while True:
+                book = q.take("mineru-ocr")
+                if book is None:
+                    return
+                with lock:
+                    got.append(book)
+
+        threads = [threading.Thread(target=_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(got), len(files))
+        self.assertEqual(len(set(got)), len(files), "同一本书不能派给两条 lane")
 
 
 class CancelSignalTests(unittest.TestCase):

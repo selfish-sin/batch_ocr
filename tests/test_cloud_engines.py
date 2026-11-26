@@ -4,6 +4,8 @@
 """
 import base64
 import io
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -108,6 +110,61 @@ class XFOCRTests(unittest.TestCase):
             e = XFOCREngine(api_key="")
         self.assertFalse(e.available)
         self.assertEqual(e.ocr_image(None)["error_type"], "engine_unavailable")
+
+
+class PerPageAccountSerialTests(unittest.TestCase):
+    """逐页云的「一收一出」：同账号在飞页数由账号闸门封顶。"""
+
+    def setUp(self):
+        from core.account_gate import reset_gates
+        reset_gates()
+        self.addCleanup(reset_gates)
+
+    @staticmethod
+    def _concurrency_probe(status=200):
+        """返回 (post 替身, 峰值并发统计)。"""
+        lock = threading.Lock()
+        state = {"now": 0, "peak": 0}
+
+        def _post(*_a, **_kw):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            return MagicMock(status_code=status, text="",
+                             json=lambda: {"choices": [{"message": {"content": "文本"},
+                                                        "finish_reason": "stop"}],
+                                           "usage": {}})
+        return _post, state
+
+    def test_inflight_one_serializes_requests(self):
+        e = XFOCREngine(api_key="k", request_timeout=5, max_inflight=1)
+        post, state = self._concurrency_probe()
+        img = Image.new("RGB", (20, 20), "white")
+        with patch("requests.post", side_effect=post):
+            threads = [threading.Thread(target=e.ocr_image, args=(img,))
+                       for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(state["peak"], 1,
+                         "max_inflight=1 时同一账号不允许两页同时上传")
+
+    def test_inflight_two_allows_two_but_not_more(self):
+        e = XFOCREngine(api_key="k", request_timeout=5, max_inflight=2)
+        post, state = self._concurrency_probe()
+        img = Image.new("RGB", (20, 20), "white")
+        with patch("requests.post", side_effect=post):
+            threads = [threading.Thread(target=e.ocr_image, args=(img,))
+                       for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(state["peak"], 2)
 
 
 if __name__ == "__main__":

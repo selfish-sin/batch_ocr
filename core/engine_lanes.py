@@ -425,30 +425,48 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 两本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，
 # 不是同一账号的多个上传）。
 
-# 默认引擎池：**只放文档级云端**，逐页卡一律不进书级选型。
+# 默认引擎池：**4 家云，按质量排顺位**（用户 2026-11-26 指定）。
 #
-# Why（2026-11-26 实测事故）：池里塞了 xf-ocr / siliconflow-ocr / xiaomi-ocr 后，
-# 4 本书被分给 4 家，其中两家逐页云端的请求发出后服务端不回包，一页要等满
-# request_timeout 才换页——40 分钟零产出，整条 lane 被钉死。就算它们正常，
-# 一本书 1000 页按逐页 2~3s/页也要 45 分钟，而文档级云 0.87s/页只要 15 分钟。
-# 逐页兜底是 OCREngineRouter 的本地链职责（xiaomi→paddleocr→rapid），
-# 不该在编排层再开一条 lane 重复它。
+# 语义（用户原话）：「不同的账号、不同的模型本身互相隔离 → 4 家云实质并行，
+# 但每一家内部严格一收一出」。并发单位是**书**：4 条 lane 各领一本，
+# 谁先跑完谁领下一本（AutoBookQueue），同一家云同时只有一本在跑。
 #
-# 仍可用 config `ocr.engines.auto_dispatch.lane_order` 覆盖（临时救急时把某张卡
-# 塞进来），但默认顺序必须是文档级；`_AUTO_SPEED_WEIGHT` 保证被塞进来的逐页卡
-# 只会接小书。
+# 顺位 = 质量优先：MinerU（文档级，表格最好）→ 讯飞（逐页，限免）→
+# ModelBest（逐页）→ 硅基流动（逐页，最后）。
+# ★逐页云只接小额书：一本 1000 页按逐页 2~3s/页要 45 分钟，而文档级只要 15 分钟，
+# 大书给逐页云就是长尾（AUTO_LANE_PAGE_CAP 拦在取书这一步）。
 AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
+    "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
+    "modelbest-ocr",     # 逐页，MiniCPM-OCR
+    "siliconflow-ocr",   # 逐页，硅基流动（顺位最后）
 )
+
+# 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
+AUTO_DOCUMENT_CARDS = ("mineru-ocr", "mineru")
+
+# 逐页云单本页数上限：超过就不分给它（大书留给文档级云）。
+# 300 页按逐页 2~3s/页 ≈ 10~15 分钟，与 MinerU 一本中等书同量级；
+# 再大就会把整批完成时间拖在这条逐页 lane 上。
+AUTO_LANE_PAGE_CAP = 300
 
 # 单页耗时相对权重（云端文档级 = 1）：只用于把大书分给快引擎，不做精确预测。
 # 逐页卡保留权重是为了「用户手动塞进 lane_order」时仍能按真实速度分书——
 # 注意它们的实际代价还包括「挂住时整页等满超时」，所以权重只增不减。
 _AUTO_SPEED_WEIGHT = {
     "mineru-ocr": 1.0, "mineru": 1.0,
-    "xf-ocr": 5.0, "siliconflow-ocr": 6.0, "modelbest-ocr": 5.0,
+    "xf-ocr": 4.0, "modelbest-ocr": 5.0, "siliconflow-ocr": 6.0,
     "xiaomi-ocr": 6.0, "paddleocr": 20.0, "rapid-ocr": 30.0,
 }
+
+
+def auto_is_document_level(card_id: str) -> bool:
+    return str(card_id or "").strip() in AUTO_DOCUMENT_CARDS
+
+
+def auto_lane_page_cap(card_id: str) -> int:
+    """该引擎能领多大页数的书。0 = 不限（文档级云）。"""
+    return 0 if auto_is_document_level(card_id) else AUTO_LANE_PAGE_CAP
 
 
 def auto_speed_weight(card_id: str) -> float:
@@ -511,6 +529,52 @@ def ready_auto_pool(order: Optional[Iterable[str]] = None, max_lanes: int = 4,
     """候选池里真正有凭据的卡片（保持速度顺序）。"""
     return [cid for cid in auto_pool_cards(order, max_lanes)
             if auto_card_ready(cid, cards, env)]
+
+
+class AutoBookQueue:
+    """动态取书队列：lane 跑完一本再来领下一本，谁空谁领。
+
+    为什么不是开跑前静态分死：各家云速度差 3~6 倍，静态分书会让快 lane 早早
+    干完闲着、慢 lane 压着几本长尾——整批完成时间被最慢那条钉住。动态取书下
+    「完成的书往后去」，快 lane 自动多吃。
+
+    取书规则：按页数从大到小排队；文档级云（cap=0）不限页数，逐页云只领
+    ≤ cap 页的书（大书留给文档级）。队列为空时 ``take`` 返回 None = 该 lane 收工。
+    """
+
+    def __init__(self, files: Iterable[str],
+                 page_counts: Optional[Dict[str, int]] = None):
+        counts = page_counts or {}
+        items = [(str(p), max(1, int(counts.get(p, 1) or 1)))
+                 for p in (files or []) if str(p or "").strip()]
+        items.sort(key=lambda x: x[1], reverse=True)  # 大书先出队，快引擎先吃
+        self._items: List[Tuple[str, int]] = items
+        self._total = len(items)
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    @property
+    def total(self) -> int:
+        return self._total
+
+    def remaining(self) -> List[str]:
+        with self._lock:
+            return [p for p, _ in self._items]
+
+    def take(self, card_id: str, page_cap: Optional[int] = None
+             ) -> Optional[str]:
+        """领下一本符合条件的书；没有则 None。"""
+        cap = auto_lane_page_cap(card_id) if page_cap is None else int(page_cap or 0)
+        with self._lock:
+            for i, (path, pages) in enumerate(self._items):
+                if cap and pages > cap:
+                    continue
+                self._items.pop(i)
+                return path
+        return None
 
 
 def assign_books_to_engines(files: Iterable[str], pool: Iterable[str],

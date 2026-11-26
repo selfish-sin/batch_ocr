@@ -25,6 +25,7 @@ from typing import Any, Dict, Optional
 from PIL import Image
 
 from core.openai_compat_ocr import _shared_gate
+from core.account_gate import hold_account
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ class ModelBestOCREngine:
                  # 同 xf_ocr_adapter：逐页正常 3~10s，60s 等满即判服务端不回包。
                  request_timeout: float = 60.0,
                  transient_cooldown_sec: float = 30.0,
+                 max_inflight: int = 2,
                  cancel_check=None):
         self._api_key_env = api_key_env or "MODELBEST_API_KEY"
         self.api_key = (api_key or os.getenv(self._api_key_env) or "").strip()
@@ -60,6 +62,8 @@ class ModelBestOCREngine:
         self.transient_cooldown_sec = max(0.0, float(transient_cooldown_sec))
         self._cancel_check = cancel_check
         self._gate = _shared_gate(self.engine_id, rpm)
+        # 同一账号在飞页数（界面「同时上传」）。
+        self.max_inflight = max(1, int(max_inflight or 1))
 
         self.per_page_supported = True
         self.document_level = False
@@ -128,12 +132,15 @@ class ModelBestOCREngine:
         self._gate.acquire()
         try:
             import requests
-            resp = requests.post(
-                self.base_url,
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {self.api_key}"},
-                json=body, timeout=self.request_timeout,
-                proxies={"http": None, "https": None})
+            # 账号闸门：同一账号最多 max_inflight 个页请求在飞。
+            with hold_account(self.engine_id, "main", self.max_inflight,
+                              label="单页"):
+                resp = requests.post(
+                    self.base_url,
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {self.api_key}"},
+                    json=body, timeout=self.request_timeout,
+                    proxies={"http": None, "https": None})
         except Exception as e:
             self._mark_failure("network_error")
             return self._error_result("network_error", "modelbest_network",

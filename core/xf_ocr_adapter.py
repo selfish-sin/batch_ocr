@@ -25,6 +25,8 @@ from typing import Any, Dict, Optional
 
 from PIL import Image
 
+from core.account_gate import hold_account
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"
@@ -78,6 +80,7 @@ class XFOCREngine:
                  request_timeout: float = 60.0,
                  max_image_side: int = 2200,
                  transient_cooldown_sec: float = 30.0,
+                 max_inflight: int = 2,
                  cancel_check=None):
         self.api_key = (api_key or os.getenv("XF_MAAS_API_KEY") or "").strip()
         self.base_url = (base_url or DEFAULT_BASE_URL).strip()
@@ -86,6 +89,9 @@ class XFOCREngine:
         self.request_timeout = max(10.0, float(request_timeout))
         self.max_image_side = max(600, int(max_image_side or 2200))
         self.transient_cooldown_sec = max(0.0, float(transient_cooldown_sec))
+        # 同一账号在飞页数（界面「同时上传」）：真正的串行由账号闸门保证，
+        # 这里的并发度受它封顶。多本书并行时共用同一把闸（按 engine_id 建键）。
+        self.max_inflight = max(1, int(max_inflight or 1))
         self._cancel_check = cancel_check
         self.per_page_supported = True
         self.document_level = False
@@ -162,12 +168,16 @@ class XFOCREngine:
         }
         try:
             import requests
-            resp = requests.post(
-                self.base_url,
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {self.api_key}"},
-                json=body, timeout=self.request_timeout,
-                proxies={"http": None, "https": None})
+            # 账号闸门：同一账号最多 max_inflight 个页请求在飞——
+            # 多本书并行（4 条 lane）时也不会叠加成 N×并发上传。
+            with hold_account(self.engine_id, "main", self.max_inflight,
+                              label="单页"):
+                resp = requests.post(
+                    self.base_url,
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {self.api_key}"},
+                    json=body, timeout=self.request_timeout,
+                    proxies={"http": None, "https": None})
         except Exception as e:
             self._mark_failure("network_error")
             return self._error_result("network_error", "xf_network", f"请求失败: {e}")

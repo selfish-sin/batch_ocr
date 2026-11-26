@@ -35,10 +35,16 @@ def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_extra_engines(cfg: Dict[str, Any],
-                        cancel_check=None) -> Dict[str, Any]:
-    """按开关 + 环境变量构建额外云引擎；缺 Key 自动跳过。"""
+                       cancel_check=None,
+                       cloud_inflight: Optional[int] = None) -> Dict[str, Any]:
+    """按开关 + 环境变量构建额外云引擎；缺 Key 自动跳过。
+
+    ``cloud_inflight`` = 同一账号同时上传任务数（界面「同时上传」），
+    透传给适配器的账号闸门；None 时用适配器默认（2）。
+    """
     engines_cfg = _engines_cfg(cfg)
     out: Dict[str, Any] = {}
+    max_inflight = max(1, int(cloud_inflight or 2))
 
     # ── 硅基流动 / 通用 OpenAI 兼容（逐页）──
     sf_cfg = engines_cfg.get("siliconflow") or {}
@@ -64,6 +70,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     # 逐页单页超时：默认 60s（1000 页的书里一次 180s 超时要乘
                     # 重试次数与熔断阈值，能把整本拖成按天算，2026-11-26 实测）
                     request_timeout=float(sf_cfg.get("request_timeout", 60) or 60),
+                    max_inflight=max_inflight,
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
@@ -86,6 +93,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     max_image_side=int(mb_cfg.get("max_image_side", 2200) or 2200),
                     rpm=float(mb_cfg.get("rpm", 60) or 60),
                     request_timeout=float(mb_cfg.get("request_timeout", 60) or 60),
+                    max_inflight=max_inflight,
                     cancel_check=cancel_check,
                 )
             except Exception as exc:

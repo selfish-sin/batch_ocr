@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 from PIL import Image
 
 from core.xf_ocr_adapter import _VL_MARK_RE, strip_vl_marks
+from core.account_gate import hold_account
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class OpenAICompatOCREngine:
                  # 180s 会让「超时×重试×熔断阈值」把一本书拖成按天算。
                  request_timeout: float = 60.0,
                  transient_cooldown_sec: float = 30.0,
+                 max_inflight: int = 2,
                  cancel_check=None):
         self.engine_id = (engine_id or "openai-compat").strip()
         self._api_key_env = api_key_env or ""
@@ -98,6 +100,8 @@ class OpenAICompatOCREngine:
         self.transient_cooldown_sec = max(0.0, float(transient_cooldown_sec))
         self._cancel_check = cancel_check
         self._gate = _shared_gate(self.engine_id, rpm)
+        # 同一账号在飞页数：多本书并行时共用一把按 engine_id 建的闸。
+        self.max_inflight = max(1, int(max_inflight or 1))
 
         self.per_page_supported = True
         self.document_level = False
@@ -176,12 +180,16 @@ class OpenAICompatOCREngine:
         self._gate.acquire()
         try:
             import requests
-            resp = requests.post(
-                self.base_url,
-                headers={"Content-Type": "application/json",
-                         "Authorization": f"Bearer {self.api_key}"},
-                json=body, timeout=self.request_timeout,
-                proxies={"http": None, "https": None})
+            # 账号闸门：同一账号最多 max_inflight 个页请求在飞（界面「同时上传」）。
+            # 多个 lane 各自读同一本书时，并发不会叠加成 N 倍。
+            with hold_account(self.engine_id, "main", self.max_inflight,
+                              label="单页"):
+                resp = requests.post(
+                    self.base_url,
+                    headers={"Content-Type": "application/json",
+                             "Authorization": f"Bearer {self.api_key}"},
+                    json=body, timeout=self.request_timeout,
+                    proxies={"http": None, "https": None})
         except Exception as e:
             self._mark_failure("network_error")
             return self._error_result("network_error", f"{self.engine_id}_network",
