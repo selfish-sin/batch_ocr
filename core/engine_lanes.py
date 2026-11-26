@@ -421,27 +421,34 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 
 # ─── 自动分发：引擎池 + 书级分配 ─────────────────────────────────
 #
-# 并发单位是**书**，不是页：书 A 给 Paddle 云、书 B 给 MinerU、书 C 给 xf-ocr、
-# 书 D 给本地，四本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是
-# 不同引擎，不是同一账号的多个上传）。
+# 并发单位是**书**，不是页：书 A 给 Paddle 云、书 B 给 MinerU，两本同时跑。
+# 同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，不是同一账号的
+# 多个上传）。
 
-# 默认引擎池顺序（按单本速度从快到慢）。rapid 不进池：它是每条 lane 内的兜底，
-# 单独成 lane 只会抢 CPU，并不能提高并发质量。
+# 默认引擎池：**只放文档级云端**，逐页卡一律不进书级选型。
+#
+# Why（2026-11-26 实测事故）：池里塞了 xf-ocr / siliconflow-ocr / xiaomi-ocr 后，
+# 4 本书被分给 4 家，其中两家逐页云端的请求发出后服务端不回包，一页要等满
+# request_timeout 才换页——40 分钟零产出，整条 lane 被钉死。就算它们正常，
+# 一本书 1000 页按逐页 2~3s/页也要 45 分钟，而文档级云 0.87s/页只要 15 分钟。
+# 逐页兜底是 OCREngineRouter 的本地链职责（xiaomi→paddleocr→rapid），
+# 不该在编排层再开一条 lane 重复它。
+#
+# 仍可用 config `ocr.engines.auto_dispatch.lane_order` 覆盖（临时救急时把某张卡
+# 塞进来），但默认顺序必须是文档级；`_AUTO_SPEED_WEIGHT` 保证被塞进来的逐页卡
+# 只会接小书。
 AUTO_POOL_ORDER = (
     "paddle-cloud",      # 文档级，按页计费，实测 0.87s/页
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
-    "xf-ocr",            # 逐页云端，限免至 12-31，纯文本
-    "xiaomi-ocr",        # 本地 GPU，质量好，独占显存
-    "siliconflow-ocr",   # 逐页云端（免费档）
-    "modelbest-ocr",     # 逐页云端
-    "paddleocr",         # 本地 CPU 中层
 )
 
 # 单页耗时相对权重（云端文档级 = 1）：只用于把大书分给快引擎，不做精确预测。
+# 逐页卡保留权重是为了「用户手动塞进 lane_order」时仍能按真实速度分书——
+# 注意它们的实际代价还包括「挂住时整页等满超时」，所以权重只增不减。
 _AUTO_SPEED_WEIGHT = {
     "paddle-cloud": 1.0, "mineru-ocr": 1.0, "mineru": 1.0,
-    "xf-ocr": 2.5, "siliconflow-ocr": 3.0, "modelbest-ocr": 2.5,
-    "xiaomi-ocr": 3.0, "paddleocr": 12.0, "rapid-ocr": 20.0,
+    "xf-ocr": 5.0, "siliconflow-ocr": 6.0, "modelbest-ocr": 5.0,
+    "xiaomi-ocr": 6.0, "paddleocr": 20.0, "rapid-ocr": 30.0,
 }
 
 

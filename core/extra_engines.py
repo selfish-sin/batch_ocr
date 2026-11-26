@@ -61,6 +61,9 @@ def build_extra_engines(cfg: Dict[str, Any],
                     max_image_side=int(sf_cfg.get("max_image_side", 2200) or 2200),
                     rpm=float(sf_cfg.get("rpm", 60) or 60),
                     strip_marks=bool(sf_cfg.get("strip_marks", True)),
+                    # 逐页单页超时：默认 60s（1000 页的书里一次 180s 超时要乘
+                    # 重试次数与熔断阈值，能把整本拖成按天算，2026-11-26 实测）
+                    request_timeout=float(sf_cfg.get("request_timeout", 60) or 60),
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
@@ -82,6 +85,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     model=mb_cfg.get("model") or "MiniCPM-OCR-1.0",
                     max_image_side=int(mb_cfg.get("max_image_side", 2200) or 2200),
                     rpm=float(mb_cfg.get("rpm", 60) or 60),
+                    request_timeout=float(mb_cfg.get("request_timeout", 60) or 60),
                     cancel_check=cancel_check,
                 )
             except Exception as exc:

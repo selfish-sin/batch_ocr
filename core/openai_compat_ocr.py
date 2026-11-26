@@ -80,7 +80,9 @@ class OpenAICompatOCREngine:
                  max_tokens: int = DEFAULT_MAX_TOKENS,
                  max_image_side: int = DEFAULT_MAX_IMAGE_SIDE,
                  rpm: float = DEFAULT_RPM, strip_marks: bool = True,
-                 request_timeout: float = 180.0,
+                 # 同 xf_ocr_adapter：逐页正常 3~10s，60s 等满即判服务端不回包。
+                 # 180s 会让「超时×重试×熔断阈值」把一本书拖成按天算。
+                 request_timeout: float = 60.0,
                  transient_cooldown_sec: float = 30.0,
                  cancel_check=None):
         self.engine_id = (engine_id or "openai-compat").strip()

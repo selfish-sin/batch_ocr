@@ -56,6 +56,18 @@
   端到端冒烟（单 lane 顺序 4 本、取消最后一本）→ 仅 1 行 `[SKIP] book_d.pdf`。
 - 未验证：真实云端 4 lane 并发（消耗额度）、GUI 人工点击走查。
 
+## P5 — 分派池止损（2026-11-26 晚，实测事故后追加）
+
+- [x] `core/engine_lanes.py`：`AUTO_POOL_ORDER` 收回文档级云端（`paddle-cloud → mineru-ocr`），
+      逐页卡默认不进书级选型；`_AUTO_SPEED_WEIGHT` 按真实速度上调（逐页 5~6），
+      用户改 config `lane_order` 塞回时大书仍归文档级。
+- [x] `config.yaml`：`lane_order` / `document_order` 都回到 `paddle-cloud → mineru-ocr`。
+- [x] 逐页云端单页超时 180s→60s（`xf_ocr_adapter` / `openai_compat_ocr` / `modelbest_ocr`
+      默认值 + `extra_engines` 读 config `request_timeout`），让 5 次熔断在 5 分钟级生效。
+- [x] 测试：新增 4 例（默认池只含文档级 / lane_order 覆盖仍可用 / 塞回的逐页卡只接小书 /
+      缺 Key 时不凭空多出 lane）；全量 pytest **908 passed**；`verify.ps1 -Quick` VERIFY OK。
+- 未验证：重启后真实云端双 lane（会消耗额度，建议先 1~2 本小书）。
+
 ## 完成判定
 
 - [x] 验收 1~7 全过（spec §1）

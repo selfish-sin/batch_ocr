@@ -59,12 +59,16 @@ ocr:
       max_tokens: 4096
       rpm: 60                        # 进程内按 engine_id 共享令牌桶
       strip_marks: true              # 剥 <|LOC_n|> 结构标记
+      # 单页超时（秒）：逐页正常 3~10s，等满 60s 即判「服务端不回包」。
+      # 别调回 180——超时要乘重试次数、再乘熔断阈值才对整本生效。
+      request_timeout: 60
     modelbest:
       enabled: true
       api_key_env: MODELBEST_API_KEY
       base_url: "https://api.modelbest.cn/v1/document-parse"
       model: "MiniCPM-OCR-1.0"
       rpm: 60
+      request_timeout: 60
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）
@@ -78,20 +82,21 @@ ocr:
     # MinerU 按份计费(5,000 份/天)、表格质量最好但有整夜 pending 史，故排第二。
     # 候选只能是文档级引擎；逐页兜底仍走上面的 fallback_order。
     auto_dispatch:
-      # 2026-11-26 12:32 / 12:47 Paddle 云端连续两批全量 500（185 页、375 页，
-      # 4 块同时失败），先摘掉它；恢复后把 "paddle-cloud" 放回第一位即可。
-      document_order: ["mineru-ocr"]
-      # document_order: ["paddle-cloud", "mineru-ocr"]
-      # 书级并发的候选引擎（按单本速度排序）。某家云端临时出故障（如 Paddle
-      # 服务端持续 500）时，把它从这行删掉即可，下一批就不再往它分书；缺 Key /
-      # 冷却中的卡运行期还会被自动跳过。改这里不用改代码。
-      lane_order: ["mineru-ocr", "xf-ocr", "xiaomi-ocr",
-                   "siliconflow-ocr", "modelbest-ocr", "paddleocr"]
-      # lane_order: ["paddle-cloud", "mineru-ocr", "xf-ocr", "xiaomi-ocr",
-      #              "siliconflow-ocr", "modelbest-ocr", "paddleocr"]
+      # 云端文档级顺位。2026-11-26 12:32/12:47 Paddle 连续两批全量 500，一度
+      # 只留 MinerU；5xx 归类已修（39fb060：服务端 5xx 判 server_error → 触发冷却，
+      # 不会每本书白传一次再失败），故把 Paddle 放回第一顺位。
+      document_order: ["paddle-cloud", "mineru-ocr"]
+      # 书级并发的候选引擎：**只放文档级云端**。
+      # 2026-11-26 实测事故：把 xf-ocr / siliconflow / xiaomi 放进这行后，4 本书
+      # 分给 4 家，其中两家逐页云端的请求发出后服务端不回包，一页等满超时才换页
+      # ——整批 40 分钟零产出。就算它们正常，一本千页书按逐页 2~3s/页也要 45 分钟，
+      # 而文档级云 0.87s/页只要 15 分钟。逐页兜底走上面的 fallback_order。
+      # 某家云端临时故障就把它从这行删掉，缺 Key / 冷却中的卡运行期还会自动跳过。
+      lane_order: ["paddle-cloud", "mineru-ocr"]
       # 书级并发：选 auto-ocr 时把书分给 N 个不同引擎同时跑（并发单位是书）。
-      # 例：书 A → Paddle 云、书 B → MinerU、书 C → 讯飞、书 D → 本地。
+      # 例：书 A → Paddle 云、书 B → MinerU。
       # 同一账号仍一次一本；0/1 = 关闭，退回单 lane 串行换引擎（旧行为）。
+      # 池里只有两家时，实际并发上限就是 2，多出来的书按「页数×速度权重」排队。
       max_lanes: 4
 
   # 熔断器：**逐页主引擎**连续失败 failure_threshold 次后直接走 fallback；

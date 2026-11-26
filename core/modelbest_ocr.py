@@ -47,7 +47,8 @@ class ModelBestOCREngine:
                  model: str = DEFAULT_MODEL,
                  max_image_side: int = DEFAULT_MAX_IMAGE_SIDE,
                  rpm: float = DEFAULT_RPM,
-                 request_timeout: float = 180.0,
+                 # 同 xf_ocr_adapter：逐页正常 3~10s，60s 等满即判服务端不回包。
+                 request_timeout: float = 60.0,
                  transient_cooldown_sec: float = 30.0,
                  cancel_check=None):
         self._api_key_env = api_key_env or "MODELBEST_API_KEY"

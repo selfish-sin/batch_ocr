@@ -2705,6 +2705,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     or "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions",
                     model=xf_extra.get("model", "xoppaddleocrv16"),
                     prompt=xf_extra.get("prompt", "") or "",
+                    # 单页超时默认 60s：逐页正常 3~10s，等满即服务端不回包
+                    request_timeout=float(xf_extra.get("request_timeout", 60) or 60),
                     cancel_check=_skip_requested,
                 )
                 engine_map["xf-ocr"] = ("xf-ocr", xf_engine)

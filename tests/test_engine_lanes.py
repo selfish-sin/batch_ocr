@@ -325,9 +325,41 @@ class AutoDispatchTests(unittest.TestCase):
         self.assertFalse(auto_card_ready("no-such-card", self.CARDS, env={}))
 
     def test_ready_pool_drops_keyless_cards(self):
-        pool = ready_auto_pool(max_lanes=7, cards=self.CARDS,
-                               env={"XF_MAAS_API_KEY": "k"})
-        self.assertEqual(pool, ["xf-ocr", "xiaomi-ocr", "paddleocr"])
+        """默认池只有文档级云端：只给逐页云的 Key 时不会凭空多出 lane。"""
+        self.assertEqual(
+            ready_auto_pool(max_lanes=7, cards=self.CARDS,
+                            env={"XF_MAAS_API_KEY": "k"}),
+            [])
+        self.assertEqual(
+            ready_auto_pool(max_lanes=7, cards=self.CARDS,
+                            env={"MINERU_API_KEYS": "k"}),
+            ["mineru-ocr"])
+
+    def test_default_pool_is_document_level_only(self):
+        """书级分派只给文档级云端。
+
+        逐页卡进池的代价（2026-11-26 实测）：一本千页书按逐页 2~3s/页要 45 分钟，
+        且请求挂住时整条 lane 被一个超时钉死——4 本分 4 家、2 家 40 分钟零产出。
+        """
+        pool = auto_pool_cards(max_lanes=10)
+        self.assertEqual(pool, ["paddle-cloud", "mineru-ocr"])
+        for cid in ("xf-ocr", "xiaomi-ocr", "siliconflow-ocr",
+                    "modelbest-ocr", "paddleocr", "rapid-ocr"):
+            self.assertNotIn(cid, pool)
+
+    def test_lane_order_override_still_accepts_page_engines(self):
+        """config lane_order 覆盖仍生效：临时救急可以把某张逐页卡塞回来。"""
+        self.assertEqual(
+            auto_pool_cards(order=["mineru-ocr", "xf-ocr"], max_lanes=4),
+            ["mineru-ocr", "xf-ocr"])
+
+    def test_overridden_page_engine_only_gets_small_books(self):
+        """被塞进池的逐页卡按真实速度权重分书，大书仍归文档级云端。"""
+        mapping = assign_books_to_engines(
+            ["big.pdf", "small.pdf"], ["mineru-ocr", "xf-ocr"],
+            {"big.pdf": 900, "small.pdf": 40})
+        self.assertEqual(mapping[norm_file_key("big.pdf")], "mineru-ocr")
+        self.assertEqual(mapping[norm_file_key("small.pdf")], "xf-ocr")
 
 
 class CancelSignalTests(unittest.TestCase):

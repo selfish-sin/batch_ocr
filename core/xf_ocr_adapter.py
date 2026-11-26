@@ -71,7 +71,11 @@ class XFOCREngine:
                  base_url: str = DEFAULT_BASE_URL,
                  model: str = DEFAULT_MODEL,
                  prompt: str = DEFAULT_PROMPT,
-                 request_timeout: float = 180.0,
+                 # 单页超时：正常一页 3~10s；等满 60s 就是服务端不回包了。
+                 # 180s 太长——一次超时要乘 page_max_retries、再乘熔断阈值才算
+                 # 「这家不行」，一本千页书会按天算（2026-11-26 实测：两本大书
+                 # 各卡在一个请求上，整批 40 分钟零产出）。
+                 request_timeout: float = 60.0,
                  max_image_side: int = 2200,
                  transient_cooldown_sec: float = 30.0,
                  cancel_check=None):
