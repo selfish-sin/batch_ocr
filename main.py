@@ -562,7 +562,7 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
     本地逐页链，速度与质量都换了档（2026-10-10 方剂学：上传写超时 → 160 页
     全退逐页慢爬，用户只看到「跑得特别慢」而不知道为什么）。
     """
-    if str(res.get("error_type") or "").split(":", 1)[0].strip() == "cancelled":
+    if _is_cancelled(res):
         ids = ", ".join(str(x) for x in (res.get("submission_ids") or []))
         suffix = (f"; remote task may continue (task IDs: {ids})" if ids
                   else "; remote task status is unknown")
@@ -585,6 +585,30 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
     return None
 
 
+def _cancelled_error_type(value) -> bool:
+    """错误类型是否「用户取消」（兼容 `cancelled: 用户请求跳过/停止` 这类带后缀写法）。
+
+    统一用前缀比较：本项目已有「错误消息含冒号导致 split 切出垃圾值」的先例
+    （MinerU quota_error / auth_error 到不了熔断），精确相等迟早会漏判。
+    """
+    return str(value or "").split(":", 1)[0].strip() == "cancelled"
+
+
+def _is_cancelled(res: dict) -> bool:
+    """本书这次文档级调用是否被用户取消。
+
+    取消**不一定**落在顶层 error_type：两个云端 client 把它降级成逐页
+    `errors[pn] = "cancelled: …"`（PaddleOCRClient.parse_pdf / MinerUClient.
+    _merge），顶层 error_type 往往为空。只看顶层会把「取消」误判成「结果未知」
+    ——不换云端是对的，但当前文件会继续逐页识别、最后记成 done 而不是 skipped。
+    """
+    if res.get("cancelled") is True:
+        return True
+    if _cancelled_error_type(res.get("error_type")):
+        return True
+    return any(_cancelled_error_type(v) for v in (res.get("errors") or {}).values())
+
+
 def _document_submission_made(res: dict) -> bool:
     """Whether this document call created a remote job/batch.
 
@@ -597,7 +621,7 @@ def _document_submission_made(res: dict) -> bool:
 
 
 def _document_result_uncertain(res: dict) -> bool:
-    if str(res.get("error_type") or "").split(":", 1)[0].strip() == "cancelled":
+    if _is_cancelled(res):
         return False
     return bool(not res.get("pages") and _document_submission_made(res))
 
@@ -792,8 +816,7 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
         if outcome is not None:
             outcome.clear()
             outcome.update(attempt_outcome)
-        if (_document_result_uncertain(attempt_outcome)
-                or attempt_outcome.get("error_type") == "cancelled"):
+        if _document_result_uncertain(attempt_outcome) or _is_cancelled(attempt_outcome):
             tried.extend(getattr(item, "engine_id", "document") for item in chain)
             break
         if len(pnums) < before:
@@ -837,8 +860,7 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
         if outcome is not None:
             outcome.clear()
             outcome.update(attempt_outcome)
-        if (_document_result_uncertain(attempt_outcome)
-                or attempt_outcome.get("error_type") == "cancelled"):
+        if _document_result_uncertain(attempt_outcome) or _is_cancelled(attempt_outcome):
             break
         if rescued:
             used_engine = eid
@@ -1153,14 +1175,23 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     _stop_doc_chain = (
                         getattr(ocr.primary, "engine_id", "") == "auto"
                         or _document_submission_made(_doc_outcome)
-                        or _doc_outcome.get("error_type") == "cancelled")
+                        or _is_cancelled(_doc_outcome))
                     if _stop_doc_chain:
                         _tried_doc.extend(
                             getattr(engine, "engine_id", "document")
                             for engine in getattr(ocr, "document_fallbacks", []))
-                    if _doc_outcome.get("error_type") == "cancelled":
+                    if _is_cancelled(_doc_outcome):
                         skip_flag["skip"] = True
                         pnums.clear()
+                    elif (_document_submission_made(_doc_outcome) and pnums
+                            and len(pnums) >= max(1, _DOC_FALLBACK_MIN_PAGES)):
+                        # 已提交云端 → 缺口页只走本地链，不再换第二家。这行必须写：
+                        # 用户能感知的只是「这本突然变慢」，静默换挡与 2026-10-10
+                        # 方剂学（160 页全退逐页、用户以为卡死）是同一类事故。
+                        _msg = (f"云端已提交，剩余 {len(pnums)} 页不再换第二家文档云"
+                                f"（避免重复计费），缺口页交本地逐页链")
+                        logger.warning("%s: %s", filename, _msg)
+                        db.add_log(fid, "WARN", _msg)
                     # 保守策略：整本 0 产出、或剩下一大批页，先换下一家文档级
                     # 云端，不要立刻丢给本地逐页链（2026-11-26：Paddle 375 页
                     # 全 500 → 直接 xiaomi 逐页要 17 分钟，用户以为卡死）。
@@ -1174,7 +1205,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             filename=filename, used_engine=used_engine,
                             output_dir=output_dir, outcome=_chain_outcome,
                         )
-                        if _chain_outcome.get("error_type") == "cancelled":
+                        if _is_cancelled(_chain_outcome):
                             skip_flag["skip"] = True
                             pnums.clear()
                 # ── 2.6) 主引擎是文档级且不可用 → 整本改走兜底链 ──
@@ -1203,11 +1234,11 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 output_dir=output_dir, outcome=_doc_outcome,
                             )
                             if (_document_result_uncertain(_doc_outcome)
-                                    or _doc_outcome.get("error_type") == "cancelled"):
+                                    or _is_cancelled(_doc_outcome)):
                                 _tried_doc.extend(
                                     getattr(engine, "engine_id", "document")
                                     for engine in ocr.document_fallbacks)
-                                if _doc_outcome.get("error_type") == "cancelled":
+                                if _is_cancelled(_doc_outcome):
                                     skip_flag["skip"] = True
                                     pnums.clear()
                                 break
@@ -1489,7 +1520,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     output_dir=output_dir, skip_ids=_tried_doc,
                     outcome=_rescue_outcome,
                 )
-                if _rescue_outcome.get("error_type") == "cancelled":
+                if _is_cancelled(_rescue_outcome):
                     skip_flag["skip"] = True
 
             # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──

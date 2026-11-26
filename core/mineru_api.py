@@ -615,6 +615,10 @@ class MinerUClient:
         self._submission_lock = threading.Lock()
         self._submission_local = threading.local()
         self.submissions_this_call = 0
+        # 上次 parse_pdf 里「建任务请求发出」的次数（含没拿到 batch_id 的失败）。
+        # 计费边界是请求已发出，不是拿到 batch_id——响应丢包/读超时同样会在云端
+        # 建出任务并扣额度，上层据此判「已提交」，宁可少换一家也不重复上传。
+        self.submit_attempts_this_call = 0
         # 用户「跳过/停止」探针（默认无）。轮询循环会调用它，让文档级的
         # 长阻塞调用也能被中断——否则只能等整本跑完。
         self._cancel_check = cancel_check
@@ -712,6 +716,9 @@ class MinerUClient:
         if not self.available:
             raise MinerUApiError("MinerU API key 未配置", "missing_api_key")
         self.submission_ids_this_call = []
+        # 与 submission_ids 同点复位：必须早于任何可能抛错的分支，
+        # 否则上一次调用的尝试数会漏进这一次（适配器读它判「已提交」）
+        self.submit_attempts_this_call = 0
         if not page_nums:
             return {}, {}
         with self._submission_lock:
@@ -845,6 +852,10 @@ class MinerUClient:
             last_err = None
             for attempt in range(3):
                 try:
+                    # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
+                    # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
+                    with self._submission_lock:
+                        self.submit_attempts_this_call += 1
                     batch_id, upload_url = self._request_upload_urls(name, data_id)
                     # 提交即占用 1 份额度（含重试），记账要用这个数
                     with self._submission_lock:

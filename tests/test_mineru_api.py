@@ -785,6 +785,39 @@ class ChunkSizeLimitTests(unittest.TestCase):
         self.assertEqual(left_result[2], ["left.pdf"])
         self.assertEqual(right_result[2], ["right.pdf"])
 
+    def test_submit_attempt_counted_before_job_id(self):
+        """建任务请求已发出、响应却丢了：拿不到 batch_id 也必须记成「已提交」。
+
+        计费边界是「请求已发出」——服务端此时可能已建出任务并扣掉一份额度，
+        上层若据此判「没提交」就会再传第二家（双倍计费）。
+        """
+        c = self._client()
+        c._request_upload_urls = MagicMock(
+            side_effect=MinerUApiError("读响应超时", "timeout"))
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(1024)), \
+             patch("core.mineru_api._safe_remove"):
+            pages, errors = c.parse_pdf("book.pdf", [1])
+
+        self.assertEqual(pages, {})
+        self.assertTrue(errors[1].startswith("timeout:"))
+        self.assertEqual(c.submit_attempts_this_call, 1, "请求发出即算一次提交尝试")
+        self.assertEqual(c.submission_ids_this_call, [], "响应丢了，没有 batch_id")
+
+    def test_adapter_marks_submitted_when_only_attempt_is_known(self):
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+
+        engine = MinerUCloudEngine(api_key=API_KEY)
+
+        def lost_response(*_args, **_kwargs):
+            engine.client.submit_attempts_this_call = 1
+            raise MinerUApiError("读响应超时", "timeout")
+
+        with patch.object(engine.client, "parse_pdf", side_effect=lost_response):
+            result = engine.ocr_document("book.pdf", [1])
+
+        self.assertTrue(result["submitted"], "只有尝试、没有 ID 也算已提交")
+        self.assertEqual(result["submission_ids"], [])
+
     def test_adapter_returns_submission_metadata_after_poll_failure(self):
         from core.mineru_cloud_adapter import MinerUCloudEngine
 

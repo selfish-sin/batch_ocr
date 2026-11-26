@@ -138,7 +138,12 @@ class PaddleCloudEngine:
                         filepath, page_nums, assets_dir=assets_dir)
                 finally:
                     ids = list(self.client.submission_ids_this_call)
-                    submission.update(submitted=bool(ids), submission_ids=ids)
+                    # 建任务请求已发出（哪怕响应丢了、没拿到 job_id）也算提交：
+                    # 云端此时可能已在解析并扣掉页数额度，再换第二家就是双倍计费
+                    attempts = int(getattr(
+                        self.client, "submit_attempts_this_call", 0) or 0)
+                    submission.update(submitted=bool(ids) or attempts > 0,
+                                      submission_ids=ids)
             elapsed = time.time() - t0
             chunks = max(1, int(getattr(self.client, "submissions_this_call", 0) or 1))
             ok = bool(pages)

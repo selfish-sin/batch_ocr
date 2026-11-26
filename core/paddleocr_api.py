@@ -150,6 +150,10 @@ class PaddleOCRClient:
             f"paddle-chunks-{id(self)}", self.max_inflight_jobs, self.window_mode)
         # 本次 parse_pdf 实际提交了几个文件块（每块 1 次 job）——按块记账用
         self.submissions_this_call = 0
+        # 本次 parse_pdf 里「建任务请求发出」的次数（含没拿到 job_id 的失败）。
+        # 计费边界是请求已发出，不是拿到 job_id——响应丢包/读超时同样会在云端
+        # 建出任务并扣额度，上层据此判「已提交」，宁可少换一家也不重复上传。
+        self.submit_attempts_this_call = 0
         import requests  # 延迟导入：只读代码/跑单测的环境不该被网络库绑架
         self._session = requests.Session()
 
@@ -177,6 +181,9 @@ class PaddleOCRClient:
         不再提交剩余块，避免每块都去撞同一个账号问题。
         """
         self.submission_ids_this_call = []
+        # 与 submission_ids 同点复位：必须早于任何可能抛错的分支，
+        # 否则上一次调用的尝试数会漏进这一次（适配器读它判「已提交」）
+        self.submit_attempts_this_call = 0
         if not self.available:
             raise PaddleApiError("PaddleOCR API token 未配置", "missing_api_key")
         if not page_nums:
@@ -268,6 +275,10 @@ class PaddleOCRClient:
         tmp = _build_chunk_pdf(pdf_path, chunk)
         try:
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
+            # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，只是
+            # job_id 拿不到——那种情况也绝不能当作「没提交」（2026-11-26）
+            with self._submission_lock:
+                self.submit_attempts_this_call += 1
             job_id = self._submit(tmp, name, len(chunk))
             with self._submission_lock:
                 self.submissions_this_call += 1

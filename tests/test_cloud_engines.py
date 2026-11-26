@@ -123,6 +123,20 @@ class PaddleClientTests(unittest.TestCase):
         self.assertEqual(c.submission_ids_this_call, ["job-123"])
         self.assertEqual(c.submissions_this_call, 1)
 
+    def test_submit_attempt_recorded_without_job_id(self):
+        """上传/建任务请求已发出、响应丢了：拿不到 job_id 也算一次提交尝试。"""
+        c = self._client()
+        with patch("core.paddleocr_api._build_chunk_pdf", return_value="chunk.pdf"), \
+             patch("core.paddleocr_api._safe_remove"), \
+             patch.object(c, "_submit",
+                          side_effect=PaddleApiError("读响应超时", "timeout")):
+            pages, errors = c.parse_pdf("book.pdf", [1])
+
+        self.assertEqual(pages, {})
+        self.assertTrue(errors[1].startswith("timeout:"))
+        self.assertEqual(c.submit_attempts_this_call, 1)
+        self.assertEqual(c.submission_ids_this_call, [])
+
 
 class PaddleEngineTests(unittest.TestCase):
     def test_engine_shape(self):
@@ -166,6 +180,20 @@ class PaddleEngineTests(unittest.TestCase):
 
         self.assertTrue(res["submitted"])
         self.assertEqual(res["submission_ids"], ["job-456"])
+
+    def test_attempt_without_job_id_still_counts_as_submitted(self):
+        """只有提交尝试、没有 job_id 时也必须算「已提交」（防止换第二家双倍计费）。"""
+        e = PaddleCloudEngine(token="t")
+
+        def lost_response(*_args, **_kwargs):
+            e.client.submit_attempts_this_call = 1
+            raise PaddleApiError("读响应超时", "timeout")
+
+        with patch.object(e.client, "parse_pdf", side_effect=lost_response):
+            res = e.ocr_document("book.pdf", [1])
+
+        self.assertTrue(res["submitted"])
+        self.assertEqual(res["submission_ids"], [])
 
 
 class XFEncodeTests(unittest.TestCase):

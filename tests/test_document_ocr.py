@@ -239,6 +239,44 @@ class DocumentOcrBranchTests(unittest.TestCase):
         self.assertTrue(stats.get("skipped"))
         self.assertEqual(self.db.get_file_by_id(fid)["status"], "skipped")
 
+    def test_cancelled_only_in_page_errors_marks_book_skipped(self):
+        """取消常常只落在逐页 errors（顶层 error_type 为空）——仍须按「跳过」处理。
+
+        两个云端 client 都把用户取消降级成 `errors[pn] = "cancelled: …"`
+        （PaddleOCRClient.parse_pdf 的块级合并 / MinerUClient._merge），
+        顶层 error_type 于是恒为空。若只认顶层，这里会被当成「结果未知」：
+        不换云端是对的，但本书会继续逐页识别、最后记成 done 而不是 skipped。
+        """
+        primary = FakeDocEngine({
+            "ok": False, "pages": {}, "engine": "paddle-cloud",
+            "errors": {1: "cancelled: 用户请求跳过/停止，已中断云端解析",
+                       2: "cancelled: 账号已停止提交（前块 已中断云端解析）",
+                       3: "cancelled: 账号已停止提交（前块 已中断云端解析）"},
+            "submitted": True, "submission_ids": ["job-cancel-in-errors"],
+        })
+        primary.engine_id = "paddle-cloud"
+        fallback = FakeDocEngine({"ok": True, "pages": {1: "md"}, "engine": "mineru"})
+        fallback.engine_id = "mineru"
+        page_fallback = FakePageEngine()
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="paddle-cloud",
+            fallback_engines=[("rapid", page_fallback)],
+            document_fallback=[fallback],
+        )
+
+        with patch("main._emit_event") as emit:
+            fid, stats = self._run_recognize(router)
+
+        self.assertEqual(fallback.ocr_document_calls, [],
+                         "取消后不得再换第二家云端")
+        self.assertEqual(page_fallback.calls, 0, "取消后不得继续逐页识别")
+        self.assertTrue(stats.get("skipped"))
+        self.assertEqual(self.db.get_file_by_id(fid)["status"], "skipped")
+        reasons = [c.kwargs.get("reason", "") for c in emit.call_args_list]
+        self.assertTrue(any("cancelled" in r and "job-cancel-in-errors" in r
+                            for r in reasons))
+        self.assertFalse(any("submitted_result_unknown" in r for r in reasons))
+
     def test_doc_garbage_page_fails_quality_gate_falls_to_per_page(self):
         """MinerU 回填页明显乱码 → 文本质检不过不落库，留给逐页兜底（坑点23 同判据）。"""
         engine = FakeDocEngine({
@@ -792,6 +830,30 @@ class DocDegradeAndAccountingTests(unittest.TestCase):
         n = self.db.conn.execute(
             "SELECT count(*) c FROM usage_calls WHERE file_id=?", (fid,)).fetchone()["c"]
         self.assertEqual(n, 1)
+
+
+class CancelledDetectionTests(unittest.TestCase):
+    """`_is_cancelled`：取消可能出现在顶层 error_type，也可能只落在逐页 errors。"""
+
+    def test_top_level_cancelled_with_suffix(self):
+        self.assertTrue(main._is_cancelled({"error_type": "cancelled: 用户请求停止"}))
+
+    def test_page_level_cancelled_only(self):
+        self.assertTrue(main._is_cancelled(
+            {"errors": {2: "cancelled: 账号已停止提交（前块 …）"}}))
+
+    def test_explicit_flag(self):
+        self.assertTrue(main._is_cancelled({"cancelled": True}))
+
+    def test_other_errors_are_not_cancelled(self):
+        self.assertFalse(main._is_cancelled({"error_type": "timeout: poll timed out"}))
+        self.assertFalse(main._is_cancelled({"errors": {1: "quota_error: 额度用尽"}}))
+        self.assertFalse(main._is_cancelled({}))
+
+    def test_cancelled_result_is_not_uncertain(self):
+        res = {"pages": {}, "submitted": True, "submission_ids": ["job-1"],
+               "errors": {1: "cancelled: 用户请求停止"}}
+        self.assertFalse(main._document_result_uncertain(res))
 
 
 if __name__ == "__main__":
