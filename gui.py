@@ -95,7 +95,29 @@ except Exception:
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
 
 # 跳过当前文件的信号文件路径（main.py 监听这个文件存在就跳过当前文件）
+# 内容两种格式：空/时间戳 = 跳过「当前这本」（旧语义）；
+# JSON {"files": [绝对路径...]} = 精确取消名单（单独取消某一本，其他书照跑）。
 SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".skip_signal")
+
+
+def _read_cancel_targets():
+    """读取精确取消名单（规范化绝对路径）；空/旧格式 → 空集。"""
+    try:
+        with open(SKIP_SIGNAL_FILE, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+    except OSError:
+        return set()
+    if not raw:
+        return set()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return set()
+    files = data.get("files") if isinstance(data, dict) else data
+    if not isinstance(files, list):
+        return set()
+    return {os.path.normcase(os.path.abspath(p)) for p in files
+            if isinstance(p, str) and p.strip()}
 # 书级暂停信号（main.py 只在书边界检查：不打断已提交的云端块）
 PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".pause_signal")
 
@@ -138,6 +160,22 @@ def _load_gui_config():
         return {"tray": tray, "notifications": notif, "batches": batches}
     except Exception:
         return default
+
+
+# 自动分发并发（auto-ocr 卡）：config.yaml 的 ocr.auto_dispatch.max_lanes。
+# 0/1 = 关闭（单 lane 串行换引擎）；>1 = 按书分给 N 个引擎同时跑。
+def _auto_lane_count():
+    try:
+        import yaml
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        ocr = cfg.get("ocr") or {}
+        dispatch = ((ocr.get("engines") or {}).get("auto_dispatch")
+                    or ocr.get("auto_dispatch") or {})
+        raw = dispatch.get("max_lanes", 4)
+        return max(0, int(raw or 0))
+    except Exception:
+        return 4
 
 
 # 本地逐页引擎（多批共用一份，允许并行；排队即可）。
@@ -2458,6 +2496,50 @@ class BatchOCRGUI:
         self._append_log("✓ 已停止\n", "success")
         self._finish("已停止")
 
+    def _on_row_action(self, filename):
+        """行尾按钮：队列里的行 = 从清单删除；已提交批次的行 = 单独取消这一本。"""
+        item = self._task_items.get(filename)
+        if not item:
+            return
+        path = item.get("path") or ""
+        in_batch = (os.path.normpath(path)
+                    in getattr(self, "_batch_paths", set())) if path else False
+        if (self.running and in_batch
+                and item.get("status") in ("pending", "running")):
+            self._cancel_task_file(filename)
+            return
+        self._remove_task_item(filename)
+
+    def _cancel_task_file(self, filename):
+        """单独取消某一本：写精确取消名单，其他书（其他 lane）照跑。
+
+        限制（如实提示）：已提交到云端的文档块不会被打断——当前块跑完、
+        下一块提交前才停；已上传的云端任务照样计费。
+        """
+        item = self._task_items.get(filename)
+        if not item:
+            return
+        path = item.get("path") or ""
+        if not path:
+            return
+        targets = _read_cancel_targets()
+        targets.add(os.path.normcase(os.path.abspath(path)))
+        try:
+            with open(SKIP_SIGNAL_FILE, "w", encoding="utf-8") as f:
+                json.dump({"files": sorted(targets)}, f, ensure_ascii=False)
+        except Exception as e:
+            self._append_log(f"取消信号写入失败: {e}\n", "error")
+            return
+        prog = item.get("progress")
+        if prog is not None:
+            try:
+                prog.config(text="取消中…", fg=T.DANGER)
+            except tk.TclError:
+                pass
+        self._append_log(
+            f"⏹ 已请求取消: {filename}（只取消这一本；"
+            f"已上传云端的任务会跑完，费用照计）\n", "info")
+
     def skip_current(self):
         if not self.running or not self.process:
             return
@@ -3274,7 +3356,8 @@ class BatchOCRGUI:
             rm_btn = tk.Label(row, text="×", width=2, anchor="e", cursor="hand2",
                               bg=T.SURFACE, fg=T.MUTED, font=self._font(9))
         rm_btn.pack(side="right")
-        rm_btn.bind("<Button-1>", lambda e, n=name: self._remove_task_item(n))
+        # 行尾按钮两种语义：队列里 = 从清单删除；已提交批次 = 单独取消这一本
+        rm_btn.bind("<Button-1>", lambda e, n=name: self._on_row_action(n))
         progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
                                 fg=T.MUTED, font=self._font(8))
         progress_lbl.pack(side="right", padx=(0, 6))
@@ -3335,18 +3418,44 @@ class BatchOCRGUI:
             return 4
         return None
 
+    def _refresh_row_action(self, item):
+        """刷新行尾按钮语义：批次内 → 取消这一本；队列里 → 从清单删除。"""
+        rm = item.get("rm_btn")
+        path = item.get("path") or ""
+        if rm is None or not path:
+            return
+        status = item.get("status")
+        in_batch = (os.path.normpath(path)
+                    in getattr(self, "_batch_paths", set()))
+        try:
+            if self.running and in_batch and status in ("pending", "running"):
+                img = self._icon("stop", 11, T.DANGER)
+                rm.configure(image=img if img is not None else "",
+                             text="" if img is not None else "⏹",
+                             cursor="hand2")
+            elif status == "pending":
+                img = self._icon("close", 11, T.MUTED)
+                rm.configure(image=img if img is not None else "",
+                             text="" if img is not None else "×",
+                             cursor="hand2")
+            else:
+                rm.configure(image="", text="", cursor="")
+        except tk.TclError:
+            pass
+
     def _lock_task_rows(self):
         """只锁已提交给子进程的行；队列里的行保持可编辑。"""
         submitted = getattr(self, "_batch_paths", set())
         for item in self._task_items.values():
             combo = item.get("card_combo")
-            if combo is None:
-                continue
-            locked = os.path.normpath(item["path"]) in submitted
-            try:
-                combo.configure(state="disabled" if locked else "readonly")
-            except Exception:
-                pass
+            if combo is not None:
+                locked = os.path.normpath(item["path"]) in submitted
+                try:
+                    combo.configure(state="disabled" if locked else "readonly")
+                except Exception:
+                    pass
+            # 批次内行尾 × 变成「单独取消这一本」
+            self._refresh_row_action(item)
 
     def _reset_row_cards(self):
         """全部跟随默认：清掉未提交行的卡片覆盖（已提交行不改）。"""
@@ -3457,8 +3566,7 @@ class BatchOCRGUI:
         self._set_task_icon(item, status)
         fg = T.INK_SOFT if status in ("done", "running") else T.MUTED
         item["name"].config(fg=fg)
-        if status != "pending" and item.get("rm_btn"):
-            item["rm_btn"].config(image="", text="", cursor="")
+        self._refresh_row_action(item)
 
         prog = item.get("progress")
         if prog is not None and rs and status in ("error", "skipped"):
@@ -3649,7 +3757,8 @@ class BatchOCRGUI:
 
             plan = estimate_batch_plan(
                 files, pages, sizes=sizes,
-                document_level=("mineru" in slot.lower() or "paddle-cloud" in slot.lower()),
+                document_level=(("mineru" in slot.lower() or "paddle-cloud" in slot.lower()
+                                 or "auto" in slot.lower())),
                 cap=DAILY_FILE_CAP, used=used,
                 sec_per_page=sec_per_page, history_runs=hist_runs)
             text = "\n".join(format_batch_preview(plan)) + "\n"
@@ -3986,6 +4095,17 @@ class BatchOCRGUI:
             self._append_log(
                 f"  按书选模型: {len(row_cards)} 本指定卡片，默认 {payload['default']}"
                 f"（manifest: {manifest_path}）\n", "info")
+
+        # 自动分发卡 → 书级并发：不同书分到不同引擎，4 本同时跑。
+        # 行级手选仍然优先（manifest 覆盖），这里只给「跟随默认」的书开并发。
+        dispatched_card = (batch_card or ocr_card_id or "").strip()
+        if dispatched_card in ("auto", "auto-ocr"):
+            lanes = _auto_lane_count()
+            if lanes > 1:
+                cmd.extend(["--auto-lanes", str(lanes)])
+                self._append_log(
+                    f"  自动分发: {lanes} 条引擎 lane 并行（按书分配，同账号仍串行）\n",
+                    "info")
         return cmd
 
     def _note_failure_reason(self, reason):
@@ -4844,6 +4964,8 @@ class BatchOCRGUI:
                 # 否则 PaddleOCR 的任务会被标成 MinerU（日志实测踩过）
                 "paddle-cloud": "PaddleOCR 云（文档级）",
                 "xf-ocr": "讯飞 MaaS（逐页）",
+                # 自动分发卡：真实落库名是它选中的引擎，这里只在状态行显示编排层
+                "auto": "自动分发（云端主导）", "auto-ocr": "自动分发（云端主导）",
                 # GLM-OCR 已退役（额度耗尽）；保留键仅用于历史记录展示
                 "glm": "GLM云端（已退役）", "glm-ocr": "GLM云端（已退役）",
             }
@@ -4851,7 +4973,7 @@ class BatchOCRGUI:
             err_text = f" · ⚠{err_count}错" if err_count else ""
             # 文档级引擎上传 PDF 原件、不过本机渲染，显示 DPI 是假信息
             # （gui 别处对 mineru-ocr 已标「不适用」，这里要一致）
-            doc_level = engine in ("mineru", "mineru-ocr", "paddle-cloud")
+            doc_level = engine in ("mineru", "mineru-ocr", "paddle-cloud", "auto", "auto-ocr")
             dpi_text = "" if doc_level else (f" · {dpi}dpi" if dpi else "")
             sec = data.get("page_sec")
             sec_text = f" · {sec}s" if sec else ""
@@ -5667,6 +5789,14 @@ class BatchOCRGUI:
         return {
             "slots": {"ocr": "paddleocr"},
             "visual_cards": [
+                # 自动分发（编排层，不绑定具体引擎）：缺失时补回来，用户仍可在
+                # 槽位/行级下拉里选回任一具体引擎覆盖。
+                {"id": "auto-ocr", "name": "自动分发（云端主导）",
+                 "provider": "编排层", "type": "visual", "builtin": True,
+                 "note": "不选引擎：按书自动分派 PaddleOCR 云 → MinerU 云；"
+                         "失败页走本地 xiaomi→paddle→rapid",
+                 "extra": {"auto_dispatch": True,
+                           "document_order": ["paddle-cloud", "mineru-ocr"]}},
                 {"id": "paddleocr", "name": "PaddleOCR（中层 / Markdown）",
                  "provider": "本地引擎", "type": "visual",
                  "model_id": "PP-OCRv5_mobile", "is_local": True, "builtin": True,
@@ -5961,6 +6091,10 @@ class BatchOCRGUI:
         """卡片是否已配置 Key：本地引擎恒有；卡片 api_key 或 .env 中命中即算已配置。"""
         if card.get("is_local"):
             return True
+        # 自动分发卡是编排层：自己没有 Key，可用性取决于它背后的云端引擎，
+        # 这里不放行会让卡片在槽位下拉里被标成「未填 Key」而实际能跑。
+        if (card.get("extra") or {}).get("auto_dispatch"):
+            return True
         if card.get("api_key"):
             return True
         return bool(self._card_env_key(card))
@@ -6074,13 +6208,15 @@ class BatchOCRGUI:
     # 送图编码由卡片控制的引擎（其余引擎本地直接读原图，编码设置无意义）
     IMG_QUALITY_ENGINES = {"xiaomi-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
-    PRECISION_DOC_LEVEL = {"mineru-ocr", "paddle-cloud"}
+    # auto-ocr = 自动分发卡，主路径是云端文档级（逐页兜底才渲染）
+    PRECISION_DOC_LEVEL = {"mineru-ocr", "paddle-cloud", "auto-ocr"}
     # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
         "xiaomi-ocr": "120 DPI",
         "paddleocr": "150 DPI",
         "rapid-ocr": "150~200 DPI",
         "mineru-ocr": "不适用",
+        "auto-ocr": "不适用（云端主导）",
     }
     DEFAULT_DPI_VALUE = {
         "xiaomi-ocr": 120,
@@ -6733,7 +6869,10 @@ class BatchOCRGUI:
             card_frame.pack(fill="x", pady=4, padx=2)
 
             # 卡片状态标识与图例同源：已填 Key / 未填 Key / 本地引擎
-            if is_local:
+            # 自动分发卡是编排层：自己没有 Key，用的是背后云端引擎的 Key，
+            # 显示「已填 API Key」会让人以为要在它上面填一把。
+            is_auto = bool((card.get("extra") or {}).get("auto_dispatch"))
+            if is_auto or is_local:
                 mark_icon, mark_color = "chip", T.SUCCESS
             elif has_key:
                 mark_icon, mark_color = "check-circle", T.SUCCESS
@@ -6746,7 +6885,9 @@ class BatchOCRGUI:
             if mark_img is not None:
                 tk.Label(name_row, image=mark_img, bg=bg).pack(side="left", padx=(0, 5))
 
-            if is_local:
+            if is_auto:
+                status_text, status_color = "编排层 · 用云端引擎的 Key", T.SUCCESS
+            elif is_local:
                 status_text, status_color = "本地引擎 · 免 Key", T.SUCCESS
             elif has_key:
                 status_text = f"API Key 池 {pool_n} 把" if pool_n > 1 else "已填 API Key"

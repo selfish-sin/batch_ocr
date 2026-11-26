@@ -37,16 +37,99 @@ def _clear_pause_signal():
         pass
 
 
-def _skip_requested() -> bool:
-    """检查 GUI 是否请求跳过当前文件"""
+# 当前线程正在处理的书（规范化路径）：单文件跳过要能回答「跳哪一本」。
+# 引擎构造时传进来的 cancel_check 是无参回调，拿不到书名，只能靠 thread-local。
+_TLS = threading.local()
+
+
+def _cancel_targets():
+    """读取取消信号。
+
+    返回 None=无信号；set()=旧语义（跳过「当前这本」）；否则=精确取消名单。
+    兼容旧格式：空文件或时间戳文本都按「跳过当前」处理。
+    """
+    if not os.path.exists(SKIP_SIGNAL_FILE):
+        return None
     try:
-        return os.path.exists(SKIP_SIGNAL_FILE)
-    except Exception:
-        return False
+        with open(SKIP_SIGNAL_FILE, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return set()
+    if not raw:
+        return set()
+    try:
+        data = _json.loads(raw)
+    except ValueError:
+        return set()
+    files = data.get("files") if isinstance(data, dict) else data
+    if not isinstance(files, list):
+        return set()
+    return {norm_file_key(p) for p in files
+            if isinstance(p, str) and p.strip()}
+
+
+def _current_book(file: str = "") -> str:
+    return norm_file_key(file) if file else getattr(_TLS, "file", "")
+
+
+# 取消信号的读-改-写/读-删都要串行：Windows 上多个线程同时 open 同一文件时，
+# 谁先 remove 会撞到其他线程还没关的句柄（PermissionError），只靠 remove 的
+# 原子性不成立——实测 4 线程抢空信号出现过 0 命中（谁都删不掉）。
+_CANCEL_LOCK = threading.Lock()
+
+
+def _skip_requested(file: str = "") -> bool:
+    """本线程当前的书是否被请求取消。
+
+    无信号 → False；精确名单 → 只命中名单里的书（其他书照跑，这是
+    「单独取消某一本」的关键）；旧空信号 → 跳过当前这本。
+
+    旧语义必须**原子消费**：多 lane 并发时 4 条 lane 会同时看到同一个空信号，
+    不串行就一次跳过 4 本。锁内「读 + 删」，删成功的那个线程才是 True。
+    """
+    with _CANCEL_LOCK:
+        targets = _cancel_targets()
+        if targets is None:
+            return False
+        if not targets:
+            try:
+                os.remove(SKIP_SIGNAL_FILE)
+            except OSError:
+                return False
+            return True
+        cur = _current_book(file)
+        return bool(cur) and cur in targets
+
+
+def _consume_cancel(file: str = ""):
+    """消费一次取消：精确名单只移除当前这本，其他书的目标必须留着。
+
+    读-改-写要加锁：两条 lane 同时取消不同书时，无锁会互相覆盖名单、
+    丢掉其中一本的目标（那本就会继续跑）。
+    """
+    with _CANCEL_LOCK:
+        targets = _cancel_targets()
+        if targets is None:
+            return
+        if not targets:
+            _clear_skip_signal()
+            return
+        cur = _current_book(file)
+        if not cur:
+            return
+        targets.discard(cur)
+        if not targets:
+            _clear_skip_signal()
+            return
+        try:
+            with open(SKIP_SIGNAL_FILE, "w", encoding="utf-8") as fh:
+                _json.dump({"files": sorted(targets)}, fh, ensure_ascii=False)
+        except OSError:
+            pass
 
 
 def _clear_skip_signal():
-    """消费（删除）跳过信号文件"""
+    """清空所有取消目标（启动前清理陈旧信号 / 名单被消费完）"""
     try:
         if os.path.exists(SKIP_SIGNAL_FILE):
             os.remove(SKIP_SIGNAL_FILE)
@@ -57,8 +140,9 @@ from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
 from core.engine_lanes import (OutputPool, PauseController,
-                               group_files_by_card, read_engine_manifest,
-                               resolve_card_for)
+                               assign_books_to_engines, group_files_by_card,
+                               norm_file_key, read_engine_manifest,
+                               ready_auto_pool, resolve_card_for)
 from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
 from core.paddleocr_adapter import PaddleOCREngine
@@ -70,6 +154,7 @@ from core.output_manager import save_markdown_output
 from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.paddleocr_cloud_adapter import PaddleCloudEngine
+from core.auto_dispatch import AutoDispatchEngine
 from core.xf_ocr_adapter import XFOCREngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
@@ -509,13 +594,20 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         done_before = int(already.get("processed_pages") or 0)
     except Exception:
         done_before = 0
-    _eng_tag = str(getattr(engine, "engine_id", "") or "cloud")
+    # 引擎名/计费口径都要看**真正干活的那家**：自动分发卡（auto-ocr）的 engine_id 是
+    # "auto"，直接用它会把 Paddle 的按页计费讲成 MinerU 的按份计费、把 100 页/块
+    # 讲成 190 页/块（2026-11-26 复核发现）。
+    _eng_tag = str(getattr(engine, "active_engine_id", "")
+                   or getattr(engine, "engine_id", "") or "cloud")
+    _billing = str(getattr(engine, "billing", "") or
+                   ("pages" if _eng_tag == "paddle-cloud" else "chunks"))
     if done_before > 0:
         from core.mineru_api import DEFAULT_CHUNK_PAGES
-        chunk_pages = int(getattr(getattr(engine, "client", None), "chunk_pages", 0)
+        chunk_pages = int(getattr(engine, "chunk_pages", 0)
+                          or getattr(getattr(engine, "client", None), "chunk_pages", 0)
                           or DEFAULT_CHUNK_PAGES)
         chunks = -(-len(pnums) // chunk_pages)
-        if _eng_tag == "paddle-cloud":
+        if _billing == "pages":
             # PaddleOCR 云按**页**计费（20,000 页/天），不是按份
             msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
                    f"（已识别 {done_before}/{total_pages} 页跳过）；"
@@ -550,6 +642,8 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     # usage_calls 里 0 条）。故紧贴消费处落账一次（引擎自己的 take_usage 排空，
     # 路由后续再 drain 不会重复）。
     _flush_ocr_usage(db, engine, fid)
+    # 真正回页的引擎（自动分发可能已从 Paddle 切到 MinerU）：日志/状态/事件都用它
+    _used_tag = str(res.get("engine") or _eng_tag)
     pages = res.get("pages") or {}
     errors = res.get("errors") or {}
     written: set = set()
@@ -567,8 +661,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         # 引擎名取实际调用的文档级引擎（paddle-cloud / mineru），不能写死 mineru：
         # 2026-11-25 起文档级兜底是「有序链」，写死会让 paddle-cloud 救回的页
         # 在统计与续跑判定里被记成 MinerU
-        _doc_engine_id = (res.get("engine") or getattr(engine, "engine_id", None)
-                          or "document")
+        _doc_engine_id = _used_tag
         db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
                            confidence=0.95, engine=_doc_engine_id, words=[],
                            error_msg=None)
@@ -578,27 +671,30 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         written.add(pn)
 
     if errors:
-        logger.warning("MinerU 部分页失败: %s", {k: str(v)[:80] for k, v in errors.items()})
+        logger.warning("%s 部分页失败: %s", _used_tag,
+                       {k: str(v)[:80] for k, v in errors.items()})
     # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
-    # MinerU 作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
+    # 文档级引擎作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
     degrade = _doc_degrade_reason(res, errors, written, len(pnums))
     if degrade:
         reason, permanent = degrade
         logger.warning("%s: 云端解析降级 → %s", filename, reason)
         db.add_log(fid, "WARN", f"云端解析降级：{reason}")
-        _emit_event(event="ocr_degraded", engine="mineru", file=filename,
+        _emit_event(event="ocr_degraded", engine=_used_tag, file=filename,
                     reason=reason[:200], permanent=permanent)
     if written:
-        # 文件日志与 db 同口径：MinerU 成功时静默曾导致「看不到它干活」被误判不可用（09-05）
+        # 文件日志与 db 同口径：文档级引擎成功时静默曾导致「看不到它干活」被误判不可用（09-05）
         # 未返回页要与「显式失败」分开报：这些页会静默转逐页链（本地引擎），
         # 一本里就混进了两种引擎的排版风格——不写出来用户只看到「成功 N 页」会以为全云端。
         missing = len(pnums) - len(written) - len(errors)
         tail = f"，未返回 {missing} 页（转逐页兜底）" if missing > 0 else ""
-        logger.info("MinerU 文档级 OCR: 成功 %d 页，失败 %d 页%s", len(written), len(errors), tail)
+        logger.info("%s 文档级 OCR: 成功 %d 页，失败 %d 页%s",
+                    _used_tag, len(written), len(errors), tail)
         db.add_log(fid, "INFO",
-                   f"MinerU 文档级 OCR: 成功 {len(written)} 页，失败 {len(errors)} 页{tail}")
+                   f"{_used_tag} 文档级 OCR: 成功 {len(written)} 页，"
+                   f"失败 {len(errors)} 页{tail}")
         _status(file=filename, pages=f"{len(written)}/{total_pages}", stage="文本识别",
-                engine="mineru", dpi=render_dpi)
+                engine=_used_tag, dpi=render_dpi)
     return written
 
 
@@ -615,20 +711,64 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
         output_dir=output_dir,
     )
     if doc_written:
-        used_engine = getattr(engine, "engine_id", used_engine)
+        # 自动分发引擎的 engine_id 是 "auto"，真正干活的是它选中的云端引擎：
+        # 统计/日志要记真实名（last_engine_id），否则「引擎=auto」混进用量表。
+        used_engine = (getattr(engine, "last_engine_id", "")
+                       or getattr(engine, "engine_id", used_engine))
         # 已写页从逐页兜底集合剔除，避免重复 OCR
         pnums = pnums - doc_written
     return pnums, used_engine
 
 
+# 文档级主引擎失败后，剩余页数达到这个量就换下一家文档级云端，而不是丢本地逐页。
+# 50 页 ≈ 本地 2~3 分钟；再少就本地补（省云端额度），再多云端明显更划算。
+_DOC_FALLBACK_MIN_PAGES = 50
+
+
+def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
+                        render_dpi, total_pages, filename, used_engine,
+                        output_dir=None):
+    """文档级主引擎整本/大量页未出结果时，按兜底链换下一家**文档级**云端。
+
+    保守策略：先换云端，不立刻把几百页丢给本地逐页（375 页 ≈ 17 分钟）。
+    只传剩余未完成页，不重复计费；任一引擎产出就停，剩余页再回逐页链。
+    返回 (剩余 pnums, 生效引擎名, 本次已试过的引擎 id 列表)——后者要传给
+    _rescue_with_document_fallback，避免同一家被试两遍（MinerU pending 时
+    一次就要等满探测上限，白等两轮非常致命）。
+    """
+    tried: list[str] = []
+    chain = [e for e in (getattr(ocr, "document_fallbacks", None) or [])
+             if getattr(e, "available", False)
+             and e is not getattr(ocr, "primary", None)]
+    if not pnums or not chain:
+        return pnums, used_engine, tried
+    before = len(pnums)
+    for engine in chain:
+        if not pnums:
+            break
+        eid = getattr(engine, "engine_id", "document")
+        tried.append(eid)
+        logger.warning("文档级主引擎未出结果，改试兜底 %s（剩 %d 页）",
+                       eid, len(pnums))
+        pnums, used_engine = _apply_document_pages(
+            db, engine, fid, filepath, pnums, results_by_page,
+            render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+            used_engine=used_engine, output_dir=output_dir,
+        )
+        if len(pnums) < before:
+            break
+    return pnums, used_engine, tried
+
+
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
                                    render_dpi, total_pages, filename, used_engine,
-                                   output_dir=None):
+                                   output_dir=None, skip_ids=()):
     """本地逐页链救不回的页，按顺序交文档级云端链（paddle-cloud → mineru）。
 
     顺序（2026-11-25 重构，用户要求 MinerU 后排）：本地免费链已经试过，
     这里才是云端。链上每个引擎各自 try：一个不可用/失败不影响下一个，
     单个引擎救回的页立即从待救援集合剔除，不重复上传。
+    skip_ids：本次已经整本试过的引擎（_try_document_chain 返回值），跳过。
     返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
     """
     if not error_pages:
@@ -638,6 +778,9 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
         if not error_pages:
             break
         eid = getattr(engine, "engine_id", "document")
+        if eid in (skip_ids or ()):
+            logger.info("文档级兜底 %s 本次已试过，跳过（不重复上传）", eid)
+            continue
         if not getattr(engine, "available", False):
             logger.info("文档级兜底 %s 不可用，跳过", eid)
             continue
@@ -879,8 +1022,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             _last_text_status = t0
             _TEXT_STATUS_INTERVAL = 2.0  # 文本层页是毫秒级，每页打一行会把日志刷爆
             for pn in sorted(text_by_page.keys()):
-                if _skip_requested():
-                    _clear_skip_signal()
+                if _skip_requested(filepath):
+                    _consume_cancel(filepath)
                     db.update_file_status(fid, "skipped")
                     db.add_log(fid, "WARNING", "用户请求跳过此文件（文字抽取阶段）")
                     return fid, all_text, {"pages": total_pages, "errors": error_pages,
@@ -927,6 +1070,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 )
 
             # ── 2) 需要 OCR 的页 ──
+            # 本次整本试过的文档级引擎：2.5/2.6 记录，2.7 兜底救援跳过它们，
+            # 否则同一家会被上传两遍（MinerU pending 一次就等满探测上限）。
+            _tried_doc: list[str] = []
             if ocr_needed:
                 if reprocess:
                     pnums = set(ocr_needed)
@@ -946,14 +1092,27 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             # 不在 pending 却是 error 的极端情况，仍加入重试
                             pnums.add(pn)
 
-                # ── 2.5) 文档级引擎（MinerU 云）：整文档解析，成功页直接落库 ──
+                # ── 2.5) 文档级引擎（MinerU 云 / Paddle 云）：整文档解析，成功页直接落库 ──
                 if pnums and getattr(ocr, "document_level", False) and ocr.primary_available:
+                    _before = len(pnums)
                     pnums, used_engine = _apply_document_pages(
                         db, ocr.primary, fid, filepath, pnums, results_by_page,
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
                         output_dir=output_dir,
                     )
+                    # 保守策略：整本 0 产出、或剩下一大批页，先换下一家文档级
+                    # 云端，不要立刻丢给本地逐页链（2026-11-26：Paddle 375 页
+                    # 全 500 → 直接 xiaomi 逐页要 17 分钟，用户以为卡死）。
+                    if (_DOC_FALLBACK_MIN_PAGES > 0 and pnums
+                            and (len(pnums) == _before
+                                 or len(pnums) >= _DOC_FALLBACK_MIN_PAGES)):
+                        pnums, used_engine, _tried_doc = _try_document_chain(
+                            db, ocr, fid, filepath, pnums, results_by_page,
+                            render_dpi=render_dpi, total_pages=total_pages,
+                            filename=filename, used_engine=used_engine,
+                            output_dir=output_dir,
+                        )
                 # ── 2.6) 主引擎是文档级且不可用 → 整本改走兜底链 ──
                 # 2026-11-25 重构：逐页主引擎（xf-ocr/xiaomi/paddle）不健康时**不再整本切云端**，
                 # 交给下面的逐页循环由本地链接管（router 已改为本地优先）；只有主引擎
@@ -970,6 +1129,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             if not pnums or not getattr(_doc_engine, "available", False):
                                 continue
                             _doc_eid = getattr(_doc_engine, "engine_id", "document")
+                            _tried_doc.append(_doc_eid)
                             logger.warning("主引擎 %s 无逐页接口且不可用，整本改走 %s",
                                            ocr.primary_engine_id, _doc_eid)
                             pnums, used_engine = _apply_document_pages(
@@ -1136,8 +1296,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         for fut in done:
                             futs.pop(fut, None)
                             p_elapsed = time.time() - page_t0.pop(fut, time.time())
-                            if _skip_requested():
-                                _clear_skip_signal()
+                            if _skip_requested(filepath):
+                                _consume_cancel(filepath)
                                 skip_flag["skip"] = True
                                 for f in futs:
                                     f.cancel()
@@ -1251,7 +1411,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     db, ocr, fid, filepath, error_pages, results_by_page,
                     render_dpi=render_dpi, total_pages=total_pages,
                     filename=filename, used_engine=used_engine,
-                    output_dir=output_dir,
+                    output_dir=output_dir, skip_ids=_tried_doc,
                 )
 
             # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──
@@ -1725,16 +1885,24 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         # MinerU 按提交块计份（190 页/块），Paddle 按页计（单文件 ≤100 页）。
         # 逐页引擎不上传云端、不扣额度。
         primary_id = str(getattr(ocr, "primary_engine_id", "") or "").lower()
-        is_paddle_cloud = "paddle-cloud" in primary_id
+        _primary_eng = getattr(ocr, "primary", None)
+        # 自动分发卡（auto-ocr）：主路径是先 Paddle 云（按页）后 MinerU（按份）。
+        # 预览按**首选**口径估算（识别前无法预知会不会切到第二家），并单独说明；
+        # 只按 primary_id 判断会把 auto 当成"非文档级、非任何一家"，份数/额度全错。
+        _billing = str(getattr(_primary_eng, "billing", "") or "").lower()
+        is_paddle_cloud = (_billing == "pages" or "paddle-cloud" in primary_id)
+        _is_doc_level = bool(_billing or getattr(_primary_eng, "document_level", False)
+                             or "mineru" in primary_id or is_paddle_cloud)
         sec_per_page, hist_runs = history_sec_per_page(db)
         # 切块页数取主引擎自己的 client（MinerU 190 / Paddle 100），
         # 不然预览会拿 190 去解释一个 100 页上限的引擎
-        _chunk_pages = int(getattr(
-            getattr(getattr(ocr, "primary", None), "client", None),
-            "chunk_pages", 0) or 0)
+        _chunk_pages = int(
+            getattr(_primary_eng, "chunk_pages", 0)
+            or getattr(getattr(_primary_eng, "client", None), "chunk_pages", 0)
+            or 0)
         plan = estimate_batch_plan(
             files, file_page_counts,
-            document_level=("mineru" in primary_id or is_paddle_cloud),
+            document_level=_is_doc_level,
             cap=mineru_cap, used=mineru_used,
             chunk_pages=_chunk_pages or None,
             sec_per_page=sec_per_page, history_runs=hist_runs)
@@ -1742,6 +1910,12 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                            else ("chunks" if "mineru" in primary_id else None))
         for line in format_batch_preview(plan):
             print(line, flush=True)
+        _auto_chain = list(getattr(_primary_eng, "document_engines", None) or [])
+        if _auto_chain:
+            print(f"  [自动分发] 云端顺位 "
+                  f"{' → '.join(eid for eid, _ in _auto_chain)}；"
+                  f"上面的份数/页数按首选引擎口径估算，"
+                  f"切到后一家时计费单位会变（按页 → 按份）", flush=True)
         if is_paddle_cloud:
             _chunk = max(1, int(plan.get("chunk_pages") or 100))
             print(f"  [额度] PaddleOCR 云 20,000 页/天（按页计费）；"
@@ -1792,13 +1966,22 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
     fp_index = {fp: i for i, fp in enumerate(files)}
 
     def do(fp):
+        # 记录本线程当前书：引擎的 cancel_check 是无参回调，靠它判断该跳哪一本
+        _TLS.file = norm_file_key(fp)
         # 多文件并发时每线程独立 Rapid 实例，避免 RapidOCR 跨线程共享
         worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
         # 书边界暂停：当前书全部块已落库后才会走到下一本，这里停住不打断在飞块
         if pause is not None:
             pause.wait_if_paused(file=Path(fp).name)
-        if _skip_requested():
-            _clear_skip_signal()
+        if _skip_requested(fp):
+            _consume_cancel(fp)
+            # 落库 skipped：否则 GUI 清单里这本永远停在「剩余」，看不出已取消
+            try:
+                _row = db.get_file_by_path(fp) or {}
+                if _row.get("id"):
+                    db.update_file_status(_row["id"], "skipped")
+            except Exception as e:  # noqa: BLE001 — 状态写入失败不影响跳过
+                logger.warning("标记跳过状态失败（不影响跳过）: %s", e)
             print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
             _status(file=Path(fp).name, stage="跳过", batch=f"{fp_index.get(fp, 0)+1}/{len(files)}")
             return {"file": fp, "skipped": True}
@@ -1806,8 +1989,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         _status(file=Path(fp).name, stage="开始", batch=f"{fp_index.get(fp, 0)+1}/{len(files)}")
         fr = {}
         for st in stages:
-            if _skip_requested():
-                _clear_skip_signal()
+            if _skip_requested(fp):
+                _consume_cancel(fp)
                 print(f"  [SKIP] 跳过文件（环节{st}中）: {Path(fp).name}", flush=True)
                 fr[st] = "skipped_by_user"
                 break
@@ -1989,6 +2172,41 @@ def _create_router_for(card_id, ocr_eng_cfg, cards, *, ocr_cfg,
     return router
 
 
+def _book_page_counts(files) -> dict:
+    """自动分发的粗粒度页数：PDF 读元数据（毫秒级），图片/其他按 1 页。
+
+    只用于负载均衡，不做校验；读不到按 1 页计并告警，不中断批次。
+    """
+    from core.pdf_utils import get_pdf_page_count
+
+    counts: dict[str, int] = {}
+    for p in files:
+        pages = 1
+        if os.path.splitext(str(p))[1].lower() == ".pdf":
+            try:
+                pages = max(1, int(get_pdf_page_count(p) or 1))
+            except Exception as e:  # noqa: BLE001 — 页数只影响分配，不影响识别
+                logger.warning("自动分发：读页数失败，按 1 页计（%s）: %s", p, e)
+        counts[p] = pages
+    return counts
+
+
+def _print_auto_plan(files, mapping, counts, pool):
+    """打印「哪本书给哪个引擎」，让用户一眼看出并发是怎么分的。"""
+    print(f"\n[*] 自动分发：{len(pool)} 条引擎 lane（{' / '.join(pool)}）", flush=True)
+    shown = 0
+    for fp in files:
+        cid = mapping.get(norm_file_key(fp))
+        if not cid:
+            continue
+        if shown >= 20:
+            continue
+        print(f"    {Path(fp).stem[:36]}  {counts.get(fp, 1)} 页 → {cid}", flush=True)
+        shown += 1
+    if len(files) > shown:
+        print(f"    …另有 {len(files) - shown} 本未列出", flush=True)
+
+
 # ═══════════════════════════════════════════════════════════
 #  模型卡片配置读取
 # ═══════════════════════════════════════════════════════════
@@ -2104,7 +2322,9 @@ def _resolve_ocr_card(cards, requested_card_id=None):
     # 短名 → 卡片 id（--primary rapid 这类简写；CLI 示例与手动调用都按短名）
     _short = {"rapid": "rapid-ocr", "xiaomi": "xiaomi-ocr", "xf": "xf-ocr",
               "paddle": "paddleocr", "siliconflow": "siliconflow-ocr",
-              "modelbest": "modelbest-ocr"}
+              "modelbest": "modelbest-ocr",
+              # 自动分发：不选具体引擎，由编排层按书在云端文档级引擎之间分派
+              "auto": "auto-ocr", "auto-dispatch": "auto-ocr"}
     if card_id in _short:
         card_id = _short[card_id]
 
@@ -2226,6 +2446,11 @@ def _resolve_ocr_card(cards, requested_card_id=None):
 def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None):
     """Return the non-secret runtime OCR configuration shown in console and logs."""
     card = engine_meta["card"]
+    auto = engine_meta.get("auto")
+    auto_tail = ""
+    if auto is not None:
+        auto_tail = " auto_chain=" + "/".join(
+            eid for eid, _ in auto.document_engines) if auto.document_engines else " auto_chain=none"
     return (
         f"source={engine_meta['config_source']} "
         f"card_id={card.get('id') or '-'} "
@@ -2234,6 +2459,7 @@ def _format_ocr_config_summary(engine_meta, ocr, rapid_ok, paddle_ok=None):
         f"primary={ocr.primary_engine_id} "
         f"paddle_mid={'ready' if paddle_ok else 'unavailable'} "
         f"rapid_fallback={'ready' if rapid_ok else 'unavailable'}"
+        f"{auto_tail}"
     )
 
 
@@ -2441,6 +2667,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                         paddle_cloud_cfg.get("timeout_cooldown_cap_seconds", 1800.0) or 1800.0),
                     probe_task_timeout_sec=float(
                         paddle_cloud_cfg.get("probe_task_timeout_seconds", 600.0) or 600.0),
+                    # 书内同时在飞的块数（不是书数，也不是页数）。服务端对同账号
+                    # 并发块敏感时可调到 1：4 块会一批一批传，避免一起被判失败。
+                    max_inflight_jobs=int(
+                        paddle_cloud_cfg.get("max_inflight_jobs", 2) or 2),
+                    window_mode=str(
+                        paddle_cloud_cfg.get("window_mode", "barrier") or "barrier"),
                     cancel_check=_skip_requested,
                 )
                 engine_map["paddle-cloud"] = ("paddle-cloud", paddle_cloud_engine)
@@ -2571,6 +2803,44 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         primary = rapid
         primary_id = "rapid"
 
+    # --- 自动分发卡（auto-ocr）：不绑定具体引擎，按书在云端文档级引擎之间分派 ---
+    # 这是**编排层**而不是某家引擎的自动模式：它同时看几家云端的可用性与额度冷却，
+    # 逐页兜底仍交给下面的本地链（不在这里重写质量门/熔断，避免两套语义）。
+    # 分发规则与依据见 core/auto_dispatch.py 顶部说明。
+    auto_engine = None
+    if card_id == "auto-ocr" or bool((card.get("extra") or {}).get("auto_dispatch")):
+        _auto_cfg = ocr_eng_cfg.get("auto_dispatch", {}) or {}
+        _auto_order = (_auto_cfg.get("document_order")
+                       or (card.get("extra") or {}).get("document_order")
+                       # 顺位依据：Paddle 按页计费(20000 页/天)、无 pending 卡死史；
+                       # MinerU 按份计费(5000 份/天)、表格质量好但有整夜 pending 史
+                       or ["paddle-cloud", "mineru-ocr"])
+        _auto_aliases = {"paddle": "paddle-cloud", "paddlecloud": "paddle-cloud",
+                         "mineru": "mineru-ocr"}
+        _auto_docs: list[tuple[str, Any]] = []
+        for _cid in _auto_order:
+            _key = _auto_aliases.get(str(_cid), str(_cid))
+            _hit = engine_map.get(_key)
+            if not _hit:
+                logger.info("自动分发：文档级引擎 %s 未配置/未构建成功，跳过", _cid)
+                continue
+            _eid, _eng = _hit
+            if _eng is None or not getattr(_eng, "document_level", False):
+                logger.warning("自动分发：%s 不是文档级引擎，忽略", _cid)
+                continue
+            if all(_eng is not eng for _, eng in _auto_docs):
+                _auto_docs.append((_eid, _eng))
+        auto_engine = AutoDispatchEngine(_auto_docs)
+        if _auto_docs:
+            primary = auto_engine
+            primary_id = "auto"
+            logger.info("自动分发：云端文档级顺序 %s",
+                        " → ".join(eid for eid, _ in _auto_docs))
+        else:
+            # 一家云端都没配：不假装有云端，退回逐页链（与旧行为一致，不阻断批次）
+            logger.warning("自动分发：没有任何可用的云端文档级引擎（缺 Key），"
+                           "本次退回逐页链，主引擎=%s", primary_id)
+
     # --- Fallback: Xiaomi-OCR-0 → PaddleOCR → Rapid（顺序可配） ---
     fallback_order = ocr_eng_cfg.get("fallback_order") or _DEFAULT_FALLBACK_ORDER
     if not isinstance(fallback_order, (list, tuple)):
@@ -2664,6 +2934,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         "rapid_enabled": rapid_enabled,
         "paddle_enabled": paddle_enabled,
         "paddle": paddle_engine,
+        # 自动分发卡的候选链（None = 非自动分发模式），诊断日志用
+        "auto": auto_engine,
     }
 
 
@@ -2851,6 +3123,10 @@ def main():
     p.add_argument("--primary", help="覆盖 slots.ocr 的 OCR 卡片 ID，仅影响本进程（等价 --ocr-card，优先级更高）")
     p.add_argument("--file-engines",
                    help="按书选模型清单 JSON（路径 → 卡片 id）；不传=整批同一张卡")
+    p.add_argument("--auto-lanes", nargs="?", const=4, type=int, default=None,
+                   metavar="N",
+                   help="自动分发并发：按书把文件分给 N 个不同引擎并行（默认 4，"
+                        "0/不传=关闭）。显式清单/行级选择仍然优先")
     p.add_argument("--pause-granularity", default="book", choices=["book"],
                    help="暂停粒度：book（一本书全部块落库后才停，目前仅支持）")
     p.add_argument("--batch-id", help="批次标识（默认按输入目录名生成）；落库 files.batch_id 并隔离日志文件")
@@ -2975,13 +3251,25 @@ def main():
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
+    # 文档级主引擎失败后「换下一家云端」的页数阈值（0 = 关闭短路，直接逐页）
+    global _DOC_FALLBACK_MIN_PAGES
+    _DOC_FALLBACK_MIN_PAGES = max(
+        0, int(ocr_cfg.get("document_fallback_min_pages", 50) or 0))
     # 按书选模型：先解析/校验 manifest。未知卡片/非法 JSON 一律不处理任何文件。
-    lanes_mode = bool(args.file_engines)
+    # 自动分发（--auto-lanes N）：不写清单也能按书分给 N 个不同引擎并行——
+    # 并发单位是**书**，同一账号仍由 DocumentWindow 保证一次一本。
+    auto_lanes = 0
+    if args.auto_lanes is not None:
+        try:
+            auto_lanes = max(0, int(args.auto_lanes))
+        except (TypeError, ValueError):
+            auto_lanes = 0
+    lanes_mode = bool(args.file_engines) or auto_lanes > 0
     manifest_map: dict[str, str] = {}
     shared_engines: dict = {}          # 多卡 router 共享本地引擎实例
     default_card = (args.primary or args.ocr_card
                     or ((cards or {}).get("slots") or {}).get("ocr"))
-    if lanes_mode:
+    if args.file_engines:
         try:
             m_default, manifest_map = read_engine_manifest(args.file_engines)
         except ValueError as exc:
@@ -3100,6 +3388,47 @@ def main():
                            "batch_id": batch_id,
                            "primary": args.primary or args.ocr_card},
                  stages=stages, file_count=len(files))
+    # 自动分发：把书分到不同引擎，4 本同时跑（并发单位是书）。
+    # 分配结果是「本次运行」的：不写 files.ocr_card，否则下次重跑会把上一轮
+    # 的自动分配当成用户手选、再也无法重新均衡；用户手选走 manifest 行级覆盖。
+    auto_map: dict[str, str] = {}
+    auto_counts: dict[str, int] = {}
+    auto_pool: list[str] = []
+    if auto_lanes > 0:
+        # 只按 Key 筛还不够：云端引擎可能正在冷却/熔断（如 Paddle 服务端
+        # 持续 500）。分给冷却中的引擎，那本书会整本掉到本地逐页，几百页
+        # 白等十几分钟。这里按速度序探测 primary_available（含冷却与熔断），
+        # 跳过不可用的，多探一个备胎。router 会进缓存，lane 阶段直接复用。
+        # 候选顺序可由 config ocr.engines.auto_dispatch.lane_order 覆盖：
+        # 某家云端故障时把它从列表删掉即可止损，不用改代码。
+        _lane_order = (ocr_eng_cfg.get("auto_dispatch") or {}).get("lane_order")
+        auto_pool = []
+        for _cid in ready_auto_pool(order=_lane_order, max_lanes=auto_lanes + 1,
+                                    cards=cards):
+            try:
+                _r = _create_router_for(_cid, ocr_eng_cfg, cards, ocr_cfg=ocr_cfg,
+                                        shared_engines=shared_engines)
+                _ok = bool(_r.primary_available)
+            except Exception as e:  # noqa: BLE001 — 单卡探测失败不该中断批次
+                logger.warning("自动分发：探测引擎 %s 失败，跳过（%s）", _cid, e)
+                _ok = False
+            if _ok:
+                auto_pool.append(_cid)
+            else:
+                print(f"   自动分发: 跳过暂不可用引擎 {_cid}"
+                      f"（缺 Key / 冷却中 / 熔断）", flush=True)
+            if len(auto_pool) >= auto_lanes:
+                break
+        if not auto_pool:
+            print("   [!] 自动分发：没有可用引擎，本批退回单卡模式", flush=True)
+            auto_lanes = 0
+            lanes_mode = bool(args.file_engines)
+        else:
+            print(f"   自动分发: 统计页数（{len(files)} 本）...", flush=True)
+            auto_counts = _book_page_counts(files)
+            auto_map = assign_books_to_engines(files, auto_pool, auto_counts)
+            _print_auto_plan(files, auto_map, auto_counts, auto_pool)
+
     # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
     # 每本书的卡片优先级：manifest > files.ocr_card（续跑沿用上次） > 批默认。
@@ -3110,11 +3439,15 @@ def main():
             _fid = _fr.get("id")
             if _fid:
                 db.set_file_batch(_fid, batch_id)
-            _db_card = db.get_file_engine(_fid) if _fid else None
-            _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
-                     if (lanes_mode or _db_card) else None)
-            if _card and _fid:
-                db.set_file_engine(_fid, _card)
+            _manifest_card = (manifest_map or {}).get(norm_file_key(_fp))
+            if auto_map:
+                _card = _manifest_card or auto_map.get(norm_file_key(_fp))
+            else:
+                _db_card = db.get_file_engine(_fid) if _fid else None
+                _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
+                         if (lanes_mode or _db_card) else None)
+                if _card and _fid:
+                    db.set_file_engine(_fid, _card)
             resolved.append((_fp, _card))
     except Exception as e:
         logger.warning("写入批次标识/按书选模型失败（不影响处理）: %s", e)
@@ -3171,6 +3504,13 @@ def main():
     if lanes_mode:
         # 单进程 lane：每个卡片一条 lane；文档 lane 一次一本书，逐页 lane 可并行。
         groups = group_files_by_card(resolved, default_card)
+        if auto_map:
+            # 每条 lane 内大书先跑：整批完成时间取决于最慢 lane 的尾部，先啃大的。
+            groups = {card: sorted(paths, key=lambda p: auto_counts.get(p, 1),
+                                  reverse=True)
+                      for card, paths in groups.items()}
+            logger.info("自动分发分组: %s",
+                        {k: len(v) for k, v in groups.items()})
         routers = {
             _card: _create_router_for(_card, ocr_eng_cfg, cards, ocr_cfg=ocr_cfg,
                                       shared_engines=shared_engines)

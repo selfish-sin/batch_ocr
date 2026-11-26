@@ -63,6 +63,8 @@ class DocumentOcrBranchTests(unittest.TestCase):
 
     def _run_recognize(self, engine):
         pdf = os.path.join(self.tmp, "book.pdf")
+        router = (engine if isinstance(engine, OCREngineRouter)
+                  else _make_router(engine))
         # 真实文件不需要存在：get_file_type 只认扩展名，页数/分类/渲染全 mock
         with patch("main.get_file_type", return_value="pdf"), \
              patch("main.get_pdf_page_count", return_value=3), \
@@ -73,7 +75,7 @@ class DocumentOcrBranchTests(unittest.TestCase):
              patch("main._is_blank_page", return_value=False), \
              patch("main.is_low_quality_image", return_value=False):
             fid, _all_text, stats = main.run_recognize(
-                self.db, _make_router(engine), pdf, self.tmp, max_retries=0)
+                self.db, router, pdf, self.tmp, max_retries=0)
         return fid, stats
 
     def test_doc_pages_written_empty_page_falls_to_per_page(self):
@@ -140,6 +142,58 @@ class DocumentOcrBranchTests(unittest.TestCase):
             self.assertEqual(p["ocr_status"], "done")
             self.assertEqual(p["ocr_engine"], "fake-doc")
         self.assertEqual(stats["errors"], [])
+
+    def test_doc_total_failure_switches_to_document_fallback(self):
+        """主引擎整本 0 产出 → 先换下一家文档级云端，而不是直接逐页。
+
+        2026-11-26：Paddle 375 页全 500 后直接掉 xiaomi 逐页，17 分钟才出结果。
+        """
+        primary = FakeDocEngine({
+            "ok": False, "pages": {},
+            "errors": {pn: "server_error: HTTP 500" for pn in (1, 2, 3)},
+            "engine": "paddle-cloud",
+        })
+        fallback = FakeDocEngine({
+            "ok": True, "pages": {1: "m1", 2: "m2", 3: "m3"},
+            "errors": {}, "engine": "mineru",
+        })
+        fallback.engine_id = "mineru"
+        router = OCREngineRouter(
+            rapid_engine=None, primary_engine=primary,
+            primary_engine_id="paddle-cloud", fallback_engines=[],
+            document_fallback=[fallback])
+        fid, _stats = self._run_recognize(router)
+
+        self.assertEqual(len(primary.ocr_document_calls), 1)
+        self.assertEqual(len(fallback.ocr_document_calls), 1,
+                         "整本 0 产出应换下一家文档级云端")
+        self.assertEqual(fallback.ocr_document_calls[0][1], [1, 2, 3],
+                         "只传剩余未完成页，不重复上传")
+        self.assertEqual(primary.ocr_image_calls, 0)
+        self.assertEqual(fallback.ocr_image_calls, 0,
+                         "云端换成功就不该再走逐页")
+        for pn in (1, 2, 3):
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "mineru")
+
+    def test_rescue_skips_engine_already_tried(self):
+        """2.7 兜底救援不能重复试 2.5 已整本试过的同一家（MinerU pending 时白等两轮）。"""
+        tried = FakeDocEngine({"ok": True, "pages": {}, "errors": {},
+                               "engine": "mineru"})
+        tried.engine_id = "mineru"
+        primary = FakeDocEngine({"ok": True, "pages": {}, "errors": {},
+                                 "engine": "paddle-cloud"})
+        router = OCREngineRouter(
+            rapid_engine=None, primary_engine=primary,
+            primary_engine_id="paddle-cloud", fallback_engines=[],
+            document_fallback=[tried])
+        pdf = os.path.join(self.tmp, "book.pdf")
+        fid = self.db.add_file(pdf, total_pages=3)["id"]
+        res, _used = main._rescue_with_document_fallback(
+            self.db, router, fid, pdf, [1, 2], {}, 150, 3, "book",
+            "paddle-cloud", skip_ids=["mineru"])
+        self.assertEqual(res, [1, 2])
+        self.assertEqual(tried.ocr_document_calls, [],
+                         "本次已试过的引擎不能再传一遍")
 
     def test_doc_branch_skipped_without_document_level(self):
         engine = FakeDocEngine({
