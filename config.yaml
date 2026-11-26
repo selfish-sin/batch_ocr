@@ -82,7 +82,10 @@ ocr:
       # 大书（>300 页）优先给文档级云；只有队列里剩下的全是这种书时，
       # 空闲的逐页 lane 才兜底领一本——保证每家云都有活干、不空转。
       # 某家云端临时故障就把它从这行删掉；缺 Key / 冷却中的卡运行期还会自动跳过。
-      lane_order: ["mineru-ocr", "xf-ocr", "modelbest-ocr", "siliconflow-ocr"]
+      # 2026-11-26 23:06 实测：api.siliconflow.cn 单页请求 60s 读超时 → 冷却 →
+      # 熔断，它接的那本 303 页被路由甩给本地小米逐页兜底，整批被拖成龟速。
+      # 网络/Key 恢复后把 "siliconflow-ocr" 加回行尾即可（一行）。
+      lane_order: ["mineru-ocr", "xf-ocr", "modelbest-ocr"]
       # 书级并发上限：选 auto-ocr 时最多同时跑几本（界面「同时跑几本书」）。
       # 实际并发 = min(界面上限, 可用引擎数)；池里只有一家时退回单卡模式。
       max_lanes: 4
