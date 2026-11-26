@@ -550,8 +550,19 @@ class AutoBookQueue:
                  for p in (files or []) if str(p or "").strip()]
         items.sort(key=lambda x: x[1], reverse=True)  # 大书先出队，快引擎先吃
         self._items: List[Tuple[str, int]] = items
+        self._pages: Dict[str, int] = dict(items)
         self._total = len(items)
         self._lock = threading.Lock()
+
+    def put_back(self, path: str) -> None:
+        """把领到的书放回队列（引擎临时不可用时用，别让一本书跟着废 lane 耗掉）。"""
+        key = str(path or "")
+        if not key:
+            return
+        with self._lock:
+            pages = self._pages.get(key, 1)
+            self._items.append((key, pages))
+            self._items.sort(key=lambda x: x[1], reverse=True)
 
     def __len__(self) -> int:
         with self._lock:

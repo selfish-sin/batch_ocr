@@ -2382,6 +2382,17 @@ def _drain_output_futures(results):
             r["error"] = r.get("error") or res["error"]
 
 
+def _router_ready(ocr) -> bool:
+    """这台 router 的主引擎当下是否可用（缺 Key / 冷却 / 熔断 = 不可用）。
+
+    只读探针，异常时按「可用」处理——调度层不替路由层做健康判定。
+    """
+    try:
+        return bool(getattr(ocr, "primary_available", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def run_auto_lanes(db, routers, groups, queue, lane_cards, output_dir, *,
                    default_router, stages=None, workers=1, pause=None,
                    output_pool=None, **kwargs):
@@ -2425,11 +2436,23 @@ def run_auto_lanes(db, routers, groups, queue, lane_cards, output_dir, *,
                     results.extend(part)
             cap = auto_lane_page_cap(card_id)
             while True:
+                # 引擎当下不可用（缺 Key / 冷却 / 熔断）就别领书：领了也会被
+                # 路由甩给本地兜底，一本 300 页逐页跑成几十页的龟速，看起来
+                # 像「卡住」。把书留给其他 lane（坑点 78）。
+                if not _router_ready(ocr):
+                    logger.warning("lane %s 主引擎当前不可用，本 lane 收工"
+                                   "（书留给其他引擎）", card_id)
+                    break
                 book = queue.take(card_id, cap)
                 if book is None:
                     break
                 logger.info("动态取书: %s 领到 %s", card_id,
                             os.path.basename(book))
+                if not _router_ready(ocr):
+                    queue.put_back(book)
+                    logger.warning("lane %s 领书时引擎刚转为不可用，%s 已放回队列",
+                                   card_id, os.path.basename(book))
+                    break
                 part = run_workflow(
                     db, ocr, [book], output_dir, stages=stages, workers=1,
                     pause=pause, output_pool=output_pool,

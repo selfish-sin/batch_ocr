@@ -338,6 +338,13 @@ class AutoBookQueueTests(unittest.TestCase):
         self.assertEqual(q.take("modelbest-ocr"), "big.pdf")
         self.assertIsNone(q.take("modelbest-ocr"), "领完就收工")
 
+    def test_put_back_restores_book_with_pages(self):
+        """引擎临时不可用：放回去的书必须还能被别人领，且页数不丢。"""
+        q = AutoBookQueue(["a.pdf"], {"a.pdf": 200})
+        assert q.take("xf-ocr") == "a.pdf"
+        q.put_back("a.pdf")
+        assert q.take("mineru-ocr") == "a.pdf"
+
     def test_cap_boundary_is_inclusive(self):
         q = AutoBookQueue(["edge.pdf"], {"edge.pdf": AUTO_LANE_PAGE_CAP})
         self.assertEqual(q.take("modelbest-ocr"), "edge.pdf")

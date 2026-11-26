@@ -1862,6 +1862,16 @@ class BatchOCRGUI:
         )
         self.progress_label.pack(fill="x")
 
+        # 并行明细：4 条 lane 同时跑时，单个「文本识别 17/375」看不出整体，
+        # 用户会以为只跑了一本（2026-11-26 实测反馈）。这里把每本的在跑进度
+        # 并排列出来，一眼看到「并行 4 本」。
+        self._parallel_var = tk.StringVar(value="")
+        self._parallel_label = tk.Label(
+            body, textvariable=self._parallel_var, anchor="w", justify="left",
+            bg=T.SURFACE, fg=T.ACCENT, font=self._font(8), wraplength=780,
+        )
+        self._parallel_label.pack(fill="x", pady=(2, 0))
+
         sr = tk.Frame(m, bg=T.BG)
         sr.pack(fill="x", pady=(0, 6))
         self.status_var = tk.StringVar(value="就绪")
@@ -3752,6 +3762,60 @@ class BatchOCRGUI:
         if prog is not None:
             prog.config(text=pages or "")
 
+    # ── 并行明细（自动分发 4 条 lane 时，让「同时跑几本」看得见）──────────
+    def _note_live_book(self, filename, pages="", engine=""):
+        """记录／刷新一本正在跑的书（由 stdout 的 file+pages+engine 事件驱动）。"""
+        if not filename:
+            return
+        live = getattr(self, "_live_books", None)
+        if live is None:
+            live = self._live_books = {}
+        item = live.setdefault(filename, {"pages": "", "engine": ""})
+        if pages:
+            item["pages"] = pages
+        if engine:
+            item["engine"] = engine
+        self._refresh_parallel_line()
+
+    def _drop_live_book(self, filename):
+        live = getattr(self, "_live_books", None)
+        if live and filename in live:
+            live.pop(filename, None)
+            self._refresh_parallel_line()
+
+    def _refresh_parallel_line(self):
+        var = getattr(self, "_parallel_var", None)
+        if var is None:
+            return
+        live = getattr(self, "_live_books", None) or {}
+        if not live:
+            var.set("")
+            return
+        names = {
+            "mineru-ocr": "MinerU", "mineru": "MinerU",
+            "xf-ocr": "讯飞", "modelbest-ocr": "ModelBest",
+            "modelbest": "ModelBest", "siliconflow-ocr": "硅基",
+            "siliconflow": "硅基", "xiaomi-ocr": "本地", "xiaomi": "本地",
+            "paddleocr": "PaddleOCR", "paddleocr-vl": "PaddleOCR",
+            "rapid-ocr": "RapidOCR", "rapid": "RapidOCR",
+            "pdf_text": "文本层", "auto": "自动", "auto-ocr": "自动",
+        }
+        parts = []
+        for fname, it in list(live.items())[:6]:
+            stem = os.path.splitext(os.path.basename(fname))[0]
+            if len(stem) > 14:
+                stem = stem[:14] + "…"
+            eng = names.get(it.get("engine") or "", it.get("engine") or "…")
+            parts.append(f"{stem} {it.get('pages') or '…'} · {eng}")
+        extra = f" 等 {len(live)} 本" if len(live) > 6 else ""
+        var.set(f"并行 {len(live)} 本：{' ｜ '.join(parts)}{extra}")
+
+    def _reset_live_books(self):
+        self._live_books = {}
+        var = getattr(self, "_parallel_var", None)
+        if var is not None:
+            var.set("")
+
     def _sync_task_items_with_db(self):
         """任务清单与 db 对齐：pending 项若在库里已 done/error，同步为对应状态。
 
@@ -3973,6 +4037,7 @@ class BatchOCRGUI:
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
                           "degraded": 0, "calls": 0, "cache_hits": 0}
+        self._reset_live_books()
         # 本批「需人工复核」书目明细（结算页直接呈现，不用翻日志）
         self._review_books = []
         if self._notifier is not None:
@@ -4302,12 +4367,15 @@ class BatchOCRGUI:
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "running"))
             elif stage == "完成":
                 self.root.after(0, lambda f=fname: self._update_task_status(f, "done"))
+                self.root.after(0, lambda f=fname: self._drop_live_book(f))
             elif stage == "失败":
                 self.root.after(0, lambda f=fname, r=reason:
                                 self._update_task_status(f, "error", reason=r))
+                self.root.after(0, lambda f=fname: self._drop_live_book(f))
             elif stage == "跳过":
                 self.root.after(0, lambda f=fname, r=reason:
                                 self._update_task_status(f, "skipped", reason=r))
+                self.root.after(0, lambda f=fname: self._drop_live_book(f))
 
         # 每行页级进度（预检/文本识别事件自带 file + pages="x/y"，多文件并发各行独立）
         if fname and self._task_items:
@@ -4315,6 +4383,12 @@ class BatchOCRGUI:
             if pages and stage in ("预检", "文本识别"):
                 self.root.after(0, lambda f=fname, p=pages:
                                 self._update_task_progress(f, p))
+            # 并行明细：lane 并发时每条事件都带自己的 file/engine，
+            # 攒成一行「并行 N 本：书名 页进度 · 引擎」。
+            _eng = data.get("engine", "")
+            if pages or _eng:
+                self.root.after(0, lambda f=fname, p=pages, en=_eng:
+                                self._note_live_book(f, p, en))
 
         stage = data.get("stage", "")
         # 云端解析 = 文档级引擎（MinerU）的整本上传阶段，仍属「文本识别」环节
