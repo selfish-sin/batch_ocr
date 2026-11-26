@@ -190,10 +190,12 @@ def _auto_lane_count():
 #   workers        = 同时处理几个文件（main.py --workers）
 #   ocr_workers    = 单个文件内同时识别几页（main.py --ocr-workers，仅本地逐页引擎）
 _CONC_PRESETS = (
-    {"label": "最稳（推荐）", "cloud_inflight": 1, "workers": 1, "ocr_workers": 1,
-     "hint": "云端严格串行（前一个返回结果才传下一个），一次只跑 1 本"},
-    {"label": "快一点", "cloud_inflight": 1, "workers": 2, "ocr_workers": 2,
-     "hint": "上传仍串行，同时跑 2 本、单页并发 2"},
+    {"label": "自动分发（推荐）", "cloud_inflight": 2, "workers": 4,
+     "ocr_workers": 1,
+     "hint": "4 家云各跑一本（谁先跑完谁领下一本），每家最多 2 个任务在飞"},
+    {"label": "最稳（一收一出）", "cloud_inflight": 1, "workers": 1,
+     "ocr_workers": 1,
+     "hint": "同一账号前一个任务返回结果才传下一个，一次只跑 1 本"},
     {"label": "只跑本地", "cloud_inflight": 1, "workers": 2, "ocr_workers": 4,
      "hint": "不用云端、全本地引擎时用：2 本并行、单页并发 4"},
     {"label": "自定义", "cloud_inflight": 0, "workers": 0, "ocr_workers": 0,
@@ -848,9 +850,9 @@ class BatchOCRGUI:
         #   cloud_inflight → --cloud-inflight   同一云端账号同时上传任务数
         #   workers        → --workers          同时处理几个文件
         #   ocr_workers    → --ocr-workers      单个文件内同时识别几页（本地逐页引擎）
-        self.workers_var = tk.IntVar(value=1)        # 文件级并发：多 PDF 同时处理
+        self.workers_var = tk.IntVar(value=4)        # 同时跑几本书（自动分发时 = lane 数）
         self.ocr_workers_var = tk.IntVar(value=1)    # 页面级 OCR 并发（随 OCR 卡片联动）
-        self.cloud_inflight_var = tk.IntVar(value=1)  # 同账号在飞任务数（默认严格串行）
+        self.cloud_inflight_var = tk.IntVar(value=2)  # 同一账号在飞任务数（1=严格一收一出）
         self.out_md_var = tk.BooleanVar(value=True)
         # EPUB 默认勾选（2026-10-10 起，恢复默认产出）：原先因「章节 XHTML 不合法
         # → 整章降级为纯文本、丢格式」而默认关闭；表格 thead 重复包裹（epubcheck
@@ -1600,13 +1602,13 @@ class BatchOCRGUI:
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
         self.cloud_inflight_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row1, text="同一云端账号同时上传几个任务  ·  1=严格串行："
-                            "前一个返回结果后才传下一个（推荐）",
+        tk.Label(row1, text="同一云端账号同时上传几个任务  ·  1=严格一收一出："
+                            "前一个返回结果后才传下一个  ·  默认 2",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
 
         # 旋钮 2：同时处理几个文件
         row2 = tk.Frame(body, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
-        tk.Label(row2, text="同时处理", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+        tk.Label(row2, text="同时跑", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.workers_spin = tk.Spinbox(
             row2, from_=1, to=8, width=3, textvariable=self.workers_var,
@@ -1615,7 +1617,7 @@ class BatchOCRGUI:
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
         self.workers_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row2, text="同时处理几本书  ·  上传仍由上一行串行控制",
+        tk.Label(row2, text="同时跑几本书  ·  自动分发时 = 几条 lane（4 家云各一本）",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
@@ -4206,11 +4208,14 @@ class BatchOCRGUI:
         # 行级手选仍然优先（manifest 覆盖），这里只给「跟随默认」的书开并发。
         dispatched_card = (batch_card or ocr_card_id or "").strip()
         if dispatched_card in ("auto", "auto-ocr"):
-            lanes = _auto_lane_count()
+            # 「同时跑几本书」= 自动分发时的 lane 数：用户把 4 调成 2 就真的只开
+            # 2 条 lane（上限仍是可用引擎数），不再出现「界面调了没反应」。
+            lanes = min(max(1, int(self.workers_var.get() or 1)),
+                        _auto_lane_count())
             if lanes > 1:
                 cmd.extend(["--auto-lanes", str(lanes)])
                 self._append_log(
-                    f"  自动分发: {lanes} 条引擎 lane 并行（按书分配，同账号仍串行）\n",
+                    f"  自动分发: {lanes} 条 lane 动态取书（跑完一本领下一本）\n",
                     "info")
         return cmd
 
@@ -6071,8 +6076,20 @@ class BatchOCRGUI:
             ocr_text = "1（云端整本上传，固定）"
         else:
             ocr_text = str(ocr_w)
-        upload_text = ("严格串行（一次只传 1 个）" if inflight <= 1
-                       else f"最多 {inflight} 个同时传")
+        upload_text = ("严格一收一出（一次只传 1 个）" if inflight <= 1
+                       else f"每家最多 {inflight} 个在飞")
+        lanes = 0
+        try:
+            if (self._primary_card_id() or "").strip() in ("auto", "auto-ocr"):
+                lanes = min(workers, _auto_lane_count())
+        except Exception:
+            lanes = 0
+        if lanes > 1:
+            lane_text = f"自动分发 {lanes} 条 lane（4 家云各领一本，跑完再领）"
+        elif (self._primary_card_id() or "").strip() in ("auto", "auto-ocr"):
+            lane_text = "自动分发（可用引擎不足，实际串行）"
+        else:
+            lane_text = f"同时跑 {workers} 本"
         try:
             self._ocr_workers_hint.config(
                 text=("单个文件内同时识别几页  ·  当前主引擎整本上传，此项固定 1"
@@ -6083,7 +6100,7 @@ class BatchOCRGUI:
             pass
         try:
             self._conc_effective.config(
-                text=f"本次生效：上传 {upload_text}  ·  同时处理 {workers} 本  ·  "
+                text=f"本次生效：上传 {upload_text}  ·  {lane_text}  ·  "
                      f"单页并发 {ocr_text}")
         except Exception:
             pass
