@@ -3484,9 +3484,6 @@ class BatchOCRGUI:
         rm_btn.pack(side="right")
         # 行尾按钮两种语义：队列里 = 从清单删除；已提交批次 = 单独取消这一本
         rm_btn.bind("<Button-1>", lambda e, n=name: self._on_row_action(n))
-        progress_lbl = tk.Label(row, text="", anchor="e", bg=T.SURFACE,
-                                fg=T.MUTED, font=self._font(8))
-        progress_lbl.pack(side="right", padx=(0, 6))
         # 行级 OCR 卡片：默认「跟随默认」；只锁已提交给子进程的行。
         opts = self._task_card_options()
         label_by_id = {cid: label for label, cid in opts}
@@ -3507,7 +3504,6 @@ class BatchOCRGUI:
         self._task_items[name] = {"icon": icon_lbl, "name": name_lbl,
                                   "status": "pending", "row": row,
                                   "rm_btn": rm_btn, "path": path,
-                                  "progress": progress_lbl,
                                   "follow_label": opts[0][0],
                                   "card_var": card_var, "card_combo": card_combo}
         card_combo.bind("<<ComboboxSelected>>",
@@ -3775,16 +3771,7 @@ class BatchOCRGUI:
             pass
         self._reason_tip = tip
 
-    def _update_task_progress(self, filename, pages):
-        """更新单行的页级进度文字（如 120/320）。"""
-        item = self._task_items.get(self._resolve_task_name(filename) or filename)
-        if not item:
-            return
-        prog = item.get("progress")
-        if prog is not None:
-            prog.config(text=pages or "")
-
-    # ── 并行明细（自动分发 4 条 lane 时，让「同时跑几本」看得见）──────────
+    # ── 并行明细（自动分发多条 lane 时，让「同时跑几本」看得见）──────────
     def _note_live_book(self, filename, pages="", engine=""):
         """记录／刷新一本正在跑的书（由 stdout 的 file+pages+engine 事件驱动）。"""
         if not filename:
@@ -3797,6 +3784,14 @@ class BatchOCRGUI:
             item["pages"] = pages
         if engine:
             item["engine"] = engine
+        # 行首转圈：有的引擎首个事件不是「开始」（MinerU 先报预检/云端解析），
+        # 只靠 stage="开始" 会漏掉那一行 → 用「有实时进度」反推它在跑。
+        key = self._resolve_task_name(filename) or filename
+        row = (getattr(self, "_task_items", None) or {}).get(key)
+        if row is not None and row.get("status") != "running":
+            row["status"] = "running"
+            self._set_task_icon(row, "running")
+            self._start_spinner()
         self._refresh_parallel_line()
 
     def _drop_live_book(self, filename):
@@ -4398,14 +4393,11 @@ class BatchOCRGUI:
                                 self._update_task_status(f, "skipped", reason=r))
                 self.root.after(0, lambda f=fname: self._drop_live_book(f))
 
-        # 每行页级进度（预检/文本识别事件自带 file + pages="x/y"，多文件并发各行独立）
+        # 并行明细：lane 并发时每条事件都带自己的 file / engine，
+        # 攒成一行「并行 N 本：书名 页进度 · 引擎」。行内不再写页数——
+        # 行首转圈 + 这一行就够，行尾数字反而占宽度（用户 2026-11-26 反馈）。
         if fname and self._task_items:
             pages = data.get("pages", "")
-            if pages and stage in ("预检", "文本识别"):
-                self.root.after(0, lambda f=fname, p=pages:
-                                self._update_task_progress(f, p))
-            # 并行明细：lane 并发时每条事件都带自己的 file/engine，
-            # 攒成一行「并行 N 本：书名 页进度 · 引擎」。
             _eng = data.get("engine", "")
             if pages or _eng:
                 self.root.after(0, lambda f=fname, p=pages, en=_eng:
