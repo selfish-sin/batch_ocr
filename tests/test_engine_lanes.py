@@ -1,5 +1,6 @@
 """文档级上传窗口 / 书级暂停 / 按书选模型 基元测试（不联网）。"""
 
+import json
 import os
 import tempfile
 import threading
@@ -8,9 +9,11 @@ import unittest
 from unittest import mock
 
 from core.engine_lanes import (DocumentWindow, OutputPool, PauseController,
-                               WindowRegistry, WindowStopped,
+                               WindowRegistry, WindowStopped, assign_books_to_engines,
+                               auto_card_ready, auto_pool_cards,
                                group_files_by_card, norm_file_key,
-                               read_engine_manifest, resolve_card_for)
+                               read_engine_manifest, ready_auto_pool,
+                               resolve_card_for)
 from core.paddleocr_api import PaddleApiError, PaddleOCRClient
 
 
@@ -267,6 +270,137 @@ class LaneWiringTests(unittest.TestCase):
         self.assertEqual(by_engine["page"][2], 4, "逐页 lane 用 --workers")
         self.assertTrue(all(c[3] == "POOL" for c in calls), "共享输出池")
         self.assertEqual(len(results), 3)
+
+
+class AutoDispatchTests(unittest.TestCase):
+    """自动分发：大书先分、给最轻的引擎；没 Key 的卡不进池。"""
+
+    CARDS = {"visual_cards": [
+        {"id": "paddle-cloud", "is_local": False},
+        {"id": "mineru-ocr", "is_local": False},
+        {"id": "xf-ocr", "is_local": False},
+        {"id": "xiaomi-ocr", "is_local": True,
+         "extra": {"local_server": True}},
+        {"id": "paddleocr", "is_local": True},
+    ]}
+
+    def test_book_per_engine_not_page(self):
+        """4 本书 → 4 张不同卡：这就是「4 本同时跑」的分配。"""
+        files = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]
+        pool = ["paddle-cloud", "mineru-ocr", "xf-ocr", "xiaomi-ocr"]
+        mapping = assign_books_to_engines(
+            files, pool, {"a.pdf": 400, "b.pdf": 300, "c.pdf": 200, "d.pdf": 100})
+        self.assertEqual(sorted(mapping.values()), sorted(pool),
+                         "4 本应各占一条 lane")
+
+    def test_large_book_goes_to_fast_engine(self):
+        mapping = assign_books_to_engines(
+            ["big.pdf", "small.pdf"], ["paddle-cloud", "xiaomi-ocr"],
+            {"big.pdf": 600, "small.pdf": 50})
+        self.assertEqual(mapping[norm_file_key("big.pdf")], "paddle-cloud")
+        self.assertEqual(mapping[norm_file_key("small.pdf")], "xiaomi-ocr")
+
+    def test_load_weight_keeps_lanes_balanced(self):
+        """300/200/100 三本、两条 lane：大书不能全压在快引擎上。"""
+        mapping = assign_books_to_engines(
+            ["a.pdf", "b.pdf", "c.pdf"], ["paddle-cloud", "xf-ocr"],
+            {"a.pdf": 300, "b.pdf": 200, "c.pdf": 100})
+        self.assertEqual(mapping[norm_file_key("a.pdf")], "paddle-cloud")
+        self.assertEqual(mapping[norm_file_key("b.pdf")], "xf-ocr")
+        self.assertEqual(mapping[norm_file_key("c.pdf")], "paddle-cloud")
+
+    def test_pool_truncates_to_max_lanes(self):
+        self.assertEqual(auto_pool_cards(max_lanes=2),
+                         ["paddle-cloud", "mineru-ocr"])
+        self.assertEqual(len(auto_pool_cards(max_lanes=0)), 1,
+                         "max_lanes 非法/0 时至少保留一条")
+
+    def test_card_ready_requires_key_for_cloud(self):
+        self.assertTrue(auto_card_ready("xiaomi-ocr", self.CARDS, env={}))
+        self.assertFalse(auto_card_ready("paddle-cloud", self.CARDS, env={}))
+        self.assertTrue(auto_card_ready("paddle-cloud", self.CARDS,
+                                        env={"PADDLEOCR_API_TOKEN": "k"}))
+        self.assertTrue(auto_card_ready("mineru-ocr", self.CARDS,
+                                        env={"MINERU_API_KEYS": "k1,k2"}))
+        self.assertFalse(auto_card_ready("no-such-card", self.CARDS, env={}))
+
+    def test_ready_pool_drops_keyless_cards(self):
+        pool = ready_auto_pool(max_lanes=7, cards=self.CARDS,
+                               env={"XF_MAAS_API_KEY": "k"})
+        self.assertEqual(pool, ["xf-ocr", "xiaomi-ocr", "paddleocr"])
+
+
+class CancelSignalTests(unittest.TestCase):
+    """单独取消某一本：精确名单只命中目标，其他书（其他 lane）照跑。"""
+
+    def setUp(self):
+        import main
+
+        self.main = main
+        self._td = tempfile.TemporaryDirectory()
+        self.sig = os.path.join(self._td.name, ".skip_signal")
+        self._orig = main.SKIP_SIGNAL_FILE
+        main.SKIP_SIGNAL_FILE = self.sig
+        main._TLS.file = ""
+
+    def tearDown(self):
+        self.main.SKIP_SIGNAL_FILE = self._orig
+        self.main._TLS.file = ""
+        self._td.cleanup()
+
+    def _write_targets(self, *paths):
+        with open(self.sig, "w", encoding="utf-8") as fh:
+            json.dump({"files": [os.path.abspath(p) for p in paths]}, fh)
+
+    def test_no_signal_does_nothing(self):
+        self.assertFalse(self.main._skip_requested("a.pdf"))
+
+    def test_legacy_signal_still_skips_current(self):
+        """旧格式（时间戳文本）保持「跳过当前」语义，不因升级丢功能。"""
+        with open(self.sig, "w", encoding="utf-8") as fh:
+            fh.write(str(int(time.time())))
+        self.assertTrue(self.main._skip_requested("a.pdf"))
+
+    def test_legacy_signal_only_skips_one_lane(self):
+        """多 lane 并发时「跳过当前」只能跳一本，不能 4 条 lane 全跳。"""
+        with open(self.sig, "w", encoding="utf-8") as fh:
+            fh.write("")
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            hit = self.main._skip_requested("a.pdf")
+            with lock:
+                results.append(hit)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2)
+        self.assertEqual(sum(1 for r in results if r), 1,
+                         "空信号是一次性令牌，只有先删到文件的 lane 能跳")
+
+    def test_exact_target_only_skips_that_book(self):
+        self._write_targets("a.pdf")
+        self.assertTrue(self.main._skip_requested("a.pdf"))
+        self.assertFalse(self.main._skip_requested("b.pdf"),
+                         "名单外的书不能被误跳（这就是「单独取消」）")
+
+    def test_thread_local_current_book(self):
+        self._write_targets("a.pdf")
+        self.main._TLS.file = norm_file_key("a.pdf")
+        self.assertTrue(self.main._skip_requested(),
+                        "无参 cancel_check 靠 thread-local 认书")
+
+    def test_consume_keeps_other_targets(self):
+        self._write_targets("a.pdf", "b.pdf")
+        self.main._TLS.file = norm_file_key("a.pdf")
+        self.main._consume_cancel()
+        self.assertTrue(os.path.exists(self.sig), "b 还没取消，名单不能删")
+        self.assertFalse(self.main._skip_requested())
+        self.main._consume_cancel("b.pdf")
+        self.assertFalse(os.path.exists(self.sig), "最后一本消费完才清文件")
 
 
 class OutputPoolTests(unittest.TestCase):

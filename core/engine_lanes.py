@@ -417,3 +417,118 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
         key = (card or "").strip() or (default_card or "").strip() or None
         groups.setdefault(key, []).append(path)
     return groups
+
+
+# ─── 自动分发：引擎池 + 书级分配 ─────────────────────────────────
+#
+# 并发单位是**书**，不是页：书 A 给 Paddle 云、书 B 给 MinerU、书 C 给 xf-ocr、
+# 书 D 给本地，四本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是
+# 不同引擎，不是同一账号的多个上传）。
+
+# 默认引擎池顺序（按单本速度从快到慢）。rapid 不进池：它是每条 lane 内的兜底，
+# 单独成 lane 只会抢 CPU，并不能提高并发质量。
+AUTO_POOL_ORDER = (
+    "paddle-cloud",      # 文档级，按页计费，实测 0.87s/页
+    "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
+    "xf-ocr",            # 逐页云端，限免至 12-31，纯文本
+    "xiaomi-ocr",        # 本地 GPU，质量好，独占显存
+    "siliconflow-ocr",   # 逐页云端（免费档）
+    "modelbest-ocr",     # 逐页云端
+    "paddleocr",         # 本地 CPU 中层
+)
+
+# 单页耗时相对权重（云端文档级 = 1）：只用于把大书分给快引擎，不做精确预测。
+_AUTO_SPEED_WEIGHT = {
+    "paddle-cloud": 1.0, "mineru-ocr": 1.0, "mineru": 1.0,
+    "xf-ocr": 2.5, "siliconflow-ocr": 3.0, "modelbest-ocr": 2.5,
+    "xiaomi-ocr": 3.0, "paddleocr": 12.0, "rapid-ocr": 20.0,
+}
+
+
+def auto_speed_weight(card_id: str) -> float:
+    return _AUTO_SPEED_WEIGHT.get(str(card_id or "").strip(), 3.0)
+
+
+def auto_pool_cards(order: Optional[Iterable[str]] = None,
+                    max_lanes: int = 4) -> List[str]:
+    """自动分发的候选卡顺序（截到 max_lanes）。"""
+    seq = [str(c).strip() for c in (order or AUTO_POOL_ORDER) if str(c).strip()]
+    try:
+        limit = int(max_lanes)
+    except (TypeError, ValueError):
+        limit = 4
+    return seq[:max(1, limit)]
+
+
+# 卡片 id → 运行期 Key 所在环境变量（与 main._create_ocr_router 实际读的一致）。
+# 本地卡（xiaomi-ocr / paddleocr）无 Key，不进这张表。
+_AUTO_CARD_KEY_ENV = {
+    "paddle-cloud": ("PADDLEOCR_API_TOKEN",),
+    "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+    "xf-ocr": ("XF_MAAS_API_KEY",),
+    "siliconflow-ocr": ("SILICONFLOW_API_KEY",),
+    "modelbest-ocr": ("MODELBEST_API_KEY",),
+}
+
+
+def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
+                    env: Optional[Dict[str, str]] = None) -> bool:
+    """卡片当前是否有跑起来的凭据：本地卡恒真，云卡看卡片 Key 或环境变量。
+
+    只做「有没有 Key」的静态判断，不探测额度/冷却——那是各引擎自己的状态机。
+    目的：避免自动分发把书分给一张必然不可用的卡，整本白等本地兜底。
+    """
+    cid = str(card_id or "").strip()
+    if not cid:
+        return False
+    env_map = os.environ if env is None else env
+    card = None
+    for c in ((cards or {}).get("visual_cards") or []):
+        if isinstance(c, dict) and (c.get("id") or "").strip() == cid:
+            card = c
+            break
+    if card is None:
+        return False
+    if card.get("is_local") or (card.get("extra") or {}).get("local_server"):
+        return True
+    if str(card.get("api_key") or "").strip():
+        return True
+    names = _AUTO_CARD_KEY_ENV.get(cid)
+    if not names:
+        # 未登记 Key 变量的卡（编排层等）：不拦，交给 router 自己判可用性
+        return True
+    return any(str(env_map.get(n) or "").strip() for n in names)
+
+
+def ready_auto_pool(order: Optional[Iterable[str]] = None, max_lanes: int = 4,
+                    cards: Optional[Dict[str, Any]] = None,
+                    env: Optional[Dict[str, str]] = None) -> List[str]:
+    """候选池里真正有凭据的卡片（保持速度顺序）。"""
+    return [cid for cid in auto_pool_cards(order, max_lanes)
+            if auto_card_ready(cid, cards, env)]
+
+
+def assign_books_to_engines(files: Iterable[str], pool: Iterable[str],
+                            page_counts: Optional[Dict[str, int]] = None
+                            ) -> Dict[str, str]:
+    """把书分给引擎：大书先分，每次给「当前预计负载最小」的引擎。
+
+    返回 ``{norm_file_key(路径): card_id}``。
+
+    为什么不是纯轮转：池里云端文档级（约 0.87s/页）与本地/逐页（2~3s/页）差 2~3
+    倍，纯轮转会让一本 500 页的大书落到慢引擎上成为长尾，整批完成时间被它拖住。
+    按「页数 × 引擎速度权重」累加负载、每次选最轻的，等于一个简单的贪心均衡。
+    """
+    cards = [str(c) for c in (pool or []) if str(c)]
+    if not cards:
+        return {}
+    counts = page_counts or {}
+    load = {cid: 0.0 for cid in cards}
+    mapping: Dict[str, str] = {}
+    order = sorted(files, key=lambda p: max(1, int(counts.get(p, 1) or 1)),
+                   reverse=True)
+    for path in order:
+        cid = min(cards, key=lambda c: load[c])
+        mapping[norm_file_key(path)] = cid
+        load[cid] += max(1, int(counts.get(path, 1) or 1)) * auto_speed_weight(cid)
+    return mapping

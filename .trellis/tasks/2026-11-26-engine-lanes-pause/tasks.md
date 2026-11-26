@@ -41,6 +41,21 @@
 - [x] T18 lane 装配离线冒烟：`test_document_lane_single_book_page_lane_parallel` 锁文档 lane=1、逐页 lane=workers、共享输出池（真实云端 2 本冒烟需 Key，未跑）。
 - [x] T19 更新 `CONTEXT.md`（文件索引、CLI、并发/暂停/按书选模型、坑点）。
 
+## P4 — 书级自动分发并发 / 单独取消某一本（2026-11-26 追加）
+
+- [x] T20 `core/engine_lanes.py`：`AUTO_POOL_ORDER` / `auto_speed_weight` / `auto_pool_cards` /
+      `assign_books_to_engines`（页数降序 + 「页数×速度权重」贪心）；`_AUTO_CARD_KEY_ENV` /
+      `auto_card_ready` / `ready_auto_pool`（缺 Key 云卡不进池，本地卡恒可用）。
+- [x] T21 `main.py`：`--auto-lanes [N]`（const=4，0/不传=关）；页数预统计 `_book_page_counts`、
+      分配日志 `_print_auto_plan`；分配结果不写 `files.ocr_card`；lane 内大书先跑。
+- [x] T22 `main.py` + `gui.py`：`.skip_signal` 升级为精确取消名单（`_cancel_targets` / `_TLS.file` /
+      `_consume_cancel` + `_CANCEL_LOCK`；旧空信号改一次性令牌，多 lane 只跳一本）；
+      GUI 行尾按钮区分「取消这一本 ↔ 从清单删除」（`_on_row_action` / `_refresh_row_action`）；
+      `config.yaml` 增 `ocr.auto_dispatch.max_lanes: 4`，GUI 读它决定传不传 `--auto-lanes`。
+- 验证：`pytest tests/test_engine_lanes.py -q` → 28 passed；全量 pytest → 902 passed；
+  端到端冒烟（单 lane 顺序 4 本、取消最后一本）→ 仅 1 行 `[SKIP] book_d.pdf`。
+- 未验证：真实云端 4 lane 并发（消耗额度）、GUI 人工点击走查。
+
 ## 完成判定
 
 - [x] 验收 1~7 全过（spec §1）
