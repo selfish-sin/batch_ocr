@@ -19,6 +19,19 @@
 - [x] T10 验证：全量 pytest、`scripts\verify.ps1 -Quick`、GUI 面板冒烟（构造界面 + 预设联动 +
       命令行参数 + removed_builtins 不补回）
 
+## 追加（2026-11-26 深夜，用户二次确认口径）
+
+- [x] T11 池改回 4 家云按质量排位：`mineru-ocr → xf-ocr → modelbest-ocr → siliconflow-ocr`；
+      `AUTO_LANE_PAGE_CAP=300` + `auto_lane_page_cap()`（文档级不限页数）
+- [x] T12 `AutoBookQueue` + `main.run_auto_lanes`：每条 lane 一次一本、跑完领下一本；
+      行级手选固定给对应卡片（不被动态改派）
+- [x] T13 三家逐页云（xf / modelbest / siliconflow）接 `account_gate`，容量 =
+      `--cloud-inflight`（默认 2）；`_CLOUD_INFLIGHT` 进程级，lane router 与主卡同值
+- [x] T14 界面口径对齐：「同时跑几本书」= lane 条数（`--auto-lanes = min(同时跑, 引擎数)`）；
+      预设改「自动分发（2/4/1）/ 最稳（1/1/1）/ 只跑本地 / 自定义」；生效值行写 lane 语义
+- [x] T15 验证：全量 pytest 941 passed；GUI 面板冒烟（默认 2/4/1、4 条 lane、调 2 只开 2 条、
+      非自动卡不带 `--auto-lanes`）；`verify.ps1 -Quick` VERIFY OK
+
 ## 验收对照（PRD §5）
 
 - `grep -ri "paddle-cloud"` 源码/配置/测试：仅剩 gui.py 的退役名单与历史文档 ✔
