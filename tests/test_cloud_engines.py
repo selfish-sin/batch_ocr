@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 
 from core.paddleocr_api import (MAX_PAGES_PER_JOB, PaddleApiError, PaddleOCRClient,
-                                _status_error_type)
+                               _failed_state_error_type, _status_error_type)
 from core.paddleocr_cloud_adapter import PaddleCloudEngine
 from core.xf_ocr_adapter import MAX_TOKENS, XFOCREngine
 
@@ -34,6 +34,20 @@ class PaddleClientTests(unittest.TestCase):
         self.assertEqual(_status_error_type(429), "quota_error")
         self.assertEqual(_status_error_type(503), "server_error")
         self.assertEqual(_status_error_type(400), "bad_request")
+
+    def test_failed_state_5xx_is_server_error(self):
+        """服务端 500 被包成 state=failed 时必须判 server_error（要冷却）。
+
+        归 task_failed 会落进「结构性错误不冷却」分支，导致后面的书
+        每本都白传一次再失败（2026-11-26 实测）。
+        """
+        self.assertEqual(
+            _failed_state_error_type("OCR服务请求失败，状态码 500"),
+            "server_error")
+        self.assertEqual(_failed_state_error_type("内部错误 HTTP 502 Bad Gateway"),
+                         "server_error")
+        self.assertEqual(_failed_state_error_type("识别结果格式非法"), "task_failed")
+        self.assertEqual(_failed_state_error_type(None), "task_failed")
 
     def test_page_count_mismatch_is_rejected(self):
         """行序 = 页序：数量不符就整块失败，绝不按错位交付。"""

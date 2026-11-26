@@ -94,6 +94,19 @@ def _status_error_type(status: int) -> str:
     return "bad_request"
 
 
+def _failed_state_error_type(error_msg) -> str:
+    """state=failed 的归类：errorMsg 里带 5xx 是服务端故障，要触发冷却。
+
+    2026-11-26 实测：两块 100 页任务同时被服务端以
+    「OCR服务请求失败，状态码 500」判失败。若归 task_failed 会落进
+    「结构性错误不冷却」，后面每本书都要白传一次再失败。
+    """
+    msg = str(error_msg or "")
+    return ("server_error"
+            if re.search(r"状态码\s*5\d\d|HTTP[^\d]*5\d\d", msg)
+            else "task_failed")
+
+
 class PaddleOCRClient:
     """单 Key（token）的文档级客户端。
 
@@ -339,9 +352,9 @@ class PaddleOCRClient:
                     raise PaddleApiError("任务完成但缺少 jsonUrl", "invalid_response")
                 return self._download_jsonl(url)
             if state == "failed":
-                raise PaddleApiError(
-                    f"PaddleOCR 任务失败: {data.get('errorMsg') or 'unknown'}",
-                    "task_failed")
+                err_msg = str(data.get("errorMsg") or "unknown")
+                raise PaddleApiError(f"PaddleOCR 任务失败: {err_msg}",
+                                     _failed_state_error_type(err_msg))
             # 排队判定：没有进度（extractedPages 缺失/为 0）且状态非 running/done。
             # 一旦吐出第一页进度就退出排队计时——那说明确实在被调度，慢是另一回事。
             queued = (done in (None, 0)) and state not in ("done", "failed", "running")
