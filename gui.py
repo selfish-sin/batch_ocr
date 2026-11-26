@@ -177,6 +177,24 @@ def _auto_lane_count():
         return 4
 
 
+# ── 并发场景预设（批次面板「并发方案」下拉的唯一数据源）───────────────
+# 为什么要有这张表：并发共有三个旋钮，彼此会互相覆盖，用户既不懂「lane」也
+# 无法判断「调了到底有没有用」。这里把「明天想怎么跑」翻译成一组确定的值，
+# 选完就不再需要理解后面三个数字；只有「自定义」才需要自己动。
+#   cloud_inflight = 同一云端账号同时上传任务数（main.py --cloud-inflight）
+#   workers        = 同时处理几个文件（main.py --workers）
+#   ocr_workers    = 单个文件内同时识别几页（main.py --ocr-workers，仅本地逐页引擎）
+_CONC_PRESETS = (
+    {"label": "最稳（推荐）", "cloud_inflight": 1, "workers": 1, "ocr_workers": 1,
+     "hint": "云端严格串行（前一个返回结果才传下一个），一次只跑 1 本"},
+    {"label": "快一点", "cloud_inflight": 1, "workers": 2, "ocr_workers": 2,
+     "hint": "上传仍串行，同时跑 2 本、单页并发 2"},
+    {"label": "只跑本地", "cloud_inflight": 1, "workers": 2, "ocr_workers": 4,
+     "hint": "不用云端、全本地引擎时用：2 本并行、单页并发 4"},
+    {"label": "自定义", "cloud_inflight": 0, "workers": 0, "ocr_workers": 0,
+     "hint": "下面三个旋钮由你决定（改动任意一个都会切到这里）"},
+)
+
 # 本地逐页引擎（多批共用一份，允许并行；排队即可）。
 # 口径与 config.yaml 的 ocr.fallback_order 一致——那张表就是本地兜底链，
 # 改引擎归属只改 config，不要在这里另立一份名单。
@@ -821,9 +839,13 @@ class BatchOCRGUI:
         self.force_ocr_var = tk.BooleanVar(value=False)
         self.skip_done_var = tk.BooleanVar(value=True)   # 开始处理时自动跳过已完成
         self._clear_task_btns = []   # 两处「清空清单」入口统一启停（处理中禁用）
-        self.workers_var = tk.IntVar(value=2)        # 文件级并发：多 PDF 同时处理
-        self.ocr_workers_var = tk.IntVar(value=2)       # 页面级 OCR 并发（随 OCR 卡片联动）
-        self.max_inflight_var = tk.IntVar(value=4)      # 预渲染上限（= ocr_workers × 2）
+        # 并发三旋钮（与 main.py 命令行一一对应，绝不出现「调了不生效」的项）：
+        #   cloud_inflight → --cloud-inflight   同一云端账号同时上传任务数
+        #   workers        → --workers          同时处理几个文件
+        #   ocr_workers    → --ocr-workers      单个文件内同时识别几页（本地逐页引擎）
+        self.workers_var = tk.IntVar(value=1)        # 文件级并发：多 PDF 同时处理
+        self.ocr_workers_var = tk.IntVar(value=1)    # 页面级 OCR 并发（随 OCR 卡片联动）
+        self.cloud_inflight_var = tk.IntVar(value=1)  # 同账号在飞任务数（默认严格串行）
         self.out_md_var = tk.BooleanVar(value=True)
         # EPUB 默认勾选（2026-10-10 起，恢复默认产出）：原先因「章节 XHTML 不合法
         # → 整章降级为纯文本、丢格式」而默认关闭；表格 thead 重复包裹（epubcheck
@@ -1539,44 +1561,80 @@ class BatchOCRGUI:
             font=self._font(9),
         ).pack(side="left", padx=16)
 
-        # ── 并发控制区（三行，每行一个参数 + 右侧策略注释） ──
-        # 行1：文件级并发
-        row1 = tk.Frame(body, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
-        tk.Label(row1, text="文件并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+        # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
+        # 为什么这样排：用户原话「lane 是什么我不知道 / 改了一下午没效果」。
+        # 旧面板摆了 4 个旋钮，其中「预渲染」对云端文档级引擎完全无效、「OCR并发」
+        # 会被文档级引擎强制压回 1，改完界面上看不出到底生效了哪个。现在：
+        #   1) 先给一张场景表（最稳/快一点/只跑本地/自定义），一键全设好；
+        #   2) 下面的旋钮与 main.py 命令行参数一一对应，一个不多一个不少；
+        #   3) 底部固定一行「本次生效」，实时显示真正传给子进程的三个值。
+        conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="x", pady=(10, 0))
+        tk.Label(conc, text="并发方案", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
-        tk.Spinbox(
-            row1, from_=1, to=8, width=3, textvariable=self.workers_var,
+        self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
+        self.conc_preset_combo = ttk.Combobox(
+            conc, textvariable=self.conc_preset_var,
+            values=[p["label"] for p in _CONC_PRESETS],
+            state="readonly", width=14)
+        self.conc_preset_combo.pack(side="left", padx=(4, 8))
+        self.conc_preset_combo.bind("<<ComboboxSelected>>",
+                                    lambda e: self._on_conc_preset())
+        tk.Label(conc, text=_CONC_PRESETS[0]["hint"], bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8), anchor="w",
+                 ).pack(side="left", fill="x", expand=True)
+        self._conc_hint = conc.pack_slaves()[-1]
+
+        # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
+        row1 = tk.Frame(body, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
+        tk.Label(row1, text="同时上传", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+                 font=self._font(9)).pack(side="left")
+        self.cloud_inflight_spin = tk.Spinbox(
+            row1, from_=1, to=4, width=3, textvariable=self.cloud_inflight_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
-            highlightthickness=1, highlightbackground=T.LINE, buttonbackground=T.SURFACE_2,
-        ).pack(side="left", padx=(4, 8))
-        tk.Label(row1, text="同时处理几个PDF  ·  PaddleOCR 作主引擎时建议=1",
+            highlightthickness=1, highlightbackground=T.LINE,
+            buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
+        )
+        self.cloud_inflight_spin.pack(side="left", padx=(4, 8))
+        tk.Label(row1, text="同一云端账号同时上传几个任务  ·  1=严格串行："
+                            "前一个返回结果后才传下一个（推荐）",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
 
-        # 行2：页面级 OCR 并发
+        # 旋钮 2：同时处理几个文件
         row2 = tk.Frame(body, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
-        tk.Label(row2, text="OCR并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+        tk.Label(row2, text="同时处理", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
-        tk.Spinbox(
-            row2, from_=1, to=8, width=3, textvariable=self.ocr_workers_var,
+        self.workers_spin = tk.Spinbox(
+            row2, from_=1, to=8, width=3, textvariable=self.workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
-            highlightthickness=1, highlightbackground=T.LINE, buttonbackground=T.SURFACE_2,
-        ).pack(side="left", padx=(4, 8))
+            highlightthickness=1, highlightbackground=T.LINE,
+            buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
+        )
+        self.workers_spin.pack(side="left", padx=(4, 8))
+        tk.Label(row2, text="同时处理几本书  ·  上传仍由上一行串行控制",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
+
+        # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
+        row3 = tk.Frame(body, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
+        tk.Label(row3, text="单页并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+                 font=self._font(9)).pack(side="left")
+        self.ocr_workers_spin = tk.Spinbox(
+            row3, from_=1, to=8, width=3, textvariable=self.ocr_workers_var,
+            font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
+            highlightthickness=1, highlightbackground=T.LINE,
+            buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
+        )
+        self.ocr_workers_spin.pack(side="left", padx=(4, 8))
         self._ocr_workers_hint = tk.Label(
-            row2, text="单个PDF内多页同时OCR  ·  网络引擎默认2，本地引擎默认1",
+            row3, text="单个文件内同时识别几页  ·  仅本地引擎生效",
             bg=T.SURFACE, fg=T.MUTED, font=self._font(8))
         self._ocr_workers_hint.pack(side="left")
 
-        # 行3：预渲染上限
-        row3 = tk.Frame(body, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
-        tk.Label(row3, text="预渲染", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(9)).pack(side="left")
-        tk.Spinbox(
-            row3, from_=1, to=16, width=3, textvariable=self.max_inflight_var,
-            font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
-            highlightthickness=1, highlightbackground=T.LINE, buttonbackground=T.SURFACE_2,
-        ).pack(side="left", padx=(4, 8))
-        tk.Label(row3, text="内存中待OCR的图片上限  ·  默认 = OCR并发 × 2",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
+        # 「本次生效」：把真正会传给子进程的值摊开，用户不必再猜
+        self._conc_effective = tk.Label(
+            body, text="", anchor="w", justify="left", bg=T.SURFACE, fg=T.MUTED,
+            font=self._font(8))
+        self._conc_effective.pack(fill="x", pady=(6, 0))
+        self._refresh_conc_summary()
 
         # 操作按钮
         br = tk.Frame(m, bg=T.BG)
@@ -1632,16 +1690,18 @@ class BatchOCRGUI:
         self.btn_clear_tasks.pack(side="right")
         self._clear_task_btns.append(self.btn_clear_tasks)
         # 本批模型：只影响仍为「跟随默认」的行（行级选择优先）
-        self.batch_card_var = tk.StringVar(value="跟随默认")
+        self.batch_card_var = tk.StringVar(value="跟随本批")
         self._batch_card_combo = ttk.Combobox(
             task_hdr, textvariable=self.batch_card_var,
             values=[o[0] for o in self._task_card_options()],
             state="readonly", width=20)
         self._batch_card_combo.pack(side="right", padx=(0, 6))
+        self._batch_card_combo.bind("<<ComboboxSelected>>",
+                                    self._on_batch_card_change)
         tk.Label(task_hdr, text="本批模型", bg=T.SURFACE, fg=T.MUTED,
                  font=self._font(8)).pack(side="right", padx=(0, 3))
         self.btn_row_default = self._btn(
-            task_hdr, "全部跟随默认", self._reset_row_cards, "ghost")
+            task_hdr, "全部跟随本批", self._reset_row_cards, "ghost")
         self.btn_row_default.pack(side="right", padx=(0, 6))
         self.task_progress_var = tk.StringVar(value="")
         prog_row = tk.Frame(left, bg=T.SURFACE)
@@ -3314,9 +3374,32 @@ class BatchOCRGUI:
     _STATUS_TEXT = {"pending": "○", "running": "◐", "done": "✓",
                     "error": "✗", "skipped": "⏭"}
 
+    def _follow_label(self):
+        """行级下拉「跟随」项文案：自带本批实际模型名。
+
+        用户实测反馈：上面「本批模型」写的是自动分发，下面每行仍显示
+        「跟随默认」——两处文案不一致，看起来像「改了没生效」。把实际值写进
+        选项名，跟随关系就不再需要脑补。
+        """
+        raw = ""
+        try:
+            raw = (self.batch_card_var.get() or "").strip()
+        except Exception:
+            raw = ""
+        if not raw or raw.startswith("跟随"):
+            return "跟随本批"
+        name = raw
+        for cut in ("（", "("):
+            if cut in name:
+                name = name.split(cut)[0]
+        name = name.strip()
+        if len(name) > 12:
+            name = name[:12] + "…"
+        return f"跟随本批 · {name}"
+
     def _task_card_options(self):
-        """用户清单行级下拉选项：[(显示名, card_id)]，首项「跟随默认」。"""
-        opts = [("跟随默认", "")]
+        """用户清单行级下拉选项：[(显示名, card_id)]，首项「跟随本批 · X」。"""
+        opts = [(self._follow_label(), "")]
         seen = set()
         for c in (getattr(self, "cards", {}) or {}).get("visual_cards", []) or []:
             cid = (c.get("id") or "").strip()
@@ -3330,6 +3413,25 @@ class BatchOCRGUI:
             seen.add(label)
             opts.append((label, cid))
         return opts
+
+    def _on_batch_card_change(self, *_args):
+        """本批模型变化：刷新所有行级下拉的「跟随」文案（值不改）。"""
+        opts = self._task_card_options()
+        labels = [o[0] for o in opts]
+        follow = labels[0]
+        for item in (getattr(self, "_task_items", {}) or {}).values():
+            combo = item.get("card_combo")
+            if combo is None:
+                continue
+            try:
+                combo.configure(values=labels)
+            except tk.TclError:
+                continue
+            prev = item.get("follow_label")
+            if prev and item["card_var"].get() == prev:
+                item["card_var"].set(follow)
+            item["follow_label"] = follow
+        self._refresh_conc_summary()
 
     def _add_task_row(self, name, path):
         """在用户清单追加一行；已存在返回 False（三处入队路径共用一份）。"""
@@ -3378,6 +3480,7 @@ class BatchOCRGUI:
                                   "status": "pending", "row": row,
                                   "rm_btn": rm_btn, "path": path,
                                   "progress": progress_lbl,
+                                  "follow_label": opts[0][0],
                                   "card_var": card_var, "card_combo": card_combo}
         card_combo.bind("<<ComboboxSelected>>",
                         lambda e, n=name: self._on_row_card_change(n))
@@ -3454,7 +3557,7 @@ class BatchOCRGUI:
             self._refresh_row_action(item)
 
     def _reset_row_cards(self):
-        """全部跟随默认：清掉未提交行的卡片覆盖（已提交行不改）。"""
+        """全部跟随本批：清掉未提交行的卡片覆盖（已提交行不改）。"""
         first = self._task_card_options()[0][0]
         submitted = getattr(self, "_batch_paths", set()) if self.running else set()
         for item in self._task_items.values():
@@ -3465,7 +3568,7 @@ class BatchOCRGUI:
                 self._card_by_path[os.path.normpath(item["path"])] = ""
             except Exception:
                 pass
-        self._update_status("已把未提交的行设为「跟随默认」")
+        self._update_status("已把未提交的行设为「跟随本批」")
 
     def _set_task_icon(self, item, status, angle=0):
         """刷新某行的状态图标（不可用时退回字符符号）。"""
@@ -4041,7 +4144,9 @@ class BatchOCRGUI:
             "--stages", ",".join(stages),
             "--ocr-card", ocr_card_id,
             "--ocr-workers", str(self.ocr_workers_var.get()),
-            "--max-inflight", str(self.max_inflight_var.get()),
+            # 同一云端账号同时上传任务数：默认 1=严格串行。这是唯一决定
+            # 「会不会同时传多个文件」的参数，其余并发都受它封顶。
+            "--cloud-inflight", str(self.cloud_inflight_var.get()),
         ]
         if batch_id:
             # 每批独立 batch_id：落库 files.batch_id + 独立日志 batch_ocr_<slug>.log
@@ -5812,7 +5917,7 @@ class BatchOCRGUI:
                  "api_key": "", "builtin": False,
                  "note": "免费 5,000 份/天 · 190 页/块（按提交块计份，不是按本）",
                  "extra": {"model_version": "vlm", "chunk_pages": 190,
-                           "qpm": 30, "max_concurrent": 2, "task_timeout": 1200}},
+                           "qpm": 30, "max_concurrent": 1, "task_timeout": 1200}},
                 {"id": "xf-ocr",
                  "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31",
                  "provider": "讯飞星辰 MaaS", "type": "visual",
@@ -5854,11 +5959,16 @@ class BatchOCRGUI:
         cards["slots"].setdefault("ocr", "paddleocr")
 
         defaults = self._default_cards()
+        # 用户删掉的内置卡（2026-11-26）：内置卡只当「首次安装模板」，
+        # 删了就不再补回来——否则用户每删一次、下次启动又长出来。
+        removed = {str(x) for x in (cards.get("removed_builtins") or []) if str(x)}
         existing = {card.get("id"): card for card in cards["visual_cards"]}
         for default_card in defaults["visual_cards"]:
             # 非内置默认卡（如 MinerU Cloud，builtin=false）：缺失不补、不强制存活，
             # 用户可像自定义卡一样删除/自由编辑
             if not default_card.get("builtin", True):
+                continue
+            if default_card["id"] in removed:
                 continue
             current = existing.get(default_card["id"])
             if current is None:
@@ -5894,33 +6004,102 @@ class BatchOCRGUI:
         """OCR 槽位选择变化时保存配置。"""
         self._save_cards()
 
+    def _primary_card_id(self):
+        """当前主引擎卡片 id（槽位选择）。"""
+        try:
+            return (self.slot_vars["ocr"].get() or "").strip()
+        except Exception:
+            return ""
+
+    def _primary_is_doc_level(self):
+        """主引擎是否「整本上传」的文档级云端（并发由引擎强制为 1）。"""
+        cid = self._primary_card_id()
+        if cid in self.PRECISION_DOC_LEVEL:
+            return True
+        if cid in ("auto", "auto-ocr"):
+            return True
+        return False
+
+    def _on_conc_preset(self):
+        """选场景 → 一次性写好三个旋钮。"""
+        label = self.conc_preset_var.get()
+        preset = next((p for p in _CONC_PRESETS if p["label"] == label),
+                      _CONC_PRESETS[0])
+        if preset["cloud_inflight"]:
+            self.cloud_inflight_var.set(preset["cloud_inflight"])
+            self.workers_var.set(preset["workers"])
+            self.ocr_workers_var.set(preset["ocr_workers"])
+        try:
+            self._conc_hint.config(text=preset["hint"])
+        except Exception:
+            pass
+        self._refresh_conc_summary()
+
+    def _on_conc_knob_change(self):
+        """手改任一旋钮 → 方案自动落回「自定义」（不再假装是某个预设）。"""
+        if self.conc_preset_var.get() != "自定义":
+            self.conc_preset_var.set("自定义")
+        try:
+            self._conc_hint.config(text=_CONC_PRESETS[-1]["hint"])
+        except Exception:
+            pass
+        self._refresh_conc_summary()
+
+    def _refresh_conc_summary(self):
+        """底部「本次生效」：把真正会传给子进程的值写出来。"""
+        if not hasattr(self, "_conc_effective"):
+            return
+        try:
+            inflight = max(1, int(self.cloud_inflight_var.get() or 1))
+        except Exception:
+            inflight = 1
+        try:
+            workers = max(1, int(self.workers_var.get() or 1))
+        except Exception:
+            workers = 1
+        try:
+            ocr_w = max(1, int(self.ocr_workers_var.get() or 1))
+        except Exception:
+            ocr_w = 1
+        doc_level = self._primary_is_doc_level()
+        if doc_level:
+            ocr_text = "1（云端整本上传，固定）"
+        else:
+            ocr_text = str(ocr_w)
+        upload_text = ("严格串行（一次只传 1 个）" if inflight <= 1
+                       else f"最多 {inflight} 个同时传")
+        try:
+            self._ocr_workers_hint.config(
+                text=("单个文件内同时识别几页  ·  当前主引擎整本上传，此项固定 1"
+                      if doc_level else
+                      "单个文件内同时识别几页  ·  当前主引擎逐页识别，可调"))
+            self.ocr_workers_spin.configure(state="disabled" if doc_level else "normal")
+        except Exception:
+            pass
+        try:
+            self._conc_effective.config(
+                text=f"本次生效：上传 {upload_text}  ·  同时处理 {workers} 本  ·  "
+                     f"单页并发 {ocr_text}")
+        except Exception:
+            pass
+
     def _sync_concurrency_defaults(self, *_args):
         """OCR 卡片切换时联动并发默认值：文档级→1，本地引擎→1，网络逐页引擎→2。
 
-        ★文档级引擎（MinerU 云）必须单独一档：它声明 requires_single_worker
-        （上传/轮询/下载要串行），main.py 会把 ocr_workers 无条件压回 1——
-        原先按 `is_local` 判定，MinerU 卡没有该字段 → 当成「网络引擎」给 2，
-        用户看到一个永远不生效的数字，max_inflight 还照常预渲染图片给用不上的池。
+        ★文档级引擎（MinerU 云）声明 requires_single_worker，main.py 会把
+        ocr_workers 无条件压回 1；这里同步把旋钮置灰并写出固定值，避免用户
+        看到一个永远不生效的数字（旧版本正是这么白调一下午的）。
         """
-        card_id = self.slot_vars["ocr"].get() if hasattr(self, "slot_vars") else ""
-        # 从卡片元数据判断引擎类型
+        card_id = self._primary_card_id()
         is_local = False
-        is_doc_level = card_id in self.PRECISION_DOC_LEVEL
+        is_doc_level = self._primary_is_doc_level()
         for card in self.cards.get("visual_cards", []):
             if card.get("id") == card_id:
                 is_local = card.get("is_local", False)
                 break
         ocr_w = 2 if not (is_local or is_doc_level) else 1
         self.ocr_workers_var.set(ocr_w)
-        # 文档级引擎整本上传、不逐页预渲染，inflight 再高也只是白占内存
-        self.max_inflight_var.set(0 if is_doc_level else ocr_w * 2)
-        if hasattr(self, "_ocr_workers_hint"):
-            if is_doc_level:
-                tag = "文档级引擎（整本上传，并发由引擎强制为1）"
-            else:
-                tag = "本地引擎" if is_local else "网络逐页引擎"
-            self._ocr_workers_hint.config(
-                text=f"单个PDF内多页同时OCR  ·  当前{tag}，默认{ocr_w}")
+        self._refresh_conc_summary()
 
     def _save_cards(self):
         self.cards["slots"] = {
@@ -6955,9 +7134,9 @@ class BatchOCRGUI:
             self._btn(btn_row, "编辑", lambda c=card: self._edit_card_dialog(c), "ghost",
                       icon="edit").pack(side="left", padx=(0, 4))
 
-            if not card.get("builtin"):
-                self._btn(btn_row, "删除", lambda c=card: self._delete_card(c), "ghost",
-                          icon="trash").pack(side="left", padx=4)
+            # 内置卡也能删（只当首次安装模板），删除后记入 removed_builtins
+            self._btn(btn_row, "删除", lambda c=card: self._delete_card(c), "ghost",
+                      icon="trash").pack(side="left", padx=4)
 
             if not is_local:
                 self._btn(btn_row, "测试", lambda c=card: self._test_card(c), "ghost",
@@ -7377,14 +7556,28 @@ class BatchOCRGUI:
         self._edit_card_dialog(new_card)
 
     def _delete_card(self, card):
-        if card.get("builtin"):
-            messagebox.showinfo("提示", "内置模型不可删除")
+        """删除卡片（内置卡也可删）。
+
+        内置卡只承担「首次安装填一份模板」的职责，不是不可变基础设施：
+        用户不想再看到某张卡（例如已下线的云引擎）就该能删掉。删除后记入
+        `removed_builtins`，下次启动不再自动补回；需要恢复时手工加卡即可。
+        """
+        is_builtin = bool(card.get("builtin"))
+        if len(self.cards.get("visual_cards") or []) <= 1:
+            messagebox.showinfo("提示", "至少要保留一个识别模型，否则无法开始处理")
             return
-        if not messagebox.askyesno("确认", f"确定删除「{card['name']}」？"):
+        warning = ("\n\n这是内置模板卡：删掉后不会自动恢复（可重新「添加模型」建回来）。"
+                   if is_builtin else "")
+        if not messagebox.askyesno("确认删除", f"确定删除「{card['name']}」？{warning}"):
             return
 
         for key in ["visual_cards", "text_cards"]:
             self.cards[key] = [c for c in self.cards.get(key, []) if c["id"] != card["id"]]
+        if is_builtin:
+            removed = [str(x) for x in (self.cards.get("removed_builtins") or [])]
+            if card["id"] not in removed:
+                removed.append(card["id"])
+            self.cards["removed_builtins"] = removed
 
         for slot_key in ["ocr"]:
             if self.slot_vars[slot_key].get() == card["id"]:
@@ -7392,6 +7585,7 @@ class BatchOCRGUI:
                 fallback = self._all_visual_ids() if pool == "visual" else []
                 self.slot_vars[slot_key].set(fallback[0] if fallback else "")
 
+        self._save_cards()
         self._render_card_pools()
         self._update_status(f"已删除 {card['name']}")
 
