@@ -1,0 +1,88 @@
+**main.py** — 83 symbols, used by 19 files: scripts/smoke_xiaomi_engine.py, tests/test_auto_dispatch.py, tests/test_batch_parallel.py, tests/test_batch_preflight.py, tests/test_document_ocr.py, tests/test_hunyuan_engine.py, tests/test_main_engine_selection.py, tests/test_page_integrity.py, +11 more
+
+**Symbols**
+- `SKIP_SIGNAL_FILE` (variable) = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".skip_signal") — :14
+- `PAUSE_SIGNAL_FILE` (variable) = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pause_signal") — :16
+- `_SkipBatchPreview` (class) — :19
+- `_pause_requested` (function) () -> bool — :23
+- `_clear_pause_signal` (function) () — :31
+- `_TLS` (variable) = threading.local() — :42
+- `_cancel_targets` (function) () — :45
+- `_current_book` (function) (file: str = "") -> str — :71
+- `_CANCEL_LOCK` (variable) = threading.Lock() — :78
+- `_skip_requested` (function) (file: str = "") -> bool — :81
+- `_consume_cancel` (function) (file: str = "") — :104
+- `_clear_skip_signal` (function) () — :131
+- `logger` (variable) = logging.getLogger(__name__) — :164
+- `_status` (function) (**kw) — :167
+- `_fail_reason` (function) (*parts, limit=200) -> str — :177
+- `_V2_STAGE_LABELS` (variable) = { "collect": "页面收集", "polish": "逐页规整", "evidence": "证据收集", "llm": "结构分析", "assemble": "锚点切... — :200
+- `_v2_progress_cb` (function) (filename) — :206
+- `_cb` (function) (d: dict) — :208
+- `_CURRENT_RUN_ID` (variable) = None — :227
+- `_flush_ocr_usage` (function) (db, ocr, fid=None) — :229
+- `_sync_processed_pages` (function) (db, fid) — :268
+- `_page_integrity` (function) (db, fid, total_pages=None, expected_done=None) — :286
+- `_clear_stale_failure_marks` (function) (db, fid, stale_pages) — :302
+- `_report_page_integrity` (function) (db, fid, filename, total_pages=None, expected_done=None) — :318
+- `_thread_local_ocr_router` (function) (base) — :343
+- `_is_blank_page` (function) (img, threshold=0.995) -> bool — :384
+- `repair_blank_error_pages` (function) (db, dpi=150) — :411
+- `_THIN_TEXT_LAYER_AVG_CHARS` (variable) = 120 — :480
+- `_THIN_TEXT_LAYER_MIN_PAGES` (variable) = 20 — :481
+- `_classify_pdf_pages` (function) (filepath, total_pages, force_ocr=False) — :484
+- `_emit_event` (function) (**payload) -> None — :549
+- `_doc_degrade_reason` (function) (res: dict, errors: dict, written: set, requested: int) — :557
+- `_document_ocr_pages` (function) (db, engine, fid, filepath, pnums, results_by_page, render_dpi, total_pages, filename, output_dir=None) — :578
+- `_apply_document_pages` (function) (db, engine, fid, filepath, pnums, results_by_page, render_dpi, total_pages, filename, used_engine, output_dir=None) — :701
+- `_DOC_FALLBACK_MIN_PAGES` (variable) = 50 — :725
+- `_try_document_chain` (function) (db, ocr, fid, filepath, pnums, results_by_page, render_dpi, total_pages, filename, used_engine, output_dir=None) — :728
+- `_rescue_with_document_fallback` (function) (db, ocr, fid, filepath, error_pages, results_by_page, render_dpi, total_pages, filename, used_engine, output_dir=None, skip_ids=()) — :763
+- `_blank_terminal_judge` (function) (img, pn, text_fallback) — :801
+- `_fallback_rescue_pages` (function) (db, ocr, fid, error_pages, results_by_page, failed_images, used_engine) — :827
+- `_RECOVERY_POLL_INTERVAL` (variable) = 2.0 — :866
+- `_PERMANENT_ERROR_TYPES` (variable) = frozenset({"missing_api_key", "auth_error", "quota_error"}) — :870
+- `_TRANSIENT_ERROR_TYPES` (variable) = frozenset({ "network_error", "server_error", "rate_limited", "timeout", "endpoint_error", }) — :873
+- `_wait_for_primary_recovery` (function) (ocr, max_wait=None) -> bool — :878
+- `_retry_pages_with_primary` (function) (db, ocr, fid, error_pages, results_by_page, failed_images, used_engine) — :907
+- `run_recognize` (function) (db, ocr, filepath, output_dir, max_retries=2, force=False, force_ocr=False, ocr_workers=1, denoise=True, max_inflight=0) — :938
+- `_thread_ocr` (function) () — :1152
+- `_ocr_worker` (function) (pn, img) — :1161
+- `_fb` (function) (fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe) — :1536
+- `run_output` (function) (db, filepath, output_dir, force=False, output_name=None, formats=None) — :1554
+- `_run_output_target` (function) (db, filepath, force, formats, target) — :1566
+- `DEFAULT_SEC_PER_PAGE` (variable) = 6.0 — :1670
+- `DEFAULT_SEC_PER_BOOK` (variable) = 20.0 — :1672
+- `history_sec_per_page` (function) (db, limit=20) -> tuple[float, int] — :1675
+- `estimate_batch_plan` (function) (files, page_counts, *, sizes=None, document_level=True, cap=0, used=0, chunk_pages=None, max_bytes=None, sec_per_page=DEFAULT_SEC_PER_PAGE, sec_per_book=DEFAULT_SEC_PER_BOOK, history_runs=0) -> dict — :1702
+- `format_batch_preview` (function) (plan, top=5) -> list[str] — :1775
+- `run_workflow` (function) (db, ocr, files, output_dir, stages=None, force=False, workers=1, max_retries=2, report_failed_pages=True, force_ocr=False, ocr_workers=1, denoise=True, max_inflight=0, formats=None, output_pool=None, pause=None, preview=True, show_progress=True) — :1826
+- `do` (function) (fp) — :1968
+- `_safe_do` (function) (fp) — :2043
+- `_drain_output_futures` (function) (results) — :2085
+- `run_workflow_lanes` (function) (db, routers, groups, output_dir, *, default_router, stages=None, workers=1, pause=None, output_pool=None, **kwargs) — :2103
+- `_lane` (function) (idx, card_id, paths) — :2117
+- `_ROUTER_CACHE` (variable) = {} — :2152
+- `_create_router_for` (function) (card_id, ocr_eng_cfg, cards, *, ocr_cfg, shared_engines=None) — :2155
+- `_book_page_counts` (function) (files) -> dict — :2175
+- `_print_auto_plan` (function) (files, mapping, counts, pool) — :2194
+- `_load_model_cards` (function) () — :2214
+- `_mineru_daily_cap` (function) () — :2227
+- `_load_config` (function) () — :2245
+- `_merge` (function) (base, override) — :2288
+- `_find_card_by_slot` (function) (cards, slot_key, pool_type) — :2298
+- `_resolve_ocr_card` (function) (cards, requested_card_id=None) — :2312
+- `_format_ocr_config_summary` (function) (engine_meta, ocr, rapid_ok, paddle_ok=None) — :2446
+- `_warmup_local_engines` (function) (ocr) -> None — :2466
+- `_DEFAULT_FALLBACK_ORDER` (variable) = ["xiaomi-ocr", "paddleocr", "rapid-ocr"] — :2522
+- `_inject_card_precision` (function) (engine, card) — :2525
+- `_create_ocr_router` (function) (ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None, document_fallback_wait_seconds=None, quality_gate_enabled=None, shared_engines=None) — :2549
+- `_fmt_seconds` (function) (sec) — :2947
+- `_fmt_int` (function) (n) — :2964
+- `_print_usage_summary` (function) (db, run_id, output_dir, elapsed_str=None) — :2974
+- `_parse_formats` (function) (s: str) -> list[str] — :3086
+- `_derive_batch_id` (function) (input_path) -> str — :3096
+- `_safe_batch_slug` (function) (batch_id: str, limit: int = 60) -> str — :3105
+- `main` (function) () — :3115
+
+> Drop `symbolsOnly` (or pass `offset`/`limit`) to read the source, like Read.

@@ -14,6 +14,7 @@ import numpy as np
 
 import main
 from core.database import Database
+from core.auto_dispatch import AutoDispatchEngine
 from core.ocr_router import OCREngineRouter
 
 
@@ -103,6 +104,140 @@ class DocumentOcrBranchTests(unittest.TestCase):
         self.assertEqual(p2["ocr_text"], "p2-fallback")
         self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
         self.assertEqual(stats["errors"], [])
+
+    def test_submitted_unknown_result_does_not_retry_document_fallbacks(self):
+        """未知提交状态须穿过 auto、整本兜底和逐页补漏边界。"""
+        first = FakeDocEngine({
+            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "error_type": "timeout", "submitted": True,
+            "submission_ids": ["job-123"],
+        })
+        second = FakeDocEngine({
+            "ok": True, "pages": {1: "cloud-md"}, "errors": {},
+            "engine": "mineru",
+        })
+        auto = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+        router = OCREngineRouter(
+            primary_engine=auto, primary_engine_id="auto",
+            document_fallback=[first, second],
+        )
+
+        with patch("main._emit_event") as emit:
+            _fid, stats = self._run_recognize(router)
+
+        self.assertEqual(len(first.ocr_document_calls), 1)
+        self.assertEqual(second.ocr_document_calls, [])
+        self.assertEqual(stats["errors"], [1, 2, 3])
+        self.assertTrue(any(
+            "submitted_result_unknown" in c.kwargs.get("reason", "")
+            for c in emit.call_args_list
+        ))
+
+    def test_direct_submitted_unknown_result_stops_document_fallback(self):
+        primary = FakeDocEngine({
+            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "error_type": "timeout", "submitted": True,
+            "submission_ids": ["job-direct-123"],
+        })
+        primary.engine_id = "paddle-cloud"
+        fallback = FakeDocEngine({
+            "ok": True, "pages": {1: "fallback-md"}, "errors": {},
+            "engine": "mineru",
+        })
+        fallback.engine_id = "mineru"
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="paddle-cloud",
+            fallback_engines=[], document_fallback=[fallback],
+        )
+
+        with patch("main._emit_event") as emit:
+            fid, _stats = self._run_recognize(router)
+
+        self.assertEqual(len(primary.ocr_document_calls), 1)
+        self.assertEqual(fallback.ocr_document_calls, [])
+        self.assertTrue(any(
+            "submitted_result_unknown" in call.kwargs.get("reason", "")
+            for call in emit.call_args_list
+        ))
+
+    def test_partial_submitted_document_result_does_not_switch_cloud_provider(self):
+        primary = FakeDocEngine({
+            "ok": False, "pages": {1: "primary-page"},
+            "errors": {2: "timeout: poll timed out", 3: "timeout: poll timed out"},
+            "engine": "paddle-cloud", "submitted": True,
+            "submission_ids": ["job-partial-123"],
+        })
+        primary.engine_id = "paddle-cloud"
+        fallback = FakeDocEngine({
+            "ok": True, "pages": {2: "fallback-page-2", 3: "fallback-page-3"},
+            "errors": {}, "engine": "mineru",
+        })
+        fallback.engine_id = "mineru"
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="paddle-cloud",
+            fallback_engines=[], document_fallback=[fallback],
+        )
+
+        with patch("main._DOC_FALLBACK_MIN_PAGES", 1), \
+             patch("main._emit_event"):
+            self._run_recognize(router)
+
+        self.assertEqual(len(primary.ocr_document_calls), 1)
+        self.assertEqual(fallback.ocr_document_calls, [],
+                         "unresolved pages from an accepted job must not be uploaded to another cloud")
+
+    def test_cancelled_submitted_task_is_reported_as_cancelled_not_unknown(self):
+        first = FakeDocEngine({
+            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "error_type": "cancelled", "submitted": True,
+            "submission_ids": ["job-cancelled"],
+        })
+        second = FakeDocEngine({"ok": True, "pages": {1: "md"}, "errors": {},
+                                "engine": "mineru"})
+        page_fallback = FakePageEngine()
+        auto = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+        router = OCREngineRouter(primary_engine=auto, primary_engine_id="auto",
+                                  fallback_engines=[("rapid", page_fallback)],
+                                  document_fallback=[first, second])
+
+        with patch("main._emit_event") as emit:
+            fid, stats = self._run_recognize(router)
+
+        self.assertEqual(len(first.ocr_document_calls), 1)
+        self.assertEqual(second.ocr_document_calls, [])
+        self.assertEqual(page_fallback.calls, 0, "cancel must not continue through page fallbacks")
+        self.assertTrue(stats.get("skipped"), "cancel must stop the current book")
+        self.assertEqual(self.db.get_file_by_id(fid)["status"], "skipped")
+        self.assertEqual(first.ocr_image_calls, 0, "cancel must stop per-page processing too")
+        reasons = [c.kwargs.get("reason", "") for c in emit.call_args_list]
+        self.assertTrue(any("cancelled" in reason and "job-cancelled" in reason
+                            for reason in reasons))
+        self.assertFalse(any("submitted_result_unknown" in reason for reason in reasons))
+
+    def test_cancelled_document_fallback_marks_book_skipped(self):
+        primary = FakeDocEngine({
+            "ok": False, "pages": {}, "errors": {}, "engine": "primary-doc",
+        })
+        primary.engine_id = "primary-doc"
+        fallback = FakeDocEngine({
+            "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
+            "error_type": "cancelled", "submitted": True,
+            "submission_ids": ["batch-cancelled"],
+        })
+        fallback.engine_id = "mineru"
+        router = OCREngineRouter(
+            primary_engine=primary, primary_engine_id="primary-doc",
+            fallback_engines=[], document_fallback=[fallback],
+        )
+
+        with patch("main._DOC_FALLBACK_MIN_PAGES", 1), \
+             patch("main._emit_event"):
+            fid, stats = self._run_recognize(router)
+
+        self.assertEqual(len(primary.ocr_document_calls), 1)
+        self.assertEqual(len(fallback.ocr_document_calls), 1)
+        self.assertTrue(stats.get("skipped"))
+        self.assertEqual(self.db.get_file_by_id(fid)["status"], "skipped")
 
     def test_doc_garbage_page_fails_quality_gate_falls_to_per_page(self):
         """MinerU 回填页明显乱码 → 文本质检不过不落库，留给逐页兜底（坑点23 同判据）。"""

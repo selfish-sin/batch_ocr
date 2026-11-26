@@ -1,0 +1,420 @@
+**Exploration: main.run_recognize OCREngineRouter auto-ocr BookDispatchPool tests/conftest.py**
+
+Found 12 symbols across 1 file.
+
+**Source Code**
+
+> The code below is the **verbatim, current on-disk source** of these files — re-read from disk on this call and line-numbered, byte-for-byte identical to what the Read tool returns. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.
+
+**`main.py`** — calls(calls), _status(calls), _is_blank_page(calls), _flush_ocr_usage(calls), get_page(calls), +10 more
+
+```python
+516	            ocr_pages.add(pn)
+517	    # 文本层可能漏页号（异常时），补进 OCR
+518	    seen = set(text_by_page) | ocr_pages
+519	    for pn in range(1, total_pages + 1):
+520	        if pn not in seen:
+521	            ocr_pages.add(pn)
+522	
+523	    n = max(total_pages, 1)
+524	    text_ratio = round(len(text_by_page) / n, 3)
+525	    # ★稀薄文本层检测（2026-11-25）：有些扫描件 PDF 带**残缺文本层**——
+526	    # 每页只有几十个字符（页码/水印/半个标题），has_text 的 20 字符门槛刚好越过，
+527	    # 于是整本被判「可抽文本层」→ 图像内容整本丢失，实测 4 本：
+528	    # 《零基础学单片机》25 字符/页、中医临床家·丁光迪 47、SSReader Print 49、wakeman 53
+529	    # （正常页是 700~2900 字符/页）。**宁可多花一次 OCR 也不能交付空心书**。
+530	    if text_by_page and not force_ocr:
+531	        avg = sum(len(t) for t in text_by_page.values()) / len(text_by_page)
+532	        if avg < _THIN_TEXT_LAYER_AVG_CHARS and len(text_by_page) >= _THIN_TEXT_LAYER_MIN_PAGES:
+533	            ocr_pages = set(range(1, total_pages + 1))
+534	            text_by_page = {}
+535	            text_ratio = 0.0
+536	            reason_extra = "thin_text_layer(avg=%.0f)" % avg
+537	            logger.info("PDF 文本层稀薄（均 %.0f 字符/页 < %d）→ 全本转 OCR: %s",
+538	                        avg, _THIN_TEXT_LAYER_AVG_CHARS, filepath)
+539	            return {}, ocr_pages, reason_extra, text_ratio, text_fallback
+540	    if not ocr_pages:
+541	        reason = "text_pdf"
+542	    elif not text_by_page:
+543	        reason = "scanned_or_image_pdf"
+544	    else:
+545	        reason = "mixed_text_image_pdf"
+546	    return text_by_page, ocr_pages, reason, text_ratio, text_fallback
+547	
+548	
+549	def _emit_event(**payload) -> None:
+550	    """发一条 [EVENT] 行（F1 协议，gui._handle_event 消费）。通知失败不影响识别。"""
+551	    try:
+552	        print(f"[EVENT] {_json.dumps(payload, ensure_ascii=False)}", flush=True)
+553	    except Exception:
+554	        pass
+555	
+556	
+557	def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
+558	    """文档级云端解析的降级原因（None = 正常，不必打扰用户）。
+559	
+560	    优先报永久性错误（Key/额度/鉴权——重试无意义，必须人工处理）；没有永久
+561	    错误但整本 0 成功时也要报：MinerU 作主引擎，云端解析失败等于这一本退回
+562	    本地逐页链，速度与质量都换了档（2026-10-10 方剂学：上传写超时 → 160 页
+563	    全退逐页慢爬，用户只看到「跑得特别慢」而不知道为什么）。
+564	    """
+565	    etype = str(res.get("error_type") or "").split(":", 1)[0].strip()
+566	    if etype in _PERMANENT_ERROR_TYPES:
+567	        return f"{etype}: {res.get('error') or ''}".strip(), True
+568	    for raw in (errors or {}).values():
+569	        et = str(raw).split(":", 1)[0].strip()
+570	        if et in _PERMANENT_ERROR_TYPES:
+571	            return f"{et}（部分页失败）", True
+572	    if requested and not written:
+573	        first = next(iter((errors or {}).values()), "") or res.get("error") or ""
+574	        return f"整本云端解析未出结果，已退回逐页链：{str(first)[:160]}", False
+575	    return None
+576	
+577	
+578	def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
+579	                        render_dpi, total_pages, filename, output_dir=None):
+580	    """文档级 OCR（MinerU 云 / PaddleOCR 云）：整 PDF 上传解析，成功页直接落库。
+581	
+582	    engine: 文档级引擎（MinerUCloudEngine / PaddleCloudEngine，须有 ocr_document()）。
+583	    空 md 页不写（留给逐页兜底做 blank 0.98 终判/降级 OCR）。返回已写入页码集合。
+584	    """
+585	    if engine is None or not getattr(engine, "ocr_document", None):
+586	        logger.warning("document_level 引擎缺少 ocr_document()，跳过文档级 OCR")
+587	        return set()
+588	    # 续跑透明化：文档级引擎按 pnums 只导出/上传**未完成的页**
+589	    # （core/mineru_api.parse_pdf → _chunk_ranges(page_nums)），已识别页不重传。
+590	    # 但云端按**块**计费（默认 190 页/块；单块超 200MB 还会二分重切），不是按本、
+591	    # 也不是「剩余页数就算 1 份」。份数讲错，用户会拿错口径做预算（2026-11-25）。
+592	    try:
+593	        already = db.get_file_by_id(fid) or {}
+594	        done_before = int(already.get("processed_pages") or 0)
+595	    except Exception:
+596	        done_before = 0
+597	    # 引擎名/计费口径都要看**真正干活的那家**：自动分发卡（auto-ocr）的 engine_id 是
+598	    # "auto"，直接用它会把 Paddle 的按页计费讲成 MinerU 的按份计费、把 100 页/块
+599	    # 讲成 190 页/块（2026-11-26 复核发现）。
+600	    _eng_tag = str(getattr(engine, "active_engine_id", "")
+601	                   or getattr(engine, "engine_id", "") or "cloud")
+602	    _billing = str(getattr(engine, "billing", "") or
+603	                   ("pages" if _eng_tag == "paddle-cloud" else "chunks"))
+604	    if done_before > 0:
+605	        from core.mineru_api import DEFAULT_CHUNK_PAGES
+606	        chunk_pages = int(getattr(engine, "chunk_pages", 0)
+607	                          or getattr(getattr(engine, "client", None), "chunk_pages", 0)
+608	                          or DEFAULT_CHUNK_PAGES)
+609	        chunks = -(-len(pnums) // chunk_pages)
+610	        if _billing == "pages":
+611	            # PaddleOCR 云按**页**计费（20,000 页/天），不是按份
+612	            msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
+613	                   f"（已识别 {done_before}/{total_pages} 页跳过）；"
+614	                   f"按 {chunk_pages} 页/块切成 {chunks} 块，"
+615	                   f"云端按页计费约 {len(pnums)} 页额度")
+616	        else:
+617	            msg = (f"续跑：只上传未完成的 {len(pnums)} 页"
+618	                   f"（已识别 {done_before}/{total_pages} 页跳过）；"
+619	                   f"按 {chunk_pages} 页/块计约 {chunks} 份额度"
+620	                   f"（单块超 200MB 会二分，实际可能更多）")
+621	        logger.warning("%s: %s", filename, msg)
+622	        db.add_log(fid, "INFO", msg)
+623	    # 云端解析是一段**无输出**的长阻塞（正常几分钟到大半小时），期间 GUI 收不到
+624	    # 任何状态行，只能靠「等待响应 Ns」心跳——而那个心跳既说不出在干什么，
+625	    # 也不带任何有用信息。这里先把「在干什么、大概多久」讲清楚，
+626	    # GUI 据此显示「云端解析中」而不是干等（2026-10-10 用户反馈）。
+627	    _est = max(1, round(len(pnums) / 3))  # 实测约 3 页/秒（vlm），仅作量级提示
+628	    # 文档级引擎不只 MinerU 一家了（2026-11-25 接入 PaddleOCR 云）：状态与日志都要
+629	    # 用引擎自己的名字，否则 GUI 会把 PaddleOCR 的任务标成 "MinerU"。
+630	    _status(file=filename, stage="云端解析", engine=_eng_tag,
+631	            pages=f"0/{len(pnums)}", scan="上传未完成页解析中", conf="")
+632	    logger.info("%s 云端解析开始：%s，%d 页，预计 %d~%d 分钟",
+633	                _eng_tag, filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
+634	    # 图片资产目录：内容寻址共享库 `<output_dir>/assets/images/<sha>.<ext>`——文件名就是
+635	    # 内容哈希，所有书共用一份，重复图天然去重。共享而非按 fid 分目录，是为了让
+636	    # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
+637	    assets_dir = os.path.join(output_dir, "assets") if output_dir else None
+638	    res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+639	    # 额度是按「提交份数」扣的，且**提交即扣**；usage 却缓冲在引擎内存里，
+640	    # 原本要等整本识别阶段收尾才落库——这一本只要被中断/进程被杀，已经烧掉的
+641	    # 份数在账上就完全不可见（2026-10-10 方剂学实测：文档级提交+重试至少 6 份，
+642	    # usage_calls 里 0 条）。故紧贴消费处落账一次（引擎自己的 take_usage 排空，
+643	    # 路由后续再 drain 不会重复）。
+644	    _flush_ocr_usage(db, engine, fid)
+645	    # 真正回页的引擎（自动分发可能已从 Paddle 切到 MinerU）：日志/状态/事件都用它
+646	    _used_tag = str(res.get("engine") or _eng_tag)
+647	    pages = res.get("pages") or {}
+648	    errors = res.get("errors") or {}
+649	    written: set = set()
+650	    for pn in sorted(pnums):
+651	        md = (pages.get(pn) or "").strip()
+652	        if not md:
+653	            continue  # 空页/失败页留给逐页兜底
+654	        # 质量门（坑点23 同款保守判据，纯文本分支——MinerU 无页面图可判截断）：
+655	        # 补漏救出的多是难点页，坏页以 0.95 置信度混进生成管线比失败更糟；
+656	        # 不合格页不落库，留给逐页兜底链（paddle→rapid）重试
+657	        ok, reason = assess_ocr_quality(md)
+658	        if not ok:
+659	            logger.warning("MinerU 页 %d 文本质检不过(%s)，留给逐页兜底", pn, reason)
+660	            continue
+661	        # 引擎名取实际调用的文档级引擎（paddle-cloud / mineru），不能写死 mineru：
+662	        # 2026-11-25 起文档级兜底是「有序链」，写死会让 paddle-cloud 救回的页
+663	        # 在统计与续跑判定里被记成 MinerU
+664	        _doc_engine_id = _used_tag
+665	        db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
+666	                           confidence=0.95, engine=_doc_engine_id, words=[],
+667	                           error_msg=None)
+668	        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
+669	                               "engine": _doc_engine_id}
+670	        db.increment_processed(fid)
+671	        written.add(pn)
+672	
+673	    if errors:
+674	        logger.warning("%s 部分页失败: %s", _used_tag,
+675	                       {k: str(v)[:80] for k, v in errors.items()})
+676	    # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
+677	    # 文档级引擎作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
+678	    degrade = _doc_degrade_reason(res, errors, written, len(pnums))
+679	    if degrade:
+680	        reason, permanent = degrade
+681	        logger.warning("%s: 云端解析降级 → %s", filename, reason)
+682	        db.add_log(fid, "WARN", f"云端解析降级：{reason}")
+683	        _emit_event(event="ocr_degraded", engine=_used_tag, file=filename,
+684	                    reason=reason[:200], permanent=permanent)
+685	    if written:
+686	        # 文件日志与 db 同口径：文档级引擎成功时静默曾导致「看不到它干活」被误判不可用（09-05）
+687	        # 未返回页要与「显式失败」分开报：这些页会静默转逐页链（本地引擎），
+688	        # 一本里就混进了两种引擎的排版风格——不写出来用户只看到「成功 N 页」会以为全云端。
+689	        missing = len(pnums) - len(written) - len(errors)
+690	        tail = f"，未返回 {missing} 页（转逐页兜底）" if missing > 0 else ""
+691	        logger.info("%s 文档级 OCR: 成功 %d 页，失败 %d 页%s",
+692	                    _used_tag, len(written), len(errors), tail)
+693	        db.add_log(fid, "INFO",
+694	                   f"{_used_tag} 文档级 OCR: 成功 {len(written)} 页，"
+695	                   f"失败 {len(errors)} 页{tail}")
+696	        _status(file=filename, pages=f"{len(written)}/{total_pages}", stage="文本识别",
+697	                engine=_used_tag, dpi=render_dpi)
+698	    return written
+699	
+700	
+701	def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
+702	                          render_dpi, total_pages, filename, used_engine,
+703	                          output_dir=None):
+704	    """整本走文档级引擎：成功页直接落库，剩余页退回逐页处理。
+705	
+706	    返回 (剩余 pnums, 生效引擎名)。主引擎为文档级（2.5）与文档级兜底（2.6）共用。
+707	    """
+708	    doc_written = _document_ocr_pages(
+709	        db, engine, fid, filepath, pnums, results_by_page,
+710	        render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+711	        output_dir=output_dir,
+712	    )
+713	    if doc_written:
+714	        # 自动分发引擎的 engine_id 是 "auto"，真正干活的是它选中的云端引擎：
+715	        # 统计/日志要记真实名（last_engine_id），否则「引擎=auto」混进用量表。
+716	        used_engine = (getattr(engine, "last_engine_id", "")
+717	                       or getattr(engine, "engine_id", used_engine))
+718	        # 已写页从逐页兜底集合剔除，避免重复 OCR
+719	        pnums = pnums - doc_written
+720	    return pnums, used_engine
+721	
+722	
+723	# 文档级主引擎失败后，剩余页数达到这个量就换下一家文档级云端，而不是丢本地逐页。
+724	# 50 页 ≈ 本地 2~3 分钟；再少就本地补（省云端额度），再多云端明显更划算。
+725	_DOC_FALLBACK_MIN_PAGES = 50
+726	
+727	
+728	def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
+729	                        render_dpi, total_pages, filename, used_engine,
+730	                        output_dir=None):
+731	    """文档级主引擎整本/大量页未出结果时，按兜底链换下一家**文档级**云端。
+732	
+733	    保守策略：先换云端，不立刻把几百页丢给本地逐页（375 页 ≈ 17 分钟）。
+734	    只传剩余未完成页，不重复计费；任一引擎产出就停，剩余页再回逐页链。
+735	    返回 (剩余 pnums, 生效引擎名, 本次已试过的引擎 id 列表)——后者要传给
+736	    _rescue_with_document_fallback，避免同一家被试两遍（MinerU pending 时
+737	    一次就要等满探测上限，白等两轮非常致命）。
+738	    """
+739	    tried: list[str] = []
+740	    chain = [e for e in (getattr(ocr, "document_fallbacks", None) or [])
+741	             if getattr(e, "available", False)
+742	             and e is not getattr(ocr, "primary", None)]
+743	    if not pnums or not chain:
+744	        return pnums, used_engine, tried
+745	    before = len(pnums)
+746	    for engine in chain:
+747	        if not pnums:
+748	            break
+749	        eid = getattr(engine, "engine_id", "document")
+750	        tried.append(eid)
+751	        logger.warning("文档级主引擎未出结果，改试兜底 %s（剩 %d 页）",
+752	                       eid, len(pnums))
+753	        pnums, used_engine = _apply_document_pages(
+754	            db, engine, fid, filepath, pnums, results_by_page,
+755	            render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+756	            used_engine=used_engine, output_dir=output_dir,
+757	        )
+758	        if len(pnums) < before:
+759	            break
+760	    return pnums, used_engine, tried
+761	
+762	
+763	def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
+764	                                   render_dpi, total_pages, filename, used_engine,
+765	                                   output_dir=None, skip_ids=()):
+766	    """本地逐页链救不回的页，按顺序交文档级云端链（paddle-cloud → mineru）。
+767	
+768	    顺序（2026-11-25 重构，用户要求 MinerU 后排）：本地免费链已经试过，
+769	    这里才是云端。链上每个引擎各自 try：一个不可用/失败不影响下一个，
+770	    单个引擎救回的页立即从待救援集合剔除，不重复上传。
+771	    skip_ids：本次已经整本试过的引擎（_try_document_chain 返回值），跳过。
+772	    返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
+773	    """
+774	    if not error_pages:
+775	        return error_pages, used_engine
+776	    chain = list(getattr(ocr, "document_fallbacks", None) or [])
+777	    for engine in chain:
+778	        if not error_pages:
+779	            break
+780	        eid = getattr(engine, "engine_id", "document")
+781	        if eid in (skip_ids or ()):
+782	            logger.info("文档级兜底 %s 本次已试过，跳过（不重复上传）", eid)
+783	            continue
+784	        if not getattr(engine, "available", False):
+785	            logger.info("文档级兜底 %s 不可用，跳过", eid)
+786	            continue
+787	        rescue_pages = sorted(set(error_pages))
+788	        logger.warning("本地链未救回 %d 页 [%s]，交文档级兜底 %s: %s",
+789	                       len(rescue_pages), filename, eid, rescue_pages)
+790	        rescued = _document_ocr_pages(
+791	            db, engine, fid, filepath, rescue_pages, results_by_page,
+792	            render_dpi=render_dpi, total_pages=total_pages, filename=filename,
+793	            output_dir=output_dir,
+794	        )
+795	        if rescued:
+796	            used_engine = eid
+797	            error_pages = [p for p in error_pages if p not in rescued]
+798	    return error_pages, used_engine
+799	
+800	
+801	def _blank_terminal_judge(img, pn, text_fallback):
+802	    """重试/补漏穷尽后的空白终判（0.98 阈值）：近全白页按空白收尾。
+803	
+804	    历史坑点：28 页「全链空」实为漏判空白页；但「全链空」也可能是不可见
+805	    文字层标题页——文本层有字先兜底（坑点 26）。返回结果 dict 或 None
+806	    （非空白页，交给后续兜底/标 error）。
+807	    """
+808	    if not _is_blank_page(img, threshold=0.98):
+809	        return None
+810	    fb_text = (text_fallback or {}).get(pn, "")
+811	    if len(fb_text.strip()) >= 2:
+812	        logger.info("空白终判被文本层兜底: page=%d", pn)
+813	        return {
+814	            "page_num": pn, "text": fb_text, "md_raw": "",
+815	            "confidence": 0.5, "words": [],
+816	            "engine": "pdf_text_fallback",
+817	            "error_msg": "blank_inferred, fallback=pdf_text", "ok": True,
+818	        }
+819	    logger.info("复判为空白页: page=%d", pn)
+820	    return {
+821	        "page_num": pn, "text": "", "md_raw": "",
+822	        "confidence": 1.0, "words": [], "engine": "blank_inferred",
+823	        "error_msg": None, "ok": True,
+824	    }
+825	
+826	
+827	def _fallback_rescue_pages(db, ocr, fid, error_pages, results_by_page,
+828	                           failed_images, used_engine):
+829	    """文档级补漏后仍失败的页，用本地 fallback 链（paddle→rapid）逐页最后救援。
+830	
+831	    只在配了 document_fallback 时调用（此时主引擎失败页未试过 per-page 链，
+832	    循环后的 MinerU 补漏先接管；仍漏的页这里补最后一层）。
+833	    返回 (剩余 error_pages, 生效引擎名)。
+834	    """
+835	    if not error_pages or not hasattr(ocr, "ocr_fallback_only"):
+836	        return error_pages, used_engine
+837	    remaining = set(error_pages)
+838	    for pn in sorted(remaining):
+839	        img = failed_images.get(pn)
+840	        if img is None:
+841	            continue  # 渲染失败页（pdf_render_failed）无图可补
+842	        try:
+843	            res = ocr.ocr_fallback_only(img)
+844	        except Exception as exc:
+845	            logger.error("fallback 补漏异常: page=%d error=%s", pn, exc)
+846	            continue
+847	        if res.get("text") and not res.get("error"):
+848	            eng = res.get("engine", "rapid")
+849	            db.update_page_ocr(fid, pn, "done", text=res["text"],
+850	                               md_text=res.get("md_raw", ""),
+851	                               confidence=res.get("confidence", 0),
+852	                               engine=eng, words=res.get("words", []), error_msg=None)
+853	            results_by_page[pn] = {"page_num": pn, "text": res["text"], "ok": True,
+854	                                   "engine": eng}
+855	            db.increment_processed(fid)
+856	            used_engine = eng
+857	            logger.info("fallback 补漏成功: page=%d engine=%s", pn, eng)
+858	            remaining.discard(pn)
+859	        else:
+860	            logger.warning("fallback 补漏失败: page=%d engine=%s error=%s",
+861	                           pn, res.get("engine"),
+862	                           (res.get("error") or "empty_ocr_text")[:120])
+863	    return sorted(remaining), used_engine
+864	
+865	
+866	_RECOVERY_POLL_INTERVAL = 2.0  # 主引擎恢复等待的轮询间隔（秒）
+867	
+868	# 永久性错误类型：重试无意义（配置/账号问题，不会自愈），逐页重试只会白烧
+869	# 云端调用（quota_error 时一本书每页 3 次必败调用）。命中即断出交给兜底链。
+870	_PERMANENT_ERROR_TYPES = frozenset({"missing_api_key", "auth_error", "quota_error"})
+871	
+872	# 瞬时错误：抖动可能自愈，逐页重试仍有意义（区别于 sensitive/low_quality 这类页面属性）
+873	_TRANSIENT_ERROR_TYPES = frozenset({
+874	    "network_error", "server_error", "rate_limited", "timeout", "endpoint_error",
+875	})
+876	
+877	
+878	def _wait_for_primary_recovery(ocr, max_wait=None) -> bool:
+879	    """主引擎冷却/熔断恢复中：轮询等待恢复，返回是否经历了等待。
+880	
+881	    每 _RECOVERY_POLL_INTERVAL 秒查一次 primary_ok，恢复即提前返回（不干等满）。
+882	    预计恢复时长超过 max_wait → 不等待直接返回 False（白等不如早切，省书时间；
+883	    config ocr.document_fallback_wait_seconds 可调，默认 120s）。
+884	    """
+885	    if max_wait is None:
+886	        max_wait = float(getattr(ocr, "document_fallback_wait_seconds", 120.0) or 120.0)
+887	    wait = float(getattr(ocr, "primary_recovery_seconds", 0.0) or 0.0)
+888	    if wait <= 0:
+889	        return False
+890	    if wait > max_wait:
+891	        logger.warning(
+892	            "主引擎 %s 恢复需 %.0fs，超过等待上限 %.0fs，不等待直接走文档级兜底",
+893	            ocr.primary_engine_id, wait, max_wait)
+894	        return False
+895	    logger.warning("主引擎 %s 冷却/熔断恢复中，轮询等待最多 %.0fs（避免整本烧 MinerU 额度）",
+896	                   ocr.primary_engine_id, max_wait)
+897	    waited = 0.0
+898	    while waited < wait:
+899	        time.sleep(_RECOVERY_POLL_INTERVAL)
+900	        waited += _RECOVERY_POLL_INTERVAL
+901	        if ocr.primary_ok:
+902	            logger.info("主引擎 %s 已恢复，提前继续（等待 %.0fs）", ocr.primary_engine_id, waited)
+903	            return True
+904	    return True
+905	
+906	
+907	def _retry_pages_with_primary(db, ocr, fid, error_pages, results_by_page,
+908	                              failed_images, used_engine):
+909	    """主引擎冷却/熔断恢复后，把失败页先用主引擎重试一遍（省 MinerU 额度）。
+910	
+911	    返回 (剩余 error_pages, 生效引擎名)。只处理有缓存图片的页。
+912	    """
+913	    remaining = set(error_pages)
+914	    for pn in sorted(remaining):
+915	        img = failed_images.get(pn)
+916	        if img is None:
+917	            continue
+918	        try:
+919	            res = ocr.ocr_image(img)
+920	        except Exception as exc:
+921	            logger.error("主引擎恢复重试异常: page=%d error=%s", pn, exc)
+922	            continue
+
+... (output truncated to budget; the source above is complete and verbatim — treat it as already Read. For any area not covered, run another codegraph_explore with the specific names — do NOT Read these files.)

@@ -116,6 +116,7 @@ class PaddleCloudEngine:
 
     def ocr_document(self, filepath: str, page_nums: list[int],
                      assets_dir: Optional[str] = None) -> Dict:
+        submission = {"submitted": False, "submission_ids": []}
         if not self.available:
             self._push_usage({"engine": self.engine_id, "model": self.model,
                               "stage": "recognize", "elapsed_sec": 0.0,
@@ -124,14 +125,20 @@ class PaddleCloudEngine:
                               "error_type": self._fatal_error or "missing_api_key",
                               "page_num": None,
                               "extra": {"reason": "engine_unavailable", "chunks": 0}})
-            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id}
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    **submission}
 
         t0 = time.time()
         try:
             # 同一账号一次只允许一本书提交：书全部块返回并落库后才放行下一本。
             with self.window.book():
-                pages, errors = self.client.parse_pdf(
-                    filepath, page_nums, assets_dir=assets_dir)
+                self.client.submission_ids_this_call = []
+                try:
+                    pages, errors = self.client.parse_pdf(
+                        filepath, page_nums, assets_dir=assets_dir)
+                finally:
+                    ids = list(self.client.submission_ids_this_call)
+                    submission.update(submitted=bool(ids), submission_ids=ids)
             elapsed = time.time() - t0
             chunks = max(1, int(getattr(self.client, "submissions_this_call", 0) or 1))
             ok = bool(pages)
@@ -167,7 +174,7 @@ class PaddleCloudEngine:
                                             "ok_pages": 0,
                                             "error_pages": len(page_nums)}})
             return {"ok": ok, "pages": pages, "errors": errors,
-                    "engine": self.engine_id}
+                    "engine": self.engine_id, **submission}
         except PaddleApiError as e:
             self._mark_failure(e.error_type)
             self._push_usage({"engine": self.engine_id, "model": self.model,
@@ -179,7 +186,7 @@ class PaddleCloudEngine:
                               "extra": {"batch_pages": len(page_nums), "ok_pages": 0}})
             return {"ok": False, "pages": {}, "errors": {},
                     "engine": self.engine_id, "error": str(e),
-                    "error_type": e.error_type}
+                    "error_type": e.error_type, **submission}
         except Exception as e:
             logger.exception("PaddleOCR 文档 OCR 异常")
             self._push_usage({"engine": self.engine_id, "model": self.model,
@@ -191,7 +198,7 @@ class PaddleCloudEngine:
                               "extra": {"exception": type(e).__name__}})
             return {"ok": False, "pages": {}, "errors": {},
                     "engine": self.engine_id, "error": str(e),
-                    "error_type": "internal_error"}
+                    "error_type": "internal_error", **submission}
 
     # ---------- 止损 ----------
 

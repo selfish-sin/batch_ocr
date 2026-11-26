@@ -175,6 +175,7 @@ class MinerUCloudEngine:
         给了就把云端返回的图片落到 <assets_dir>/images/ 下，页面 md 里留
         `![](images/<sha>.jpg)` 引用；不给则只回文本（图不落盘，交付层会删引用）。
         """
+        submission = {"submitted": False, "submission_ids": []}
         if not self.available:
             self._push_usage({"engine": "mineru", "model": self.model_version,
                               "stage": "recognize", "elapsed_sec": 0.0,
@@ -186,14 +187,20 @@ class MinerUCloudEngine:
                               # 不该算进「已提交份数」，否则额度显示虚高。
                               "extra": {"reason": "engine_unavailable",
                                         "chunks": 0}})
-            return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru"}
+            return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
+                    **submission}
 
         t0 = time.time()
         self.limiter.acquire()
         try:
             with self.window.book():
-                pages, errors = self.client.parse_pdf(
-                    filepath, page_nums, assets_dir=assets_dir)
+                self.client.submission_ids_this_call = []
+                try:
+                    pages, errors = self.client.parse_pdf(
+                        filepath, page_nums, assets_dir=assets_dir)
+                finally:
+                    ids = list(self.client.submission_ids_this_call)
+                    submission.update(submitted=bool(ids), submission_ids=ids)
             ok = bool(pages)
             elapsed = time.time() - t0
             # 本次实际提交了几份文件（多块/重试都会翻倍）。额度按份计费，
@@ -238,7 +245,8 @@ class MinerUCloudEngine:
                                             "chunks": chunks,
                                             "ok_pages": 0,
                                             "error_pages": len(errors)}})
-            return {"ok": ok, "pages": pages, "errors": errors, "engine": "mineru"}
+            return {"ok": ok, "pages": pages, "errors": errors, "engine": "mineru",
+                    **submission}
         except MinerUApiError as e:
             elapsed = time.time() - t0
             self._mark_failure(e.error_type)
@@ -249,7 +257,7 @@ class MinerUCloudEngine:
                               "error_type": e.error_type, "page_num": None,
                               "extra": {"batch_pages": len(page_nums), "ok_pages": 0}})
             return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
-                    "error": str(e), "error_type": e.error_type}
+                    "error": str(e), "error_type": e.error_type, **submission}
         except Exception as e:
             elapsed = time.time() - t0
             logger.exception("MinerU 文档 OCR 异常")
@@ -260,7 +268,7 @@ class MinerUCloudEngine:
                               "error_type": "internal_error", "page_num": None,
                               "extra": {"exception": type(e).__name__}})
             return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
-                    "error": str(e), "error_type": "internal_error"}
+                    "error": str(e), "error_type": "internal_error", **submission}
         finally:
             self.limiter.release()
 

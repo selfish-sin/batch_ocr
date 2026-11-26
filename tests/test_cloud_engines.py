@@ -110,6 +110,19 @@ class PaddleClientTests(unittest.TestCase):
             c.parse_pdf("x.pdf", [1])
         self.assertEqual(ctx.exception.error_type, "missing_api_key")
 
+    def test_parse_pdf_records_job_before_poll_error(self):
+        c = self._client()
+        with patch("core.paddleocr_api._build_chunk_pdf", return_value="chunk.pdf"), \
+             patch("core.paddleocr_api._safe_remove"), \
+             patch.object(c, "_submit", return_value="job-123"), \
+             patch.object(c, "_poll", side_effect=PaddleApiError("poll failed", "timeout")):
+            pages, errors = c.parse_pdf("book.pdf", [1])
+
+        self.assertEqual(pages, {})
+        self.assertTrue(errors[1].startswith("timeout:"))
+        self.assertEqual(c.submission_ids_this_call, ["job-123"])
+        self.assertEqual(c.submissions_this_call, 1)
+
 
 class PaddleEngineTests(unittest.TestCase):
     def test_engine_shape(self):
@@ -140,6 +153,19 @@ class PaddleEngineTests(unittest.TestCase):
         e = PaddleCloudEngine(token="t")
         res = e.ocr_image(None)
         self.assertEqual(res["error_type"], "internal_error")
+
+    def test_failed_poll_returns_submission_metadata(self):
+        e = PaddleCloudEngine(token="t")
+
+        def fail_after_submit(*_args, **_kwargs):
+            e.client.submission_ids_this_call = ["job-456"]
+            raise PaddleApiError("poll failed", "timeout")
+
+        with patch.object(e.client, "parse_pdf", side_effect=fail_after_submit):
+            res = e.ocr_document("book.pdf", [1])
+
+        self.assertTrue(res["submitted"])
+        self.assertEqual(res["submission_ids"], ["job-456"])
 
 
 class XFEncodeTests(unittest.TestCase):

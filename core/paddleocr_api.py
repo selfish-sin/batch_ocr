@@ -145,6 +145,7 @@ class PaddleOCRClient:
         # 每块提交前询问账号是否仍可用（返回 False/错误类型字符串即停止）
         self.stop_check = stop_check
         self._submission_lock = threading.Lock()
+        self._submission_local = threading.local()
         self._chunk_window = DocumentWindow(
             f"paddle-chunks-{id(self)}", self.max_inflight_jobs, self.window_mode)
         # 本次 parse_pdf 实际提交了几个文件块（每块 1 次 job）——按块记账用
@@ -158,6 +159,14 @@ class PaddleOCRClient:
 
     # ---------- 对外 ----------
 
+    @property
+    def submission_ids_this_call(self) -> List[str]:
+        return getattr(self._submission_local, "ids", [])
+
+    @submission_ids_this_call.setter
+    def submission_ids_this_call(self, ids: List[str]) -> None:
+        self._submission_local.ids = ids
+
     def parse_pdf(self, pdf_path: str, page_nums: List[int],
                   assets_dir: Optional[str] = None) -> Tuple[Dict[int, str], Dict[int, str]]:
         """按需识别指定页，返回 ({原页码: md}, {原页码: 错误})。
@@ -167,6 +176,7 @@ class PaddleOCRClient:
         单块失败只记 errors，不中断其他块；``quota/auth/timeout`` 命中后
         不再提交剩余块，避免每块都去撞同一个账号问题。
         """
+        self.submission_ids_this_call = []
         if not self.available:
             raise PaddleApiError("PaddleOCR API token 未配置", "missing_api_key")
         if not page_nums:
@@ -186,9 +196,15 @@ class PaddleOCRClient:
         logger.info("PaddleOCR 多块并行: %d 块 × 并发 %d（%s）",
                     len(chunks), min(self.max_inflight_jobs, len(chunks)),
                     self.window_mode)
+        submission_ids = self.submission_ids_this_call
+
+        def run_chunk(chunk):
+            self.submission_ids_this_call = submission_ids
+            return self._parse_chunk(pdf_path, chunk, assets_dir)
+
         results, stopped = self._chunk_window.map(
             chunks,
-            lambda chunk: self._parse_chunk(pdf_path, chunk, assets_dir),
+            run_chunk,
             stop_check=self.stop_check,
             stop_types=_STOP_ERROR_TYPES,
             label=Path(pdf_path).name,
@@ -255,6 +271,7 @@ class PaddleOCRClient:
             job_id = self._submit(tmp, name, len(chunk))
             with self._submission_lock:
                 self.submissions_this_call += 1
+                self.submission_ids_this_call.append(job_id)
             results = self._poll(job_id)
             return self._to_pages(results, chunk, assets_dir)
         finally:

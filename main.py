@@ -562,6 +562,16 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
     本地逐页链，速度与质量都换了档（2026-10-10 方剂学：上传写超时 → 160 页
     全退逐页慢爬，用户只看到「跑得特别慢」而不知道为什么）。
     """
+    if str(res.get("error_type") or "").split(":", 1)[0].strip() == "cancelled":
+        ids = ", ".join(str(x) for x in (res.get("submission_ids") or []))
+        suffix = (f"; remote task may continue (task IDs: {ids})" if ids
+                  else "; remote task status is unknown")
+        return f"cancelled: local polling stopped{suffix}", False
+    if _document_result_uncertain(res):
+        ids = ", ".join(str(x) for x in (res.get("submission_ids") or []))
+        suffix = f" (task IDs: {ids})" if ids else ""
+        return ("submitted_result_unknown: cloud task was accepted but no result "
+                f"was retrieved{suffix}; automatic document fallback stopped"), False
     etype = str(res.get("error_type") or "").split(":", 1)[0].strip()
     if etype in _PERMANENT_ERROR_TYPES:
         return f"{etype}: {res.get('error') or ''}".strip(), True
@@ -575,8 +585,26 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
     return None
 
 
+def _document_submission_made(res: dict) -> bool:
+    """Whether this document call created a remote job/batch.
+
+    A submitted call is a billing/idempotency boundary even when it returned
+    some pages: unresolved pages may use the local page chain, but must not be
+    uploaded to another document provider.
+    """
+    raw_ids = res.get("submission_ids")
+    return bool(res.get("submitted") is True or raw_ids)
+
+
+def _document_result_uncertain(res: dict) -> bool:
+    if str(res.get("error_type") or "").split(":", 1)[0].strip() == "cancelled":
+        return False
+    return bool(not res.get("pages") and _document_submission_made(res))
+
+
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
-                        render_dpi, total_pages, filename, output_dir=None):
+                        render_dpi, total_pages, filename, output_dir=None,
+                        outcome=None):
     """文档级 OCR（MinerU 云 / PaddleOCR 云）：整 PDF 上传解析，成功页直接落库。
 
     engine: 文档级引擎（MinerUCloudEngine / PaddleCloudEngine，须有 ocr_document()）。
@@ -636,6 +664,11 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
     assets_dir = os.path.join(output_dir, "assets") if output_dir else None
     res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+    if _document_result_uncertain(res):
+        res["submission_state"] = "submitted_result_unknown"
+    if outcome is not None:
+        outcome.clear()
+        outcome.update(res)
     # 额度是按「提交份数」扣的，且**提交即扣**；usage 却缓冲在引擎内存里，
     # 原本要等整本识别阶段收尾才落库——这一本只要被中断/进程被杀，已经烧掉的
     # 份数在账上就完全不可见（2026-10-10 方剂学实测：文档级提交+重试至少 6 份，
@@ -700,7 +733,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
 
 def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
                           render_dpi, total_pages, filename, used_engine,
-                          output_dir=None):
+                          output_dir=None, outcome=None):
     """整本走文档级引擎：成功页直接落库，剩余页退回逐页处理。
 
     返回 (剩余 pnums, 生效引擎名)。主引擎为文档级（2.5）与文档级兜底（2.6）共用。
@@ -708,7 +741,7 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
     doc_written = _document_ocr_pages(
         db, engine, fid, filepath, pnums, results_by_page,
         render_dpi=render_dpi, total_pages=total_pages, filename=filename,
-        output_dir=output_dir,
+        output_dir=output_dir, outcome=outcome,
     )
     if doc_written:
         # 自动分发引擎的 engine_id 是 "auto"，真正干活的是它选中的云端引擎：
@@ -727,7 +760,7 @@ _DOC_FALLBACK_MIN_PAGES = 50
 
 def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, used_engine,
-                        output_dir=None):
+                        output_dir=None, outcome=None):
     """文档级主引擎整本/大量页未出结果时，按兜底链换下一家**文档级**云端。
 
     保守策略：先换云端，不立刻把几百页丢给本地逐页（375 页 ≈ 17 分钟）。
@@ -748,13 +781,21 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
             break
         eid = getattr(engine, "engine_id", "document")
         tried.append(eid)
+        attempt_outcome = {}
         logger.warning("文档级主引擎未出结果，改试兜底 %s（剩 %d 页）",
                        eid, len(pnums))
         pnums, used_engine = _apply_document_pages(
             db, engine, fid, filepath, pnums, results_by_page,
             render_dpi=render_dpi, total_pages=total_pages, filename=filename,
-            used_engine=used_engine, output_dir=output_dir,
+            used_engine=used_engine, output_dir=output_dir, outcome=attempt_outcome,
         )
+        if outcome is not None:
+            outcome.clear()
+            outcome.update(attempt_outcome)
+        if (_document_result_uncertain(attempt_outcome)
+                or attempt_outcome.get("error_type") == "cancelled"):
+            tried.extend(getattr(item, "engine_id", "document") for item in chain)
+            break
         if len(pnums) < before:
             break
     return pnums, used_engine, tried
@@ -762,7 +803,7 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
 
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
                                    render_dpi, total_pages, filename, used_engine,
-                                   output_dir=None, skip_ids=()):
+                                   output_dir=None, skip_ids=(), outcome=None):
     """本地逐页链救不回的页，按顺序交文档级云端链（paddle-cloud → mineru）。
 
     顺序（2026-11-25 重构，用户要求 MinerU 后排）：本地免费链已经试过，
@@ -787,11 +828,18 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
         rescue_pages = sorted(set(error_pages))
         logger.warning("本地链未救回 %d 页 [%s]，交文档级兜底 %s: %s",
                        len(rescue_pages), filename, eid, rescue_pages)
+        attempt_outcome = {}
         rescued = _document_ocr_pages(
             db, engine, fid, filepath, rescue_pages, results_by_page,
             render_dpi=render_dpi, total_pages=total_pages, filename=filename,
-            output_dir=output_dir,
+            output_dir=output_dir, outcome=attempt_outcome,
         )
+        if outcome is not None:
+            outcome.clear()
+            outcome.update(attempt_outcome)
+        if (_document_result_uncertain(attempt_outcome)
+                or attempt_outcome.get("error_type") == "cancelled"):
+            break
         if rescued:
             used_engine = eid
             error_pages = [p for p in error_pages if p not in rescued]
@@ -1073,6 +1121,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             # 本次整本试过的文档级引擎：2.5/2.6 记录，2.7 兜底救援跳过它们，
             # 否则同一家会被上传两遍（MinerU pending 一次就等满探测上限）。
             _tried_doc: list[str] = []
+            _doc_outcome: dict = {}
             if ocr_needed:
                 if reprocess:
                     pnums = set(ocr_needed)
@@ -1099,20 +1148,35 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         db, ocr.primary, fid, filepath, pnums, results_by_page,
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
-                        output_dir=output_dir,
+                        output_dir=output_dir, outcome=_doc_outcome,
                     )
+                    _stop_doc_chain = (
+                        getattr(ocr.primary, "engine_id", "") == "auto"
+                        or _document_submission_made(_doc_outcome)
+                        or _doc_outcome.get("error_type") == "cancelled")
+                    if _stop_doc_chain:
+                        _tried_doc.extend(
+                            getattr(engine, "engine_id", "document")
+                            for engine in getattr(ocr, "document_fallbacks", []))
+                    if _doc_outcome.get("error_type") == "cancelled":
+                        skip_flag["skip"] = True
+                        pnums.clear()
                     # 保守策略：整本 0 产出、或剩下一大批页，先换下一家文档级
                     # 云端，不要立刻丢给本地逐页链（2026-11-26：Paddle 375 页
                     # 全 500 → 直接 xiaomi 逐页要 17 分钟，用户以为卡死）。
-                    if (_DOC_FALLBACK_MIN_PAGES > 0 and pnums
+                    if (not _stop_doc_chain and _DOC_FALLBACK_MIN_PAGES > 0 and pnums
                             and (len(pnums) == _before
                                  or len(pnums) >= _DOC_FALLBACK_MIN_PAGES)):
+                        _chain_outcome = {}
                         pnums, used_engine, _tried_doc = _try_document_chain(
                             db, ocr, fid, filepath, pnums, results_by_page,
                             render_dpi=render_dpi, total_pages=total_pages,
                             filename=filename, used_engine=used_engine,
-                            output_dir=output_dir,
+                            output_dir=output_dir, outcome=_chain_outcome,
                         )
+                        if _chain_outcome.get("error_type") == "cancelled":
+                            skip_flag["skip"] = True
+                            pnums.clear()
                 # ── 2.6) 主引擎是文档级且不可用 → 整本改走兜底链 ──
                 # 2026-11-25 重构：逐页主引擎（xf-ocr/xiaomi/paddle）不健康时**不再整本切云端**，
                 # 交给下面的逐页循环由本地链接管（router 已改为本地优先）；只有主引擎
@@ -1136,8 +1200,17 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 db, _doc_engine, fid, filepath, pnums, results_by_page,
                                 render_dpi=render_dpi, total_pages=total_pages,
                                 filename=filename, used_engine=used_engine,
-                                output_dir=output_dir,
+                                output_dir=output_dir, outcome=_doc_outcome,
                             )
+                            if (_document_result_uncertain(_doc_outcome)
+                                    or _doc_outcome.get("error_type") == "cancelled"):
+                                _tried_doc.extend(
+                                    getattr(engine, "engine_id", "document")
+                                    for engine in ocr.document_fallbacks)
+                                if _doc_outcome.get("error_type") == "cancelled":
+                                    skip_flag["skip"] = True
+                                    pnums.clear()
+                                break
 
                 rendered_pages = set()
                 ocr_lock = threading.Lock()
@@ -1400,22 +1473,27 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             db.increment_processed(fid)
 
             # ── 2.7) 文档级兜底救援：主引擎熔断/失败后逐页失败的页，整批走 MinerU ──
-            if error_pages and getattr(ocr, "document_fallback", None) is not None:
+            if (not skip_flag["skip"] and error_pages
+                    and getattr(ocr, "document_fallback", None) is not None):
                 # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省 MinerU 额度）
                 if _wait_for_primary_recovery(ocr):
                     error_pages, used_engine = _retry_pages_with_primary(
                         db, ocr, fid, error_pages, results_by_page, failed_images,
                         used_engine=used_engine,
                     )
+                _rescue_outcome = {}
                 error_pages, used_engine = _rescue_with_document_fallback(
                     db, ocr, fid, filepath, error_pages, results_by_page,
                     render_dpi=render_dpi, total_pages=total_pages,
                     filename=filename, used_engine=used_engine,
                     output_dir=output_dir, skip_ids=_tried_doc,
+                    outcome=_rescue_outcome,
                 )
+                if _rescue_outcome.get("error_type") == "cancelled":
+                    skip_flag["skip"] = True
 
             # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──
-            if getattr(ocr, "document_fallback", None) is not None:
+            if not skip_flag["skip"] and getattr(ocr, "document_fallback", None) is not None:
                 error_pages, used_engine = _fallback_rescue_pages(
                     db, ocr, fid, error_pages, results_by_page, failed_images,
                     used_engine=used_engine,

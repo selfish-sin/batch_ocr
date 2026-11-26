@@ -613,6 +613,7 @@ class MinerUClient:
         # 计费按「文件份数」而非「页」，而 usage 按文档记一条——不单独数出来，
         # 多块的书会在额度显示里被少算（190 页切 2 块 = 2 份，账上只有 1）。
         self._submission_lock = threading.Lock()
+        self._submission_local = threading.local()
         self.submissions_this_call = 0
         # 用户「跳过/停止」探针（默认无）。轮询循环会调用它，让文档级的
         # 长阻塞调用也能被中断——否则只能等整本跑完。
@@ -687,6 +688,14 @@ class MinerUClient:
 
     # ---------- 主入口 ----------
 
+    @property
+    def submission_ids_this_call(self) -> List[str]:
+        return getattr(self._submission_local, "ids", [])
+
+    @submission_ids_this_call.setter
+    def submission_ids_this_call(self, ids: List[str]) -> None:
+        self._submission_local.ids = ids
+
     def parse_pdf(self, pdf_path: str, page_nums: List[int],
                   assets_dir: str | None = None) -> Tuple[Dict[int, str], Dict[int, str]]:
         """整 PDF 文档级 OCR。
@@ -702,6 +711,7 @@ class MinerUClient:
         """
         if not self.available:
             raise MinerUApiError("MinerU API key 未配置", "missing_api_key")
+        self.submission_ids_this_call = []
         if not page_nums:
             return {}, {}
         with self._submission_lock:
@@ -743,7 +753,10 @@ class MinerUClient:
         workers = min(self.max_concurrent, len(chunks))
         logger.info("MinerU 多块并行: %d 块 × 并发 %d", len(chunks), workers)
 
+        submission_ids = self.submission_ids_this_call
+
         def _run(chunk: List[int]):
+            self.submission_ids_this_call = submission_ids
             try:
                 return chunk, self._extract_chunk(pdf_path, chunk, assets_dir), None
             except Exception as e:
@@ -836,6 +849,7 @@ class MinerUClient:
                     # 提交即占用 1 份额度（含重试），记账要用这个数
                     with self._submission_lock:
                         self.submissions_this_call += 1
+                        self.submission_ids_this_call.append(batch_id)
                     self._upload_file(upload_url, tmp_path)
                     result = self._poll_batch(batch_id)
                     zip_bytes = self._download_zip(result["full_zip_url"])

@@ -199,6 +199,18 @@ class AutoDispatchEngine:
                 self._last_engine_id = ""
                 res["engine"] = eid
                 return res
+            raw_submission_ids = res.get("submission_ids")
+            if isinstance(raw_submission_ids, (list, tuple, set)):
+                submission_ids = list(raw_submission_ids)
+            else:
+                submission_ids = [raw_submission_ids] if raw_submission_ids else []
+            if res.get("submitted") is True or submission_ids:
+                self._last_engine_id = ""
+                res.update(ok=False, engine=eid, submitted=True,
+                           submission_ids=submission_ids,
+                           submission_state="submitted_result_unknown")
+                logger.warning("自动分发：%s 已提交但结果未取得，停止自动换家，避免重复计费", eid)
+                return res
             tried.append(eid)
             logger.warning("自动分发：%s 未产出任何页（%s），尝试下一家",
                            eid, etype or "empty")

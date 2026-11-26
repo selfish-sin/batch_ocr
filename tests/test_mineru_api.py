@@ -7,6 +7,8 @@ import os
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -745,6 +747,58 @@ class ChunkSizeLimitTests(unittest.TestCase):
              patch("core.mineru_api._safe_remove"):
             c2.parse_pdf("book.pdf", [1, 2, 3])
         self.assertEqual(c2.submissions_this_call, 2, "两块 = 2 份，不是 1")
+
+    def test_submission_ids_survive_poll_timeout(self):
+        c = self._client()
+        c._request_upload_urls = MagicMock(return_value=("batch-123", "https://up/1"))
+        c._upload_file = MagicMock()
+        c._poll_batch = MagicMock(side_effect=MinerUApiError("poll timed out", "timeout"))
+        with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(1024)), \
+             patch("core.mineru_api.MAX_FILE_BYTES", 1024 * 1024 * 1024), \
+             patch("core.mineru_api._safe_remove"):
+            pages, errors = c.parse_pdf("book.pdf", [1])
+
+        self.assertEqual(pages, {})
+        self.assertTrue(errors[1].startswith("timeout:"))
+        self.assertEqual(c.submission_ids_this_call, ["batch-123"])
+
+    def test_submission_ids_are_isolated_between_concurrent_calls(self):
+        c = MinerUClient(api_key=API_KEY, max_concurrent=1)
+        gate = Barrier(2)
+
+        def extract(path, chunk, assets_dir=None):
+            c.submission_ids_this_call.append(path)
+            gate.wait(timeout=2)
+            return {chunk[0]: "md"}
+
+        def parse(path):
+            pages, errors = c.parse_pdf(path, [1])
+            return pages, errors, list(c.submission_ids_this_call)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with patch.object(c, "_extract_chunk", side_effect=extract):
+                left = pool.submit(parse, "left.pdf")
+                right = pool.submit(parse, "right.pdf")
+                left_result = left.result(timeout=3)
+                right_result = right.result(timeout=3)
+
+        self.assertEqual(left_result[2], ["left.pdf"])
+        self.assertEqual(right_result[2], ["right.pdf"])
+
+    def test_adapter_returns_submission_metadata_after_poll_failure(self):
+        from core.mineru_cloud_adapter import MinerUCloudEngine
+
+        engine = MinerUCloudEngine(api_key=API_KEY)
+
+        def fail_after_submit(*_args, **_kwargs):
+            engine.client.submission_ids_this_call = ["batch-456"]
+            raise MinerUApiError("poll timed out", "timeout")
+
+        with patch.object(engine.client, "parse_pdf", side_effect=fail_after_submit):
+            result = engine.ocr_document("book.pdf", [1])
+
+        self.assertTrue(result["submitted"])
+        self.assertEqual(result["submission_ids"], ["batch-456"])
 
 
 class SplitResilienceTests(unittest.TestCase):

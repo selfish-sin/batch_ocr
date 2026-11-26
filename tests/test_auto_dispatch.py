@@ -26,13 +26,16 @@ class FakeDocEngine:
     per_page_supported = False
 
     def __init__(self, engine_id, pages=None, errors=None, *, available=True,
-                 error_type=None, raises=None):
+                 error_type=None, raises=None, submitted=None,
+                 submission_ids=None):
         self.engine_id = engine_id
         self.available = available
         self._pages = pages or {}
         self._errors = errors or {}
         self._error_type = error_type
         self._raises = raises
+        self._submitted = submitted
+        self._submission_ids = submission_ids
         self.calls = []
         self._usage = [{"engine": engine_id, "status": "ok", "extra": {}}]
 
@@ -44,6 +47,10 @@ class FakeDocEngine:
                "errors": dict(self._errors), "engine": self.engine_id}
         if self._error_type:
             res["error_type"] = self._error_type
+        if self._submitted is not None:
+            res["submitted"] = self._submitted
+        if self._submission_ids is not None:
+            res["submission_ids"] = list(self._submission_ids)
         return res
 
     def take_usage(self):
@@ -80,6 +87,57 @@ class DispatchOrderTests(unittest.TestCase):
         self.assertEqual(len(second.calls), 1)
         self.assertEqual(eng.last_engine_id, "mineru")
 
+    def test_submitted_empty_result_does_not_switch_and_marks_unknown(self):
+        first = FakeDocEngine(
+            "paddle-cloud", error_type="timeout", submitted=True,
+            submission_ids=["job-123"])
+        second = FakeDocEngine("mineru", pages={3: "c"})
+        eng = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+
+        res = eng.ocr_document("book.pdf", [3])
+
+        self.assertEqual(second.calls, [], "do not upload to the next engine")
+        self.assertEqual(res["engine"], "paddle-cloud")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["pages"], {})
+        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(res["submission_ids"], ["job-123"])
+        self.assertEqual(eng.last_engine_id, "")
+
+    def test_submission_ids_alone_protects_against_switch(self):
+        first = FakeDocEngine(
+            "paddle-cloud", error_type="network_error",
+            submission_ids=["job-456"])
+        second = FakeDocEngine("mineru", pages={1: "b"})
+        eng = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+
+        res = eng.ocr_document("book.pdf", [1])
+
+        self.assertEqual(second.calls, [])
+        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(res["submission_ids"], ["job-456"])
+
+    def test_submitted_without_id_still_protects_against_switch(self):
+        first = FakeDocEngine("paddle-cloud", error_type="timeout", submitted=True)
+        second = FakeDocEngine("mineru", pages={1: "b"})
+        eng = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+
+        res = eng.ocr_document("book.pdf", [1])
+
+        self.assertEqual(second.calls, [])
+        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(res["submission_ids"], [])
+
+    def test_explicitly_not_submitted_empty_result_still_switches(self):
+        first = FakeDocEngine("paddle-cloud", error_type="timeout", submitted=False)
+        second = FakeDocEngine("mineru", pages={3: "c"})
+        eng = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+
+        res = eng.ocr_document("book.pdf", [3])
+
+        self.assertEqual(res["engine"], "mineru")
+        self.assertEqual(len(second.calls), 1)
+
     def test_partial_success_does_not_switch(self):
         """有页回来就交给它：缺口页走本地链，比整本重传第二家便宜。"""
         first = FakeDocEngine(
@@ -114,6 +172,18 @@ class DispatchOrderTests(unittest.TestCase):
         self.assertEqual(res["engine"], "paddle-cloud")
         self.assertEqual(second.calls, [], "用户取消后不该继续提交云端任务")
         self.assertEqual(eng.last_engine_id, "")
+
+    def test_cancelled_with_submission_id_keeps_cancelled_semantics(self):
+        first = FakeDocEngine("paddle-cloud", error_type="cancelled", submitted=True,
+                              submission_ids=["job-789"])
+        second = FakeDocEngine("mineru", pages={1: "b"})
+        eng = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+
+        res = eng.ocr_document("book.pdf", [1])
+
+        self.assertEqual(second.calls, [])
+        self.assertEqual(res["error_type"], "cancelled")
+        self.assertNotIn("submission_state", res)
 
     def test_engine_exception_does_not_break_dispatch(self):
         first = FakeDocEngine("paddle-cloud", raises=RuntimeError("boom"))

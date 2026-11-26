@@ -1,0 +1,26 @@
+........................................................................ [  7%]
+........................................................................ [ 15%]
+......................................... [ 20%]
+........................................................................ [ 28%]
+........................................................................ [ 36%]
+........................................................................ [ 44%]
+.................................................................. [ 51%]
+..................................................................... [ 59%]
+........................................................................ [ 66%]
+................................................................... [ 74%]
+........................................................................ [ 82%]
+...................................................................... [ 89%]
+........................................................................ [ 97%]
+...................                                                      [100%]
+============================== warnings summary ===============================
+tests/test_epub_generator.py::EpubStructureTests::test_epub_malicious_content_degraded
+tests/test_epub_generator.py::CleanTests::test_clean_stray_angle_tags
+tests/test_epub_generator.py::CleanTests::test_clean_stray_angle_tags
+tests/test_epub_generator.py::CleanTests::test_clean_stray_angle_tags
+tests/test_epub_generator.py::CleanTests::test_clean_stray_angle_tags
+tests/test_epub_generator.py::CleanTests::test_clean_stray_angle_tags
+  D:\projects\batch_ocr\core\text_utils.py:802: DeprecationWarning: 'maxsplit' is passed as positional argument
+    name = re.split(r"[\s/]", inner, 1)[0].lower()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+908 passed, 6 warnings, 47 subtests passed in 227.03s (0:03:47)
