@@ -2561,8 +2561,8 @@ def _print_auto_dynamic_plan(files, counts, pool):
     print(f"    {' / '.join(caps)}", flush=True)
     big = sum(1 for p in files if int(counts.get(p, 1) or 1) > AUTO_LANE_PAGE_CAP)
     if big:
-        print(f"    其中 {big} 本超过 {AUTO_LANE_PAGE_CAP} 页，只由文档级云承担",
-              flush=True)
+        print(f"    其中 {big} 本超过 {AUTO_LANE_PAGE_CAP} 页：优先给文档级云，"
+              f"逐页云空闲时兜底领", flush=True)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -3516,24 +3516,28 @@ def main():
         args.workers = default_workers
 
     batch_id = args.batch_id or _derive_batch_id(args.input)
+
+    # 同输出目录只允许一个批次：2026-11-25 同一天起了 10 个 run，3 个同时未收尾，
+    # 互相把对方标成 interrupted，同一本书 40 秒内被上传两次。互斥体随进程退出自动
+    # 释放（崩溃/被杀也一样），不会留下需要人工清理的锁文件。
+    # ★放在建日志/扫描/建引擎之前：重复启动要在 1 秒内退出，不能把「同一个日志
+    # 文件」写成两个进程交错（2026-11-26 实测两个 GUI 同时点「开始」，输的那个
+    # 卡在启动阶段空转，日志两边互相覆盖）。
+    if not is_first_instance(name=batch_mutex_name(args.output)):
+        if not args.allow_concurrent:
+            print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
+            print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
+            print("    还会重复上传同一本书。确需并行请显式加 --allow-concurrent。")
+            sys.exit(2)
+        print("[!] 检测到已有批次在跑，按 --allow-concurrent 继续并行（额度/运行记录可能互相干扰）")
+
     log_dir = ensure_dir(os.path.join(args.output, "logs"))
     # 多批次并行：每批独立日志文件，避免两个进程往同一个 batch_ocr.log 交错写。
     # 文件名沿用 --batch-id（未显式给时按输入目录名），保证同一批重启可续看历史。
     log_file = os.path.join(log_dir, f"batch_ocr_{_safe_batch_slug(batch_id)}.log")
     setup_logging(log_level, log_file)
 
-    # 同输出目录只允许一个批次：2026-11-25 同一天起了 10 个 run，3 个同时未收尾，
-    # 互相把对方标成 interrupted，同一本书 40 秒内被上传两次。互斥体随进程退出自动
-    # 释放（崩溃/被杀也一样），不会留下需要人工清理的锁文件。
-    if not is_first_instance(name=batch_mutex_name(args.output)):
-        if not args.allow_concurrent:
-            print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
-            print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
-            print("    还会重复上传同一本书。确需并行请显式加 --allow-concurrent。")
-            logger.error("批次互斥：输出目录 %s 已有 main.py 在跑，本次退出"
-                         "（确需并行加 --allow-concurrent）", args.output)
-            sys.exit(2)
-        print("[!] 检测到已有批次在跑，按 --allow-concurrent 继续并行（额度/运行记录可能互相干扰）")
+    if args.allow_concurrent:
         logger.warning("批次互斥已放行：输出目录 %s 仍有另一个批次在跑", args.output)
 
     print("\n" + "=" * 60)

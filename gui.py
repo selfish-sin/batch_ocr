@@ -82,7 +82,8 @@ except Exception:
 try:
     from core.single_instance import (is_first_instance, signal_show_window,
                                       create_show_event, wait_show_event,
-                                      batch_mutex_name, is_busy)
+                                      batch_mutex_name, is_busy,
+                                      launch_guard_name, try_lock, unlock)
 except Exception:
     is_first_instance = lambda *a, **k: True
     signal_show_window = lambda *a, **k: None
@@ -90,6 +91,9 @@ except Exception:
     wait_show_event = lambda *a, **k: False
     batch_mutex_name = lambda *a, **k: ""
     is_busy = lambda *a, **k: False
+    launch_guard_name = lambda *a, **k: ""
+    try_lock = lambda *a, **k: True
+    unlock = lambda *a, **k: None
 
 HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
 
@@ -3987,23 +3991,43 @@ class BatchOCRGUI:
             t.get("process") is not None and t.get("output")
             and os.path.abspath(t["output"]) == os.path.abspath(self.output_var.get())
             for t in getattr(self, "tasks", {}).values())
-        if gui_parallel:
-            if "--allow-concurrent" not in cmd:
-                cmd.append("--allow-concurrent")
-            self._append_log("同输出目录已有并行批，按 --allow-concurrent 继续\n", "warning")
-        elif is_busy(batch_mutex_name(self.output_var.get())):
-            msg = ("同一输出目录已经有一个批次在跑。\n\n"
-                   "同时跑两个会争抢 MinerU 额度、互相把运行记录标成「中断」，\n"
-                   "还会重复上传同一本书。请等它结束，或换一个输出目录。")
-            self._append_log("已有批次在同一输出目录运行，本次启动已取消。\n", "warning")
-            self._ask_main_thread("已有批次在运行", msg)
+        # 「探测空闲 + 拉起子进程」必须是一个跨进程原子动作：两个窗口同时点
+        # 「开始处理」时，各自的 is_busy 都可能在对方子进程拿到批次互斥体之前
+        # 返回空闲，于是同目录起两个一模一样的批次（2026-11-26 实测）。
+        guard = try_lock(launch_guard_name(self.output_var.get()))
+        if guard is None:
+            msg = ("另一个窗口正在启动同一输出目录的批次。\n\n"
+                   "同时跑两个会重复上传同一本书、争抢额度、互相把记录标成中断。\n"
+                   "请等它起来后再操作。")
+            self._append_log("另一个窗口正在启动同目录批次，本次已取消。\n", "warning")
+            self._ask_main_thread("正在启动", msg)
             self.root.after(0, lambda: self._finish("已取消"))
             return
         try:
+            if gui_parallel:
+                if "--allow-concurrent" not in cmd:
+                    cmd.append("--allow-concurrent")
+                self._append_log("同输出目录已有并行批，按 --allow-concurrent 继续\n", "warning")
+            elif is_busy(batch_mutex_name(self.output_var.get())):
+                msg = ("同一输出目录已经有一个批次在跑。\n\n"
+                       "同时跑两个会争抢 MinerU 额度、互相把运行记录标成「中断」，\n"
+                       "还会重复上传同一本书。请等它结束，或换一个输出目录。")
+                self._append_log("已有批次在同一输出目录运行，本次启动已取消。\n", "warning")
+                self._ask_main_thread("已有批次在运行", msg)
+                self.root.after(0, lambda: self._finish("已取消"))
+                guard = unlock(guard)
+                return
             self.process = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # 等子进程真正占住批次互斥体再放闸：否则另一个窗口紧接着探测
+            # 仍会看到「空闲」，刚修好的竞态又回来了。
+            _deadline = time.time() + 3.0
+            while (time.time() < _deadline
+                   and not is_busy(batch_mutex_name(self.output_var.get()))):
+                time.sleep(0.05)
+            guard = unlock(guard)
             # 退出竞态兜底：点「退出」正好卡在 Popen 返回前后时，_quit_app 抓不到
             # 这个刚出生的进程，这里补一刀，保证退出后无残留子进程。
             if getattr(self, "_quitting", False):
@@ -4011,7 +4035,6 @@ class BatchOCRGUI:
                     self.process.kill()
                 except Exception:
                     pass
-
             # 记录本批次实际发给子进程的文件（用于 _finish 续跑判断和 × 删除限制）
             self._batch_paths = {
                 os.path.normpath(p.strip())
@@ -4118,6 +4141,7 @@ class BatchOCRGUI:
                 self._batch_error_notify(code)
                 self.root.after(0, lambda: self._finish(f"异常退出(code={code})"))
         except Exception as e:
+            guard = unlock(guard)
             if getattr(self, "_stop_requested", False):
                 return
             self._append_log(f"\n❌ 启动失败：{e}\n", "error")

@@ -49,6 +49,29 @@ class TestBatchMutex:
         assert si.batch_mutex_name(r"D:\out_a") != si.batch_mutex_name(r"D:\out_b")
 
 
+class TestLaunchGuard:
+    """GUI 起子进程前的短闸（2026-11-26：两个窗口同时点开始 → 起两个批次）。"""
+
+    def test_guard_is_exclusive_and_releasable(self):
+        name = _unique("G")
+        h = si.try_lock(name)
+        assert h is not None
+        assert si.try_lock(name) is None, "闸被持有时第二个窗口必须抢不到"
+        si.unlock(h)
+        h2 = si.try_lock(name)
+        assert h2 is not None, "释放后必须能再抢"
+        si.unlock(h2)
+
+    def test_unlock_none_is_noop(self):
+        si.unlock(None)  # 不抛异常即可
+
+    def test_guard_name_per_output_dir(self):
+        assert (si.launch_guard_name(r"D:\out_a")
+                == si.launch_guard_name(r"d:\OUT_A\\"))
+        assert (si.launch_guard_name(r"D:\out_a")
+                != si.launch_guard_name(r"D:\out_b"))
+
+
 class TestShowEvent:
     def test_signal_then_wait(self):
         name = _unique("E")

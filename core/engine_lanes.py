@@ -538,8 +538,9 @@ class AutoBookQueue:
     干完闲着、慢 lane 压着几本长尾——整批完成时间被最慢那条钉住。动态取书下
     「完成的书往后去」，快 lane 自动多吃。
 
-    取书规则：按页数从大到小排队；文档级云（cap=0）不限页数，逐页云只领
-    ≤ cap 页的书（大书留给文档级）。队列为空时 ``take`` 返回 None = 该 lane 收工。
+    取书规则：按页数从大到小排队；文档级云（cap=0）不限页数，逐页云**优先**领
+    ≤ cap 页的书（大书留给文档级），只剩大书时兜底领一本，不再空转。
+    队列为空时 ``take`` 返回 None = 该 lane 收工。
     """
 
     def __init__(self, files: Iterable[str],
@@ -566,7 +567,13 @@ class AutoBookQueue:
 
     def take(self, card_id: str, page_cap: Optional[int] = None
              ) -> Optional[str]:
-        """领下一本符合条件的书；没有则 None。"""
+        """领下一本符合条件的书；没有则 None。
+
+        逐页云**优先**领 ≤ cap 页的小书（大书按逐页耗时会拖成长尾），但队列里
+        只剩大书时也兜底领一本——「自动分发」的承诺是让每家云都有活干，
+        不是让小书被挑完后剩下的 lane 空转退出（2026-11-26 实测：4 本书
+        517/415/390/260 页，300 页上限把 3 本挡掉，2 条 lane 开跑即空转）。
+        """
         cap = auto_lane_page_cap(card_id) if page_cap is None else int(page_cap or 0)
         with self._lock:
             for i, (path, pages) in enumerate(self._items):
@@ -574,7 +581,12 @@ class AutoBookQueue:
                     continue
                 self._items.pop(i)
                 return path
-        return None
+            if not cap or not self._items:
+                return None
+            path, pages = self._items.pop(0)  # 兜底：领剩下最大的一本
+            logger.info("队列只剩大书：%s 兜底领 %d 页（优先线 %d 页）",
+                        card_id, pages, cap)
+            return path
 
 
 def assign_books_to_engines(files: Iterable[str], pool: Iterable[str],

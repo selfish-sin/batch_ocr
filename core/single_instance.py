@@ -74,6 +74,45 @@ def batch_mutex_name(output_dir):
     return rf"Local\BatchOCR_BatchWorker_{digest}"
 
 
+def launch_guard_name(output_dir):
+    """按输出目录生成「启动闸」名：GUI 起子进程前短暂持有。
+
+    2026-11-26 事故：两个 GUI 窗口同时点「开始处理」，各自 is_busy 探测都在
+    对方子进程拿到批次互斥体**之前**返回空闲 → 同目录起了两个一模一样的批次。
+    探测和拉起必须是一个跨进程的原子动作，因此单独加一把只用几百毫秒的闸。
+    """
+    norm = os.path.normcase(os.path.abspath(output_dir or "."))
+    digest = hashlib.md5(norm.encode("utf-8", "ignore")).hexdigest()[:12]
+    return rf"Local\BatchOCR_LaunchGuard_{digest}"
+
+
+def try_lock(name: str):
+    """非阻塞抢一把短命互斥体：句柄 = 抢到；None = 别人正持有。
+
+    非 win32 返回 True（调用方用 ``if guard is None`` 判冲突，True 视为成功）。
+    """
+    if sys.platform != "win32":
+        return True
+    k32 = _k32()
+    handle = k32.CreateMutexW(None, False, name)
+    if not handle:
+        return True  # 创建失败时放行，避免误伤
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def unlock(handle) -> None:
+    """释放 :func:`try_lock` 的句柄（句柄随进程退出也会释放）。"""
+    if not handle or handle is True:
+        return
+    try:
+        _k32().CloseHandle(handle)
+    except Exception:
+        pass
+
+
 def is_busy(name=None):
     """只探测、不持有互斥体：GUI 在拉起子进程前用。
 

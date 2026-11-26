@@ -325,14 +325,18 @@ class AutoBookQueueTests(unittest.TestCase):
         self.assertIsNone(q.take("mineru-ocr"))
         self.assertEqual(q.total, 3)
 
-    def test_page_engine_skips_oversized_books(self):
+    def test_page_engine_prefers_small_books(self):
         q = AutoBookQueue(["big.pdf", "small.pdf"],
                           {"big.pdf": AUTO_LANE_PAGE_CAP + 1, "small.pdf": 40})
         self.assertEqual(q.take("xf-ocr"), "small.pdf",
-                         "逐页云跳过超限的大书，先领能领的")
-        self.assertIsNone(q.take("xf-ocr"),
-                          "只剩大书时逐页云收工，不能硬领")
-        self.assertEqual(q.take("mineru-ocr"), "big.pdf")
+                         "逐页云优先领不超限的小书")
+
+    def test_page_engine_falls_back_to_big_book(self):
+        """只剩大书时兜底领，不让 lane 空转（4 本书 3 本超限的实战）。"""
+        q = AutoBookQueue(["big.pdf"],
+                          {"big.pdf": AUTO_LANE_PAGE_CAP + 1})
+        self.assertEqual(q.take("modelbest-ocr"), "big.pdf")
+        self.assertIsNone(q.take("modelbest-ocr"), "领完就收工")
 
     def test_cap_boundary_is_inclusive(self):
         q = AutoBookQueue(["edge.pdf"], {"edge.pdf": AUTO_LANE_PAGE_CAP})
