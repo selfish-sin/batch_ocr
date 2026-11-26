@@ -1544,55 +1544,58 @@ class BatchOCRGUI:
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
                  anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
 
-        # 输出与并发
+        # 输出与并发（左：产出 → 右：并发真旋钮 → 底部：本次生效）
+        # 照草图重排：原来四项输出横排、三个旋钮各占一整行，纵向过长且分不清
+        # 「哪一项会真的传给子进程」。现在左边只管产出，右边只管并发，
+        # 底部一条灰底把真正生效的值摊开。
         body = self._section(m, "输出与并发", icon="download")
-        row = tk.Frame(body, bg=T.SURFACE); row.pack(fill="x")
-        tk.Checkbutton(
-            row, text="Markdown", variable=self.out_md_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        ).pack(side="left")
-        tk.Checkbutton(
-            row, text="EPUB", variable=self.out_epub_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        ).pack(side="left", padx=(12, 0))
-        tk.Checkbutton(
-            row, text="TXT", variable=self.out_txt_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        ).pack(side="left", padx=(12, 0))
-        tk.Checkbutton(
-            row, text="忽略缓存", variable=self.force_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        ).pack(side="left", padx=16)
+        cols = tk.Frame(body, bg=T.SURFACE); cols.pack(fill="x", pady=(0, 2))
+        left = tk.Frame(cols, bg=T.SURFACE); left.pack(side="left", fill="y", anchor="n")
+        tk.Frame(cols, bg=T.LINE, width=1).pack(side="left", fill="y", padx=(12, 12))
+        right = tk.Frame(cols, bg=T.SURFACE)
+        right.pack(side="left", fill="both", expand=True)
+
+        tk.Label(left, text="产出", anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
+                 font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
+        for _text, _var, _pad in (("Markdown", self.out_md_var, 0),
+                                  ("EPUB", self.out_epub_var, 0),
+                                  ("TXT", self.out_txt_var, 0),
+                                  ("忽略缓存（重识别）", self.force_var, 4)):
+            tk.Checkbutton(
+                left, text=_text, variable=_var, anchor="w",
+                bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
+                activebackground=T.SURFACE, font=self._font(9),
+            ).pack(anchor="w", pady=(_pad, 0))
+
+        tk.Label(right, text="并发（每一项都会传给子进程）", anchor="w",
+                 bg=T.SURFACE, fg=T.INK_SOFT,
+                 font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
 
         # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
         # 为什么这样排：用户原话「lane 是什么我不知道 / 改了一下午没效果」。
         # 旧面板摆了 4 个旋钮，其中「预渲染」对云端文档级引擎完全无效、「OCR并发」
         # 会被文档级引擎强制压回 1，改完界面上看不出到底生效了哪个。现在：
-        #   1) 先给一张场景表（最稳/快一点/只跑本地/自定义），一键全设好；
+        #   1) 先给一张场景表（自动分发/最稳/只跑本地/自定义），一键全设好；
         #   2) 下面的旋钮与 main.py 命令行参数一一对应，一个不多一个不少；
         #   3) 底部固定一行「本次生效」，实时显示真正传给子进程的三个值。
-        conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="x", pady=(10, 0))
-        tk.Label(conc, text="并发方案", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
+        conc = tk.Frame(right, bg=T.SURFACE); conc.pack(fill="x")
+        tk.Label(conc, text="方案", width=4, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
         self.conc_preset_combo = ttk.Combobox(
             conc, textvariable=self.conc_preset_var,
             values=[p["label"] for p in _CONC_PRESETS],
-            state="readonly", width=14)
+            state="readonly", width=16)
         self.conc_preset_combo.pack(side="left", padx=(4, 8))
         self.conc_preset_combo.bind("<<ComboboxSelected>>",
                                     lambda e: self._on_conc_preset())
-        tk.Label(conc, text=_CONC_PRESETS[0]["hint"], bg=T.SURFACE, fg=T.MUTED,
-                 font=self._font(8), anchor="w",
-                 ).pack(side="left", fill="x", expand=True)
-        self._conc_hint = conc.pack_slaves()[-1]
+        self._conc_hint = tk.Label(conc, text=_CONC_PRESETS[0]["hint"],
+                                   bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                                   anchor="w", justify="left", wraplength=360)
+        self._conc_hint.pack(side="left", fill="x", expand=True)
 
         # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
-        row1 = tk.Frame(body, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
+        row1 = tk.Frame(right, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
         tk.Label(row1, text="同时上传", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.cloud_inflight_spin = tk.Spinbox(
@@ -1602,12 +1605,13 @@ class BatchOCRGUI:
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
         self.cloud_inflight_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row1, text="同一云端账号同时上传几个任务  ·  1=严格一收一出："
-                            "前一个返回结果后才传下一个  ·  默认 2",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
+        tk.Label(row1, text="每个云端账号同时几个任务在飞  ·  1=严格一收一出"
+                            "（前一个返回结果才传下一个）· 默认 2",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
+                 anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
 
-        # 旋钮 2：同时处理几个文件
-        row2 = tk.Frame(body, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
+        # 旋钮 2：同时跑几本书
+        row2 = tk.Frame(right, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
         tk.Label(row2, text="同时跑", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.workers_spin = tk.Spinbox(
@@ -1617,11 +1621,13 @@ class BatchOCRGUI:
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
         self.workers_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row2, text="同时跑几本书  ·  自动分发时 = 几条 lane（4 家云各一本）",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8)).pack(side="left")
+        tk.Label(row2, text="同时跑几本书  ·  自动分发时 = 几条 lane"
+                            "（4 家云各领一本，跑完领下一本）",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
+                 anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
-        row3 = tk.Frame(body, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
+        row3 = tk.Frame(right, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
         tk.Label(row3, text="单页并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.ocr_workers_spin = tk.Spinbox(
@@ -1633,13 +1639,14 @@ class BatchOCRGUI:
         self.ocr_workers_spin.pack(side="left", padx=(4, 8))
         self._ocr_workers_hint = tk.Label(
             row3, text="单个文件内同时识别几页  ·  仅本地引擎生效",
-            bg=T.SURFACE, fg=T.MUTED, font=self._font(8))
-        self._ocr_workers_hint.pack(side="left")
+            bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
+            anchor="w", wraplength=430)
+        self._ocr_workers_hint.pack(side="left", fill="x", expand=True)
 
         # 「本次生效」：把真正会传给子进程的值摊开，用户不必再猜
         self._conc_effective = tk.Label(
-            body, text="", anchor="w", justify="left", bg=T.SURFACE, fg=T.MUTED,
-            font=self._font(8))
+            body, text="", anchor="w", justify="left", bg=T.SURFACE_2, fg=T.INK_SOFT,
+            font=self._font(8), padx=8, pady=4)
         self._conc_effective.pack(fill="x", pady=(6, 0))
         self._refresh_conc_summary()
 
