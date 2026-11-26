@@ -33,6 +33,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from core.account_gate import hold_account
 from core.generation.providers import build_retry_session, classify_llm_error
 from core.text_utils import MD_IMG_REF_RE, strip_cloud_marks
 
@@ -579,7 +580,9 @@ class MinerUClient:
                  pending_abort_sec: float = PENDING_ABORT_SEC,
                  request_timeout: Tuple[float, float] = (10, 60),
                  max_concurrent: int = 2, cancel_check=None,
-                 api_keys: Optional[List[str]] = None):
+                 api_keys: Optional[List[str]] = None,
+                 account: str = "mineru-main",
+                 max_inflight: int = 1):
         # ── Key 池（2026-11-25）──
         # 优先级：显式 api_keys > MINERU_API_KEYS（逗号分隔） > MINERU_API_KEY（单把，兼容旧配置）。
         # Key 只进 .env，绝不进 git 跟踪文件。
@@ -612,6 +615,14 @@ class MinerUClient:
         # 块级并行度：>200 页的书切多块时，各块「上传+轮询」并行等待，
         # 不再串行叠加（单块失败语义不变，仍只记 errors 不中断）
         self.max_concurrent = max(1, int(max_concurrent or 1))
+        # 账号级「在飞任务」上限（默认 1 = 严格串行）：同一账号任意时刻只有
+        # 一个「上传→等结果→下载」在跑。它比 max_concurrent 更硬：后者只约束
+        # 单个客户端实例内部的块并行，多本书各持一个实例时形同不存在。
+        # 见 core/account_gate.py 顶部的事故说明。
+        self.max_inflight = max(1, int(max_inflight or 1))
+        # 账号键：同厂商同账号共用一把闸（不同 Key 池也按账号串行，因为额度
+        # 与并发限制是账号级而非 Key 级）。
+        self.account = str(account or "mineru-main")
         # 本次 parse_pdf 实际向上云端提交了几份文件（每块每重试各算 1 份）。
         # 计费按「文件份数」而非「页」，而 usage 按文档记一条——不单独数出来，
         # 多块的书会在额度显示里被少算（190 页切 2 块 = 2 份，账上只有 1）。
@@ -809,8 +820,14 @@ class MinerUClient:
                     _merge(chunk, None, e)
             return pages, errors
 
-        workers = min(self.max_concurrent, len(chunks))
-        logger.info("MinerU 多块并行: %d 块 × 并发 %d", len(chunks), workers)
+        # 块并行度同时受账号在飞上限约束：容量 1 时这里就是 1（多块串行），
+        # 线程池只是承载「一块等结果时不占用调用线程」的壳，不再制造并发。
+        workers = min(self.max_concurrent, self.max_inflight, len(chunks))
+        if workers <= 1:
+            logger.info("MinerU 多块串行: %d 块（同一账号同时 %d 个任务在飞）",
+                        len(chunks), self.max_inflight)
+        else:
+            logger.info("MinerU 多块并行: %d 块 × 并发 %d", len(chunks), workers)
 
         submission_ids = self.submission_ids_this_call
         submission_records = self.submission_records_this_call
@@ -904,72 +921,93 @@ class MinerUClient:
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
             last_err = None
+            label = f"块 {chunk[0]}-{chunk[-1]}（{len(chunk)} 页）"
             for attempt in range(3):
-                # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
-                # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
-                rec = self._begin_submission(chunk)
-                try:
-                    batch_id, upload_url = self._request_upload_urls(name, data_id)
-                    rec["submission_id"] = batch_id
-                    # 提交即占用 1 份额度（含重试），记账要用这个数
-                    with self._submission_lock:
-                        self.submissions_this_call += 1
-                        self.submission_ids_this_call.append(batch_id)
-                    self._notify_submission(rec)
-                    self._upload_file(upload_url, tmp_path)
-                    result = self._poll_batch(batch_id, rec)
-                    zip_bytes = self._download_zip(result["full_zip_url"])
-                    md_by_idx, images_by_idx = _parse_zip_with_images(
-                        zip_bytes, expected_pages=len(chunk))
-                    # 图片落盘到共享资产库 output/assets/images/（文件名=内容哈希，
-                    # 所有书共用一份、天然去重）：页面 md 里留 `![](images/<sha>.jpg)`
-                    # 引用，导出层（md 同级 images/、epub OEBPS/Images/）从这里取文件。
-                    # 已存在同名文件（内容哈希名）直接跳过，重跑/续跑不会重复写。
-                    if assets_dir:
-                        n = _store_images(assets_dir, images_by_idx)
-                        if n:
-                            logger.info("MinerU 图片落盘 %d 张 → %s", n, assets_dir)
-                    # 契约：0 基页 idx = 块内顺序。越界说明返回的页基准与
-                    # 约定不符（1 基 / 块外页），照着映射会**整体错位一页**，
-                    # 而且每页都有内容、质量门过得去 → 静默产出错书。
-                    out_of_range = [k for k in md_by_idx if not 0 <= k < len(chunk)]
-                    if out_of_range:
-                        raise MinerUApiError(
-                            f"content_list 页码越界 {sorted(out_of_range)[:5]}"
-                            f"（块内共 {len(chunk)} 页），疑似 1 基或页基准不符",
-                            "invalid_response")
-                    # 0 基页 idx（块内顺序）→ 原页码
-                    return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
-                except MinerUApiError as e:
-                    last_err = e
-                    # 账本要能区分「有任务 ID 的失败」（可回取/已是终态）与
-                    # 「请求已发出但没拿到 ID」（远端可能有任务，本地无从回取）
-                    rec["error_type"] = e.error_type
-                    self._notify_submission(rec)
-                    if e.error_type in ("auth_error", "missing_api_key",
-                                        "bad_request", "invalid_response",
-                                        "cancelled"):
-                        raise  # 永久性错误/用户中断，重试无意义
-                    if e.error_type == "task_failed" and not _is_transient_task_failure(e):
-                        raise  # 云端确定性失败（如文件损坏），重试无意义
-                    if e.error_type == "timeout":
-                        # 已经把 task_timeout(默认 1200s)整段等完了，再重试
-                        # 就是把单块最坏耗时×3 ≈ 60 分钟，且期间零进度输出。
-                        # 云端要么在处理要么卡死，赌一把的代价远大于收益。
-                        raise
-                    if (e.error_type == "network_error" and len(chunk) > 1
-                            and size > self._SPLIT_ON_UPLOAD_FAIL_BYTES):
-                        # 大块上传被掐断/写超时：原地再等一轮同体积超时没意义。
-                        # 切半把单次传输时长砍半（2026-10-10 方剂学实测：两半各
-                        # ~180MB 各等 ~5.4 分钟后整块判死，160 页全退逐页慢爬）
-                        return self._split_extract(
-                            pdf_path, chunk, "上传失败（链路中断/写超时）")
-                    # 瞬时故障（云端抖动/"try again later"/429/5xx…）：
-                    # 带退避重试（2s/4s/6s），别一次就把整块丢给逐页兜底
-                    time.sleep(2 * (attempt + 1))
+                retry_delay = 0.0
+                # ★账号闸门：提交 → 轮询 → 下载 全程占位。
+                # 「在飞」的定义就是这三步，只包提交（或只包上传）都会退化回
+                # 「上一个还没返回就传下一个」——正是 2026-11-26 那批全灭的形态。
+                # 退避 sleep 放在闸门外：等 2/4/6 秒不该把别的书一起堵住。
+                with hold_account("mineru", self.account, self.max_inflight,
+                                  label=label):
+                    # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
+                    # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
+                    rec = self._begin_submission(chunk)
+                    try:
+                        return self._submit_and_fetch(
+                            rec, chunk, name, data_id, tmp_path, assets_dir)
+                    except MinerUApiError as e:
+                        last_err = e
+                        # 账本要能区分「有任务 ID 的失败」（可回取/已是终态）与
+                        # 「请求已发出但没拿到 ID」（远端可能有任务，本地无从回取）
+                        rec["error_type"] = e.error_type
+                        self._notify_submission(rec)
+                        if e.error_type in ("auth_error", "missing_api_key",
+                                            "bad_request", "invalid_response",
+                                            "cancelled"):
+                            raise  # 永久性错误/用户中断，重试无意义
+                        if e.error_type == "task_failed" and not _is_transient_task_failure(e):
+                            raise  # 云端确定性失败（如文件损坏），重试无意义
+                        if e.error_type == "timeout":
+                            # 已经把 task_timeout(默认 1200s)整段等完了，再重试
+                            # 就是把单块最坏耗时×3 ≈ 60 分钟，且期间零进度输出。
+                            # 云端要么在处理要么卡死，赌一把的代价远大于收益。
+                            raise
+                        if (e.error_type == "network_error" and len(chunk) > 1
+                                and size > self._SPLIT_ON_UPLOAD_FAIL_BYTES):
+                            # 大块上传被掐断/写超时：原地再等一轮同体积超时没意义。
+                            # 切半把单次传输时长砍半（2026-10-10 方剂学实测：两半各
+                            # ~180MB 各等 ~5.4 分钟后整块判死，160 页全退逐页慢爬）
+                            return self._split_extract(
+                                pdf_path, chunk, "上传失败（链路中断/写超时）")
+                        # 瞬时故障（云端抖动/"try again later"/429/5xx…）：
+                        # 带退避重试（2s/4s/6s），别一次就把整块丢给逐页兜底
+                        retry_delay = 2 * (attempt + 1)
+                if retry_delay:
+                    time.sleep(retry_delay)
             raise last_err
         finally:
             _safe_remove(tmp_path)
+
+    def _submit_and_fetch(self, rec: Dict, chunk: List[int], name: str,
+                          data_id: str, tmp_path: str,
+                          assets_dir: str | None) -> Dict[int, str]:
+        """一次完整的「建任务 → 上传 → 轮询 → 下载 → 解析」往返。
+
+        必须在账号闸门内调用：这个函数的生命周期就是「一个云端任务在飞」。
+        任何一步失败都抛 MinerUApiError，重试/重切/中止由调用方决定。
+        """
+        batch_id, upload_url = self._request_upload_urls(name, data_id)
+        rec["submission_id"] = batch_id
+        # 提交即占用 1 份额度（含重试），记账要用这个数
+        with self._submission_lock:
+            self.submissions_this_call += 1
+            self.submission_ids_this_call.append(batch_id)
+        self._notify_submission(rec)
+        self._upload_file(upload_url, tmp_path)
+        result = self._poll_batch(batch_id, rec)
+        zip_bytes = self._download_zip(result["full_zip_url"])
+        md_by_idx, images_by_idx = _parse_zip_with_images(
+            zip_bytes, expected_pages=len(chunk))
+        # 图片落盘到共享资产库 output/assets/images/（文件名=内容哈希，
+        # 所有书共用一份、天然去重）：页面 md 里留 `![](images/<sha>.jpg)`
+        # 引用，导出层（md 同级 images/、epub OEBPS/Images/）从这里取文件。
+        # 已存在同名文件（内容哈希名）直接跳过，重跑/续跑不会重复写。
+        if assets_dir:
+            n = _store_images(assets_dir, images_by_idx)
+            if n:
+                logger.info("MinerU 图片落盘 %d 张 → %s", n, assets_dir)
+        # 契约：0 基页 idx = 块内顺序。越界说明返回的页基准与
+        # 约定不符（1 基 / 块外页），照着映射会**整体错位一页**，
+        # 而且每页都有内容、质量门过得去 → 静默产出错书。
+        out_of_range = [k for k in md_by_idx if not 0 <= k < len(chunk)]
+        if out_of_range:
+            raise MinerUApiError(
+                f"content_list 页码越界 {sorted(out_of_range)[:5]}"
+                f"（块内共 {len(chunk)} 页），疑似 1 基或页基准不符",
+                "invalid_response")
+        # 0 基页 idx（块内顺序）→ 原页码
+        return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
 
     def fetch_submission(self, batch_id: str, page_nums: List[int],
                          assets_dir: str | None = None) -> Dict[int, str]:

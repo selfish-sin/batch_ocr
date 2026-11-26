@@ -447,11 +447,16 @@ class ClientRequestFlowTests(unittest.TestCase):
         self.assertIn("network_error", errors[3])
 
     def test_parse_pdf_chunks_run_in_parallel(self):
-        """多块并行：两块各 sleep 0.3s，总耗时应远小于串行的 0.6s。"""
+        """多块并行：两块各 sleep 0.3s，总耗时应远小于串行的 0.6s。
+
+        在飞上限必须显式放开（默认 1 = 账号串行）；这一条测的是「块内并行」
+        这个能力本身还存在，不是默认行为。
+        """
         import threading
         import time as _time
 
-        c = MinerUClient(api_key=API_KEY, chunk_pages=2, max_concurrent=2)
+        c = MinerUClient(api_key=API_KEY, chunk_pages=2, max_concurrent=2,
+                         max_inflight=2)
         barrier = threading.Barrier(2, timeout=5)
 
         def fake_extract(pdf_path, chunk, assets_dir=None):
@@ -1120,6 +1125,159 @@ class ImageDeliveryTests(unittest.TestCase):
         self.assertEqual(m.call_args.kwargs.get("expected_pages"), 1)
         store.assert_called_once()
         self.assertEqual(store.call_args.args[0], assets)
+
+
+class AccountSerializationTests(unittest.TestCase):
+    """账号级串行（2026-11-26）：同一账号任意时刻只允许一个任务在飞。
+
+    背景：用户实测「服务端还没返回前一个文件的结果，就又上传下一个」，最后
+    700+ 页全部失败。根因不是某一处并发参数，而是**没有任何账号级闸门**——
+    多本书各持一个客户端，卡片 max_concurrent、块窗口、线程数都只在单实例内生效。
+    """
+
+    def setUp(self):
+        from core.account_gate import reset_gates
+        reset_gates()
+        self.addCleanup(reset_gates)
+
+    def _instrument(self, client, hold_sec=0.15):
+        """把一次「上传→等结果→下载」换成可控的占位，记录并发峰值。"""
+        import threading as _threading
+        state = {"active": 0, "peak": 0, "events": []}
+        lock = _threading.Lock()
+        def enter(tag):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                state["events"].append(("start", tag))
+
+        def leave(tag):
+            with lock:
+                state["active"] -= 1
+                state["events"].append(("end", tag))
+
+        def fake_upload(url, path):
+            enter("upload")
+            time.sleep(hold_sec)
+            leave("upload")
+
+        def fake_poll(batch_id, rec=None, **kw):
+            enter("poll")
+            time.sleep(hold_sec)
+            leave("poll")
+            return {"full_zip_url": "zip"}
+
+        def fake_download(url):
+            enter("download")
+            time.sleep(hold_sec / 3)
+            leave("download")
+            return b"ZIP"
+
+        client._request_upload_urls = MagicMock(return_value=("b1", "u1"))
+        client._upload_file = MagicMock(side_effect=fake_upload)
+        client._poll_batch = MagicMock(side_effect=fake_poll)
+        client._download_zip = MagicMock(side_effect=fake_download)
+        return state
+
+    def test_two_books_one_account_never_overlap(self):
+        """两本书（两个客户端实例）同时开跑：同一账号的往返不得重叠。"""
+        import threading as _threading
+        books = [MinerUClient(api_key=API_KEY, chunk_pages=190, account="mineru-main"),
+                 MinerUClient(api_key=API_KEY, chunk_pages=190, account="mineru-main")]
+        states = [self._instrument(c) for c in books]
+
+        def run(c):
+            c._extract_chunk("book.pdf", [1])
+
+        # patch 必须在主线程统一包住两个 worker：各线程各 patch 同一全局属性时，
+        # 先退出的那个会把全局还原成真实现，另一个线程随即调用到真网络函数。
+        with patch("core.mineru_api._build_chunk_pdf", return_value="d.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch("core.mineru_api._parse_zip_with_images",
+                   return_value=({0: "md"}, {})), \
+             patch("core.mineru_api._safe_remove"):
+            threads = [_threading.Thread(target=run, args=(c,)) for c in books]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        # 两个实例共享同一把账号闸：任一刻只有一个在飞
+        self.assertEqual(max(s["peak"] for s in states), 1)
+
+    def test_multi_chunk_is_serial_when_inflight_is_one(self):
+        """块并发配 4 也没用：在飞上限 1 时三块严格一个接一个。"""
+        c = MinerUClient(api_key=API_KEY, chunk_pages=1, max_concurrent=4,
+                         max_inflight=1)
+        state = self._instrument(c, hold_sec=0.05)
+        with patch("core.mineru_api._build_chunk_pdf", return_value="d.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch("core.mineru_api._parse_zip_with_images",
+                   return_value=({0: "md"}, {})), \
+             patch("core.mineru_api._safe_remove"):
+            pages, errors = c.parse_pdf("book.pdf", [1, 2, 3])
+        self.assertEqual(errors, {})
+        self.assertEqual(sorted(pages), [1, 2, 3])
+        self.assertEqual(state["peak"], 1)
+        # 三次完整往返（上传→轮询→下载）严格串联：顺序必须一模一样
+        kinds = [e[1] for e in state["events"] if e[0] == "start"]
+        self.assertEqual(kinds, ["upload", "poll", "download"] * 3)
+
+    def test_retry_backoff_happens_outside_gate(self):
+        """退避 sleep 不占闸：等 2s 时别的书可以进来，不被一起堵住。"""
+        from core.account_gate import get_gate
+        c = MinerUClient(api_key=API_KEY, account="mineru-main", max_inflight=1)
+        gate = get_gate("mineru:mineru-main", 1)
+        events = []
+
+        def flaky(*a, **kw):
+            events.append("attempt")
+            raise MinerUApiError("busy", "rate_limited")
+
+        c._submit_and_fetch = MagicMock(side_effect=flaky)
+        with patch("core.mineru_api._build_chunk_pdf", return_value="d.pdf"), \
+             patch("core.mineru_api._file_size", return_value=1024), \
+             patch("core.mineru_api._safe_remove"), \
+             patch("core.mineru_api.time.sleep") as sleeper:
+            def during_sleep(_sec):
+                # sleep 期间闸必须空闲（可被别的线程拿到）
+                self.assertTrue(gate._sem.acquire(timeout=0.5))
+                gate._sem.release()
+            sleeper.side_effect = during_sleep
+            with self.assertRaises(MinerUApiError):
+                c._extract_chunk("book.pdf", [1])
+        self.assertGreaterEqual(len(events), 2)
+
+
+class AccountGateTests(unittest.TestCase):
+    """core/account_gate 自身契约。"""
+
+    def setUp(self):
+        from core.account_gate import reset_gates
+        reset_gates()
+        self.addCleanup(reset_gates)
+
+    def test_reentrant_on_same_thread(self):
+        """二分重切是嵌套调用：同线程重复进入不能死锁。"""
+        from core.account_gate import hold_account
+        with hold_account("mineru", "acct", 1):
+            with hold_account("mineru", "acct", 1):
+                pass
+        from core.account_gate import get_gate
+        self.assertTrue(get_gate("mineru:acct", 1)._sem.acquire(timeout=0.2))
+        get_gate("mineru:acct", 1)._sem.release()
+
+    def test_capacity_hits_block_other_account(self):
+        """不同账号（不同 key 池）互不阻塞。"""
+        from core.account_gate import hold_account
+        import threading as _threading
+        got = []
+        with hold_account("mineru", "acct-a", 1):
+            t = _threading.Thread(
+                target=lambda: [got.append(1),
+                                hold_account("mineru", "acct-b", 1).__enter__()])
+            t.start()
+            t.join(timeout=2)
+            self.assertEqual(got, [1])
 
 
 if __name__ == "__main__":

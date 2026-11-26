@@ -72,7 +72,7 @@ class MinerUCloudEngine:
                  timeout_cooldown_cap_sec=1800.0,
                  probe_task_timeout_sec=600.0,
                  api_keys=None,
-                 account="mineru-main"):
+                 account="mineru-main", max_inflight=1):
         # Key 池：显式 api_keys > MINERU_API_KEYS（逗号分隔） > MINERU_API_KEY（单把）。
         # Key 只进 .env，绝不进 git 跟踪文件。
         pool = [k.strip() for k in (api_keys or []) if k and k.strip()]
@@ -95,9 +95,16 @@ class MinerUCloudEngine:
             # 整个批次钉在同步阻塞上（2026-11-25 实测进程被拖死）
             pending_abort_sec=pending_abort_sec,
             max_concurrent=max_concurrent,
+            # 账号级在飞上限（默认 1 = 严格串行）：跨书、跨块、跨线程共用
+            # 一把闸，前一个任务下载落盘后才允许下一个上传（core/account_gate.py）
+            max_inflight=max_inflight,
+            account=account,
             cancel_check=cancel_check,
         )
-        self.limiter = RateLimiter(qpm=qpm, max_concurrent=max_concurrent)
+        # 实际生效的「同一账号同时上传任务数」：容量 1 时块并发也必然是 1
+        self.max_inflight = max(1, int(max_inflight or 1))
+        self.limiter = RateLimiter(
+            qpm=qpm, max_concurrent=min(max_concurrent, self.max_inflight))
         # 瞬时故障（限流/5xx/网络）的冷却时长。
         # ★为什么不能直接用 config 的 ocr.circuit_breaker.*：那三个键控制的是
         # router 的**逐页主引擎**熔断器，而文档级主引擎声明 per_page_supported=False，
@@ -127,9 +134,10 @@ class MinerUCloudEngine:
         self._cooldown_until = 0.0
         self._usage_log: list[dict] = []
         self._usage_lock = threading.Lock()
-        # 账号级书锁：MinerU 内部块并发保持现状（sliding），但一本书没跑完
-        # 不允许另一本书进入同一账号窗口。
-        self.window = get_window(account, max_concurrent, "sliding")
+        # 账号级书锁：MinerU 内部块并发同样受在飞上限约束（默认 1 = 串行），
+        # 一本书没跑完不允许另一本书进入同一账号窗口。
+        self.window = get_window(account, min(max_concurrent, self.max_inflight),
+                                 "sliding")
 
     # ---------- 记账 ----------
 

@@ -2817,7 +2817,7 @@ def _inject_card_precision(engine, card):
 
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
                        document_fallback_wait_seconds=None, quality_gate_enabled=None,
-                       shared_engines=None):
+                       shared_engines=None, cloud_inflight=None):
     """Create the selected OCR primary with a full fallback chain.
 
     档位：
@@ -2842,6 +2842,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     rapid_enabled = rapid_cfg.get("enabled", True)
     paddle_enabled = paddle_cfg.get("enabled", True)
     mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
+    # 同一账号同时上传任务数（账号级在飞上限）：默认 1 = 严格串行。
+    # 语义是「上一个任务返回结果并落盘后，才发下一个上传」；块并发/线程数
+    # 都受它约束（见 core/account_gate.py）。
+    mineru_max_inflight = max(1, int(
+        cloud_inflight if cloud_inflight is not None
+        else (mineru_cfg.get("max_inflight", 1) or 1)))
     mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
     xiaomi_cfg = (ocr_eng_cfg.get("xiaomi", {}) or {})
     xiaomi_enabled = xiaomi_cfg.get("enabled", True)  # 本地 llama.cpp；二进制/权重缺失时 available=False 自动跳过
@@ -2880,6 +2886,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     chunk_pages=mineru_extra.get("chunk_pages", 190),
                     qpm=mineru_extra.get("qpm", 30),
                     max_concurrent=mineru_extra.get("max_concurrent", 2),
+                    # 账号级在飞上限（默认 1）：即使卡片写了 2，实际也只有一个
+                    # 任务在云端跑，其余排队等前一个返回
+                    max_inflight=mineru_max_inflight,
                     task_timeout=mineru_extra.get("task_timeout", 1200),
                     # pending 硬放弃（秒）：排队不会因多等而变快，等满 20 分钟
                     # 是把整个批次钉死在同步阻塞上（2026-11-25 实测进程被拖死）
@@ -3334,6 +3343,9 @@ def main():
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
     p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：Rapid→2，本地→1）")
     p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")
+    p.add_argument("--cloud-inflight", type=int, default=None,
+                   help="同一云端账号同时上传任务数（默认 1=严格串行：前一个任务"
+                        "返回结果后才上传下一个；0/不传=读 config ocr.engines.mineru.max_inflight）")
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
@@ -3512,6 +3524,7 @@ def main():
             document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
             quality_gate_enabled=bool((ocr_cfg.get("quality_gate", {}) or {}).get("enabled", True)),
             shared_engines=shared_engines,
+            cloud_inflight=args.cloud_inflight,
         )
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)
