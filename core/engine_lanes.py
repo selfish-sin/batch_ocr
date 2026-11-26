@@ -421,9 +421,9 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 
 # ─── 自动分发：引擎池 + 书级分配 ─────────────────────────────────
 #
-# 并发单位是**书**，不是页：书 A 给 Paddle 云、书 B 给 MinerU，两本同时跑。
-# 同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，不是同一账号的
-# 多个上传）。
+# 并发单位是**书**，不是页：书 A 给 MinerU，书 B 给被 lane_order 塞进来的另一家，
+# 两本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，
+# 不是同一账号的多个上传）。
 
 # 默认引擎池：**只放文档级云端**，逐页卡一律不进书级选型。
 #
@@ -438,7 +438,6 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 塞进来），但默认顺序必须是文档级；`_AUTO_SPEED_WEIGHT` 保证被塞进来的逐页卡
 # 只会接小书。
 AUTO_POOL_ORDER = (
-    "paddle-cloud",      # 文档级，按页计费，实测 0.87s/页
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
 )
 
@@ -446,7 +445,7 @@ AUTO_POOL_ORDER = (
 # 逐页卡保留权重是为了「用户手动塞进 lane_order」时仍能按真实速度分书——
 # 注意它们的实际代价还包括「挂住时整页等满超时」，所以权重只增不减。
 _AUTO_SPEED_WEIGHT = {
-    "paddle-cloud": 1.0, "mineru-ocr": 1.0, "mineru": 1.0,
+    "mineru-ocr": 1.0, "mineru": 1.0,
     "xf-ocr": 5.0, "siliconflow-ocr": 6.0, "modelbest-ocr": 5.0,
     "xiaomi-ocr": 6.0, "paddleocr": 20.0, "rapid-ocr": 30.0,
 }
@@ -470,7 +469,6 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
 # 卡片 id → 运行期 Key 所在环境变量（与 main._create_ocr_router 实际读的一致）。
 # 本地卡（xiaomi-ocr / paddleocr）无 Key，不进这张表。
 _AUTO_CARD_KEY_ENV = {
-    "paddle-cloud": ("PADDLEOCR_API_TOKEN",),
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "siliconflow-ocr": ("SILICONFLOW_API_KEY",),

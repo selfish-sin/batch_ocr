@@ -207,7 +207,7 @@ class OCREngineRouter:
         self.primary_engine_id = primary_engine_id or self._infer_engine_id(primary_engine)
         if self.primary_engine_id == "glm" and self.glm is None:
             self.glm = primary_engine
-        # 文档级兜底链（有序，如 [paddle-cloud, mineru]）：本地逐页链全败后
+        # 文档级兜底链（有序，如 [mineru]）：本地逐页链全败后
         # 由 run_recognize 按顺序整批救援。只当主引擎/文档级兜底用，不进 per-page 链。
         # 2026-11-25 重构：单槽位时 MinerU 事实上成了失败页的唯一出口；
         # 现改为列表，且**排在本地链之后**（顺序由 main 的收尾救援执行）。

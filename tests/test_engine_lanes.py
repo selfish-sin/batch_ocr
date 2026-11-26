@@ -6,7 +6,6 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 
 from core.engine_lanes import (DocumentWindow, OutputPool, PauseController,
                                WindowRegistry, WindowStopped, assign_books_to_engines,
@@ -14,7 +13,6 @@ from core.engine_lanes import (DocumentWindow, OutputPool, PauseController,
                                group_files_by_card, norm_file_key,
                                read_engine_manifest, ready_auto_pool,
                                resolve_card_for)
-from core.paddleocr_api import PaddleApiError, PaddleOCRClient
 
 
 class DocumentWindowTests(unittest.TestCase):
@@ -81,66 +79,9 @@ class DocumentWindowTests(unittest.TestCase):
         t2.join(timeout=1)
 
     def test_registry_reuses_same_window(self):
-        a = WindowRegistry.get("paddle-main", 2, "barrier")
-        b = WindowRegistry.get("paddle-main", 2, "barrier")
+        a = WindowRegistry.get("doc-main", 2, "barrier")
+        b = WindowRegistry.get("doc-main", 2, "barrier")
         self.assertIs(a, b)
-
-
-class PaddleWindowTests(unittest.TestCase):
-    @staticmethod
-    def _client(**kw):
-        kw.setdefault("max_inflight_jobs", 2)
-        return PaddleOCRClient(token="t", chunk_pages=1, poll_interval=1,
-                               task_timeout=30, window_mode="barrier", **kw)
-
-    def test_quota_stops_remaining(self):
-        """第 1 组撞 429 后，剩余块不再提交，全部记 quota_error。"""
-        c = self._client()
-        calls = []
-
-        def fake(pdf_path, chunk, assets):
-            calls.append(chunk[0])
-            raise PaddleApiError("当日额度已用尽", "quota_error")
-
-        c._parse_chunk = fake
-        pages, errors = c.parse_pdf("x.pdf", [1, 2, 3, 4, 5], assets_dir=None)
-
-        self.assertEqual(pages, {})
-        self.assertEqual(len(calls), 2, "窗口 2：只应提交第一组两块")
-        self.assertEqual(set(errors), {1, 2, 3, 4, 5})
-        for pn in (3, 4, 5):
-            self.assertTrue(errors[pn].startswith("quota_error:"),
-                            errors[pn])
-
-    def test_timeout_stops_remaining(self):
-        c = self._client()
-        calls = []
-
-        def fake(pdf_path, chunk, assets):
-            calls.append(chunk[0])
-            raise PaddleApiError("轮询超时", "timeout")
-
-        c._parse_chunk = fake
-        _, errors = c.parse_pdf("x.pdf", [1, 2, 3], assets_dir=None)
-
-        self.assertEqual(len(calls), 2)
-        self.assertTrue(all(v.startswith("timeout:") for v in errors.values()))
-
-    def test_stop_check_blocks_before_any_submit(self):
-        c = self._client(stop_check=lambda: "quota_error")
-        calls = []
-        c._parse_chunk = lambda pdf_path, chunk, assets: calls.append(chunk) or {}
-        _, errors = c.parse_pdf("x.pdf", [1, 2, 3], assets_dir=None)
-        self.assertEqual(calls, [])
-        self.assertTrue(all(v.startswith("quota_error:") for v in errors.values()))
-
-    def test_missing_token_raises(self):
-        with mock.patch.dict("os.environ", {"PADDLEOCR_API_TOKEN": ""},
-                             clear=False):
-            c = PaddleOCRClient(token="", max_inflight_jobs=2)
-        with self.assertRaises(PaddleApiError) as ctx:
-            c.parse_pdf("x.pdf", [1])
-        self.assertEqual(ctx.exception.error_type, "missing_api_key")
 
 
 class ManifestTests(unittest.TestCase):
@@ -149,14 +90,14 @@ class ManifestTests(unittest.TestCase):
             mf = os.path.join(td, "m.json")
             with open(mf, "w", encoding="utf-8") as fh:
                 fh.write('{"version":1,"default":"xf-ocr","files":'
-                         '{"a.pdf":"paddle-cloud"}}')
+                         '{"a.pdf":"mineru-ocr"}}')
             default, mapping = read_engine_manifest(mf)
             self.assertEqual(default, "xf-ocr")
             self.assertEqual(mapping[norm_file_key(os.path.join(td, "a.pdf"))],
-                             "paddle-cloud")
+                             "mineru-ocr")
 
             self.assertEqual(resolve_card_for(os.path.join(td, "a.pdf"), mapping,
-                                              None, default), "paddle-cloud")
+                                              None, default), "mineru-ocr")
             self.assertEqual(resolve_card_for(os.path.join(td, "b.pdf"), mapping,
                                               None, default), "xf-ocr")
             self.assertEqual(resolve_card_for(os.path.join(td, "b.pdf"), mapping,
@@ -172,10 +113,10 @@ class ManifestTests(unittest.TestCase):
 
     def test_group_files_by_card_keeps_order(self):
         groups = group_files_by_card(
-            [("a", None), ("b", "paddle-cloud"), ("c", None), ("d", "paddle-cloud")],
+            [("a", None), ("b", "mineru-ocr"), ("c", None), ("d", "mineru-ocr")],
             default_card="xf-ocr")
         self.assertEqual(groups["xf-ocr"], ["a", "c"])
-        self.assertEqual(groups["paddle-cloud"], ["b", "d"])
+        self.assertEqual(groups["mineru-ocr"], ["b", "d"])
 
 
 class DatabaseEngineColumnTests(unittest.TestCase):
@@ -190,8 +131,8 @@ class DatabaseEngineColumnTests(unittest.TestCase):
             try:
                 fid = db.add_file(book)["id"]
                 self.assertIsNone(db.get_file_engine(fid))
-                db.set_file_engine(fid, "paddle-cloud")
-                self.assertEqual(db.get_file_engine(fid), "paddle-cloud")
+                db.set_file_engine(fid, "mineru-ocr")
+                self.assertEqual(db.get_file_engine(fid), "mineru-ocr")
                 db.set_file_engine(fid, "")
                 self.assertIsNone(db.get_file_engine(fid))
             finally:
@@ -276,7 +217,6 @@ class AutoDispatchTests(unittest.TestCase):
     """自动分发：大书先分、给最轻的引擎；没 Key 的卡不进池。"""
 
     CARDS = {"visual_cards": [
-        {"id": "paddle-cloud", "is_local": False},
         {"id": "mineru-ocr", "is_local": False},
         {"id": "xf-ocr", "is_local": False},
         {"id": "xiaomi-ocr", "is_local": True,
@@ -285,43 +225,43 @@ class AutoDispatchTests(unittest.TestCase):
     ]}
 
     def test_book_per_engine_not_page(self):
-        """4 本书 → 4 张不同卡：这就是「4 本同时跑」的分配。"""
-        files = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]
-        pool = ["paddle-cloud", "mineru-ocr", "xf-ocr", "xiaomi-ocr"]
+        """3 本书 → 3 张不同卡：这就是「3 本同时跑」的分配。"""
+        files = ["a.pdf", "b.pdf", "c.pdf"]
+        pool = ["mineru-ocr", "xf-ocr", "xiaomi-ocr"]
         mapping = assign_books_to_engines(
-            files, pool, {"a.pdf": 400, "b.pdf": 300, "c.pdf": 200, "d.pdf": 100})
+            files, pool, {"a.pdf": 400, "b.pdf": 300, "c.pdf": 200})
         self.assertEqual(sorted(mapping.values()), sorted(pool),
-                         "4 本应各占一条 lane")
+                         "3 本应各占一条 lane")
 
     def test_large_book_goes_to_fast_engine(self):
         mapping = assign_books_to_engines(
-            ["big.pdf", "small.pdf"], ["paddle-cloud", "xiaomi-ocr"],
+            ["big.pdf", "small.pdf"], ["mineru-ocr", "xiaomi-ocr"],
             {"big.pdf": 600, "small.pdf": 50})
-        self.assertEqual(mapping[norm_file_key("big.pdf")], "paddle-cloud")
+        self.assertEqual(mapping[norm_file_key("big.pdf")], "mineru-ocr")
         self.assertEqual(mapping[norm_file_key("small.pdf")], "xiaomi-ocr")
 
     def test_load_weight_keeps_lanes_balanced(self):
         """300/200/100 三本、两条 lane：大书不能全压在快引擎上。"""
         mapping = assign_books_to_engines(
-            ["a.pdf", "b.pdf", "c.pdf"], ["paddle-cloud", "xf-ocr"],
+            ["a.pdf", "b.pdf", "c.pdf"], ["mineru-ocr", "xf-ocr"],
             {"a.pdf": 300, "b.pdf": 200, "c.pdf": 100})
-        self.assertEqual(mapping[norm_file_key("a.pdf")], "paddle-cloud")
+        self.assertEqual(mapping[norm_file_key("a.pdf")], "mineru-ocr")
         self.assertEqual(mapping[norm_file_key("b.pdf")], "xf-ocr")
-        self.assertEqual(mapping[norm_file_key("c.pdf")], "paddle-cloud")
+        self.assertEqual(mapping[norm_file_key("c.pdf")], "mineru-ocr")
 
     def test_pool_truncates_to_max_lanes(self):
-        self.assertEqual(auto_pool_cards(max_lanes=2),
-                         ["paddle-cloud", "mineru-ocr"])
+        self.assertEqual(auto_pool_cards(max_lanes=2), ["mineru-ocr"])
         self.assertEqual(len(auto_pool_cards(max_lanes=0)), 1,
                          "max_lanes 非法/0 时至少保留一条")
 
     def test_card_ready_requires_key_for_cloud(self):
         self.assertTrue(auto_card_ready("xiaomi-ocr", self.CARDS, env={}))
-        self.assertFalse(auto_card_ready("paddle-cloud", self.CARDS, env={}))
-        self.assertTrue(auto_card_ready("paddle-cloud", self.CARDS,
-                                        env={"PADDLEOCR_API_TOKEN": "k"}))
+        self.assertFalse(auto_card_ready("mineru-ocr", self.CARDS, env={}))
         self.assertTrue(auto_card_ready("mineru-ocr", self.CARDS,
                                         env={"MINERU_API_KEYS": "k1,k2"}))
+        self.assertFalse(auto_card_ready("xf-ocr", self.CARDS, env={}))
+        self.assertTrue(auto_card_ready("xf-ocr", self.CARDS,
+                                        env={"XF_MAAS_API_KEY": "k"}))
         self.assertFalse(auto_card_ready("no-such-card", self.CARDS, env={}))
 
     def test_ready_pool_drops_keyless_cards(self):
@@ -342,7 +282,7 @@ class AutoDispatchTests(unittest.TestCase):
         且请求挂住时整条 lane 被一个超时钉死——4 本分 4 家、2 家 40 分钟零产出。
         """
         pool = auto_pool_cards(max_lanes=10)
-        self.assertEqual(pool, ["paddle-cloud", "mineru-ocr"])
+        self.assertEqual(pool, ["mineru-ocr"])
         for cid in ("xf-ocr", "xiaomi-ocr", "siliconflow-ocr",
                     "modelbest-ocr", "paddleocr", "rapid-ocr"):
             self.assertNotIn(cid, pool)

@@ -745,7 +745,7 @@ _HTML_BLOCK_TAG_RE = re.compile(
     r"|sub|sup|u|s|small|big|mark|del|ins"
     r"|table|thead|tbody|tfoot|caption|tr|td|th|img|figure|figcaption"
     # 云端表格常整段包一层文档壳 `<html><body><table>…</table></body></html>`
-    # （2026-11-25 PaddleOCR 云 p267 实测）。不清掉会被 R12 转义成
+    # （云端文档级引擎实测）。不清掉会被 R12 转义成
     # `&lt;html&gt;&lt;body&gt;` 实体印进成品正文——这里必须**先于 R12** 去掉。
     r"|html|body|head|meta|link)\b[^>]*>")
 # R5 目录点引线 + 页码：行内 「··· 28」 / 「... 28」 / 「. . . 28」

@@ -108,15 +108,15 @@ class DocumentOcrBranchTests(unittest.TestCase):
     def test_submitted_unknown_result_does_not_retry_document_fallbacks(self):
         """未知提交状态须穿过 auto、整本兜底和逐页补漏边界。"""
         first = FakeDocEngine({
-            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
             "error_type": "timeout", "submitted": True,
             "submission_ids": ["job-123"],
         })
         second = FakeDocEngine({
             "ok": True, "pages": {1: "cloud-md"}, "errors": {},
-            "engine": "mineru",
+            "engine": "backup-ocr",
         })
-        auto = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+        auto = AutoDispatchEngine([("mineru", first), ("backup-ocr", second)])
         router = OCREngineRouter(
             primary_engine=auto, primary_engine_id="auto",
             document_fallback=[first, second],
@@ -135,18 +135,18 @@ class DocumentOcrBranchTests(unittest.TestCase):
 
     def test_direct_submitted_unknown_result_stops_document_fallback(self):
         primary = FakeDocEngine({
-            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
             "error_type": "timeout", "submitted": True,
             "submission_ids": ["job-direct-123"],
         })
-        primary.engine_id = "paddle-cloud"
+        primary.engine_id = "mineru"
         fallback = FakeDocEngine({
             "ok": True, "pages": {1: "fallback-md"}, "errors": {},
-            "engine": "mineru",
+            "engine": "backup-ocr",
         })
-        fallback.engine_id = "mineru"
+        fallback.engine_id = "backup-ocr"
         router = OCREngineRouter(
-            primary_engine=primary, primary_engine_id="paddle-cloud",
+            primary_engine=primary, primary_engine_id="mineru",
             fallback_engines=[], document_fallback=[fallback],
         )
 
@@ -164,17 +164,17 @@ class DocumentOcrBranchTests(unittest.TestCase):
         primary = FakeDocEngine({
             "ok": False, "pages": {1: "primary-page"},
             "errors": {2: "timeout: poll timed out", 3: "timeout: poll timed out"},
-            "engine": "paddle-cloud", "submitted": True,
+            "engine": "mineru", "submitted": True,
             "submission_ids": ["job-partial-123"],
         })
-        primary.engine_id = "paddle-cloud"
+        primary.engine_id = "mineru"
         fallback = FakeDocEngine({
             "ok": True, "pages": {2: "fallback-page-2", 3: "fallback-page-3"},
-            "errors": {}, "engine": "mineru",
+            "errors": {}, "engine": "backup-ocr",
         })
-        fallback.engine_id = "mineru"
+        fallback.engine_id = "backup-ocr"
         router = OCREngineRouter(
-            primary_engine=primary, primary_engine_id="paddle-cloud",
+            primary_engine=primary, primary_engine_id="mineru",
             fallback_engines=[], document_fallback=[fallback],
         )
 
@@ -188,14 +188,14 @@ class DocumentOcrBranchTests(unittest.TestCase):
 
     def test_cancelled_submitted_task_is_reported_as_cancelled_not_unknown(self):
         first = FakeDocEngine({
-            "ok": False, "pages": {}, "errors": {}, "engine": "paddle-cloud",
+            "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
             "error_type": "cancelled", "submitted": True,
             "submission_ids": ["job-cancelled"],
         })
         second = FakeDocEngine({"ok": True, "pages": {1: "md"}, "errors": {},
-                                "engine": "mineru"})
+                                "engine": "backup-ocr"})
         page_fallback = FakePageEngine()
-        auto = AutoDispatchEngine([("paddle-cloud", first), ("mineru", second)])
+        auto = AutoDispatchEngine([("mineru", first), ("backup-ocr", second)])
         router = OCREngineRouter(primary_engine=auto, primary_engine_id="auto",
                                   fallback_engines=[("rapid", page_fallback)],
                                   document_fallback=[first, second])
@@ -242,24 +242,24 @@ class DocumentOcrBranchTests(unittest.TestCase):
     def test_cancelled_only_in_page_errors_marks_book_skipped(self):
         """取消常常只落在逐页 errors（顶层 error_type 为空）——仍须按「跳过」处理。
 
-        两个云端 client 都把用户取消降级成 `errors[pn] = "cancelled: …"`
-        （PaddleOCRClient.parse_pdf 的块级合并 / MinerUClient._merge），
-        顶层 error_type 于是恒为空。若只认顶层，这里会被当成「结果未知」：
-        不换云端是对的，但本书会继续逐页识别、最后记成 done 而不是 skipped。
+        云端 client 把用户取消降级成 `errors[pn] = "cancelled: …"`
+        （MinerUClient._merge），顶层 error_type 于是恒为空。若只认顶层，
+        这里会被当成「结果未知」：不换云端是对的，但本书会继续逐页识别、
+        最后记成 done 而不是 skipped。
         """
         primary = FakeDocEngine({
-            "ok": False, "pages": {}, "engine": "paddle-cloud",
+            "ok": False, "pages": {}, "engine": "mineru",
             "errors": {1: "cancelled: 用户请求跳过/停止，已中断云端解析",
                        2: "cancelled: 账号已停止提交（前块 已中断云端解析）",
                        3: "cancelled: 账号已停止提交（前块 已中断云端解析）"},
             "submitted": True, "submission_ids": ["job-cancel-in-errors"],
         })
-        primary.engine_id = "paddle-cloud"
-        fallback = FakeDocEngine({"ok": True, "pages": {1: "md"}, "engine": "mineru"})
-        fallback.engine_id = "mineru"
+        primary.engine_id = "mineru"
+        fallback = FakeDocEngine({"ok": True, "pages": {1: "md"}, "engine": "backup-ocr"})
+        fallback.engine_id = "backup-ocr"
         page_fallback = FakePageEngine()
         router = OCREngineRouter(
-            primary_engine=primary, primary_engine_id="paddle-cloud",
+            primary_engine=primary, primary_engine_id="mineru",
             fallback_engines=[("rapid", page_fallback)],
             document_fallback=[fallback],
         )
@@ -319,21 +319,21 @@ class DocumentOcrBranchTests(unittest.TestCase):
     def test_doc_total_failure_switches_to_document_fallback(self):
         """主引擎整本 0 产出 → 先换下一家文档级云端，而不是直接逐页。
 
-        2026-11-26：Paddle 375 页全 500 后直接掉 xiaomi 逐页，17 分钟才出结果。
+        2026-11-26：375 页全 500 后直接掉 xiaomi 逐页，17 分钟才出结果。
         """
         primary = FakeDocEngine({
             "ok": False, "pages": {},
             "errors": {pn: "server_error: HTTP 500" for pn in (1, 2, 3)},
-            "engine": "paddle-cloud",
+            "engine": "mineru",
         })
         fallback = FakeDocEngine({
             "ok": True, "pages": {1: "m1", 2: "m2", 3: "m3"},
-            "errors": {}, "engine": "mineru",
+            "errors": {}, "engine": "backup-ocr",
         })
-        fallback.engine_id = "mineru"
+        fallback.engine_id = "backup-ocr"
         router = OCREngineRouter(
             rapid_engine=None, primary_engine=primary,
-            primary_engine_id="paddle-cloud", fallback_engines=[],
+            primary_engine_id="mineru", fallback_engines=[],
             document_fallback=[fallback])
         fid, _stats = self._run_recognize(router)
 
@@ -346,24 +346,24 @@ class DocumentOcrBranchTests(unittest.TestCase):
         self.assertEqual(fallback.ocr_image_calls, 0,
                          "云端换成功就不该再走逐页")
         for pn in (1, 2, 3):
-            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "mineru")
+            self.assertEqual(self.db.get_page(fid, pn)["ocr_engine"], "backup-ocr")
 
     def test_rescue_skips_engine_already_tried(self):
         """2.7 兜底救援不能重复试 2.5 已整本试过的同一家（MinerU pending 时白等两轮）。"""
         tried = FakeDocEngine({"ok": True, "pages": {}, "errors": {},
-                               "engine": "mineru"})
-        tried.engine_id = "mineru"
+                               "engine": "backup-ocr"})
+        tried.engine_id = "backup-ocr"
         primary = FakeDocEngine({"ok": True, "pages": {}, "errors": {},
-                                 "engine": "paddle-cloud"})
+                                 "engine": "mineru"})
         router = OCREngineRouter(
             rapid_engine=None, primary_engine=primary,
-            primary_engine_id="paddle-cloud", fallback_engines=[],
+            primary_engine_id="mineru", fallback_engines=[],
             document_fallback=[tried])
         pdf = os.path.join(self.tmp, "book.pdf")
         fid = self.db.add_file(pdf, total_pages=3)["id"]
         res, _used = main._rescue_with_document_fallback(
             self.db, router, fid, pdf, [1, 2], {}, 150, 3, "book",
-            "paddle-cloud", skip_ids=["mineru"])
+            "mineru", skip_ids=["backup-ocr"])
         self.assertEqual(res, [1, 2])
         self.assertEqual(tried.ocr_document_calls, [],
                          "本次已试过的引擎不能再传一遍")
@@ -542,27 +542,27 @@ class DocumentFallbackTests(unittest.TestCase):
         self.assertEqual(stats["errors"], [])
 
     def test_document_fallback_chain_runs_in_order_after_local_fails(self):
-        """本地链全败 → 文档级链按顺序：paddle-cloud 先，mineru 只接它救不回的页。"""
+        """本地链全败 → 文档级链按顺序：第一家先，第二家只接它救不回的页。"""
         failing = FailingEngine()
-        paddle_cloud = FakeDocEngine({
-            "ok": True, "pages": {1: "c1"}, "errors": {}, "engine": "paddle-cloud",
+        first_doc = FakeDocEngine({
+            "ok": True, "pages": {1: "c1"}, "errors": {}, "engine": "mineru",
         })
-        mineru = FakeDocEngine({
+        second_doc = FakeDocEngine({
             "ok": True, "pages": {1: "m1", 2: "m2", 3: "m3"},
-            "errors": {}, "engine": "mineru",
+            "errors": {}, "engine": "backup-ocr",
         })
         router = OCREngineRouter(rapid_engine=None, primary_engine=failing,
                                  primary_engine_id="glm", fallback_engines=[],
-                                 document_fallback=[paddle_cloud, mineru])
+                                 document_fallback=[first_doc, second_doc])
         fid, stats = _run_recognize_with(self.db, router, self.tmp)
 
         pdf = os.path.join(self.tmp, "book.pdf")
-        self.assertEqual(paddle_cloud.ocr_document_calls, [(pdf, [1, 2, 3])],
+        self.assertEqual(first_doc.ocr_document_calls, [(pdf, [1, 2, 3])],
                          "第一顺位应拿到全部失败页")
-        self.assertEqual(mineru.ocr_document_calls, [(pdf, [2, 3])],
+        self.assertEqual(second_doc.ocr_document_calls, [(pdf, [2, 3])],
                          "第二顺位只接第一顺位没救回的页，不重复上传")
-        self.assertEqual(self.db.get_page(fid, 1)["ocr_engine"], "paddle-cloud")
-        self.assertEqual(self.db.get_page(fid, 2)["ocr_engine"], "mineru")
+        self.assertEqual(self.db.get_page(fid, 1)["ocr_engine"], "mineru")
+        self.assertEqual(self.db.get_page(fid, 2)["ocr_engine"], "backup-ocr")
         self.assertEqual(stats["errors"], [])
 
     def test_primary_cooldown_waits_then_recovers_without_mineru(self):

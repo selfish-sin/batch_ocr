@@ -53,7 +53,6 @@ class CloudCardNoteTests(unittest.TestCase):
         self.assertIn("2026-12-31 10:00", by_id["xf-ocr"]["note"])
         self.assertIn("限免", by_id["xf-ocr"]["name"],
                       "优惠信息要写在模型名后面，用户一眼能看到")
-        self.assertIn("20,000 页/天", by_id["paddle-cloud"]["note"])
         self.assertIn("190 页/块", by_id["mineru-ocr"]["note"],
                       "MinerU 按块计份，不能让人以为是按本")
 

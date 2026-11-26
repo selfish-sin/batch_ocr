@@ -136,7 +136,7 @@ class Database:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 submission_id TEXT,             -- batch_id / job_id；响应丢包时为空
                 file_id INTEGER REFERENCES files(id),
-                engine TEXT NOT NULL,           -- mineru / paddle-cloud
+                engine TEXT NOT NULL,           -- mineru 等云端文档级/逐页引擎名
                 page_start INTEGER,
                 page_end INTEGER,
                 pages_json TEXT,                -- 本次提交覆盖的页码（块内顺序）
@@ -144,7 +144,7 @@ class Database:
                 status TEXT DEFAULT 'submitted',-- submitted/unknown/resolved/cancelled/lost
                 last_polled_at TEXT,
                 poll_attempts INTEGER DEFAULT 0,
-                billing_units INTEGER DEFAULT 0,-- 计费单位：MinerU 按份(1)，Paddle 按页(n)
+                billing_units INTEGER DEFAULT 0,-- 计费单位：文档级按份(1)
                 idempotency_key TEXT UNIQUE,    -- 同一提交重复上报只更新不新增
                 owner TEXT,                     -- 租约持有者（host:pid）
                 lease_until REAL,               -- 租约到期（epoch 秒），防重复轮询
@@ -826,7 +826,6 @@ class Database:
         单位各不相同，别混着加：
         - `mineru`：**份**（SUM(extra.chunks)，老行/坏 json 回落 1，同
           `get_mineru_daily_files` 的口径）；
-        - `paddle-cloud`：**页**（SUM(extra.batch_pages)，提交即扣，失败也计）；
         - `xf-ocr`：**页/次**（一次调用 = 一页，COUNT(*)）。
 
         返回 {engine: {"calls": n, "chunks": n, "pages": n}}；没有记录的引擎

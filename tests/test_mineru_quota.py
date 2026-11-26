@@ -247,7 +247,7 @@ class UsageSummaryReportTests(unittest.TestCase):
 
 
 class CloudDailyUsageTests(unittest.TestCase):
-    """2026-11-25：额度统计不再只有 MinerU，三个云引擎单位不同（份/页/页）。"""
+    """2026-11-25：额度统计不再只有 MinerU，各云引擎单位不同（份/页）。"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -256,19 +256,13 @@ class CloudDailyUsageTests(unittest.TestCase):
     def test_units_per_engine(self):
         _insert_call(self.db, "mineru",
                      '{"batch_pages": 380, "chunks": 2}', "2026-08-27 10:00:00")
-        _insert_call(self.db, "paddle-cloud",
-                     '{"batch_pages": 100, "chunks": 1}', "2026-08-27 10:05:00")
-        _insert_call(self.db, "paddle-cloud",
-                     '{"batch_pages": 47, "chunks": 1}', "2026-08-27 10:10:00")
         _insert_call(self.db, "xf-ocr", '{"chars": 900}', "2026-08-27 11:00:00")
         _insert_call(self.db, "xf-ocr", '{"chars": 800}', "2026-08-27 11:01:00")
-        _insert_call(self.db, "paddle-cloud",
+        _insert_call(self.db, "mineru",
                      '{"batch_pages": 999}', "2026-08-26 10:00:00")   # 昨天不算
 
         usage = self.db.get_cloud_daily_usage("2026-08-27")
         self.assertEqual(usage["mineru"]["chunks"], 2)
-        self.assertEqual(usage["paddle-cloud"]["pages"], 147,
-                         "Paddle 按页：100 + 47，不能按条数算 2")
         self.assertEqual(usage["xf-ocr"]["calls"], 2, "讯飞一次调用 = 一页")
 
     def test_empty_day_returns_empty_dict(self):
@@ -276,22 +270,15 @@ class CloudDailyUsageTests(unittest.TestCase):
 
 
 class CloudQuotaTextTests(unittest.TestCase):
-    """三引擎额度行：单位带名字，绝不做总和。"""
+    """云引擎额度行：单位带名字，绝不做总和。"""
 
     def test_defaults(self):
         from gui import cloud_quota_text
         text, level = cloud_quota_text({})
         self.assertIn("MinerU 剩余 5,000/5,000 份", text)
-        self.assertIn("Paddle 剩余 20,000/20,000 页", text)
         self.assertIn("讯飞 今日 0 页", text)
         self.assertIn("限免", text)
         self.assertEqual(level, "ok")
-
-    def test_paddle_full(self):
-        from gui import cloud_quota_text
-        text, level = cloud_quota_text({"paddle-cloud": {"pages": 20000}})
-        self.assertEqual(level, "full")
-        self.assertIn("Paddle 剩余 0/20,000 页", text)
 
     def test_mineru_warn_threshold(self):
         from gui import cloud_quota_text

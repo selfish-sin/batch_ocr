@@ -1,8 +1,8 @@
 """自动分发引擎（书级）：不选具体引擎，按书自动决定交给哪家云端文档级引擎。
 
 **它是编排层，不是某家引擎的「自动模式」**：
-- 具体适配器（MinerU / Paddle 云）只知道自己的 Key、额度冷却与上传窗口，
-  不知道另一家的状态；引擎之间怎么排、什么时候换人，只有编排层能判断。
+- 具体适配器（MinerU 云）只知道自己的 Key、额度冷却与上传窗口，
+  换不换人只有编排层能判断。
 - 逐页兜底不在这里重写：AutoDispatchEngine 声明 ``per_page_supported=False``，
   逐页路径由 OCREngineRouter 的本地链（xiaomi → paddleocr → rapid-ocr）接管，
   质量门、熔断、记账全部沿用既有实现。
@@ -11,11 +11,10 @@
 
 1. **候选只有云端文档级引擎**（整本上传、按页回填）。逐页引擎不进书级选型：
    每页 2~3 秒，几百页的书慢一个数量级，且版面要自己拼。
-2. **顺序默认 paddle-cloud → mineru**：
-   - Paddle 云按**页**计费（20,000 页/天），实测 0.87 秒/页、有页级进度、
-     无 pending 卡死史，适合当第一顺位；
-   - MinerU 按**份**计费（5,000 份/天），表格质量最好，但 2026-11-24 出现过
-     整夜 pending（上传成功、state 恒 pending）且没有取消端点，排第二。
+2. **顺序由 config 的 document_order 决定**（当前只有 MinerU）：
+   - MinerU 按**份**计费（5,000 份/天），表格质量最好；2026-11-24 出现过
+     整夜 pending（上传成功、state 恒 pending）且没有取消端点，故用 pending_abort
+     兜住，不再靠多挂一家云端来对冲。
 3. **不可用/冷却中/额度用尽直接跳过**：各引擎自己维护 ``available`` 与
    ``cooldown_until``（quota 冷却到次日零点），编排层不复制这套状态机。
 4. **只有「0 产出」才换下一家**：整本重传第二家 = 双倍计费，部分成功
@@ -84,7 +83,7 @@ class AutoDispatchEngine:
         """对外展示/记账用的引擎名：已选过用真实名，否则用首选名。
 
         `_document_ocr_pages` 的续跑提示、状态行、日志都读它——直接读 `engine_id`
-        会得到 "auto"，把 Paddle 的按页计费讲成 MinerU 的按份计费。
+        会得到 "auto"，把日志和落库记录写成一个不存在的引擎名。
         """
         if self._last_engine_id:
             return self._last_engine_id
@@ -99,16 +98,11 @@ class AutoDispatchEngine:
 
     @property
     def chunk_pages(self) -> int:
-        """首选后端的单文件切块页数（Paddle 100 / MinerU 190）。"""
+        """首选后端的单文件切块页数（MinerU 190）。"""
         try:
             return int(getattr(self.client, "chunk_pages", 0) or 0)
         except (TypeError, ValueError):
             return 0
-
-    @property
-    def billing(self) -> str:
-        """计费口径：paddle-cloud 按页（pages），其余文档级按份（chunks）。"""
-        return "pages" if self.active_engine_id == "paddle-cloud" else "chunks"
 
     @property
     def available(self) -> bool:

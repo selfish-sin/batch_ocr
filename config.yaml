@@ -9,19 +9,6 @@ ocr:
     rapid:
       enabled: true                  # 低档兜底
       confidence_threshold: 0.0
-    paddle_cloud:
-      enabled: true                  # 云端文档级（PaddleOCR AI Studio，需 PADDLEOCR_API_TOKEN；无 token 自动跳过）
-      # 同一本书内**同时上传几个块**（每块默认 ≤100 页）。注意这跟 GUI 的
-      # 「文件并发」不是一回事：文件并发是几本书同时跑，这里是同一本书内
-      # 几块文件同时提交。Paddle 服务端连续 500 时可调成 1（4 块变串行上传）。
-      max_inflight_jobs: 2
-      # barrier=组内块全部返回才提交下一组（稳）；sliding=有空位就补（快）
-      window_mode: barrier
-      # ★文档级兜底顺位 1：按页计费（20,000 页/天），单文件 ≤100 页由客户端切块。
-      # 2026-11-25 起排在 MinerU 之前——本地链救不回的页先给它，MinerU 是最后一档。
-      fallback: true
-      # 连续排队（拿不到第一页进度）多少秒就放弃，避免把整条流水线钉在同步阻塞上
-      pending_abort_seconds: 600
     mineru:
       enabled: true                  # 云端文档级（mineru.net，需 MINERU_API_KEY；无 key 自动跳过）
       # ★免费额度：每日份文件数上限（按文件计费，一次提交 = 1 份，与页数无关）。
@@ -39,9 +26,8 @@ ocr:
       # 连续超时 ≥2 次后的「探测模式」轮询上限（秒）：云端疑似长时间故障时
       # 每次试探最多等 600s 而非满 1200s；一次干净成功即退出并还原满值。
       probe_task_timeout_seconds: 600
-      # ★文档级兜底顺位（2026-11-25 重排：本地链 → paddle-cloud → mineru）。
-      # 只有逐页主引擎的本地链全败后才会上云；MinerU 是最后一档。
-      # 它按「份」计费、pending 时会把整条流水线钉住，故不再排在 Paddle 云前面。
+      # ★文档级兜底顺位（2026-11-26 起云端只有 MinerU）。
+      # 只有逐页主引擎的本地链全败后才会上云。
       fallback: true
       # ★连续 pending（云端不给 running）多少秒就**放弃**本次云端解析。
       # 排队不会因为多等而变快：2026-11-25 两批 pending 12+ 分钟，期间主线程
@@ -78,32 +64,28 @@ ocr:
     fallback_order: ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
     # 自动分发（auto-ocr 卡）：书级在**云端文档级**引擎之间分派，只有 0 产出才换下一家
     # （部分成功换人 = 整本重传第二家、双倍计费）；某家不可用/冷却/额度耗尽自动跳过。
-    # 默认顺位依据：Paddle 按页计费(20,000 页/天)、0.87 秒/页、无 pending 卡死史；
-    # MinerU 按份计费(5,000 份/天)、表格质量最好但有整夜 pending 史，故排第二。
+    # 2026-11-26 起云端文档级只剩 MinerU（按份计费 5,000 份/天、表格质量最好）。
     # 候选只能是文档级引擎；逐页兜底仍走上面的 fallback_order。
     auto_dispatch:
-      # 云端文档级顺位。2026-11-26 12:32/12:47 Paddle 连续两批全量 500，一度
-      # 只留 MinerU；5xx 归类已修（39fb060：服务端 5xx 判 server_error → 触发冷却，
-      # 不会每本书白传一次再失败），故把 Paddle 放回第一顺位。
-      document_order: ["paddle-cloud", "mineru-ocr"]
+      # 云端文档级顺位（只有 MinerU）。
+      document_order: ["mineru-ocr"]
       # 书级并发的候选引擎：**只放文档级云端**。
       # 2026-11-26 实测事故：把 xf-ocr / siliconflow / xiaomi 放进这行后，4 本书
       # 分给 4 家，其中两家逐页云端的请求发出后服务端不回包，一页等满超时才换页
-      # ——整批 40 分钟零产出。就算它们正常，一本千页书按逐页 2~3s/页也要 45 分钟，
-      # 而文档级云 0.87s/页只要 15 分钟。逐页兜底走上面的 fallback_order。
+      # ——整批 40 分钟零产出。就算它们正常，一本千页书按逐页 2~3s/页也要 45 分钟。
+      # 逐页兜底走上面的 fallback_order。
       # 某家云端临时故障就把它从这行删掉，缺 Key / 冷却中的卡运行期还会自动跳过。
-      lane_order: ["paddle-cloud", "mineru-ocr"]
+      lane_order: ["mineru-ocr"]
       # 书级并发：选 auto-ocr 时把书分给 N 个不同引擎同时跑（并发单位是书）。
-      # 例：书 A → Paddle 云、书 B → MinerU。
       # 同一账号仍一次一本；0/1 = 关闭，退回单 lane 串行换引擎（旧行为）。
-      # 池里只有两家时，实际并发上限就是 2，多出来的书按「页数×速度权重」排队。
+      # 池里只有一家时实际并发上限就是 1，多出来的书按「页数×速度权重」排队。
       max_lanes: 4
 
   # 熔断器：**逐页主引擎**连续失败 failure_threshold 次后直接走 fallback；
   # 冷却 cooldown_seconds 起步，反复熔断自动翻倍（30→60→120…）封顶 max_cooldown_seconds
   # ★仅对逐页主引擎生效（xiaomi/paddle/rapid/xf/siliconflow/modelbest 作主引擎时）。
   #   当前 slots.ocr = xf-ocr（逐页），这三个键对它生效；
-  #   文档级主引擎（MinerU / Paddle 云）不走这个状态机，止损见各自
+  #   文档级主引擎（MinerU）不走这个状态机，止损见
   #   engines.<name>.transient_cooldown_seconds / pending_abort_seconds。
   circuit_breaker:
     failure_threshold: 5
@@ -121,7 +103,7 @@ ocr:
   # ★仅在主引擎≠mineru（即配了 document_fallback）时生效。MinerU 自己当主引擎时
   #   document_fallback 被置 None，本键不参与任何决策。
   document_fallback_wait_seconds: 120
-  # 文档级主引擎（Paddle 云 / MinerU）失败后，剩余页数达到这个量就**先换下一家
+  # 文档级主引擎（MinerU）失败后，剩余页数达到这个量就**先换下一家
   # 文档级云端**，而不是立刻丢给本地逐页链。50 页 ≈ 本地 2~3 分钟；再少就本地补
   # （省云端额度），再多云端明显更划算。设 0 = 关闭短路（恢复旧行为：直接逐页）。
   document_fallback_min_pages: 50

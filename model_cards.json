@@ -9,11 +9,10 @@
       "provider": "编排层",
       "type": "visual",
       "builtin": true,
-      "note": "不选引擎：按书自动分派 PaddleOCR 云 → MinerU 云；失败页走本地 xiaomi→paddle→rapid",
+      "note": "不选引擎：按书自动分派 MinerU 云；失败页走本地 xiaomi→paddle→rapid",
       "extra": {
         "auto_dispatch": true,
         "document_order": [
-          "paddle-cloud",
           "mineru-ocr"
         ]
       }
@@ -82,24 +81,6 @@
         "chunk_pages": 190,
         "task_timeout": 1200
       }
-    },
-    {
-      "id": "paddle-cloud",
-      "name": "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天",
-      "provider": "PaddleOCR AI Studio",
-      "type": "visual",
-      "model_id": "PP-StructureV3",
-      "api_key": "",
-      "builtin": true,
-      "note": "免费 20,000 页/天（按页计）· 单文件 ≤100 页，超出页会被云端忽略",
-      "extra": {
-        "model": "PP-StructureV3",
-        "chunk_pages": 100,
-        "task_timeout": 1800,
-        "qpm": 60,
-        "max_concurrent": 1
-      },
-      "base_url": ""
     },
     {
       "id": "xf-ocr",

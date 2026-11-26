@@ -4,7 +4,6 @@ import os, sys, json, subprocess, threading, time, re, sqlite3
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
-from core.paddleocr_api import DAILY_PAGE_CAP as PADDLE_DAILY_PAGE_CAP
 # 导入期 PDF 体检（拖入那一刻就拦下「下载没下完」的半成品，坑点 52）。
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
@@ -211,7 +210,7 @@ _ENDPOINT_SUFFIXES = ("/layout_parsing", "/document-parse",
 def _card_base_url(card):
     """卡片的 Base URL：顶层优先，历史卡片只写在 extra.base_url。
 
-    xf-ocr / paddle-cloud 等卡片没有顶层 base_url，旧代码直接
+    xf-ocr 等卡片没有顶层 base_url，旧代码直接
     card.get("base_url", "") 拿到空串，再拼成 "/layout_parsing"，
     requests 抛 Invalid URL: No scheme supplied，被误报成网络故障。
     """
@@ -647,24 +646,21 @@ def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=Fa
     return text, "ok"
 
 
-def cloud_quota_text(usage, mineru_cap=MINERU_DAILY_FILE_CAP,
-                     paddle_cap=PADDLE_DAILY_PAGE_CAP):
-    """三个云引擎的当日额度，一行展示（2026-11-25：以前只有 MinerU）。
+def cloud_quota_text(usage, mineru_cap=MINERU_DAILY_FILE_CAP):
+    """剩余两家云引擎的当日额度，一行展示。
 
-    单位不同（MinerU 份 / Paddle 页 / 讯飞 页），逐段带名字写，绝不做总和。
+    单位不同（MinerU 份 / 讯飞 页），逐段带名字写，绝不做总和。
     返回 (text, level)，level∈{ok, warn, full}，与 mineru_quota_text 同口径。
     """
     m = int((usage.get("mineru") or {}).get("chunks") or 0)
-    p = int((usage.get("paddle-cloud") or {}).get("pages") or 0)
     x = int((usage.get("xf-ocr") or {}).get("calls") or 0)
     parts = [
         f"MinerU 剩余 {max(0, mineru_cap - m):,}/{mineru_cap:,} 份",
-        f"Paddle 剩余 {max(0, paddle_cap - p):,}/{paddle_cap:,} 页",
         f"讯飞 今日 {x:,} 页（限免至 12-31）",
     ]
-    if m >= mineru_cap or p >= paddle_cap:
+    if m >= mineru_cap:
         level = "full"
-    elif m >= mineru_cap * 0.8 or p >= paddle_cap * 0.8:
+    elif m >= mineru_cap * 0.8:
         level = "warn"
     else:
         level = "ok"
@@ -3757,7 +3753,7 @@ class BatchOCRGUI:
 
             plan = estimate_batch_plan(
                 files, pages, sizes=sizes,
-                document_level=(("mineru" in slot.lower() or "paddle-cloud" in slot.lower()
+                document_level=(("mineru" in slot.lower()
                                  or "auto" in slot.lower())),
                 cap=DAILY_FILE_CAP, used=used,
                 sec_per_page=sec_per_page, history_runs=hist_runs)
@@ -4960,9 +4956,7 @@ class BatchOCRGUI:
                 "rapid": "RapidOCR兜底",
                 "rapid-ocr": "RapidOCR兜底",
                 "pdf_text": "PDF文本提取",
-                # 2026-11-25 新增两家云引擎：状态行必须显示自己的名字，
-                # 否则 PaddleOCR 的任务会被标成 MinerU（日志实测踩过）
-                "paddle-cloud": "PaddleOCR 云（文档级）",
+                # 云引擎：状态行必须显示自己的名字，否则任务会被标成 MinerU
                 "xf-ocr": "讯飞 MaaS（逐页）",
                 # 自动分发卡：真实落库名是它选中的引擎，这里只在状态行显示编排层
                 "auto": "自动分发（云端主导）", "auto-ocr": "自动分发（云端主导）",
@@ -4973,7 +4967,7 @@ class BatchOCRGUI:
             err_text = f" · ⚠{err_count}错" if err_count else ""
             # 文档级引擎上传 PDF 原件、不过本机渲染，显示 DPI 是假信息
             # （gui 别处对 mineru-ocr 已标「不适用」，这里要一致）
-            doc_level = engine in ("mineru", "mineru-ocr", "paddle-cloud", "auto", "auto-ocr")
+            doc_level = engine in ("mineru", "mineru-ocr", "auto", "auto-ocr")
             dpi_text = "" if doc_level else (f" · {dpi}dpi" if dpi else "")
             sec = data.get("page_sec")
             sec_text = f" · {sec}s" if sec else ""
@@ -5793,10 +5787,10 @@ class BatchOCRGUI:
                 # 槽位/行级下拉里选回任一具体引擎覆盖。
                 {"id": "auto-ocr", "name": "自动分发（云端主导）",
                  "provider": "编排层", "type": "visual", "builtin": True,
-                 "note": "不选引擎：按书自动分派 PaddleOCR 云 → MinerU 云；"
+                 "note": "不选引擎：按书自动分派 MinerU 云；"
                          "失败页走本地 xiaomi→paddle→rapid",
                  "extra": {"auto_dispatch": True,
-                           "document_order": ["paddle-cloud", "mineru-ocr"]}},
+                           "document_order": ["mineru-ocr"]}},
                 {"id": "paddleocr", "name": "PaddleOCR（中层 / Markdown）",
                  "provider": "本地引擎", "type": "visual",
                  "model_id": "PP-OCRv5_mobile", "is_local": True, "builtin": True,
@@ -5819,13 +5813,6 @@ class BatchOCRGUI:
                  "note": "免费 5,000 份/天 · 190 页/块（按提交块计份，不是按本）",
                  "extra": {"model_version": "vlm", "chunk_pages": 190,
                            "qpm": 30, "max_concurrent": 2, "task_timeout": 1200}},
-                {"id": "paddle-cloud",
-                 "name": "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天",
-                 "provider": "PaddleOCR AI Studio", "type": "visual",
-                 "model_id": "PP-StructureV3", "api_key": "", "builtin": True,
-                 "note": "免费 20,000 页/天（按页计）· 单文件 ≤100 页，超出页会被云端忽略",
-                 "extra": {"model": "PP-StructureV3", "chunk_pages": 100,
-                           "task_timeout": 1800}},
                 {"id": "xf-ocr",
                  "name": "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31",
                  "provider": "讯飞星辰 MaaS", "type": "visual",
@@ -5851,7 +5838,10 @@ class BatchOCRGUI:
 
         # 退役卡：旧 VL 槽位、MinerU 槽位都迁到经典 PaddleOCR 中层
         retired = {"paddleocr-vl", "paddleocr-vl-1.5",
-                   "mineru", "mineru-pipeline", "glm-ocr"}
+                   "mineru", "mineru-pipeline", "glm-ocr",
+                   # 2026-11-26 下线：AI Studio 云端随机 500（同日 43 job 仅 4 成功），
+                   # 客户端无重试即整块丢弃，已从引擎/卡片/配置移除
+                   "paddle-cloud"}
         cards["visual_cards"] = [
             c for c in cards["visual_cards"]
             if c.get("id") not in retired
@@ -5886,8 +5876,6 @@ class BatchOCRGUI:
         legacy_names = {
             "xf-ocr": ("讯飞 MaaS OCR（逐页 / xoppaddleocrv16）",
                        "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31"),
-            "paddle-cloud": ("PaddleOCR 云（文档级 / PP-StructureV3）",
-                             "PaddleOCR 云（文档级 / PP-StructureV3）· 20,000 页/天"),
         }
         for _card in cards["visual_cards"]:
             _hit = legacy_names.get(_card.get("id"))
@@ -6004,8 +5992,6 @@ class BatchOCRGUI:
     # 值为元组时按顺序取第一个非空：MinerU 现在池（MINERU_API_KEYS）优先于单 key
     _ENV_KEY_FOR_CARD = {
         "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
-        # 2026-11-25 新增两个云引擎：Key 同样只进 .env
-        "paddle-cloud": ("PADDLEOCR_API_TOKEN",),
         "xf-ocr": ("XF_MAAS_API_KEY",),
         # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读这两个 env，
         # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
@@ -6209,7 +6195,7 @@ class BatchOCRGUI:
     IMG_QUALITY_ENGINES = {"xiaomi-ocr"}
     # 文档级引擎：整 PDF 上传解析，不经过本机页面渲染
     # auto-ocr = 自动分发卡，主路径是云端文档级（逐页兜底才渲染）
-    PRECISION_DOC_LEVEL = {"mineru-ocr", "paddle-cloud", "auto-ocr"}
+    PRECISION_DOC_LEVEL = {"mineru-ocr", "auto-ocr"}
     # 各引擎内置默认渲染 DPI（未在卡片里覆盖时的实际值，仅用于界面提示/自检）
     DEFAULT_DPI_TEXT = {
         "xiaomi-ocr": "120 DPI",
@@ -7327,7 +7313,7 @@ class BatchOCRGUI:
             _apply_fields(card)
             env_names = self._card_env_names(card)
             if not pool_env and env_names:
-                # 非池云卡（paddle-cloud / xf-ocr）：输入的 Key 写 .env，
+                # 非池云卡（xf-ocr）：输入的 Key 写 .env，
                 # 卡片里恒为空——model_cards.json 是 git 文件，写进去等于提交 Key
                 typed = (card.get("api_key") or "").strip()
                 if typed:
@@ -7439,7 +7425,7 @@ class BatchOCRGUI:
                 return
 
         # 这两家只有固定任务端点，没有 OpenAI 风格的 /models
-        if card.get("id") in ("mineru-ocr", "paddle-cloud"):
+        if card.get("id") in ("mineru-ocr",):
             messagebox.showinfo(
                 "模型列表",
                 f"{card['name']}\n该引擎不提供 /models 模型列表接口，请用「测试连接」验证 Key/端点",
@@ -7642,10 +7628,6 @@ class BatchOCRGUI:
             # MinerU 走 /api/v4 批量上传契约，不是 OpenAI 风格 layout_parsing
             self._update_status(f"正在测试 {card['name']}（MinerU 上传接口）...")
             self._test_mineru_card(card, api_key, base_url, dialog)
-        elif card_id == "paddle-cloud":
-            # AI Studio 只认固定任务端点，卡片本来就不带 Base URL
-            self._update_status(f"正在测试 {card['name']}（AI Studio 任务接口）...")
-            self._test_paddle_cloud_card(card, api_key, dialog)
         elif card_id == "modelbest-ocr":
             cfg = engines.get("modelbest") or {}
             endpoint = _normalize_url(cfg.get("base_url") or base_url)
@@ -8011,72 +7993,6 @@ class BatchOCRGUI:
                 else:
                     lines.append(f"❌ 网络异常: {err}")
                     lines.append("   → 检查代理/VPN/网络")
-                ok = False
-
-            self.root.after(0, lambda: self._show_test_result(
-                ok, card['name'], "\n".join(lines), dialog))
-
-        threading.Thread(target=_run, daemon=True).start()
-
-    def _test_paddle_cloud_card(self, card, api_key, dialog):
-        """PaddleOCR AI Studio：提交不带文件的任务探测 Key 有效性。
-
-        AI Studio 只认固定任务端点，没有 /models 与 layout_parsing；
-        缺文件会被 400/422 拒绝，据此区分「Key 无效/401」与「端点可达」。
-        """
-        def _run():
-            import requests as _req
-
-            try:
-                from core.paddleocr_api import JOB_URL
-            except Exception as e:
-                # 异常变量在 except 结束时销毁：先转成字符串再进 lambda，
-                # 否则回调执行时 NameError（坑点 48：显示层拖垮主流程）。
-                err = f"无法加载 PaddleOCR 云客户端: {e}"
-                self.root.after(0, lambda m=err: self._show_test_result(
-                    False, card['name'], m, dialog))
-                return
-
-            model = ((card.get("extra") or {}).get("model")
-                     or card.get("model_id") or "PP-StructureV3")
-            lines = [f"🔍 {card['name']} 连接测试（AI Studio 任务接口）", ""]
-            lines.append(f"   端点: {JOB_URL}")
-            lines.append(f"   模型: {model}")
-            try:
-                resp = _req.post(
-                    JOB_URL,
-                    data={"model": model},
-                    headers={"Authorization": f"bearer {api_key}"},
-                    timeout=30,
-                    proxies={"http": None, "https": None},
-                )
-                code = resp.status_code
-                if code in (401, 403):
-                    lines.append(f"❌ 鉴权失败（HTTP {code}）")
-                    lines.append(f"   详情: {resp.text[:200]}")
-                    lines.append("   → PADDLEOCR_API_TOKEN 无效或已过期")
-                    ok = False
-                elif code in (400, 422):
-                    lines.append(f"✅ Key 有效，端点可达（HTTP {code}，缺文件被拒属正常）")
-                    lines.append(f"   详情: {resp.text[:200]}")
-                    ok = True
-                elif code == 429:
-                    lines.append("✅ Key 有效，但当前被限流（HTTP 429），稍后重试")
-                    ok = True
-                elif code in (404, 405):
-                    lines.append(f"❌ 任务端点不可用（HTTP {code}）")
-                    lines.append(f"   详情: {resp.text[:200]}")
-                    ok = False
-                elif code == 200:
-                    lines.append("✅ 端点与 Key 正常（HTTP 200）")
-                    ok = True
-                else:
-                    lines.append(f"❌ HTTP {code}")
-                    lines.append(f"   详情: {resp.text[:200]}")
-                    ok = False
-            except Exception as e:
-                lines.append(f"❌ 网络异常: {e}")
-                lines.append("   → 检查代理/VPN/网络")
                 ok = False
 
             self.root.after(0, lambda: self._show_test_result(
