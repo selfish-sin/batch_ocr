@@ -139,8 +139,8 @@ def _clear_skip_signal():
 from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
-from core.engine_lanes import (OutputPool, PauseController,
-                               assign_books_to_engines, group_files_by_card,
+from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
+                               auto_lane_page_cap, group_files_by_card,
                                norm_file_key, read_engine_manifest,
                                ready_auto_pool, resolve_card_for)
 from core.scanner import scan_directory, get_file_type
@@ -2382,6 +2382,78 @@ def _drain_output_futures(results):
             r["error"] = r.get("error") or res["error"]
 
 
+def run_auto_lanes(db, routers, groups, queue, lane_cards, output_dir, *,
+                   default_router, stages=None, workers=1, pause=None,
+                   output_pool=None, **kwargs):
+    """动态取书：每条引擎 lane 跑完一本立刻领下一本（4 家云实质并行）。
+
+    groups: 行级手选的书（``{card_id: [path]}``），固定给对应卡片先跑完；
+    queue: 「跟随默认」的书（:class:`AutoBookQueue`），谁空谁领；
+    lane_cards: 参与动态取书的卡片顺序（决定首条 lane 谁打预览）。
+
+    并发语义：每条 lane 一次一本（``workers=1``），跨 lane 并行；
+    同一账号的上传串行由 ``core/account_gate`` 保证，不由这里限制。
+    """
+    static = {cid: list(paths) for cid, paths in (groups or {}).items() if paths}
+    cards: list = []
+    for cid in list(static) + list(lane_cards or []):
+        if cid not in cards:
+            cards.append(cid)
+    if not cards:
+        return []
+    results: list[dict] = []
+    results_lock = threading.Lock()
+    lane_errors: list[tuple] = []
+
+    def _lane(idx, card_id):
+        ocr = routers.get(card_id) or default_router
+        if ocr is None:
+            msg = f"卡片 {card_id!r} 无可用的 OCR router"
+            logger.error("%s，跳过动态取书", msg)
+            with results_lock:
+                lane_errors.append((card_id, msg))
+            return
+        preview = idx == 0
+        try:
+            fixed = static.get(card_id) or []
+            if fixed:
+                part = run_workflow(
+                    db, ocr, fixed, output_dir, stages=stages, workers=1,
+                    pause=pause, output_pool=output_pool,
+                    preview=preview, show_progress=preview, **kwargs)
+                with results_lock:
+                    results.extend(part)
+            cap = auto_lane_page_cap(card_id)
+            while True:
+                book = queue.take(card_id, cap)
+                if book is None:
+                    break
+                logger.info("动态取书: %s 领到 %s", card_id,
+                            os.path.basename(book))
+                part = run_workflow(
+                    db, ocr, [book], output_dir, stages=stages, workers=1,
+                    pause=pause, output_pool=output_pool,
+                    preview=preview, show_progress=preview, **kwargs)
+                with results_lock:
+                    results.extend(part)
+        except Exception as e:  # noqa: BLE001 — 单 lane 异常不拖垮其他 lane
+            logger.exception("lane %s 异常终止", card_id)
+            with results_lock:
+                lane_errors.append((card_id, str(e)))
+
+    threads = []
+    for idx, card_id in enumerate(cards):
+        t = threading.Thread(target=_lane, args=(idx, card_id),
+                             name=f"auto-lane-{card_id or 'default'}", daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    if lane_errors:
+        logger.error("有 %d 个 lane 异常结束: %s", len(lane_errors), lane_errors)
+    return results
+
+
 def run_workflow_lanes(db, routers, groups, output_dir, *, default_router,
                        stages=None, workers=1, pause=None, output_pool=None,
                        **kwargs):
@@ -2473,20 +2545,24 @@ def _book_page_counts(files) -> dict:
     return counts
 
 
-def _print_auto_plan(files, mapping, counts, pool):
-    """打印「哪本书给哪个引擎」，让用户一眼看出并发是怎么分的。"""
-    print(f"\n[*] 自动分发：{len(pool)} 条引擎 lane（{' / '.join(pool)}）", flush=True)
-    shown = 0
-    for fp in files:
-        cid = mapping.get(norm_file_key(fp))
-        if not cid:
-            continue
-        if shown >= 20:
-            continue
-        print(f"    {Path(fp).stem[:36]}  {counts.get(fp, 1)} 页 → {cid}", flush=True)
-        shown += 1
-    if len(files) > shown:
-        print(f"    …另有 {len(files) - shown} 本未列出", flush=True)
+def _print_auto_dynamic_plan(files, counts, pool):
+    """打印动态取书方案：哪几家并行、各自能领多大的书。
+
+    不再逐本打印归属——书是运行中才被领走的（跑完一本领下一本），
+    开跑前写死「某本 → 某家」反而是错的。
+    """
+    from core.engine_lanes import (AUTO_LANE_PAGE_CAP, auto_is_document_level)
+
+    caps = []
+    for cid in pool:
+        caps.append(f"{cid}（不限）" if auto_is_document_level(cid)
+                    else f"{cid}（≤{AUTO_LANE_PAGE_CAP} 页）")
+    print(f"\n[*] 自动分发：{len(pool)} 条 lane 动态取书，谁空谁领本", flush=True)
+    print(f"    {' / '.join(caps)}", flush=True)
+    big = sum(1 for p in files if int(counts.get(p, 1) or 1) > AUTO_LANE_PAGE_CAP)
+    if big:
+        print(f"    其中 {big} 本超过 {AUTO_LANE_PAGE_CAP} 页，只由文档级云承担",
+              flush=True)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -2815,6 +2891,12 @@ def _inject_card_precision(engine, card):
         logger.warning("注入渲染 DPI 失败 card=%s dpi=%s: %s", card.get("id"), dpi, exc)
 
 
+# 本次运行的「同一账号同时上传任务数」（--cloud-inflight）。
+# 一次运行内所有 router（主卡 + 每条 lane 的卡）必须看到同一个值——否则
+# 主卡按界面上限、lane 卡按 config 默认，用户就会看到「调了只对一部分书生效」。
+_CLOUD_INFLIGHT = None
+
+
 def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_breaker_cfg=None,
                        document_fallback_wait_seconds=None, quality_gate_enabled=None,
                        shared_engines=None, cloud_inflight=None):
@@ -2842,12 +2924,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     rapid_enabled = rapid_cfg.get("enabled", True)
     paddle_enabled = paddle_cfg.get("enabled", True)
     mineru_enabled = mineru_cfg.get("enabled", True)  # 无 MINERU_API_KEY 时构造自动跳过
-    # 同一账号同时上传任务数（账号级在飞上限）：默认 1 = 严格串行。
-    # 语义是「上一个任务返回结果并落盘后，才发下一个上传」；块并发/线程数
-    # 都受它约束（见 core/account_gate.py）。
-    mineru_max_inflight = max(1, int(
-        cloud_inflight if cloud_inflight is not None
-        else (mineru_cfg.get("max_inflight", 1) or 1)))
+    # 同一账号同时上传任务数（账号级在飞上限）：默认 2（用户 2026-11-26 确认）。
+    # 语义是「同一账号最多 N 个任务在飞」；块并发/线程数都受它约束
+    # （见 core/account_gate.py）。界面 knob 与这里一一对应。
+    _raw_inflight = cloud_inflight if cloud_inflight is not None else _CLOUD_INFLIGHT
+    cloud_inflight_val = max(1, int(_raw_inflight or 2))
+    mineru_max_inflight = cloud_inflight_val
     mineru_fallback = mineru_cfg.get("fallback", True)  # 默认 true：主引擎失败页先 MinerU 补漏，再 paddle/rapid
     xiaomi_cfg = (ocr_eng_cfg.get("xiaomi", {}) or {})
     xiaomi_enabled = xiaomi_cfg.get("enabled", True)  # 本地 llama.cpp；二进制/权重缺失时 available=False 自动跳过
@@ -2940,6 +3022,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                     prompt=xf_extra.get("prompt", "") or "",
                     # 单页超时默认 60s：逐页正常 3~10s，等满即服务端不回包
                     request_timeout=float(xf_extra.get("request_timeout", 60) or 60),
+                    # 同一账号在飞页数（= 界面「同时上传」）：由账号闸门保证
+                    max_inflight=cloud_inflight_val,
                     cancel_check=_skip_requested,
                 )
                 engine_map["xf-ocr"] = ("xf-ocr", xf_engine)
@@ -3011,7 +3095,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         _extra_card_keys = {"siliconflow": "siliconflow-ocr",
                             "modelbest": "modelbest-ocr"}
         for _eid, _eng in (build_extra_engines(
-                ocr_eng_cfg, cancel_check=_skip_requested) or {}).items():
+                ocr_eng_cfg, cancel_check=_skip_requested,
+                cloud_inflight=cloud_inflight_val) or {}).items():
             _cached = shared.get(f"extra:{_eid}")
             if _cached is not None:
                 _eng = _cached
@@ -3344,8 +3429,8 @@ def main():
     p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：Rapid→2，本地→1）")
     p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")
     p.add_argument("--cloud-inflight", type=int, default=None,
-                   help="同一云端账号同时上传任务数（默认 1=严格串行：前一个任务"
-                        "返回结果后才上传下一个；0/不传=读 config ocr.engines.mineru.max_inflight）")
+                   help="同一云端账号同时上传任务数（默认 2；0/不传=读 config "
+                        "ocr.engines.mineru.max_inflight）")
     p.add_argument("--force", action="store_true", help="忽略缓存")
     p.add_argument("--force-ocr", action="store_true", help="强制硬识别，跳过可复制文本层（即使PDF有文字也走OCR）")
     p.add_argument("--ocr-card", help="本次运行使用的 OCR 模型卡 ID（默认读取 model_cards.json 的 slots.ocr）")
@@ -3494,6 +3579,13 @@ def main():
         except (TypeError, ValueError):
             auto_lanes = 0
     lanes_mode = bool(args.file_engines) or auto_lanes > 0
+    # 本次运行的账号在飞上限：所有 router（主卡 + 各 lane 卡）共用同一个值。
+    # 取值优先级：--cloud-inflight（界面「同时上传」）> config mineru.max_inflight > 2
+    global _CLOUD_INFLIGHT
+    _cf_raw = args.cloud_inflight
+    if _cf_raw is None or int(_cf_raw) <= 0:
+        _cf_raw = ((ocr_eng_cfg.get("mineru") or {}).get("max_inflight", 2) or 2)
+    _CLOUD_INFLIGHT = max(1, int(_cf_raw))
     manifest_map: dict[str, str] = {}
     shared_engines: dict = {}          # 多卡 router 共享本地引擎实例
     default_card = (args.primary or args.ocr_card
@@ -3624,6 +3716,7 @@ def main():
     auto_map: dict[str, str] = {}
     auto_counts: dict[str, int] = {}
     auto_pool: list[str] = []
+    auto_dynamic = False
     if auto_lanes > 0:
         # 只按 Key 筛还不够：云端引擎可能正在冷却/熔断（如 Paddle 服务端
         # 持续 500）。分给冷却中的引擎，那本书会整本掉到本地逐页，几百页
@@ -3653,23 +3746,24 @@ def main():
             print("   [!] 自动分发：没有可用引擎，本批退回单卡模式", flush=True)
             auto_lanes = 0
             lanes_mode = bool(args.file_engines)
+        elif len(auto_pool) <= 1:
+            # 池里只有一家时「书级分派」没有意义：开 lane 只会让 --workers
+            # （界面「同时跑几本书」）失效——文档级 lane 恒 1 本书，用户把
+            # 并发调到 2 也看不到变化，正是「前端调了没用」的一种。
+            # 退回单卡模式：书由 --workers 并行，云端上传由账号闸门限流。
+            auto_lanes = 0
+            lanes_mode = bool(args.file_engines)
+            print("   自动分发: 池内只有 1 家引擎，改用单卡模式"
+                  "（同时跑几本由「同时跑几本书」决定，上传仍按账号限流）",
+                  flush=True)
         else:
+            # 4 家云实质并行：开跑前不把书分死，各 lane 跑完一本领下一本
+            # （AutoBookQueue）。静态分书会让快 lane 早早干完闲着、慢 lane
+            # 压着长尾——整批时间被最慢那条钉住。
             print(f"   自动分发: 统计页数（{len(files)} 本）...", flush=True)
             auto_counts = _book_page_counts(files)
-            auto_map = assign_books_to_engines(files, auto_pool, auto_counts)
-            _print_auto_plan(files, auto_map, auto_counts, auto_pool)
-            if len(auto_pool) <= 1:
-                # 池里只有一家时「书级分派」没有意义：开 lane 只会让 --workers
-                # （界面「同时处理几本书」）失效——文档级 lane 恒 1 本书，用户把
-                # 并发调到 2 也看不到变化，正是「前端调了没用」的一种。
-                # 退回单卡模式：书由 --workers 并行，云端上传由账号闸门串行。
-                auto_lanes = 0
-                lanes_mode = bool(args.file_engines)
-                auto_map = {}
-                auto_counts = {}
-                print("   自动分发: 池内只有 1 家引擎，改用单卡模式"
-                      "（同时处理几本由 --workers 决定，上传仍严格串行）",
-                      flush=True)
+            auto_dynamic = True
+            _print_auto_dynamic_plan(files, auto_counts, auto_pool)
 
     # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
@@ -3682,8 +3776,12 @@ def main():
             if _fid:
                 db.set_file_batch(_fid, batch_id)
             _manifest_card = (manifest_map or {}).get(norm_file_key(_fp))
-            if auto_map:
-                _card = _manifest_card or auto_map.get(norm_file_key(_fp))
+            if auto_dynamic:
+                # 动态取书：不预分配。行级手选的书固定给该卡片，其余留在
+                # 清单里等某条 lane 空出来（resolved 的卡为 None）。
+                _card = _manifest_card
+                if _card and _fid:
+                    db.set_file_engine(_fid, _card)
             else:
                 _db_card = db.get_file_engine(_fid) if _fid else None
                 _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
@@ -3745,8 +3843,27 @@ def main():
     )
     if lanes_mode:
         # 单进程 lane：每个卡片一条 lane；文档 lane 一次一本书，逐页 lane 可并行。
-        groups = group_files_by_card(resolved, default_card)
-        if auto_map:
+        groups = group_files_by_card(resolved,
+                                     None if auto_dynamic else default_card)
+        auto_queue = None
+        lane_cards: list[str] = []
+        if auto_dynamic:
+            # 「跟随默认」的书全部进动态队列；行级手选的书固定给对应卡片
+            # （即使那张卡也在池里，用户显式选择优先，不被动态改派）。
+            manual: dict = {}
+            queue_files: list[str] = []
+            for _fp, _card in resolved:
+                if _card:
+                    manual.setdefault(_card, []).append(_fp)
+                else:
+                    queue_files.append(_fp)
+            groups = manual
+            auto_queue = AutoBookQueue(queue_files, auto_counts)
+            lane_cards = list(auto_pool)
+            logger.info("自动分发动态取书: lane=%s · 待领 %d 本 · 手选 %s",
+                        auto_pool, len(auto_queue),
+                        {k: len(v) for k, v in manual.items()})
+        elif auto_map:
             # 每条 lane 内大书先跑：整批完成时间取决于最慢 lane 的尾部，先啃大的。
             groups = {card: sorted(paths, key=lambda p: auto_counts.get(p, 1),
                                   reverse=True)
@@ -3756,15 +3873,22 @@ def main():
         routers = {
             _card: _create_router_for(_card, ocr_eng_cfg, cards, ocr_cfg=ocr_cfg,
                                       shared_engines=shared_engines)
-            for _card in groups
+            for _card in list(groups) + lane_cards
+            if _card
         }
         if "output" in stages:
             output_pool = OutputPool(1)
         try:
-            results = run_workflow_lanes(
-                db, routers, groups, args.output, default_router=ocr,
-                stages=stages, workers=args.workers, pause=pause_ctl,
-                output_pool=output_pool, **_run_kwargs)
+            if auto_queue is not None:
+                results = run_auto_lanes(
+                    db, routers, groups, auto_queue, lane_cards, args.output,
+                    default_router=ocr, stages=stages, workers=args.workers,
+                    pause=pause_ctl, output_pool=output_pool, **_run_kwargs)
+            else:
+                results = run_workflow_lanes(
+                    db, routers, groups, args.output, default_router=ocr,
+                    stages=stages, workers=args.workers, pause=pause_ctl,
+                    output_pool=output_pool, **_run_kwargs)
         finally:
             if output_pool is not None:
                 output_pool.shutdown(wait=True)
