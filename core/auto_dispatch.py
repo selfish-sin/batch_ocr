@@ -158,6 +158,21 @@ class AutoDispatchEngine:
             "error_type": "document_level_only",
         }
 
+    def set_submission_sink(self, sink: Any) -> None:
+        """把提交账本回调转发给候选引擎（auto 是编排层，自己不发请求）。
+
+        不转发的话，auto 卡下提交的任务只有内存记录：进程被杀就再也找不到
+        远端任务 ID，重跑只能重传（双倍计费）。
+        """
+        for _, engine in self._docs:
+            setter = getattr(engine, "set_submission_sink", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(sink)
+            except Exception as exc:  # noqa: BLE001 — 记账旁路
+                logger.warning("自动分发：%s 注入提交账本失败: %s", engine, exc)
+
     def ocr_document(self, filepath: str, page_nums: list[int],
                      assets_dir: Optional[str] = None) -> Dict[str, Any]:
         """按顺序把本书交给云端文档级引擎；0 产出才换下一家。

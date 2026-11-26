@@ -126,6 +126,34 @@ class Database:
                 message TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+
+            -- ── 云端提交账本 ──
+            -- 一次「向云端提交解析任务」一行：提交是计费与幂等边界，
+            -- 本地没拿到结果 ≠ 云端没建任务（响应丢包/轮询超时/进程被杀都会如此）。
+            -- 记录在**发请求之前**写入（不依赖调用返回），重跑时先按 submission_id
+            -- 去取结果，取不到才重新上传，避免双倍计费。
+            CREATE TABLE IF NOT EXISTS ocr_submissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                submission_id TEXT,             -- batch_id / job_id；响应丢包时为空
+                file_id INTEGER REFERENCES files(id),
+                engine TEXT NOT NULL,           -- mineru / paddle-cloud
+                page_start INTEGER,
+                page_end INTEGER,
+                pages_json TEXT,                -- 本次提交覆盖的页码（块内顺序）
+                submitted_at TEXT NOT NULL,
+                status TEXT DEFAULT 'submitted',-- submitted/unknown/resolved/cancelled/lost
+                last_polled_at TEXT,
+                poll_attempts INTEGER DEFAULT 0,
+                billing_units INTEGER DEFAULT 0,-- 计费单位：MinerU 按份(1)，Paddle 按页(n)
+                idempotency_key TEXT UNIQUE,    -- 同一提交重复上报只更新不新增
+                owner TEXT,                     -- 租约持有者（host:pid）
+                lease_until REAL,               -- 租约到期（epoch 秒），防重复轮询
+                meta_json TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_ocr_submissions_file_status
+                ON ocr_submissions(file_id, status);
         """)
         # 迁移在 __init__ 里统一跑（_create_tables 内不重复调用）：
         # 必须在锁外——_migrate_tables 内部走 _exec 会再取同一把锁
@@ -825,6 +853,179 @@ class Database:
                 "pages": int(row["pages"] or 0),
             }
         return out
+
+    # ===== 云端提交账本 =====
+    #
+    # 「本地没拿到结果」≠「云端没建任务」：响应丢包、轮询超时、进程被强杀都会
+    # 留下「远端其实已在跑并已扣额度、本地一无所知」的窗口。重跑时直接重传
+    # 就是双倍计费，故提交本身先落一条记录，重跑先按 submission_id 取结果。
+
+    def record_submission(self, record: dict) -> bool:
+        """写入/更新一条云端提交记录（按 idempotency_key 幂等）。
+
+        同一次提交会上报多次（发请求前、拿到任务 ID 后），故用 UPSERT：
+        - submission_id 只补不清（先空后有）；
+        - 已收口的状态（resolved/lost/cancelled）不被回退；
+        - billing_units 取历史最大值（重试只会多扣，不会少扣）。
+        record 必填 idempotency_key；缺了直接忽略（宁可少记也不写脏行）。
+        返回是否写入成功（失败只记日志，绝不连坐识别）。
+        """
+        key = str(record.get("idempotency_key") or "").strip()
+        if not key:
+            return False
+        pages = [int(p) for p in (record.get("pages") or [])]
+        now = datetime.now().isoformat(timespec="seconds")
+        status = str(record.get("status") or "submitted")
+        try:
+            self._exec(
+                "INSERT INTO ocr_submissions"
+                " (submission_id, file_id, engine, page_start, page_end, pages_json,"
+                "  submitted_at, status, last_polled_at, billing_units,"
+                "  idempotency_key, owner, lease_until, meta_json, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(idempotency_key) DO UPDATE SET"
+                "  submission_id=COALESCE(excluded.submission_id, ocr_submissions.submission_id),"
+                "  status=CASE WHEN ocr_submissions.status IN ('resolved','lost','cancelled')"
+                "              THEN ocr_submissions.status ELSE excluded.status END,"
+                "  billing_units=MAX(ocr_submissions.billing_units, excluded.billing_units),"
+                "  last_polled_at=COALESCE(excluded.last_polled_at, ocr_submissions.last_polled_at),"
+                "  lease_until=COALESCE(excluded.lease_until, ocr_submissions.lease_until),"
+                "  updated_at=excluded.updated_at",
+                (record.get("submission_id") or None,
+                 record.get("file_id"),
+                 str(record.get("engine") or "unknown"),
+                 pages[0] if pages else None,
+                 pages[-1] if pages else None,
+                 json.dumps(pages),
+                 str(record.get("submitted_at") or now),
+                 status,
+                 now,
+                 int(record.get("billing_units") or 0),
+                 key,
+                 record.get("owner"),
+                 record.get("lease_until"),
+                 json.dumps(record.get("meta") or {}, ensure_ascii=False),
+                 now),
+            )
+            return True
+        except Exception as e:
+            logger.warning("提交账本写入失败（不影响识别）: %s", e)
+            return False
+
+    def heartbeat_submission(self, key: str, owner: str = None,
+                             lease_sec: float = 900.0) -> bool:
+        """长任务心跳：只刷新 last_polled_at / 租约，不改状态、不加轮询次数。
+
+        云端轮询期间每 60s 一次即可——证明「本地还在盯这个任务」，
+        让别的进程/线程不要抢租约重复轮询。
+        """
+        if not key:
+            return False
+        now = time.time()
+        try:
+            self._exec(
+                "UPDATE ocr_submissions SET last_polled_at=?, lease_until=?,"
+                " owner=COALESCE(?, owner), updated_at=?"
+                " WHERE idempotency_key=? AND status IN ('submitted','unknown')",
+                (datetime.now().isoformat(timespec="seconds"),
+                 now + float(lease_sec), owner,
+                 datetime.now().isoformat(timespec="seconds"), key))
+            return True
+        except Exception as e:
+            logger.warning("提交账本心跳失败（不影响识别）: %s", e)
+            return False
+
+    def get_recoverable_submissions(self, file_id: int) -> list:
+        """取本书「已提交但结果没取回」的记录（租约未过期的不算，避免重复轮询）。
+
+        返回 dict 列表，pages 已从 pages_json 解成 int 列表。
+        """
+        try:
+            rows = self._exec(
+                "SELECT * FROM ocr_submissions"
+                " WHERE file_id=? AND status IN ('submitted','unknown')"
+                "   AND COALESCE(lease_until, 0) < ?"
+                " ORDER BY id",
+                (file_id, time.time()),
+            ).fetchall()
+        except Exception as e:
+            logger.warning("读取提交账本失败: %s", e)
+            return []
+        out = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["pages"] = [int(p) for p in json.loads(item.get("pages_json") or "[]")]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                item["pages"] = []
+            out.append(item)
+        return out
+
+    def claim_submission(self, row_id: int, owner: str,
+                         lease_sec: float = 900.0) -> bool:
+        """抢占一条提交记录（租约未过期则失败）。多进程/多 lane 不重复轮询。"""
+        now = time.time()
+        try:
+            cur = self._exec(
+                "UPDATE ocr_submissions SET owner=?, lease_until=?, updated_at=?"
+                " WHERE id=? AND COALESCE(lease_until, 0) < ?",
+                (str(owner), now + float(lease_sec),
+                 datetime.now().isoformat(timespec="seconds"), int(row_id), now))
+            return getattr(cur, "rowcount", 0) > 0
+        except Exception as e:
+            logger.warning("提交账本抢占失败: %s", e)
+            return False
+
+    def finish_submission(self, row_id: int, status: str,
+                          poll_attempts_inc: int = 0) -> bool:
+        """收口一条提交记录（resolved/lost/cancelled/unknown）并释放租约。"""
+        try:
+            self._exec(
+                "UPDATE ocr_submissions SET status=?, last_polled_at=?,"
+                " poll_attempts=poll_attempts+?, lease_until=NULL, owner=NULL, updated_at=?"
+                " WHERE id=?",
+                (str(status), datetime.now().isoformat(timespec="seconds"),
+                 int(poll_attempts_inc), datetime.now().isoformat(timespec="seconds"),
+                 int(row_id)))
+            return True
+        except Exception as e:
+            logger.warning("提交账本收口失败: %s", e)
+            return False
+
+    def finish_submission_by_key(self, key: str, status: str) -> bool:
+        """按 idempotency_key 收口（调用返回后按结果回写用）。"""
+        if not key:
+            return False
+        try:
+            self._exec(
+                "UPDATE ocr_submissions SET status=?, poll_attempts=poll_attempts+1,"
+                " last_polled_at=?, lease_until=NULL, owner=NULL, updated_at=?"
+                " WHERE idempotency_key=?",
+                (str(status), datetime.now().isoformat(timespec="seconds"),
+                 datetime.now().isoformat(timespec="seconds"), key))
+            return True
+        except Exception as e:
+            logger.warning("提交账本按 key 收口失败: %s", e)
+            return False
+
+    def list_submissions(self, file_id: int = None, status: str = None,
+                         limit: int = 200) -> list:
+        """查提交账本（诊断/测试用）：按提交时间倒序。"""
+        sql = "SELECT * FROM ocr_submissions WHERE 1=1"
+        params = []
+        if file_id is not None:
+            sql += " AND file_id=?"
+            params.append(file_id)
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+        try:
+            return [dict(r) for r in self._exec(sql, tuple(params)).fetchall()]
+        except Exception as e:
+            logger.warning("查询提交账本失败: %s", e)
+            return []
 
     # ===== 日志 =====
 

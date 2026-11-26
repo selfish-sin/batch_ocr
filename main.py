@@ -626,6 +626,225 @@ def _document_result_uncertain(res: dict) -> bool:
     return bool(not res.get("pages") and _document_submission_made(res))
 
 
+# ─── 云端提交账本（P1）：提交即落库，重跑先取结果再决定要不要重传 ───
+# 租约：长任务轮询期间会持续心跳刷新，故正常轮询不会被抢；进程被杀后租约
+# 自然过期，重跑才能接手（宁可晚 15 分钟，也不要两个进程同时拉同一个任务）。
+_SUBMISSION_LEASE_SEC = 900.0
+# 单条提交最多被恢复取回几次：远端任务早就死了还一直挂账只会拖慢每本书启动。
+_SUBMISSION_MAX_POLLS = 3
+
+
+def _worker_owner() -> str:
+    """租约持有者标识（账本里靠它区分「谁在盯这个任务」）。"""
+    host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "host"
+    return f"{host}:{os.getpid()}"
+
+
+def _make_submission_sink(db, fid, engine_tag, billing):
+    """生成提交账本落库回调（客户端在**发请求之前**调用）。
+
+    heartbeat=True 只刷新 last_polled_at / 租约，不新增记录也不改状态。
+    全程包在 try 里：账本坏了最多丢一条审计，绝不能连坐识别。
+    """
+    owner = _worker_owner()
+
+    def _sink(record, heartbeat=False):
+        try:
+            rec = record if isinstance(record, dict) else {}
+            key = rec.get("ledger_key") or uuid.uuid4().hex
+            rec["ledger_key"] = key
+            if heartbeat:
+                db.heartbeat_submission(key, owner=owner,
+                                        lease_sec=_SUBMISSION_LEASE_SEC)
+                return
+            pages = [int(p) for p in (rec.get("pages") or [])]
+            sid = str(rec.get("submission_id") or "")
+            # 计费单位随引擎口径：Paddle 按页、MinerU 按份；没拿到任务 ID 不记额度
+            billed = (len(pages) if billing == "pages" else 1) if sid else 0
+            db.record_submission({
+                "submission_id": sid,
+                "file_id": fid,
+                "engine": str(rec.get("engine") or engine_tag),
+                "pages": pages,
+                "submitted_at": rec.get("submitted_at"),
+                "status": "submitted" if sid else "unknown",
+                "billing_units": billed,
+                "idempotency_key": key,
+                "owner": owner,
+                "lease_until": time.time() + _SUBMISSION_LEASE_SEC,
+                "meta": {"error_type": rec.get("error_type")},
+            })
+        except Exception as e:  # noqa: BLE001 — 旁路记账
+            logger.warning("提交账本落库失败（不影响识别）: %s", e)
+
+    return _sink
+
+
+def _finalize_submission_records(db, res):
+    """文档级调用返回后按真实结果收口账本。
+
+    - 本块所有页都在返回页里 → resolved（结果已取回）；
+    - 有任务 ID 但没拿到结果 → 保持 submitted，下次运行先按 ID 取（不重传）；
+    - 没有 ID 且是确定性失败 → lost（远端不可能有可回取的任务）；
+    - 用户取消 → cancelled（远端可能仍在跑，但用户已明确不要结果）。
+    """
+    records = res.get("submission_records") or []
+    if not records:
+        return
+    cancelled = _is_cancelled(res)
+    pages = res.get("pages") or {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        key = str(rec.get("ledger_key") or "")
+        if not key:
+            continue
+        sid = str(rec.get("submission_id") or "")
+        rec_pages = [int(p) for p in (rec.get("pages") or [])]
+        if cancelled:
+            status = "cancelled"
+        elif rec_pages and all(p in pages for p in rec_pages):
+            status = "resolved"
+        elif sid:
+            status = "submitted"
+        else:
+            etype = str(rec.get("error_type") or "").split(":", 1)[0].strip()
+            status = ("lost" if etype in _PERMANENT_ERROR_TYPES
+                      or etype in ("bad_request", "invalid_response") else "unknown")
+        db.finish_submission_by_key(key, status)
+
+
+def _submission_engines(ocr) -> list:
+    """能按任务 ID 回取结果的引擎实例（含 auto 卡内部的候选引擎）。"""
+    out, seen = [], set()
+    candidates = [getattr(ocr, "primary", None)]
+    candidates.extend(list(getattr(ocr, "document_fallbacks", None) or []))
+    for eng in candidates:
+        if eng is None:
+            continue
+        stack = [eng]
+        stack.extend(inner for _eid, inner in
+                     (getattr(eng, "document_engines", None) or []))
+        for item in stack:
+            eid = str(getattr(item, "engine_id", "") or "")
+            if not eid or eid in seen:
+                continue
+            if not callable(getattr(item, "recover_document_submission", None)):
+                continue
+            seen.add(eid)
+            out.append(item)
+    return out
+
+
+def _write_document_pages(db, fid, pages, pnums, results_by_page, engine_tag):
+    """把文档级云端返回的页写库（空页/质检不过的页留给逐页兜底）。
+
+    返回已写入页码集合。文档级主链路与「恢复已提交任务」共用同一套写入口径：
+    走两条路各写一遍，质检门/引擎名迟早会分叉。
+    """
+    written: set = set()
+    for pn in sorted(pnums):
+        md = (pages.get(pn) or "").strip()
+        if not md:
+            continue  # 空页/失败页留给逐页兜底
+        # 质量门（坑点23 同款保守判据，纯文本分支——MinerU 无页面图可判截断）：
+        # 补漏救出的多是难点页，坏页以 0.95 置信度混进生成管线比失败更糟；
+        # 不合格页不落库，留给逐页兜底链（paddle→rapid）重试
+        ok, reason = assess_ocr_quality(md)
+        if not ok:
+            logger.warning("%s 页 %d 文本质检不过(%s)，留给逐页兜底",
+                           engine_tag, pn, reason)
+            continue
+        db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
+                           confidence=0.95, engine=engine_tag, words=[],
+                           error_msg=None)
+        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
+                               "engine": engine_tag}
+        db.increment_processed(fid)
+        written.add(pn)
+    return written
+
+
+def _recover_cloud_submissions(db, ocr, fid, pnums, results_by_page, total_pages,
+                               filename, used_engine, output_dir=None):
+    """开始识别前，先按账本取回「上次已提交但没拿到结果」的云端任务。
+
+    提交是计费/幂等边界：进程被杀或轮询失败时远端可能仍在跑并已扣额度，
+    直接重传就是双倍计费。这里只按任务 ID 去取（不上传），取回的页直接落库；
+    取不到再交原链路。返回 (剩余 pnums, 生效引擎名)。
+    """
+    try:
+        rows = db.get_recoverable_submissions(fid)
+    except Exception as e:
+        logger.warning("读取云端提交账本失败（跳过恢复）: %s", e)
+        return pnums, used_engine
+    if not rows:
+        return pnums, used_engine
+    engines = {str(getattr(e, "engine_id", "")): e for e in _submission_engines(ocr)}
+    assets_dir = os.path.join(output_dir, "assets") if output_dir else None
+    owner = _worker_owner()
+    written_all: set = set()
+    for row in rows:
+        pages = [int(p) for p in (row.get("pages") or [])]
+        missing = [p for p in pages if p in pnums]
+        sid = str(row.get("submission_id") or "")
+        engine_id = str(row.get("engine") or "")
+        if not missing:
+            # 这些页已被本地链/其他引擎补齐，远端结果不再需要
+            db.finish_submission(row["id"], "resolved")
+            continue
+        engine = engines.get(engine_id)
+        if not sid or engine is None:
+            # 没有任务 ID（无从回取）或该引擎已不在配置里：收口，别再挂账
+            db.finish_submission(row["id"], "lost")
+            continue
+        attempts = int(row.get("poll_attempts") or 0)
+        if attempts >= _SUBMISSION_MAX_POLLS:
+            logger.warning("%s 云端提交 %s 已取回 %d 次仍无结果，停止重试",
+                           filename, sid, attempts)
+            db.finish_submission(row["id"], "lost")
+            continue
+        if not db.claim_submission(row["id"], owner, _SUBMISSION_LEASE_SEC):
+            continue  # 别的进程/lane 正在轮询，不双重拉取
+        logger.warning("%s 恢复云端提交 %s（%s，%d 页），先取结果不重传",
+                       filename, sid, engine_id, len(missing))
+        db.add_log(fid, "INFO",
+                   f"恢复已提交的云端任务 {sid}（{engine_id}）：先取结果，不重新上传")
+        try:
+            got = engine.recover_document_submission(
+                sid, missing, assets_dir=assets_dir) or {}
+        except Exception as e:  # noqa: BLE001 — 恢复失败不连坐识别
+            logger.warning("恢复云端提交 %s 异常: %s", sid, e)
+            got = {"ok": False, "error_type": "internal_error", "error": str(e)}
+        got_pages = got.get("pages") or {}
+        written = _write_document_pages(db, fid, got_pages, missing,
+                                        results_by_page, engine_id)
+        returned = all(p in got_pages for p in missing)
+        etype = str(got.get("error_type") or "").split(":", 1)[0].strip()
+        terminal = (etype in _PERMANENT_ERROR_TYPES
+                    or etype in ("bad_request", "invalid_response",
+                                 "task_failed", "not_found"))
+        if returned:
+            db.finish_submission(row["id"], "resolved", poll_attempts_inc=1)
+        elif terminal or attempts + 1 >= _SUBMISSION_MAX_POLLS:
+            logger.warning("%s 云端提交 %s 取回失败（%s），不再重试",
+                           filename, sid, etype or "no_result")
+            db.finish_submission(row["id"], "lost", poll_attempts_inc=1)
+        else:
+            db.finish_submission(row["id"], "submitted", poll_attempts_inc=1)
+        if written:
+            written_all |= written
+            used_engine = engine_id or used_engine
+            _status(file=filename, pages=f"{len(written_all)}/{total_pages}",
+                    stage="文本识别", engine=used_engine)
+    if written_all:
+        logger.info("%s 云端提交恢复：取回 %d 页，剩余 %d 页继续原链路",
+                    filename, len(written_all), len(pnums - written_all))
+        db.add_log(fid, "INFO",
+                   f"恢复云端任务取回 {len(written_all)} 页（未重新上传）")
+    return pnums - written_all, used_engine
+
+
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, output_dir=None,
                         outcome=None):
@@ -687,7 +906,21 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     # 内容哈希，所有书共用一份，重复图天然去重。共享而非按 fid 分目录，是为了让
     # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
     assets_dir = os.path.join(output_dir, "assets") if output_dir else None
+    # 提交账本：先注入落库回调，云端**发请求之前**就会落一条记录——
+    # 进程被杀时上层仍知道「远端可能有任务」，否则重跑只能重传（双倍计费）
+    _sink = _make_submission_sink(db, fid, _eng_tag, _billing)
+    _set_sink = getattr(engine, "set_submission_sink", None)
+    if callable(_set_sink):
+        try:
+            _set_sink(_sink)
+        except Exception as e:  # noqa: BLE001 — 旁路记账
+            logger.warning("注入提交账本失败（不影响识别）: %s", e)
     res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+    # 返回后按真实结果收口（取回→resolved；有 ID 无结果→留给下次先取结果）
+    try:
+        _finalize_submission_records(db, res)
+    except Exception as e:  # noqa: BLE001 — 旁路记账
+        logger.warning("提交账本收口失败（不影响识别）: %s", e)
     if _document_result_uncertain(res):
         res["submission_state"] = "submitted_result_unknown"
     if outcome is not None:
@@ -703,29 +936,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     _used_tag = str(res.get("engine") or _eng_tag)
     pages = res.get("pages") or {}
     errors = res.get("errors") or {}
-    written: set = set()
-    for pn in sorted(pnums):
-        md = (pages.get(pn) or "").strip()
-        if not md:
-            continue  # 空页/失败页留给逐页兜底
-        # 质量门（坑点23 同款保守判据，纯文本分支——MinerU 无页面图可判截断）：
-        # 补漏救出的多是难点页，坏页以 0.95 置信度混进生成管线比失败更糟；
-        # 不合格页不落库，留给逐页兜底链（paddle→rapid）重试
-        ok, reason = assess_ocr_quality(md)
-        if not ok:
-            logger.warning("MinerU 页 %d 文本质检不过(%s)，留给逐页兜底", pn, reason)
-            continue
-        # 引擎名取实际调用的文档级引擎（paddle-cloud / mineru），不能写死 mineru：
-        # 2026-11-25 起文档级兜底是「有序链」，写死会让 paddle-cloud 救回的页
-        # 在统计与续跑判定里被记成 MinerU
-        _doc_engine_id = _used_tag
-        db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
-                           confidence=0.95, engine=_doc_engine_id, words=[],
-                           error_msg=None)
-        results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
-                               "engine": _doc_engine_id}
-        db.increment_processed(fid)
-        written.add(pn)
+    written = _write_document_pages(db, fid, pages, pnums, results_by_page, _used_tag)
 
     if errors:
         logger.warning("%s 部分页失败: %s", _used_tag,
@@ -1162,6 +1373,14 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         elif pd and pd.get("ocr_status") == "error":
                             # 不在 pending 却是 error 的极端情况，仍加入重试
                             pnums.add(pn)
+
+                # ── 2.4) 先按提交账本取回「上次已提交但没拿到结果」的云端任务 ──
+                # 提交即计费：远端可能仍在跑并已扣额度，直接重传就是双倍计费。
+                # 这里只取结果（不上传），取回的页直接从待识别集合剔除。
+                pnums, used_engine = _recover_cloud_submissions(
+                    db, ocr, fid, pnums, results_by_page, total_pages,
+                    filename, used_engine, output_dir=output_dir,
+                )
 
                 # ── 2.5) 文档级引擎（MinerU 云 / Paddle 云）：整文档解析，成功页直接落库 ──
                 if pnums and getattr(ocr, "document_level", False) and ocr.primary_available:

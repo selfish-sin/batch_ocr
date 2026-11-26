@@ -116,7 +116,8 @@ class PaddleCloudEngine:
 
     def ocr_document(self, filepath: str, page_nums: list[int],
                      assets_dir: Optional[str] = None) -> Dict:
-        submission = {"submitted": False, "submission_ids": []}
+        submission = {"submitted": False, "submission_ids": [],
+                      "submission_records": []}
         if not self.available:
             self._push_usage({"engine": self.engine_id, "model": self.model,
                               "stage": "recognize", "elapsed_sec": 0.0,
@@ -142,8 +143,11 @@ class PaddleCloudEngine:
                     # 云端此时可能已在解析并扣掉页数额度，再换第二家就是双倍计费
                     attempts = int(getattr(
                         self.client, "submit_attempts_this_call", 0) or 0)
+                    records = [dict(r) for r in
+                               (getattr(self.client, "submission_records_this_call", None) or [])]
                     submission.update(submitted=bool(ids) or attempts > 0,
-                                      submission_ids=ids)
+                                      submission_ids=ids,
+                                      submission_records=records)
             elapsed = time.time() - t0
             chunks = max(1, int(getattr(self.client, "submissions_this_call", 0) or 1))
             ok = bool(pages)
@@ -204,6 +208,30 @@ class PaddleCloudEngine:
             return {"ok": False, "pages": {}, "errors": {},
                     "engine": self.engine_id, "error": str(e),
                     "error_type": "internal_error", **submission}
+
+    def set_submission_sink(self, sink) -> None:
+        """注入提交账本回调（主流程用：发请求前落库，进程被杀也不丢记录）。"""
+        if self.client is not None:
+            self.client.submission_sink = sink
+
+    def recover_document_submission(self, submission_id: str, page_nums: list[int],
+                                    assets_dir: Optional[str] = None) -> Dict:
+        """取回已提交任务的结果（重启恢复：不上传、不新增计费）。
+
+        失败不改变引擎健康状态：恢复是旁路补偿，不该让一条死任务把引擎打进冷却。
+        """
+        try:
+            pages = self.client.fetch_submission(submission_id, list(page_nums),
+                                                 assets_dir=assets_dir)
+            return {"ok": bool(pages), "pages": pages, "errors": {},
+                    "engine": self.engine_id}
+        except PaddleApiError as e:
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error": str(e), "error_type": e.error_type}
+        except Exception as e:  # noqa: BLE001 — 恢复失败只降级为「拿不到」
+            logger.warning("PaddleOCR 恢复取回异常 %s: %s", submission_id, e)
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error": str(e), "error_type": "internal_error"}
 
     # ---------- 止损 ----------
 

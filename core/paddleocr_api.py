@@ -62,6 +62,10 @@ def _rewrite_html_images(md: str) -> str:
 MAX_PAGES_PER_JOB = 100
 DAILY_PAGE_CAP = 20000
 
+# 恢复「上次已提交」的任务时单独设轮询上限：这类任务多半早已结束（取一次就有）
+# 或早已死掉，用正常 task_timeout 会把启动阶段钉住太久。
+RECOVERY_POLL_TIMEOUT_SEC = 300.0
+
 # 命中这些错误后不再提交本书剩余块（避免每块都去撞同一个账号问题）。
 # timeout 也停：账号疑似拥堵，继续盲传只会把整条流水线钉在长阻塞上。
 _STOP_ERROR_TYPES = ("auth_error", "missing_api_key", "quota_error", "timeout")
@@ -154,6 +158,9 @@ class PaddleOCRClient:
         # 计费边界是请求已发出，不是拿到 job_id——响应丢包/读超时同样会在云端
         # 建出任务并扣额度，上层据此判「已提交」，宁可少换一家也不重复上传。
         self.submit_attempts_this_call = 0
+        # 上层账本回调：sink(record, heartbeat=False)。发请求**之前**就会回调一次，
+        # 进程被杀也能留下「远端可能有任务」的记录（不依赖调用返回）
+        self.submission_sink = None
         import requests  # 延迟导入：只读代码/跑单测的环境不该被网络库绑架
         self._session = requests.Session()
 
@@ -171,6 +178,46 @@ class PaddleOCRClient:
     def submission_ids_this_call(self, ids: List[str]) -> None:
         self._submission_local.ids = ids
 
+    @property
+    def submission_records_this_call(self) -> List[Dict]:
+        """本次 parse_pdf 的逐次提交记录（含没拿到 job_id 的尝试，带页码）。"""
+        return getattr(self._submission_local, "records", [])
+
+    @submission_records_this_call.setter
+    def submission_records_this_call(self, records: List[Dict]) -> None:
+        self._submission_local.records = records
+
+    def _notify_submission(self, record: Dict, heartbeat: bool = False) -> None:
+        """把提交记录/心跳交给上层（记账失败绝不影响识别）。"""
+        sink = self.submission_sink
+        if not callable(sink) or not record:
+            return
+        try:
+            sink(record, heartbeat)
+        except Exception as e:  # noqa: BLE001 — 旁路记账
+            logger.warning("提交账本回调失败（不影响识别）: %s", e)
+
+    def _begin_submission(self, chunk: List[int]) -> Dict:
+        """登记一次「建任务请求即将发出」，返回该次提交记录。
+
+        必须在发请求**之前**调用：响应丢包时云端任务已建出并扣了页数，
+        本地却拿不到 job_id——先落记录，重跑时才知道先去远端取而不是重传。
+        """
+        rec = {
+            "engine": "paddle-cloud",
+            "submission_id": None,
+            "pages": list(chunk),
+            "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "error_type": None,
+        }
+        with self._submission_lock:
+            self.submit_attempts_this_call += 1
+            records = self.submission_records_this_call
+            records.append(rec)
+            self.submission_records_this_call = records
+        self._notify_submission(rec)
+        return rec
+
     def parse_pdf(self, pdf_path: str, page_nums: List[int],
                   assets_dir: Optional[str] = None) -> Tuple[Dict[int, str], Dict[int, str]]:
         """按需识别指定页，返回 ({原页码: md}, {原页码: 错误})。
@@ -184,6 +231,7 @@ class PaddleOCRClient:
         # 与 submission_ids 同点复位：必须早于任何可能抛错的分支，
         # 否则上一次调用的尝试数会漏进这一次（适配器读它判「已提交」）
         self.submit_attempts_this_call = 0
+        self.submission_records_this_call = []
         if not self.available:
             raise PaddleApiError("PaddleOCR API token 未配置", "missing_api_key")
         if not page_nums:
@@ -204,9 +252,11 @@ class PaddleOCRClient:
                     len(chunks), min(self.max_inflight_jobs, len(chunks)),
                     self.window_mode)
         submission_ids = self.submission_ids_this_call
+        submission_records = self.submission_records_this_call
 
         def run_chunk(chunk):
             self.submission_ids_this_call = submission_ids
+            self.submission_records_this_call = submission_records
             return self._parse_chunk(pdf_path, chunk, assets_dir)
 
         results, stopped = self._chunk_window.map(
@@ -277,16 +327,35 @@ class PaddleOCRClient:
             name = f"{Path(pdf_path).stem}_{chunk[0]}-{chunk[-1]}.pdf"
             # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，只是
             # job_id 拿不到——那种情况也绝不能当作「没提交」（2026-11-26）
-            with self._submission_lock:
-                self.submit_attempts_this_call += 1
-            job_id = self._submit(tmp, name, len(chunk))
+            rec = self._begin_submission(chunk)
+            try:
+                job_id = self._submit(tmp, name, len(chunk))
+            except Exception as e:
+                rec["error_type"] = getattr(e, "error_type", "internal_error")
+                self._notify_submission(rec)
+                raise
+            rec["submission_id"] = job_id
             with self._submission_lock:
                 self.submissions_this_call += 1
                 self.submission_ids_this_call.append(job_id)
-            results = self._poll(job_id)
+            self._notify_submission(rec)
+            results = self._poll(job_id, rec)
             return self._to_pages(results, chunk, assets_dir)
         finally:
             _safe_remove(tmp)
+
+    def fetch_submission(self, job_id: str, page_nums: List[int],
+                         assets_dir: Optional[str] = None) -> Dict[int, str]:
+        """取回**已提交**任务的页面（重启恢复用：不重新上传、不新增计费）。
+
+        page_nums 必须是当初提交时的块内页序：云端结果按行序 = 页序返回，
+        页序一变整块就会错位（_to_pages 还会因页数不符直接失败）。
+        """
+        chunk = list(page_nums)
+        if not chunk:
+            return {}
+        return self._to_pages(self._poll(job_id, timeout_sec=RECOVERY_POLL_TIMEOUT_SEC),
+                              chunk, assets_dir)
 
     def _submit(self, pdf_path: str, name: str, pages: int = 0) -> str:
         import requests
@@ -320,7 +389,9 @@ class PaddleOCRClient:
                     job_id, pages or 0, size / 1048576)
         return job_id
 
-    def _poll(self, job_id: str) -> List[Dict]:
+    def _poll(self, job_id: str, rec: Dict | None = None,
+              timeout_sec: Optional[float] = None) -> List[Dict]:
+        limit = float(timeout_sec or self.task_timeout)
         t0 = time.time()
         last_note = t0
         last_state = ""
@@ -328,7 +399,7 @@ class PaddleOCRClient:
         calls = 0
         pending_since = None
         pending_warned = False
-        while time.time() - t0 < self.task_timeout:
+        while time.time() - t0 < limit:
             if self._cancel_check is not None:
                 try:
                     if self._cancel_check():
@@ -374,6 +445,8 @@ class PaddleOCRClient:
                             done if done is not None else "?",
                             total if total is not None else "?",
                             (now - t0) / 60.0)
+                # 同频心跳到提交账本：证明本地还在盯这个任务，别的进程不抢租约
+                self._notify_submission(rec, heartbeat=True)
             if state == "done":
                 url = ((data.get("resultUrl") or {}).get("jsonUrl") or "").strip()
                 if not url:
@@ -411,7 +484,7 @@ class PaddleOCRClient:
                 logger.debug("PaddleOCR 进度 %s: %s", job_id, prog_key)
             time.sleep(self.poll_interval)
         raise PaddleApiError(
-            f"PaddleOCR 轮询超时（{int(self.task_timeout)}s，job {job_id}，"
+            f"PaddleOCR 轮询超时（{int(limit)}s，job {job_id}，"
             f"最后 state={last_state or 'unknown'}，已轮询 {calls} 次）", "timeout")
 
     def _download_jsonl(self, url: str) -> List[Dict]:

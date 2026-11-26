@@ -51,6 +51,9 @@ PENDING_WARN_SEC = 300.0   # 连续 pending 超过 5 分钟 → 告警「疑似�
 # 期间整条流水线被同步阻塞、进程最后直接消失——19 分钟的“等到总超时”是纯亏。
 # 可用 config ocr.engines.mineru.pending_abort_seconds 覆盖。
 PENDING_ABORT_SEC = 300.0
+# 恢复「上次已提交」的任务时单独设轮询上限：这类任务多半早就结束（取一次就有）
+# 或早已死掉，用正常 task_timeout(1200s) 会把启动阶段钉住 20 分钟。
+RECOVERY_POLL_TIMEOUT_SEC = 300.0
 MAX_FILE_BYTES = 200 * 1024 * 1024  # API 单文件 ≤200MB，云端硬拒（file size exceeds limit）
 MAX_FILE_PAGES = 200                # API 单文件 ≤200 页
 # 免费档每日份数上限（**按文件计费**：一次任务提交 = 1 份，与该文件页数无关）。
@@ -619,6 +622,9 @@ class MinerUClient:
         # 计费边界是请求已发出，不是拿到 batch_id——响应丢包/读超时同样会在云端
         # 建出任务并扣额度，上层据此判「已提交」，宁可少换一家也不重复上传。
         self.submit_attempts_this_call = 0
+        # 上层账本回调：sink(record, heartbeat=False)。发请求**之前**就会回调一次，
+        # 因此进程被杀也能留下「远端可能有任务」的记录（不依赖调用返回）。
+        self.submission_sink = None
         # 用户「跳过/停止」探针（默认无）。轮询循环会调用它，让文档级的
         # 长阻塞调用也能被中断——否则只能等整本跑完。
         self._cancel_check = cancel_check
@@ -700,6 +706,51 @@ class MinerUClient:
     def submission_ids_this_call(self, ids: List[str]) -> None:
         self._submission_local.ids = ids
 
+    @property
+    def submission_records_this_call(self) -> List[Dict]:
+        """本次 parse_pdf 的逐次提交记录（含没拿到 batch_id 的尝试）。
+
+        与 submission_ids 同源但更细：一条记录带页码，供上层落提交账本
+        （重跑时按 ID 取回结果，而不是重传一遍）。
+        """
+        return getattr(self._submission_local, "records", [])
+
+    @submission_records_this_call.setter
+    def submission_records_this_call(self, records: List[Dict]) -> None:
+        self._submission_local.records = records
+
+    def _notify_submission(self, record: Dict, heartbeat: bool = False) -> None:
+        """把提交记录/心跳交给上层（记账失败绝不影响识别）。"""
+        sink = self.submission_sink
+        if not callable(sink) or not record:
+            return
+        try:
+            sink(record, heartbeat)
+        except Exception as e:  # noqa: BLE001 — 旁路记账
+            logger.warning("提交账本回调失败（不影响识别）: %s", e)
+
+    def _begin_submission(self, chunk: List[int]) -> Dict:
+        """登记一次「建任务请求即将发出」，返回该次提交记录。
+
+        必须在发请求**之前**调用：响应丢包时云端任务已经建出来并扣了额度，
+        本地却拿不到 batch_id——先落记录，上层才知道该去远端取，而不是再传一次。
+        """
+        rec = {
+            "engine": "mineru",
+            "submission_id": None,
+            "pages": list(chunk),
+            "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "error_type": None,
+        }
+        with self._submission_lock:
+            self.submit_attempts_this_call += 1
+            records = self.submission_records_this_call
+            records.append(rec)
+            # 多块并行时各线程的 thread-local 指向同一个 list（与 ids 同款）
+            self.submission_records_this_call = records
+        self._notify_submission(rec)
+        return rec
+
     def parse_pdf(self, pdf_path: str, page_nums: List[int],
                   assets_dir: str | None = None) -> Tuple[Dict[int, str], Dict[int, str]]:
         """整 PDF 文档级 OCR。
@@ -719,6 +770,7 @@ class MinerUClient:
         # 与 submission_ids 同点复位：必须早于任何可能抛错的分支，
         # 否则上一次调用的尝试数会漏进这一次（适配器读它判「已提交」）
         self.submit_attempts_this_call = 0
+        self.submission_records_this_call = []
         if not page_nums:
             return {}, {}
         with self._submission_lock:
@@ -761,9 +813,11 @@ class MinerUClient:
         logger.info("MinerU 多块并行: %d 块 × 并发 %d", len(chunks), workers)
 
         submission_ids = self.submission_ids_this_call
+        submission_records = self.submission_records_this_call
 
         def _run(chunk: List[int]):
             self.submission_ids_this_call = submission_ids
+            self.submission_records_this_call = submission_records
             try:
                 return chunk, self._extract_chunk(pdf_path, chunk, assets_dir), None
             except Exception as e:
@@ -851,18 +905,19 @@ class MinerUClient:
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
             last_err = None
             for attempt in range(3):
+                # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
+                # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
+                rec = self._begin_submission(chunk)
                 try:
-                    # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
-                    # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
-                    with self._submission_lock:
-                        self.submit_attempts_this_call += 1
                     batch_id, upload_url = self._request_upload_urls(name, data_id)
+                    rec["submission_id"] = batch_id
                     # 提交即占用 1 份额度（含重试），记账要用这个数
                     with self._submission_lock:
                         self.submissions_this_call += 1
                         self.submission_ids_this_call.append(batch_id)
+                    self._notify_submission(rec)
                     self._upload_file(upload_url, tmp_path)
-                    result = self._poll_batch(batch_id)
+                    result = self._poll_batch(batch_id, rec)
                     zip_bytes = self._download_zip(result["full_zip_url"])
                     md_by_idx, images_by_idx = _parse_zip_with_images(
                         zip_bytes, expected_pages=len(chunk))
@@ -887,6 +942,10 @@ class MinerUClient:
                     return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
                 except MinerUApiError as e:
                     last_err = e
+                    # 账本要能区分「有任务 ID 的失败」（可回取/已是终态）与
+                    # 「请求已发出但没拿到 ID」（远端可能有任务，本地无从回取）
+                    rec["error_type"] = e.error_type
+                    self._notify_submission(rec)
                     if e.error_type in ("auth_error", "missing_api_key",
                                         "bad_request", "invalid_response",
                                         "cancelled"):
@@ -911,6 +970,32 @@ class MinerUClient:
             raise last_err
         finally:
             _safe_remove(tmp_path)
+
+    def fetch_submission(self, batch_id: str, page_nums: List[int],
+                         assets_dir: str | None = None) -> Dict[int, str]:
+        """取回**已提交**批次的页面（重启恢复用：不重新上传、不新增计费）。
+
+        page_nums 必须是当初提交时的块内页序：云端 ZIP 里的 0 基页 idx 是块内
+        顺序，页序一变整块就会错位一页（每页都有内容、质检还过得去 → 静默错书）。
+        """
+        chunk = list(page_nums)
+        if not chunk:
+            return {}
+        result = self._poll_batch(batch_id, timeout_sec=RECOVERY_POLL_TIMEOUT_SEC)
+        zip_bytes = self._download_zip(result["full_zip_url"])
+        md_by_idx, images_by_idx = _parse_zip_with_images(
+            zip_bytes, expected_pages=len(chunk))
+        if assets_dir:
+            n = _store_images(assets_dir, images_by_idx)
+            if n:
+                logger.info("MinerU 恢复取图 %d 张 → %s", n, assets_dir)
+        out_of_range = [k for k in md_by_idx if not 0 <= k < len(chunk)]
+        if out_of_range:
+            raise MinerUApiError(
+                f"content_list 页码越界 {sorted(out_of_range)[:5]}"
+                f"（块内共 {len(chunk)} 页），疑似 1 基或页基准不符",
+                "invalid_response")
+        return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
 
     def _request_upload_urls(self, name: str, data_id: str) -> Tuple[str, str]:
         url = f"{self.base_url}/api/v4/file-urls/batch"
@@ -987,7 +1072,9 @@ class MinerUClient:
                     Path(path).name, size / 1048576, elapsed,
                     (size / 1048576) / elapsed)
 
-    def _poll_batch(self, batch_id: str) -> Dict:
+    def _poll_batch(self, batch_id: str, rec: Dict | None = None,
+                    timeout_sec: float | None = None) -> Dict:
+        limit = float(timeout_sec or self.task_timeout)
         url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
         t0 = time.time()
         interval = self.poll_interval
@@ -996,7 +1083,7 @@ class MinerUClient:
         pending_since = None
         pending_warned = False
         last_state = ""
-        while time.time() - t0 < self.task_timeout:
+        while time.time() - t0 < limit:
             # headers 必须每轮重算：换 key 后仍发旧 key 会一直 401，
             # 且循环里没有 sleep，等于在整个 task_timeout 内空转打接口。
             key = self.api_key
@@ -1055,6 +1142,9 @@ class MinerUClient:
                 last_note = now
                 logger.info("MinerU 解析中 %s: state=%s 已等 %.1f 分钟（第 %d 次轮询）",
                             batch_id, state or "unknown", (now - t0) / 60.0, polls)
+                # 同频心跳到提交账本：证明「本地还在盯这个任务」，
+                # 别的进程/线程据此不抢租约、不重复轮询（进程被杀后租约自然过期）
+                self._notify_submission(rec, heartbeat=True)
             if (pending_since is not None and not pending_warned
                     and now - pending_since >= PENDING_WARN_SEC):
                 pending_warned = True
@@ -1084,7 +1174,7 @@ class MinerUClient:
             time.sleep(interval)
             interval = min(interval * 1.5, self.poll_max_interval)
         raise MinerUApiError(
-            f"MinerU 任务轮询超时（{int(self.task_timeout)}s，batch {batch_id}，"
+            f"MinerU 任务轮询超时（{int(limit)}s，batch {batch_id}，"
             f"最后 state={last_state or 'unknown'}）", "timeout")
 
     def _download_zip(self, url: str) -> bytes:

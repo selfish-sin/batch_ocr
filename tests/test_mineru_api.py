@@ -671,7 +671,8 @@ class ChunkSizeLimitTests(unittest.TestCase):
         c = self._client()
         bases = iter([[1], [3]])
 
-        def _poll(_batch_id):
+        def _poll(_batch_id, *_args):
+            # *_args：_extract_chunk 还会传提交记录（心跳落账用），替身不关心
             base = next(bases)[0]
             return {"full_zip_url": f"https://z/{base}"}
 

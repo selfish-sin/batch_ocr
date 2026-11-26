@@ -1,0 +1,421 @@
+"""云端提交账本 + 租约/心跳 + 重启恢复（2026-11-26 P1）。
+
+只测本地逻辑：不打网络、不上传文档。覆盖三件事：
+1. 账本本身幂等（同一次提交重复上报只更新不新增，已收口状态不回退）；
+2. 客户端/适配器把「提交记录」带出来（含没拿到任务 ID 的尝试）；
+3. 重跑时先按任务 ID 取结果（不重新上传），取不到才交原链路。
+"""
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import main
+from core.database import Database
+from core.mineru_api import RECOVERY_POLL_TIMEOUT_SEC, MinerUClient
+from core.ocr_router import OCREngineRouter
+from core.paddleocr_api import PaddleApiError, PaddleOCRClient
+from core.paddleocr_cloud_adapter import PaddleCloudEngine
+
+
+def _rec(key="k1", sid="", pages=(1, 2, 3), engine="mineru", file_id=None, **extra):
+    rec = {
+        "idempotency_key": key,
+        "submission_id": sid,
+        "file_id": file_id,
+        "engine": engine,
+        "pages": list(pages),
+        "status": "submitted" if sid else "unknown",
+        "billing_units": 1 if sid else 0,
+    }
+    rec.update(extra)
+    return rec
+
+
+class SubmissionLedgerDbTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+        self.db.add_file(os.path.join(self.tmp, "book.pdf"), 3)
+        self.fid = self.db.get_file_by_path(os.path.join(self.tmp, "book.pdf"))["id"]
+
+    def test_same_key_updates_instead_of_duplicating(self):
+        """先「尝试已发出」后「拿到任务 ID」是两次上报，必须落到同一行。"""
+        self.assertTrue(self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="")))
+        self.assertTrue(self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1")))
+        rows = self.db.list_submissions(file_id=self.fid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["submission_id"], "batch-1")
+        self.assertEqual(rows[0]["status"], "submitted")
+
+    def test_closed_status_is_not_regressed(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1"))
+        self.db.finish_submission_by_key("k1", "resolved")
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1"))
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "resolved")
+
+    def test_billing_units_keeps_max(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1", billing_units=2))
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1", billing_units=1))
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["billing_units"], 2)
+
+    def test_recoverable_skips_live_lease(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1",
+                                       lease_until=time.time() + 600))
+        self.assertEqual(self.db.get_recoverable_submissions(self.fid), [])
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1",
+                                       lease_until=time.time() - 1))
+        rows = self.db.get_recoverable_submissions(self.fid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["pages"], [1, 2, 3])
+
+    def test_claim_blocks_second_poller_until_finished(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1", lease_until=None))
+        row = self.db.list_submissions(file_id=self.fid)[0]
+        self.assertTrue(self.db.claim_submission(row["id"], "a", lease_sec=600))
+        self.assertFalse(self.db.claim_submission(row["id"], "b", lease_sec=600))
+        self.db.finish_submission(row["id"], "submitted")
+        self.assertTrue(self.db.claim_submission(row["id"], "b", lease_sec=600))
+
+    def test_heartbeat_does_not_change_status_or_attempts(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="batch-1", lease_until=time.time() - 1))
+        self.db.heartbeat_submission("k1", owner="a", lease_sec=600)
+        row = self.db.list_submissions(file_id=self.fid)[0]
+        self.assertEqual(row["status"], "submitted")
+        self.assertEqual(row["poll_attempts"], 0)
+        self.assertEqual(row["owner"], "a")
+        self.assertGreater(row["lease_until"], time.time())
+
+
+class SubmissionRecordClientTests(unittest.TestCase):
+    """客户端在**发请求之前**就产出提交记录（进程被杀也不丢）。"""
+
+    def test_paddle_records_attempt_even_without_job_id(self):
+        c = PaddleOCRClient(token="t", poll_interval=1, task_timeout=30)
+        seen = []
+        c.submission_sink = lambda rec, heartbeat=False: seen.append(
+            (dict(rec), heartbeat))
+        with patch("core.paddleocr_api._build_chunk_pdf", return_value="chunk.pdf"), \
+             patch("core.paddleocr_api._safe_remove"), \
+             patch.object(c, "_submit",
+                          side_effect=PaddleApiError("读响应超时", "timeout")):
+            _pages, errors = c.parse_pdf("book.pdf", [7, 8])
+
+        records = c.submission_records_this_call
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["pages"], [7, 8])
+        self.assertIsNone(records[0]["submission_id"])
+        self.assertEqual(records[0]["error_type"], "timeout")
+        self.assertTrue(errors[7].startswith("timeout:"))
+        # 发请求前就回调过（seen 的第一条没有任务 ID）
+        self.assertTrue(seen)
+        self.assertIsNone(seen[0][0]["submission_id"])
+        self.assertFalse(seen[0][1])
+
+    def test_paddle_engine_forwards_sink_and_records(self):
+        e = PaddleCloudEngine(token="t")
+        sink = lambda rec, heartbeat=False: None  # noqa: E731
+        e.set_submission_sink(sink)
+        self.assertIs(e.client.submission_sink, sink)
+
+        def fake_parse(*_a, **_kw):
+            e.client.submission_ids_this_call = ["job-1"]
+            e.client.submission_records_this_call = [
+                {"engine": "paddle-cloud", "submission_id": "job-1", "pages": [1]}]
+            return {1: "正文"}, {}
+
+        with patch.object(e.client, "parse_pdf", side_effect=fake_parse):
+            res = e.ocr_document("book.pdf", [1])
+
+        self.assertTrue(res["submitted"])
+        self.assertEqual(res["submission_records"][0]["submission_id"], "job-1")
+
+
+class FetchSubmissionTests(unittest.TestCase):
+    """恢复取回必须按**当初提交的页序**映射（云端 0 基 idx = 块内顺序）。"""
+
+    def test_mineru_fetch_submission_keeps_chunk_order(self):
+        c = MinerUClient(api_key="k")
+        c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
+        c._download_zip = MagicMock(return_value=b"zip")
+        with patch("core.mineru_api._parse_zip_with_images",
+                   return_value=({0: "甲", 1: "乙"}, {})):
+            pages = c.fetch_submission("batch-1", [7, 9])
+
+        self.assertEqual(pages, {7: "甲", 9: "乙"})
+        self.assertEqual(c._poll_batch.call_args.kwargs.get("timeout_sec"),
+                         RECOVERY_POLL_TIMEOUT_SEC,
+                         "恢复轮询要用短上限，别拿 1200s 把启动钉住")
+
+    def test_paddle_fetch_submission_keeps_chunk_order(self):
+        c = PaddleOCRClient(token="t")
+        c._poll = MagicMock(return_value=[])
+        with patch.object(c, "_to_pages", return_value={3: "x", 4: "y"}) as to_pages:
+            pages = c.fetch_submission("job-1", [3, 4])
+
+        self.assertEqual(pages, {3: "x", 4: "y"})
+        self.assertEqual(to_pages.call_args[0][1], [3, 4])
+
+
+class LedgerDocEngine:
+    """文档级引擎替身：按预置记录回调账本，并可模拟「按任务 ID 取回结果」。"""
+
+    document_level = True
+    available = True
+    requires_single_worker = False
+
+    def __init__(self, engine_id="mineru", result=None, records=(),
+                 recover_pages=None, recover_error=None):
+        self.engine_id = engine_id
+        self.result = result or {"ok": False, "pages": {}, "errors": {},
+                                 "engine": engine_id}
+        self.records = list(records)
+        self.recover_pages = recover_pages
+        self.recover_error = recover_error
+        self.sink = None
+        self.ocr_document_calls = 0
+        self.recover_calls = []
+
+    def set_submission_sink(self, sink):
+        self.sink = sink
+
+    def take_usage(self):
+        return []
+
+    def ocr_document(self, filepath, page_nums, assets_dir=None):
+        self.ocr_document_calls += 1
+        emitted = []
+        for tpl in self.records:
+            rec = dict(tpl)
+            if self.sink:
+                self.sink(rec)          # 发请求前落库
+                if rec.get("submission_id"):
+                    self.sink(rec)      # 拿到任务 ID 后再更新一次
+            emitted.append(rec)
+        res = dict(self.result)
+        res["submission_records"] = emitted
+        if emitted:
+            res.setdefault("submitted", True)
+            res.setdefault("submission_ids",
+                           [r["submission_id"] for r in emitted if r.get("submission_id")])
+        return res
+
+    def recover_document_submission(self, submission_id, page_nums, assets_dir=None):
+        self.recover_calls.append((submission_id, list(page_nums)))
+        if self.recover_error:
+            return {"ok": False, "pages": {}, "errors": {},
+                    "error": self.recover_error, "error_type": self.recover_error}
+        return {"ok": True,
+                "pages": {p: (self.recover_pages or {}).get(p) or "" for p in page_nums},
+                "errors": {}, "engine": self.engine_id}
+
+
+def _router(primary):
+    class _Router:
+        document_fallbacks = []
+    _Router.primary = primary
+    return _Router()
+
+
+class DocumentSubmissionLedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+        self.pdf = os.path.join(self.tmp, "book.pdf")
+        self.db.add_file(self.pdf, 2)
+        self.fid = self.db.get_file_by_path(self.pdf)["id"]
+
+    def _doc_pages(self, engine, pnums=(1, 2), outcome=None):
+        return main._document_ocr_pages(
+            self.db, engine, self.fid, self.pdf, list(pnums), {},
+            render_dpi=200, total_pages=2, filename="book.pdf",
+            output_dir=None, outcome=outcome)
+
+    def test_successful_call_records_and_resolves(self):
+        engine = LedgerDocEngine(
+            result={"ok": True, "pages": {1: "正文一", 2: "正文二"},
+                    "errors": {}, "engine": "mineru"},
+            records=[{"submission_id": "batch-1", "pages": [1, 2]}])
+        written = self._doc_pages(engine)
+
+        self.assertEqual(written, {1, 2})
+        rows = self.db.list_submissions(file_id=self.fid)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["submission_id"], "batch-1")
+        self.assertEqual(rows[0]["status"], "resolved")
+        self.assertEqual(rows[0]["engine"], "mineru")
+        self.assertEqual(rows[0]["billing_units"], 1, "MinerU 按份计费，一次提交 = 1 份")
+
+    def test_paddle_billing_counts_pages(self):
+        engine = LedgerDocEngine(
+            engine_id="paddle-cloud",
+            result={"ok": True, "pages": {1: "正文一", 2: "正文二"},
+                    "errors": {}, "engine": "paddle-cloud"},
+            records=[{"submission_id": "job-1", "pages": [1, 2]}])
+        self._doc_pages(engine)
+        rows = self.db.list_submissions(file_id=self.fid)
+        self.assertEqual(rows[0]["billing_units"], 2, "Paddle 按页计费，2 页 = 2 页额度")
+
+    def test_uncertain_result_stays_recoverable(self):
+        """回归 2026-11-26：云端已接单但 0 产出 → 账本要保持可恢复，而不是当没提交。"""
+        engine = LedgerDocEngine(
+            result={"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
+                    "error_type": "timeout"},
+            records=[{"submission_id": "batch-9", "pages": [1, 2]}])
+        outcome = {}
+        written = self._doc_pages(engine, outcome=outcome)
+
+        self.assertEqual(written, set())
+        self.assertEqual(outcome.get("submission_state"), "submitted_result_unknown")
+        rows = self.db.list_submissions(file_id=self.fid)
+        self.assertEqual(rows[0]["status"], "submitted")
+        self.assertEqual(len(self.db.get_recoverable_submissions(self.fid)), 1)
+
+    def test_cancelled_call_marks_cancelled(self):
+        engine = LedgerDocEngine(
+            result={"ok": False, "pages": {}, "errors": {1: "cancelled: 用户停止"},
+                    "engine": "mineru", "error_type": "cancelled"},
+            records=[{"submission_id": "batch-2", "pages": [1, 2]}])
+        self._doc_pages(engine)
+        rows = self.db.list_submissions(file_id=self.fid)
+        self.assertEqual(rows[0]["status"], "cancelled")
+        self.assertEqual(self.db.get_recoverable_submissions(self.fid), [],
+                         "用户已明确不要结果，别再挂账恢复")
+
+
+class CloudRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+        self.pdf = os.path.join(self.tmp, "book.pdf")
+        self.db.add_file(self.pdf, 2)
+        self.fid = self.db.get_file_by_path(self.pdf)["id"]
+        self.db.add_page(self.fid, 1)
+        self.db.add_page(self.fid, 2)
+
+    def _pending(self, engine="mineru", sid="batch-1", pages=(1, 2),
+                 lease_until=None, poll_attempts=0, key="k1"):
+        self.db.record_submission({
+            "idempotency_key": key, "submission_id": sid, "file_id": self.fid,
+            "engine": engine, "pages": list(pages), "status": "submitted",
+            "billing_units": 1, "lease_until": lease_until,
+        })
+        if poll_attempts:
+            row = self.db.list_submissions(file_id=self.fid)[0]
+            self.db.finish_submission(row["id"], "submitted",
+                                      poll_attempts_inc=poll_attempts)
+
+    def _recover(self, engine, pnums=None):
+        results = {}
+        left, used = main._recover_cloud_submissions(
+            self.db, _router(engine), self.fid,
+            set(pnums if pnums is not None else (1, 2)),
+            results, 2, "book.pdf", "unknown", output_dir=None)
+        return left, used, results
+
+    def test_recovers_pages_without_reupload(self):
+        self._pending(engine="paddle-cloud", sid="job-7")
+        engine = LedgerDocEngine(engine_id="paddle-cloud",
+                                 recover_pages={1: "正文一", 2: "正文二"})
+        left, used, results = self._recover(engine)
+
+        self.assertEqual(left, set())
+        self.assertEqual(used, "paddle-cloud")
+        self.assertEqual(engine.recover_calls, [("job-7", [1, 2])])
+        self.assertEqual(engine.ocr_document_calls, 0, "恢复路径绝不能再上传一次")
+        self.assertEqual(self.db.get_page(self.fid, 1)["ocr_text"], "正文一")
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"],
+                         "resolved")
+        self.assertIn(1, results)
+
+    def test_result_unknown_keeps_row_for_next_try(self):
+        """取回失败（超时/网络抖动）要挂账给下次，不能当失败收口。"""
+        self._pending()
+        engine = LedgerDocEngine(recover_error="timeout")
+        left, _used, _results = self._recover(engine)
+
+        self.assertEqual(left, {1, 2})
+        row = self.db.list_submissions(file_id=self.fid)[0]
+        self.assertEqual(row["status"], "submitted")
+        self.assertEqual(row["poll_attempts"], 1)
+        self.assertIsNone(row["lease_until"], "取回失败要释放租约，别把任务锁死")
+
+    def test_attempts_exhausted_marks_lost(self):
+        self._pending(poll_attempts=3)
+        engine = LedgerDocEngine(recover_pages={1: "x", 2: "y"})
+        self._recover(engine)
+        self.assertEqual(engine.recover_calls, [])
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "lost")
+
+    def test_live_lease_is_not_stolen(self):
+        self._pending(lease_until=time.time() + 600)
+        engine = LedgerDocEngine(recover_pages={1: "x", 2: "y"})
+        self._recover(engine)
+        self.assertEqual(engine.recover_calls, [])
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"],
+                         "submitted")
+
+    def test_missing_engine_closes_row_as_lost(self):
+        self._pending(engine="mineru")
+        other = LedgerDocEngine(engine_id="paddle-cloud", recover_pages={1: "x"})
+        self._recover(other)
+        self.assertEqual(other.recover_calls, [])
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "lost")
+
+    def test_pages_already_done_close_row(self):
+        """页已被本地链补齐 → 远端结果不再需要，别把它当待恢复。"""
+        self._pending(pages=(1, 2))
+        engine = LedgerDocEngine(recover_pages={})
+        left, _used, _results = self._recover(engine, pnums=())
+        self.assertEqual(engine.recover_calls, [])
+        self.assertEqual(left, set())
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"],
+                         "resolved")
+
+    def test_third_party_error_is_lost(self):
+        """远端任务已被删除/参数错 → 立刻收口，不再每次启动都白轮询。"""
+        self._pending()
+        engine = LedgerDocEngine(recover_error="bad_request")
+        self._recover(engine)
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "lost")
+
+
+class RecognizeRecoveryIntegrationTests(unittest.TestCase):
+    """run_recognize 必须先取回已提交任务，取回后不再整本重传。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = Database(os.path.join(self.tmp, "t.db"))
+        self.pdf = os.path.join(self.tmp, "book.pdf")
+        self.db.add_file(self.pdf, 2)
+        self.fid = self.db.get_file_by_path(self.pdf)["id"]
+        self.db.add_page(self.fid, 1)
+        self.db.add_page(self.fid, 2)
+
+    def test_run_recognize_uses_recovered_pages_instead_of_reupload(self):
+        self.db.record_submission({
+            "idempotency_key": "k1", "submission_id": "batch-1",
+            "file_id": self.fid, "engine": "mineru", "pages": [1, 2],
+            "status": "submitted", "billing_units": 1,
+        })
+        engine = LedgerDocEngine(recover_pages={1: "正文一", 2: "正文二"},
+                                 result={"ok": True, "pages": {1: "重传页"},
+                                         "errors": {}, "engine": "mineru"})
+        router = OCREngineRouter(rapid_engine=None, primary_engine=engine,
+                                 primary_engine_id="mineru", fallback_engines=[])
+        with patch("main.get_file_type", return_value="pdf"), \
+             patch("main.get_pdf_page_count", return_value=2), \
+             patch("main._classify_pdf_pages",
+                   return_value=({}, {1, 2}, "scanned_or_image_pdf", 0.0, {})), \
+             patch("main.pdf_to_images", return_value=iter([])):
+            main.run_recognize(self.db, router, self.pdf, self.tmp, max_retries=0)
+
+        self.assertEqual(engine.ocr_document_calls, 0, "已提交的任务不该再上传一遍")
+        self.assertEqual(self.db.get_page(self.fid, 1)["ocr_text"], "正文一")
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"],
+                         "resolved")
+
+
+if __name__ == "__main__":
+    unittest.main()

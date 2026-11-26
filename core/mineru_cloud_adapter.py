@@ -175,7 +175,8 @@ class MinerUCloudEngine:
         给了就把云端返回的图片落到 <assets_dir>/images/ 下，页面 md 里留
         `![](images/<sha>.jpg)` 引用；不给则只回文本（图不落盘，交付层会删引用）。
         """
-        submission = {"submitted": False, "submission_ids": []}
+        submission = {"submitted": False, "submission_ids": [],
+                      "submission_records": []}
         if not self.available:
             self._push_usage({"engine": "mineru", "model": self.model_version,
                               "stage": "recognize", "elapsed_sec": 0.0,
@@ -204,8 +205,11 @@ class MinerUCloudEngine:
                     # 云端此时可能已在解析并扣掉一份额度，再换第二家就是双倍计费
                     attempts = int(getattr(
                         self.client, "submit_attempts_this_call", 0) or 0)
+                    records = [dict(r) for r in
+                               (getattr(self.client, "submission_records_this_call", None) or [])]
                     submission.update(submitted=bool(ids) or attempts > 0,
-                                      submission_ids=ids)
+                                      submission_ids=ids,
+                                      submission_records=records)
             ok = bool(pages)
             elapsed = time.time() - t0
             # 本次实际提交了几份文件（多块/重试都会翻倍）。额度按份计费，
@@ -276,6 +280,31 @@ class MinerUCloudEngine:
                     "error": str(e), "error_type": "internal_error", **submission}
         finally:
             self.limiter.release()
+
+    def set_submission_sink(self, sink) -> None:
+        """注入提交账本回调（主流程用：发请求前落库，进程被杀也不丢记录）。"""
+        if self.client is not None:
+            self.client.submission_sink = sink
+
+    def recover_document_submission(self, submission_id: str, page_nums: list[int],
+                                    assets_dir: str | None = None) -> Dict:
+        """取回已提交任务的结果（重启恢复：不上传、不新增计费）。
+
+        失败不改变引擎健康状态（不走 _mark_failure）：恢复是旁路补偿，
+        一条早就死掉的任务不该把引擎打进冷却，害得本书后面的页也走不了云端。
+        """
+        try:
+            pages = self.client.fetch_submission(submission_id, list(page_nums),
+                                                 assets_dir=assets_dir)
+            return {"ok": bool(pages), "pages": pages, "errors": {},
+                    "engine": "mineru"}
+        except MinerUApiError as e:
+            return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
+                    "error": str(e), "error_type": e.error_type}
+        except Exception as e:  # noqa: BLE001 — 恢复失败只降级为「拿不到」
+            logger.warning("MinerU 恢复取回异常 %s: %s", submission_id, e)
+            return {"ok": False, "pages": {}, "errors": {}, "engine": "mineru",
+                    "error": str(e), "error_type": "internal_error"}
 
     def _enter_probe_mode(self):
         """连击 ≥2 后缩短轮询上限（探测模式）：云端疑似长时间故障时，把每次
