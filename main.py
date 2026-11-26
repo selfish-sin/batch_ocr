@@ -3658,6 +3658,18 @@ def main():
             auto_counts = _book_page_counts(files)
             auto_map = assign_books_to_engines(files, auto_pool, auto_counts)
             _print_auto_plan(files, auto_map, auto_counts, auto_pool)
+            if len(auto_pool) <= 1:
+                # 池里只有一家时「书级分派」没有意义：开 lane 只会让 --workers
+                # （界面「同时处理几本书」）失效——文档级 lane 恒 1 本书，用户把
+                # 并发调到 2 也看不到变化，正是「前端调了没用」的一种。
+                # 退回单卡模式：书由 --workers 并行，云端上传由账号闸门串行。
+                auto_lanes = 0
+                lanes_mode = bool(args.file_engines)
+                auto_map = {}
+                auto_counts = {}
+                print("   自动分发: 池内只有 1 家引擎，改用单卡模式"
+                      "（同时处理几本由 --workers 决定，上传仍严格串行）",
+                      flush=True)
 
     # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。

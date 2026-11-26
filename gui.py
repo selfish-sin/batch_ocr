@@ -163,6 +163,8 @@ def _load_gui_config():
 
 # 自动分发并发（auto-ocr 卡）：config.yaml 的 ocr.auto_dispatch.max_lanes。
 # 0/1 = 关闭（单 lane 串行换引擎）；>1 = 按书分给 N 个引擎同时跑。
+# ★候选池只有一家时直接返回 0：开 lane 只会让「同时处理几本书」失效
+#   （文档级 lane 恒 1 本书），界面调了没反应比不调更糟。
 def _auto_lane_count():
     try:
         import yaml
@@ -171,6 +173,9 @@ def _auto_lane_count():
         ocr = cfg.get("ocr") or {}
         dispatch = ((ocr.get("engines") or {}).get("auto_dispatch")
                     or ocr.get("auto_dispatch") or {})
+        order = dispatch.get("lane_order") or []
+        if isinstance(order, (list, tuple)) and len([x for x in order if str(x).strip()]) <= 1:
+            return 0
         raw = dispatch.get("max_lanes", 4)
         return max(0, int(raw or 0))
     except Exception:
