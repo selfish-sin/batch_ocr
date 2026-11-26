@@ -278,7 +278,7 @@ def _api_root(url):
 def _ocr_engine_cfg():
     """config.yaml 的 ocr.engines：与 main.py / extra_engines 同一事实源。
 
-    siliconflow / modelbest 实际运行读的是这里（卡片上的 Base URL 只是展示），
+    modelbest 实际运行读的是这里（卡片上的 Base URL 只是展示），
     连接测试必须打同一个端点，否则测通了跑起来照样 404。
     """
     try:
@@ -3794,8 +3794,7 @@ class BatchOCRGUI:
         names = {
             "mineru-ocr": "MinerU", "mineru": "MinerU",
             "xf-ocr": "讯飞", "modelbest-ocr": "ModelBest",
-            "modelbest": "ModelBest", "siliconflow-ocr": "硅基",
-            "siliconflow": "硅基", "xiaomi-ocr": "本地", "xiaomi": "本地",
+            "modelbest": "ModelBest", "xiaomi-ocr": "本地", "xiaomi": "本地",
             "paddleocr": "PaddleOCR", "paddleocr-vl": "PaddleOCR",
             "rapid-ocr": "RapidOCR", "rapid": "RapidOCR",
             "pdf_text": "文本层", "auto": "自动", "auto-ocr": "自动",
@@ -6061,7 +6060,10 @@ class BatchOCRGUI:
                    "mineru", "mineru-pipeline", "glm-ocr",
                    # 2026-11-26 下线：AI Studio 云端随机 500（同日 43 job 仅 4 成功），
                    # 客户端无重试即整块丢弃，已从引擎/卡片/配置移除
-                   "paddle-cloud"}
+                   "paddle-cloud",
+                   # 2026-11-26 下线：api.siliconflow.cn 单页 60s 读超时 → 冷却 →
+                   # 熔断，接到的书会被甩给本地逐页兜底，整批拖成龟速
+                   "siliconflow-ocr"}
         cards["visual_cards"] = [
             c for c in cards["visual_cards"]
             if c.get("id") not in retired
@@ -6190,7 +6192,7 @@ class BatchOCRGUI:
         except Exception:
             lanes = 0
         if lanes > 1:
-            lane_text = f"自动分发 {lanes} 条 lane（4 家云各领一本，跑完再领）"
+            lane_text = f"自动分发 {lanes} 条 lane（每家云各领一本，跑完再领）"
         elif (self._primary_card_id() or "").strip() in ("auto", "auto-ocr"):
             lane_text = "自动分发（可用引擎不足，实际串行）"
         else:
@@ -6299,9 +6301,8 @@ class BatchOCRGUI:
     _ENV_KEY_FOR_CARD = {
         "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
         "xf-ocr": ("XF_MAAS_API_KEY",),
-        # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读这两个 env，
+        # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读 env，
         # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
-        "siliconflow-ocr": ("SILICONFLOW_API_KEY",),
         "modelbest-ocr": ("MODELBEST_API_KEY",),
     }
 
@@ -7981,16 +7982,6 @@ class BatchOCRGUI:
             self._test_openai_vision_card(
                 card, api_key, endpoint, model_id or extra.get("model")
                 or "xoppaddleocrv16", dialog, "讯飞 MaaS")
-        elif card_id == "siliconflow-ocr":
-            cfg = engines.get("siliconflow") or {}
-            endpoint = _normalize_url(cfg.get("base_url") or base_url)
-            if not endpoint:
-                self._show_missing_base(card, dialog, "硅基流动 chat/completions 端点")
-                return
-            self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
-            self._test_openai_vision_card(
-                card, api_key, endpoint, cfg.get("model") or model_id,
-                dialog, "SiliconFlow")
         elif is_visual:
             if not base_url:
                 self._show_missing_base(card, dialog, "视觉模型 Base URL")

@@ -20,31 +20,32 @@ def _resp(status=200, payload=None, text=""):
 
 
 def test_build_skips_when_keys_missing(monkeypatch):
-    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
     monkeypatch.delenv("MODELBEST_API_KEY", raising=False)
     assert build_extra_engines({}) == {}
     assert build_extra_engines({"ocr": {"engines": {}}}) == {}
 
 
 def test_build_from_env_and_full_config(monkeypatch):
-    monkeypatch.setenv("SILICONFLOW_API_KEY", "k-sf")
     monkeypatch.setenv("MODELBEST_API_KEY", "k-mb")
     cfg = {"ocr": {"engines": {
-        "siliconflow": {"enabled": True, "prompt": "OCR:", "rpm": 10},
         "modelbest": {"enabled": True, "model": "MiniCPM-OCR-1.0"},
     }}}
     engines = build_extra_engines(cfg)
-    assert set(engines) == {"siliconflow", "modelbest"}
-    assert engines["siliconflow"].engine_id == "siliconflow"
-    assert engines["siliconflow"].prompt == "OCR:"
-    assert engines["siliconflow"].strip_marks is True
+    assert set(engines) == {"modelbest"}
     assert engines["modelbest"].engine_id == "modelbest"
 
 
 def test_disabled_engine_not_built(monkeypatch):
-    monkeypatch.setenv("SILICONFLOW_API_KEY", "k-sf")
+    monkeypatch.setenv("MODELBEST_API_KEY", "k-mb")
     engines = build_extra_engines(
-        {"siliconflow": {"enabled": False}})
+        {"modelbest": {"enabled": False}})
+    assert "modelbest" not in engines
+
+
+def test_siliconflow_retired_not_built(monkeypatch):
+    """硅基流动 2026-11-26 下线：配了 Key 也不该再被构建出来。"""
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "k-sf")
+    engines = build_extra_engines({"siliconflow": {"enabled": True}})
     assert "siliconflow" not in engines
 
 
@@ -52,8 +53,8 @@ def test_shared_rpm_gate_per_engine():
     assert _shared_gate("unit-engine", 60) is _shared_gate("unit-engine", 999)
 
 
-def test_siliconflow_strips_vl_marks():
-    engine = OpenAICompatOCREngine(engine_id="siliconflow", api_key="k",
+def test_compat_adapter_strips_vl_marks():
+    engine = OpenAICompatOCREngine(engine_id="unit-compat", api_key="k",
                                    base_url="http://x", model="m", rpm=6000)
     resp = _resp(200, {"choices": [{"finish_reason": "stop", "message": {
         "content": "书名<|LOC_193|><|LOC_169|>正文<|LOC_2|>"}}]})
@@ -63,11 +64,11 @@ def test_siliconflow_strips_vl_marks():
     assert "<|LOC_" not in result["text"]
     assert "正文" in result["text"]
     usage = engine.take_usage()
-    assert usage and usage[0]["engine"] == "siliconflow"
+    assert usage and usage[0]["engine"] == "unit-compat"
 
 
-def test_siliconflow_rate_limited_semantics():
-    engine = OpenAICompatOCREngine(engine_id="siliconflow", api_key="k",
+def test_compat_adapter_rate_limited_semantics():
+    engine = OpenAICompatOCREngine(engine_id="unit-compat", api_key="k",
                                    base_url="http://x", model="m", rpm=6000,
                                    transient_cooldown_sec=0)
     with patch("requests.post", return_value=_resp(429, text="too many")):
@@ -76,8 +77,8 @@ def test_siliconflow_rate_limited_semantics():
     assert result["text"] == ""
 
 
-def test_siliconflow_empty_result_is_page_attribute():
-    engine = OpenAICompatOCREngine(engine_id="siliconflow", api_key="k",
+def test_compat_adapter_empty_result_is_page_attribute():
+    engine = OpenAICompatOCREngine(engine_id="unit-compat", api_key="k",
                                    base_url="http://x", model="m", rpm=6000)
     resp = _resp(200, {"choices": [{"finish_reason": "stop",
                                     "message": {"content": ""}}]})

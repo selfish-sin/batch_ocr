@@ -2736,7 +2736,7 @@ def _resolve_ocr_card(cards, requested_card_id=None):
 
     # 短名 → 卡片 id（--primary rapid 这类简写；CLI 示例与手动调用都按短名）
     _short = {"rapid": "rapid-ocr", "xiaomi": "xiaomi-ocr", "xf": "xf-ocr",
-              "paddle": "paddleocr", "siliconflow": "siliconflow-ocr",
+              "paddle": "paddleocr",
               "modelbest": "modelbest-ocr",
               # 自动分发：不选具体引擎，由编排层按书在云端文档级引擎之间分派
               "auto": "auto-ocr", "auto-dispatch": "auto-ocr"}
@@ -2814,16 +2814,6 @@ def _resolve_ocr_card(cards, requested_card_id=None):
             "model_id": "xoppaddleocrv16",
             "extra": {"base_url":
                       "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"},
-        }
-    if card is None and card_id == "siliconflow-ocr":
-        card = {
-            "id": "siliconflow-ocr",
-            "name": "硅基流动 PaddleOCR-VL-1.5（逐页 / OpenAI 兼容）",
-            "provider": "硅基流动",
-            "type": "visual",
-            "builtin": True,
-            "model_id": "PaddlePaddle/PaddleOCR-VL-1.5",
-            "extra": {},
         }
     if card is None and card_id == "modelbest-ocr":
         card = {
@@ -3149,8 +3139,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         from core.extra_engines import build_extra_engines
         # 卡片 id 带 -ocr 后缀，engine_id 不带：落库统计用 engine_id，
         # 主引擎解析用 card_id，两个键都注册到 engine_map。
-        _extra_card_keys = {"siliconflow": "siliconflow-ocr",
-                            "modelbest": "modelbest-ocr"}
+        _extra_card_keys = {"modelbest": "modelbest-ocr"}
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,
                 cloud_inflight=cloud_inflight_val) or {}).items():

@@ -74,19 +74,19 @@ def test_safe_batch_slug_keeps_chinese_and_replaces_separators():
 @patch("main.XiaomiOCREngine", StubEngine)
 @patch("main.RapidOCREngine", StubEngine)
 def test_primary_flag_binds_extra_cloud_engine(monkeypatch):
-    monkeypatch.setenv("SILICONFLOW_API_KEY", "unit-key")
+    monkeypatch.setenv("MODELBEST_API_KEY", "unit-key")
     config = {
         "rapid": {"enabled": True},
         "xiaomi": {"enabled": False},
         "paddleocr": {"enabled": True},
-        "siliconflow": {"enabled": True, "rpm": 6000},
+        "modelbest": {"enabled": True, "rpm": 6000},
     }
     cards = {"slots": {"ocr": "rapid-ocr"},
              "visual_cards": [{"id": "rapid-ocr", "extra": {}}]}
     router, meta = main._create_ocr_router(
-        config, cards, requested_card_id="siliconflow")
-    assert router.primary_engine_id == "siliconflow"
-    assert meta["card"]["id"] == "siliconflow-ocr"
+        config, cards, requested_card_id="modelbest")
+    assert router.primary_engine_id == "modelbest"
+    assert meta["card"]["id"] == "modelbest-ocr"
 
 
 def test_extra_engines_absent_when_config_omits_them(tmp_path):

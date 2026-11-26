@@ -425,21 +425,22 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 两本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，
 # 不是同一账号的多个上传）。
 
-# 默认引擎池：**4 家云，按质量排顺位**（用户 2026-11-26 指定）。
+# 默认引擎池：**3 家云，按质量排顺位**（用户 2026-11-26 指定）。
 #
-# 语义（用户原话）：「不同的账号、不同的模型本身互相隔离 → 4 家云实质并行，
-# 但每一家内部严格一收一出」。并发单位是**书**：4 条 lane 各领一本，
+# 语义（用户原话）：「不同的账号、不同的模型本身互相隔离 → 云之间实质并行，
+# 但每一家内部严格一收一出」。并发单位是**书**：每条 lane 各领一本，
 # 谁先跑完谁领下一本（AutoBookQueue），同一家云同时只有一本在跑。
 #
 # 顺位 = 质量优先：MinerU（文档级，表格最好）→ 讯飞（逐页，限免）→
-# ModelBest（逐页）→ 硅基流动（逐页，最后）。
-# ★逐页云只接小额书：一本 1000 页按逐页 2~3s/页要 45 分钟，而文档级只要 15 分钟，
-# 大书给逐页云就是长尾（AUTO_LANE_PAGE_CAP 拦在取书这一步）。
+# ModelBest（逐页）。
+# ★硅基流动（siliconflow-ocr）已于 2026-11-26 下线：60s 读超时 + 熔断，
+# 整本被路由甩给本地逐页兜底，留着只会拖慢每一批。
+# ★逐页云优先接小额书：一本 1000 页按逐页 2~3s/页要 45 分钟，而文档级只要 15 分钟，
+# 大书优先给文档级云（AUTO_LANE_PAGE_CAP 是取书优先线，不是硬门槛）。
 AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
     "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
     "modelbest-ocr",     # 逐页，MiniCPM-OCR
-    "siliconflow-ocr",   # 逐页，硅基流动（顺位最后）
 )
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
@@ -455,7 +456,7 @@ AUTO_LANE_PAGE_CAP = 300
 # 注意它们的实际代价还包括「挂住时整页等满超时」，所以权重只增不减。
 _AUTO_SPEED_WEIGHT = {
     "mineru-ocr": 1.0, "mineru": 1.0,
-    "xf-ocr": 4.0, "modelbest-ocr": 5.0, "siliconflow-ocr": 6.0,
+    "xf-ocr": 4.0, "modelbest-ocr": 5.0,
     "xiaomi-ocr": 6.0, "paddleocr": 20.0, "rapid-ocr": 30.0,
 }
 
@@ -477,6 +478,7 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
                     max_lanes: int = 4) -> List[str]:
     """自动分发的候选卡顺序（截到 max_lanes）。"""
     seq = [str(c).strip() for c in (order or AUTO_POOL_ORDER) if str(c).strip()]
+    seq = [c for c in seq if c not in RETIRED_CARDS]
     try:
         limit = int(max_lanes)
     except (TypeError, ValueError):
@@ -484,12 +486,16 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
     return seq[:max(1, limit)]
 
 
+# 已下线引擎：旧卡片 / 旧 config 里即使还留着，也绝不进自动分发池。
+# paddle-cloud：AI Studio 随机 500；siliconflow-ocr：60s 超时 + 熔断。
+RETIRED_CARDS = frozenset({"paddle-cloud", "siliconflow-ocr"})
+
+
 # 卡片 id → 运行期 Key 所在环境变量（与 main._create_ocr_router 实际读的一致）。
 # 本地卡（xiaomi-ocr / paddleocr）无 Key，不进这张表。
 _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
-    "siliconflow-ocr": ("SILICONFLOW_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
 }
 
@@ -502,7 +508,7 @@ def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
     目的：避免自动分发把书分给一张必然不可用的卡，整本白等本地兜底。
     """
     cid = str(card_id or "").strip()
-    if not cid:
+    if not cid or cid in RETIRED_CARDS:
         return False
     env_map = os.environ if env is None else env
     card = None

@@ -281,21 +281,26 @@ class AutoDispatchTests(unittest.TestCase):
             ready_auto_pool(max_lanes=7, cards=self.CARDS,
                             env={"MINERU_API_KEYS": "k",
                                  "XF_MAAS_API_KEY": "k",
-                                 "MODELBEST_API_KEY": "k",
-                                 "SILICONFLOW_API_KEY": "k"}),
-            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "siliconflow-ocr"],
-            "顺位必须是 MinerU → 讯飞 → ModelBest → 硅基流动")
+                                 "MODELBEST_API_KEY": "k"}),
+            ["mineru-ocr", "xf-ocr", "modelbest-ocr"],
+            "顺位必须是 MinerU → 讯飞 → ModelBest")
 
     def test_default_pool_order_is_quality_first(self):
-        """4 家云按质量排位（用户 2026-11-26 指定）。"""
+        """3 家云按质量排位（硅基流动 2026-11-26 下线后）。"""
         self.assertEqual(
             auto_pool_cards(max_lanes=10),
-            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "siliconflow-ocr"])
+            ["mineru-ocr", "xf-ocr", "modelbest-ocr"])
+
+    def test_retired_siliconflow_never_enters_pool(self):
+        """硅基流动已下线：即使旧配置/旧卡片还在，也不能再进 lane 池。"""
+        self.assertNotIn("siliconflow-ocr", auto_pool_cards(max_lanes=10))
+        self.assertFalse(auto_card_ready("siliconflow-ocr", self.CARDS,
+                                         env={"SILICONFLOW_API_KEY": "k"}))
 
     def test_page_cap_only_for_per_page_clouds(self):
         self.assertEqual(auto_lane_page_cap("mineru-ocr"), 0,
                          "文档级云不限页数")
-        for cid in ("xf-ocr", "modelbest-ocr", "siliconflow-ocr"):
+        for cid in ("xf-ocr", "modelbest-ocr"):
             self.assertEqual(auto_lane_page_cap(cid), AUTO_LANE_PAGE_CAP)
 
     def test_lane_order_override_still_accepts_page_engines(self):
