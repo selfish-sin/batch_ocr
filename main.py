@@ -136,6 +136,40 @@ def _clear_skip_signal():
     except Exception:
         pass
 
+
+# 启动期批次互斥（必须在重依赖 import 之前跑）：2026-11-26 实测两个 GUI 同时点
+# 「开始」时，重复启动的那个会先花几十秒 import torch/onnx，期间一直活着、看不出
+# 异常；等它走到 main() 里的互斥判定早就晚了。这里在 import 阶段就按 --output
+# 判重，输的那个 1 秒内 exit(2)，不去抢显存/模型文件。
+_BATCH_LOCK_READY = False
+
+
+def _early_batch_guard():
+    global _BATCH_LOCK_READY
+    if "--output" not in sys.argv or "--allow-concurrent" in sys.argv:
+        return
+    try:
+        idx = sys.argv.index("--output")
+        out = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
+        if not out:
+            return
+        from core.single_instance import batch_mutex_name, is_first_instance
+        if not is_first_instance(name=batch_mutex_name(out)):
+            print(f"[X] 已取消：{os.path.abspath(out)} 已有批次在运行"
+                  "（重复启动，或另一个窗口先点了开始）。")
+            sys.exit(2)
+        _BATCH_LOCK_READY = True
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 — 判重失败不阻断正常跑批
+        try:
+            print(f"[!] 启动期批次判重失败（不影响跑批）: {exc}")
+        except OSError:
+            pass
+
+
+_early_batch_guard()
+
 from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
@@ -3546,7 +3580,7 @@ def main():
     # ★放在建日志/扫描/建引擎之前：重复启动要在 1 秒内退出，不能把「同一个日志
     # 文件」写成两个进程交错（2026-11-26 实测两个 GUI 同时点「开始」，输的那个
     # 卡在启动阶段空转，日志两边互相覆盖）。
-    if not is_first_instance(name=batch_mutex_name(args.output)):
+    if not _BATCH_LOCK_READY and not is_first_instance(name=batch_mutex_name(args.output)):
         if not args.allow_concurrent:
             print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
             print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
