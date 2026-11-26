@@ -196,7 +196,7 @@ def _auto_lane_count():
 _CONC_PRESETS = (
     {"label": "自动分发（推荐）", "cloud_inflight": 2, "workers": 4,
      "ocr_workers": 1,
-     "hint": "4 家云各跑一本（谁先跑完谁领下一本），每家最多 2 个任务在飞"},
+     "hint": "各家云各跑一本（谁先跑完谁领下一本），每家最多 2 个任务在飞"},
     {"label": "最稳（一收一出）", "cloud_inflight": 1, "workers": 1,
      "ocr_workers": 1,
      "hint": "同一账号前一个任务返回结果才传下一个，一次只跑 1 本"},
@@ -3677,16 +3677,38 @@ class BatchOCRGUI:
         self._recount_task_header()
         self._refresh_file_list()
 
+    def _resolve_task_name(self, filename):
+        """把 stdout 里的 ``file`` 映射到清单行的 key。
+
+        ★子进程发的是 ``Path(filepath).stem``（无扩展名），清单行 key 是
+        ``os.path.basename``（带 .pdf）——不映射的话行级进度/状态永远更新不到，
+        界面上就只剩底部一行汇总（2026-11-26 实测「并行 3 本但行不动」）。
+        """
+        if not filename:
+            return None
+        items = getattr(self, "_task_items", {}) or {}
+        if filename in items:
+            return filename
+        base = os.path.basename(filename)
+        if base in items:
+            return base
+        stem = os.path.splitext(base)[0]
+        for key in items:
+            if os.path.splitext(key)[0] == stem:
+                return key
+        return None
+
     def _update_task_status(self, filename, status, reason=None):
         """更新单文件状态并刷新进度。
 
         reason 非空时归入该书的失败原因档案（坑点 52）。失败行直接把
         **首条**原因贴在行尾——首条即最早那条＝根因，全量在 tooltip 里。
         """
-        item = self._task_items.get(filename)
+        item = self._task_items.get(self._resolve_task_name(filename) or filename)
         if not item:
             return
         item["status"] = status
+        filename = self._resolve_task_name(filename) or filename
         if reason:
             record_file_reason(self._file_reasons, filename, reason)
         rs = self._file_reasons.get(filename) or []
@@ -3755,7 +3777,7 @@ class BatchOCRGUI:
 
     def _update_task_progress(self, filename, pages):
         """更新单行的页级进度文字（如 120/320）。"""
-        item = self._task_items.get(filename)
+        item = self._task_items.get(self._resolve_task_name(filename) or filename)
         if not item:
             return
         prog = item.get("progress")
@@ -4396,8 +4418,16 @@ class BatchOCRGUI:
         key = mapping.get(stage)
         if key and key in self.stage_labels:
             pages = data.get("pages", "")
-            label = (f"云端解析中 {pages}" if stage == "云端解析"
-                     else (pages if pages else "进行中"))
+            live_n = len(getattr(self, "_live_books", None) or {})
+            if stage == "云端解析":
+                label = f"云端解析中 {pages}"
+            elif live_n > 1:
+                # 多条 lane 并发时这一行会被不同书的事件来回覆盖，
+                # 只显示最后一本的页数会让人误以为只跑了一本。
+                label = (f"并行 {live_n} 本 · 最新 {pages}" if pages
+                         else f"并行 {live_n} 本识别中")
+            else:
+                label = pages if pages else "进行中"
             self.root.after(0, lambda k=key, t=label:
                             self.stage_labels[k].set(t))
             self.root.after(0, lambda k=key:
