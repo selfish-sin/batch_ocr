@@ -7460,6 +7460,16 @@ class BatchOCRGUI:
             tk.Label(w, text="最大并发：", font=("Microsoft YaHei", 9)).grid(row=row, column=2, padx=8, pady=3, sticky="e")
             tk.Entry(w, textvariable=conc_var, width=8).grid(row=row, column=3, padx=8, pady=3, sticky="w")
             row += 1
+            # 这张卡的并发与批次面板「同时上传」的关系（用户实测问过）：
+            # 这里填的是「块内并行/单客户端并发上限」，实际会不会同时传多个文件
+            # 由批次面板的「同一账号同时上传任务数」（--cloud-inflight，默认 1）
+            # 在运行时封顶——填大于它是无效的，不是 bug。
+            tk.Label(w, text="※ 这里只影响块内并行；是否同时上传多个文件由"
+                             "「并发方案」里的「同时上传」决定（默认 1=严格串行）",
+                     font=("Microsoft YaHei", 8), fg=T.MUTED,
+                     justify="left").grid(row=row, column=0, columnspan=4,
+                                          padx=8, pady=(0, 4), sticky="w")
+            row += 1
 
         def _apply_fields(target):
             target["name"] = fields["name"].get()
