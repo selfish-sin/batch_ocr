@@ -5641,6 +5641,9 @@ class BatchOCRGUI:
         db_path = self._ledger_db_path()
         legacy_entries = (list(reversed(self.history or []))
                           if status == "旧批次" else None)
+        # 请求序号：只渲染最后一次请求的结果，避免慢查询回填覆盖新筛选
+        self._ledger_seq = getattr(self, "_ledger_seq", 0) + 1
+        seq = self._ledger_seq
         self._ledger_set_state("loading")
 
         def work():
@@ -5659,10 +5662,10 @@ class BatchOCRGUI:
                 # 注意用新名字 eff_page——在闭包里重新给 page 赋值会把它变成局部变量，
                 # 前面的 page=page 立即 UnboundLocalError。
                 eff_page = max(1, min(int(page or 1), total_pages))
-                self.root.after(0, lambda: self._ledger_render(
+                self.root.after(0, lambda: seq == self._ledger_seq and self._ledger_render(
                     page_rows, matched, total_all, total_pages, eff_page, None))
             except Exception as exc:
-                self.root.after(0, lambda err=exc: self._ledger_render(
+                self.root.after(0, lambda err=exc: seq == self._ledger_seq and self._ledger_render(
                     [], 0, 0, 1, 1, str(err)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -5755,11 +5758,19 @@ class BatchOCRGUI:
                 self.ledger_logs_var.set(f"日志读取失败：{exc}")
         self.ledger_detail_var.set("\n".join(lines))
 
-    def _ledger_open_output(self):
+    def _ledger_selected_row(self):
+        """当前选中行 → 台账行 dict；未选中/索引越界返回 None。"""
         sel = self.ledger_tree.selection()
         if not sel:
+            return None
+        idx = self.ledger_tree.index(sel[0])
+        rows = getattr(self, "_ledger_rows", [])
+        return rows[idx] if idx < len(rows) else None
+
+    def _ledger_open_output(self):
+        row = self._ledger_selected_row()
+        if not row:
             return messagebox.showinfo("提示", "请先选择一本书")
-        row = self._ledger_rows[self.ledger_tree.index(sel[0])]
         info = history_output_info(
             self._ledger_index_path(), row.get("source_path") or "")
         if info["warning"] or not info["output_name"]:
@@ -5776,13 +5787,37 @@ class BatchOCRGUI:
             messagebox.showerror("打开失败", str(exc))
 
     def _ledger_copy_path(self):
-        sel = self.ledger_tree.selection()
-        if not sel:
+        row = self._ledger_selected_row()
+        if not row:
             return messagebox.showinfo("提示", "请先选择一本书")
-        row = self._ledger_rows[self.ledger_tree.index(sel[0])]
         self.root.clipboard_clear()
         self.root.clipboard_append(row.get("source_path") or "")
         self.ledger_detail_var.set("已复制来源路径到剪贴板")
+
+    def _ledger_view_logs(self):
+        """独立日志窗：按 file_id 只读查 logs，最近 50 条。"""
+        row = self._ledger_selected_row()
+        if not row:
+            return messagebox.showinfo("提示", "请先选择一本书")
+        if row.get("status") == "旧批次":
+            return messagebox.showinfo("查看日志", "旧批次记录没有日志")
+        try:
+            logs = history_read_logs(self._ledger_db_path(), row["file_id"], limit=50)
+        except Exception as exc:
+            return messagebox.showerror("查看日志", f"日志读取失败：{exc}")
+        win = tk.Toplevel(self.root)
+        win.title(f"日志 · {row.get('title') or ''}")
+        win.configure(bg=T.SURFACE)
+        win.transient(self.root)
+        box = scrolledtext.ScrolledText(
+            win, width=90, height=20, bg=T.SURFACE_2, fg=T.INK, relief="flat",
+            font=self._font(9), wrap="word")
+        box.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+        box.insert("end", "\n".join(
+            f"[{l['created_at']}] {l['level']} {l['message']}" for l in logs)
+            or "（无日志）")
+        box.configure(state="disabled")
+        self._btn(win, "关闭", win.destroy, "ghost").pack(anchor="e", padx=12, pady=(0, 12))
 
     # ── 工具：项目体检 / 全书检索（只读，后台线程不阻塞界面）──
     def _run_health_check(self):
@@ -6178,6 +6213,7 @@ class BatchOCRGUI:
         self._btn(actions, "打开输出目录", self._ledger_open_output, "ghost").pack(
             side="left", padx=(0, 4))
         self._btn(actions, "复制来源路径", self._ledger_copy_path, "ghost").pack(side="left", padx=4)
+        self._btn(actions, "查看日志", self._ledger_view_logs, "ghost").pack(side="left", padx=4)
         self._ledger_page = 1
         self._ledger_load()
 
