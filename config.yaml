@@ -125,6 +125,14 @@ error_handling:
   page_max_retries: 2
   report_failed_pages: true
 
+# ── 输出增强 ──────────────────────────────────────────────────
+output:
+  cover:
+    # AI 封面背景（SenseNova 生图）：默认关，退回程序化三模板。
+    # GUI「产出」栏「AI 封面背景」勾选后写回这里；
+    # 环境变量 BATCH_OCR_COVER_AI=1/0 可临时覆盖。
+    ai: false
+
 # ── GUI 行为（系统托盘与桌面通知）────────────────────────────
 gui:
   tray:

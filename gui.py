@@ -165,6 +165,50 @@ def _load_gui_config():
         return default
 
 
+def _save_cover_ai_enabled(enabled: bool) -> None:
+    """把「AI 封面背景」勾选写回 config.yaml 的 output.cover.ai。
+
+    只改那一行、保留注释与其余配置；写回失败不弹窗也不崩界面，
+    下次启动仍按配置旧值显示（日志里留痕）。
+    """
+    import re
+    try:
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        value = "true" if enabled else "false"
+        in_output = in_cover = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.match(r"^\S", line):                  # 顶层键
+                in_output = stripped == "output:"
+                in_cover = False
+            elif stripped == "cover:" and in_output:
+                in_cover = True
+            elif in_cover and re.match(r"^ai\s*:", stripped):
+                indent = line[:len(line) - len(line.lstrip())]
+                lines[i] = f"{indent}ai: {value}"
+                break
+        else:
+            # 配置里没有 output.cover.ai（老配置/被手删）→ 补一段
+            at = next((i + 1 for i, l in enumerate(lines)
+                       if re.match(r"^output:\s*$", l)), None)
+            if at is None:
+                lines += ["", "output:", "  cover:", f"    ai: {value}"]
+            elif any(re.match(r"^  cover:\s*$", l) for l in lines):
+                ci = next(i for i, l in enumerate(lines)
+                          if re.match(r"^  cover:\s*$", l))
+                lines.insert(ci + 1, f"    ai: {value}")
+            else:
+                lines.insert(at, "  cover:")
+                lines.insert(at + 1, f"    ai: {value}")
+        with open(_GUI_CONFIG_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as exc:
+        print(f"[封面] 写回 config.yaml 失败（本次勾选未持久化）：{exc}")
+
+
 # 自动分发并发（auto-ocr 卡）：config.yaml 的 ocr.auto_dispatch.max_lanes。
 # 0/1 = 关闭（单 lane 串行换引擎）；>1 = 按书分给 N 个引擎同时跑。
 # ★候选池只有一家时直接返回 0：开 lane 只会让「同时处理几本书」失效
@@ -864,6 +908,10 @@ class BatchOCRGUI:
         # 故与 MD/TXT 并列默认产出；不需要时手动取消勾选。
         self.out_epub_var = tk.BooleanVar(value=True)
         self.out_txt_var = tk.BooleanVar(value=True)
+        # AI 封面背景默认关（2026-11-27 用户拍板）：勾选写回 config.yaml，
+        # GUI 子进程与 CLI 都从同一处读，改完下一批/重输出即生效。
+        from core.generation.cover import cover_ai_enabled
+        self.cover_ai_var = tk.BooleanVar(value=cover_ai_enabled())
 
         self.running = False
         self.process = None
@@ -1561,14 +1609,18 @@ class BatchOCRGUI:
 
         tk.Label(left, text="产出", anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
                  font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
-        for _text, _var, _pad in (("Markdown", self.out_md_var, 0),
-                                  ("EPUB", self.out_epub_var, 0),
-                                  ("TXT", self.out_txt_var, 0),
-                                  ("忽略缓存（重识别）", self.force_var, 4)):
+        for _text, _var, _pad, _cmd in (
+                ("Markdown", self.out_md_var, 0, None),
+                ("EPUB", self.out_epub_var, 0, None),
+                ("TXT", self.out_txt_var, 0, None),
+                ("AI 封面背景（默认关）", self.cover_ai_var, 0,
+                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get()))),
+                ("忽略缓存（重识别）", self.force_var, 4, None)):
             tk.Checkbutton(
                 left, text=_text, variable=_var, anchor="w",
                 bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
                 activebackground=T.SURFACE, font=self._font(9),
+                command=_cmd,
             ).pack(anchor="w", pady=(_pad, 0))
 
         tk.Label(right, text="并发（每一项都会传给子进程）", anchor="w",

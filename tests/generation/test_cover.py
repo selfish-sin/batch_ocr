@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from core.epub_generator import EpubOptions
 from core.generation import cover as cover_mod
-from core.generation.cover import COVER_H, COVER_W, generate_cover
+from core.generation.cover import COVER_H, COVER_W, cover_ai_enabled, generate_cover
 from core.generation.pipeline import GenerateOptions, generate
 
 
@@ -157,6 +157,47 @@ class CoverMetaLineTests(unittest.TestCase):
 
 
 class CoverAiTests(unittest.TestCase):
+    def test_cover_ai_defaults_off(self):
+        """默认关：配置 false 且 env 未覆盖 → 不启用（2026-11-27 用户拍板）。"""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("output:\n  cover:\n    ai: false\n", encoding="utf-8")
+            with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": ""}):
+                self.assertFalse(cover_ai_enabled(cfg))
+
+    def test_repo_config_defaults_off(self):
+        """仓库自带 config.yaml 必须保持默认关。"""
+        with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": ""}):
+            self.assertFalse(cover_ai_enabled())
+
+    def test_cover_ai_config_can_turn_on(self):
+        """勾上后配置 true → 启用。"""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("output:\n  cover:\n    ai: true\n", encoding="utf-8")
+            with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": ""}):
+                self.assertTrue(cover_ai_enabled(cfg))
+
+    def test_cover_ai_env_overrides_config(self):
+        """环境变量是临时覆盖，优先级高于 config.yaml。"""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.yaml"
+            cfg.write_text("output:\n  cover:\n    ai: true\n", encoding="utf-8")
+            with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": "0"}):
+                self.assertFalse(cover_ai_enabled(cfg))
+            with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": "1"}):
+                self.assertTrue(cover_ai_enabled(cfg))
+
+    def test_missing_or_broken_config_fails_closed(self):
+        """配置缺失/坏 YAML 一律按关，不让开关问题连坐出书。"""
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "missing.yaml"
+            broken = Path(td) / "broken.yaml"
+            broken.write_text("output: [oops\n", encoding="utf-8")
+            with patch.dict(os.environ, {"BATCH_OCR_COVER_AI": ""}):
+                self.assertFalse(cover_ai_enabled(missing))
+                self.assertFalse(cover_ai_enabled(broken))
+
     def test_no_key_never_touches_network(self):
         if not _has_font():
             self.skipTest("本机无中文字体")

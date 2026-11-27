@@ -11,7 +11,8 @@
   C 分栏式（左深色竖排栏 + 右侧宣纸留白）
 - D AI 插画（可选增强）：SenseNova U1.5-Lite 生成纯背景，PIL 叠字；失败/超时/无 Key
   一律退回程序化模板。背景 PNG 按 title+author 哈希缓存，重跑只重新叠字零成本。
-  `BATCH_OCR_COVER_AI=0` 可整体关掉（离线/不想烧额度时用）。
+  默认关（2026-11-27 用户拍板）：开关在 config.yaml `output.cover.ai`，GUI「产出」栏
+  可直接勾选；`BATCH_OCR_COVER_AI=1/0` 作为临时覆盖（测试/命令行），优先级更高。
 - 底行统一「约 N 万字 · 全 M 章」，缺一项只显另一项，都缺显「电子书」。
 - 全图不出现「精校」字样、不盖印章、不加 batch_ocr 注脚（用户明示）。
 - 字体：霞鹜文楷（无 Bold，用 PIL stroke_width 伪粗），可用 BATCH_OCR_COVER_FONT /
@@ -620,10 +621,31 @@ def _env_ready() -> None:
         logger.debug("封面：读取 .env 失败，AI 增强不可用：%s", exc)
 
 
-def _ai_api_key() -> str:
-    """AI 生图 Key：BATCH_OCR_COVER_AI=0 时整体关闭，Key 只从 env/.env 取。"""
-    flag = os.environ.get("BATCH_OCR_COVER_AI", "1").strip().lower()
+def cover_ai_enabled(config_path=None) -> bool:
+    """AI 封面背景开关。
+
+    优先级：环境变量 BATCH_OCR_COVER_AI（测试/临时覆盖） > config.yaml
+    `output.cover.ai` > 默认 False（2026-11-27 用户拍板：默认不要 AI 封面）。
+    配置缺失/损坏一律按关处理，不让开关问题连坐出书。
+    """
+    flag = os.environ.get("BATCH_OCR_COVER_AI", "").strip().lower()
     if flag in {"0", "false", "off", "no"}:
+        return False
+    if flag in {"1", "true", "on", "yes"}:
+        return True
+    path = Path(config_path) if config_path is not None else _PROJECT_ROOT / "config.yaml"
+    try:
+        import yaml  # 懒加载：无配置文件时零依赖
+        with open(path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        return bool(((cfg.get("output") or {}).get("cover") or {}).get("ai", False))
+    except Exception:
+        return False
+
+
+def _ai_api_key() -> str:
+    """AI 生图 Key：开关关闭时整体关闭，Key 只从 env/.env 取。"""
+    if not cover_ai_enabled():
         return ""
     _env_ready()
     return (os.environ.get("SENSENOVA_API_KEY") or "").strip()
