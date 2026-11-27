@@ -1,1 +1,4 @@
-{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "实现 gui.py 新增模块级纯函数与 UI 改造时遵守代码质量与禁用模式（含禁止静默吞错）。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "只读 sqlite3 URI 访问 output/batch_ocr.db、不改 schema、不写库的边界约束来源。"}
+{"file": ".trellis/tasks/11-27-history-ledger/research/local-code-map.md", "reason": "历史页/结算/重输出的代码位置、函数行号与现状缺口，避免重复实现与误改相邻组件。"}
+{"file": ".trellis/tasks/11-27-history-ledger/research/data-evidence.md", "reason": "真实库统计与硬约束（files 585 本、usage_calls 88200 行禁 join、真实 DB 位置），指导查询与分页设计。"}

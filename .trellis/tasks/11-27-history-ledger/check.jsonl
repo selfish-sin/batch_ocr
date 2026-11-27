@@ -1,1 +1,4 @@
-{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "GUI/Tkinter 与输出归属的现行回归契约，检查历史页改造是否破坏既有运行时行为。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "质量检查口径：类型标注、无硬编码密钥、跨层边界、单测通过。"}
+{"file": ".trellis/tasks/11-27-history-ledger/research/history-ui-patterns.md", "reason": "台账 UI 的外部实践与 Tkinter 取舍依据，检查四态、筛选计数、行内动作与只读边界是否落实。"}
+{"file": ".trellis/tasks/11-27-history-ledger/research/data-evidence.md", "reason": "验收数据基线（done 413/error 170/pending 2、真实库在 output/），核对人工验收与测试夹具口径。"}
