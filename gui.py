@@ -621,6 +621,206 @@ def should_autoclear_import(error_cnt, skipped_cnt):
     return error_cnt == 0 and skipped_cnt == 0
 
 
+# ── 处理历史台账：纯函数 + 只读查询（可离线单测，不碰真实库）──────────────
+# 数据源是 output/batch_ocr.db 的 files 表；本页只读，不实例化 Database（避免 DDL）。
+HISTORY_PAGE_SIZE = 50
+_HISTORY_STATUS_MAP = {"完成": "done", "失败": "error", "待处理": "pending"}
+
+
+def history_stage_states(row):
+    """(识别状态, 生成状态)：从 status + stage_status(JSON) 推导，不误判阶段。
+
+    stage_status 非法 JSON 视为空；缺失阶段时按总体 status 兜底，
+    但 status='error' 且识别未 done 时不把锅甩给生成阶段。
+    """
+    raw = row.get("stage_status") or "{}"
+    try:
+        stages = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except (ValueError, TypeError):
+        stages = {}
+    if not isinstance(stages, dict):
+        stages = {}
+    status = row.get("status") or ""
+    recognize = stages.get("recognize")
+    if not recognize:
+        recognize = status if status in ("done", "error") else "—"
+    output = stages.get("output")
+    if not output:
+        if status == "done":
+            output = "done"
+        elif status == "error" and recognize == "done":
+            output = "error"
+        else:
+            output = "—"
+    return recognize, output
+
+
+def history_row_from_file(row):
+    """files 表一行 → 台账 8 列契约 + 隐藏字段（file_id/source_path/status）。"""
+    path = row.get("path") or ""
+    total = int(row.get("total_pages") or 0)
+    done = int(row.get("processed_pages") or 0)
+    reason = (row.get("error_msg") or "").strip()
+    return {
+        "title": row.get("filename") or "",
+        "source_dir": os.path.basename(os.path.dirname(path)) or "—",
+        "recognize_state": history_stage_states(row)[0],
+        "output_state": history_stage_states(row)[1],
+        "pages": f"{done}/{total}" if total > 0 else "—",
+        "batch": row.get("batch_id") or "—",
+        "time": row.get("updated_at") or "",
+        "reason": (reason[:60] + "…") if len(reason) > 60 else reason,
+        "file_id": row.get("id"),
+        "source_path": path,
+        "status": row.get("status") or "",
+    }
+
+
+def history_filter(rows, query="", status_filter="全部"):
+    """纯函数：按搜索词（书名+路径）与状态筛选台账行。"""
+    q = (query or "").strip().lower()
+    target = _HISTORY_STATUS_MAP.get(status_filter)
+    out = []
+    for r in rows or []:
+        if status_filter == "旧批次":
+            if r.get("status") != "旧批次":
+                continue
+        elif target and r.get("status") != target:
+            continue
+        if q and q not in (r.get("title") or "").lower() \
+                and q not in (r.get("source_path") or "").lower():
+            continue
+        out.append(r)
+    return out
+
+
+def history_page(rows, page, page_size=HISTORY_PAGE_SIZE):
+    """纯函数：(页码从 1 起) → (当前页行, 总页数)；空结果也返回 1 页。"""
+    rows = rows or []
+    total_pages = max(1, (len(rows) + page_size - 1) // page_size)
+    page = max(1, min(int(page or 1), total_pages))
+    start = (page - 1) * page_size
+    return rows[start:start + page_size], total_pages
+
+
+def history_legacy_rows(entries):
+    """.gui_history.json 条目 → 旧批次只读台账行（复用旧 mode 兼容口径）。"""
+    rows = []
+    for e in entries or []:
+        stages = e.get("stages")
+        if not (isinstance(stages, list) and stages):
+            stages = ["recognize", "output"]  # 旧记录只有 mode → 全流程，绝不还原成空
+        names = {"recognize": "识别", "output": "生成"}
+        label = " + ".join(names.get(s, s) for s in stages)
+        src = e.get("input") or ""
+        rows.append({
+            "title": os.path.basename(src) or "—",
+            "source_dir": os.path.basename(os.path.dirname(src)) or "—",
+            "recognize_state": label,
+            "output_state": "—",
+            "pages": "—",
+            "batch": "旧批次",
+            "time": e.get("time") or "",
+            "reason": e.get("status") or "",
+            "file_id": None,
+            "source_path": src,
+            "status": "旧批次",
+            "entry": e,
+        })
+    return rows
+
+
+def history_output_info(index_path, source_path):
+    """只读 ownership 索引 → {formats, output_name, warning}；缺失/损坏不阻断台账。"""
+    empty = {"formats": [], "output_name": "", "warning": "输出索引不可用"}
+    try:
+        with open(index_path, encoding="utf-8") as fh:
+            index = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return empty
+    if not isinstance(index, dict):
+        return empty
+    target = os.path.normcase(os.path.normpath(source_path or ""))
+    rec = None
+    for key, value in index.items():
+        if os.path.normcase(os.path.normpath(key)) == target:
+            rec = value
+            break
+    if not isinstance(rec, dict):
+        return empty
+    # 真实索引：{stem: str, formats: {md: {...}, txt: {...}}}；
+    # 兼容早期扁平记录（格式直接是顶层键）。
+    formats = rec.get("formats")
+    if isinstance(formats, dict):
+        names = list(formats)
+    else:
+        names = [k for k in rec if k != "stem"]
+    return {
+        "formats": sorted(names),
+        "output_name": rec.get("stem") or "",
+        "warning": "",
+    }
+
+
+def _history_ro_connection(db_path):
+    """只读连接（mode=ro），不碰 WAL 写锁；库不存在抛 FileNotFoundError。"""
+    path = os.path.abspath(db_path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    con = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def history_read_ledger(db_path, query="", status="全部", page=1,
+                        page_size=HISTORY_PAGE_SIZE):
+    """只读查 files 表 → (台账行列表, 命中总数)；LIMIT/OFFSET 分页 + COUNT(*) 计数。
+
+    命中总数供「命中 X / 共 Y」展示；总页数由 UI 按 page_size 自行计算。
+    """
+    con = _history_ro_connection(db_path)
+    try:
+        where, params = [], []
+        q = (query or "").strip().lower()
+        if q:
+            where.append("(lower(filename) LIKE ? OR lower(path) LIKE ?)")
+            params.extend([f"%{q}%", f"%{q}%"])
+        target = _HISTORY_STATUS_MAP.get(status)
+        if target:
+            # 筛选按总体 status，与行契约一致；pending/processing 同归待处理
+            if target == "pending":
+                where.append("status IN ('pending','processing')")
+            else:
+                where.append("status=?")
+                params.append(target)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        total = int(con.execute("SELECT COUNT(*) FROM files" + clause, params).fetchone()[0])
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = max(1, min(int(page or 1), total_pages))
+        rows = con.execute(
+            "SELECT id, path, filename, status, total_pages, processed_pages, "
+            "error_msg, stage_status, batch_id, updated_at FROM files" + clause +
+            " ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            params + [page_size, (page - 1) * page_size],
+        ).fetchall()
+        return [history_row_from_file(dict(r)) for r in rows], total
+    finally:
+        con.close()
+
+
+def history_read_logs(db_path, file_id, limit=20):
+    """只读查 logs 表最近 N 条，供详情面板；失败上抛由调用方转态。"""
+    con = _history_ro_connection(db_path)
+    try:
+        rows = con.execute(
+            "SELECT level, message, created_at FROM logs WHERE file_id=? "
+            "ORDER BY id DESC LIMIT ?", (file_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
 def completed_db_paths(db_path):
     """只读查库 → {规范化旧路径: (旧路径, 文件名)}，只收「真正已完成」的书。
 
@@ -5391,6 +5591,166 @@ class BatchOCRGUI:
         if messagebox.askyesno("确认", "确定清空所有历史记录？"):
             self.history = []; self._save_history(); self._history_refresh()
 
+    # ── 处理历史台账（每本书一行，只读 DB + 旧 JSON 兼容）──────────
+    def _ledger_db_path(self):
+        out = (self.output_var.get() or os.path.abspath("output")).strip()
+        return os.path.join(out, "batch_ocr.db")
+
+    def _ledger_output_root(self):
+        return os.path.dirname(self._ledger_db_path())
+
+    def _ledger_index_path(self):
+        return os.path.join(self._ledger_output_root(), ".output-ownership", "index.json")
+
+    def _ledger_load(self):
+        """后台只读查库，结果回主线程渲染；不阻塞界面。"""
+        if not hasattr(self, "ledger_tree"):
+            return
+        status = (self.ledger_status_var.get() if hasattr(self, "ledger_status_var")
+                  else "全部")
+        query = (self.ledger_query_var.get() if hasattr(self, "ledger_query_var")
+                 else "")
+        page = getattr(self, "_ledger_page", 1)
+        self._ledger_set_state("loading")
+
+        def work():
+            try:
+                if status == "旧批次":
+                    entries = list(reversed(self.history or []))
+                    rows = history_filter(history_legacy_rows(entries), query, "旧批次")
+                    total = len(rows)
+                    page_rows, total_pages = history_page(rows, page)
+                else:
+                    page_rows, total = history_read_ledger(
+                        self._ledger_db_path(), query=query, status=status, page=page)
+                    total_pages = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+                self.root.after(0, lambda: self._ledger_render(
+                    page_rows, total, total_pages, page, None))
+            except Exception as exc:
+                self.root.after(0, lambda err=exc: self._ledger_render(
+                    [], 0, 1, 1, str(err)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ledger_set_state(self, state):
+        """四态提示：loading / empty / filtered-empty / error。"""
+        if not hasattr(self, "ledger_hint_var"):
+            return
+        hints = {
+            "loading": "正在读取台账…",
+            "empty": "还没有处理记录",
+            "filtered-empty": "没有匹配的书，试试清空搜索或切换筛选",
+            "error": "读取台账失败，请检查输出目录与文件权限",
+        }
+        self.ledger_hint_var.set(hints.get(state, ""))
+
+    def _ledger_render(self, rows, total, total_pages, page, error):
+        if not hasattr(self, "ledger_tree"):
+            return
+        self.ledger_tree.delete(*self.ledger_tree.get_children())
+        self._ledger_rows = rows or []
+        self._ledger_page = page
+        if error:
+            self._ledger_set_state("error")
+            self.ledger_hint_var.set(f"读取台账失败：{error}")
+        elif not rows:
+            self._ledger_set_state("empty" if total == 0 and not (
+                self.ledger_query_var.get().strip() or
+                self.ledger_status_var.get() != "全部") else "filtered-empty")
+        else:
+            self.ledger_hint_var.set("")
+            for r in rows:
+                tag = "fail" if r.get("status") == "error" else (
+                    "done" if r.get("status") == "done" else "pending")
+                self.ledger_tree.insert("", "end", values=(
+                    r["title"], r["source_dir"], r["recognize_state"],
+                    r["output_state"], r["pages"], r["batch"], r["time"], r["reason"],
+                ), tags=(tag,))
+        self.ledger_count_var.set(f"命中 {len(rows or [])} / 共 {total}")
+        self.ledger_page_var.set(f"{page} / {total_pages}")
+        self._ledger_show_detail(None)
+
+    def _ledger_on_search(self, *_):
+        """搜索框防抖：250ms 后从第 1 页重查。"""
+        if getattr(self, "_ledger_search_job", None):
+            self.root.after_cancel(self._ledger_search_job)
+        self._ledger_search_job = self.root.after(250, self._ledger_reset_page)
+
+    def _ledger_reset_page(self):
+        self._ledger_page = 1
+        self._ledger_search_job = None
+        self._ledger_load()
+
+    def _ledger_turn(self, delta):
+        self._ledger_page = max(1, (getattr(self, "_ledger_page", 1) or 1) + delta)
+        self._ledger_load()
+
+    def _ledger_show_detail(self, _event=None):
+        if not hasattr(self, "ledger_detail_var"):
+            return
+        sel = self.ledger_tree.selection()
+        if not sel:
+            self.ledger_detail_var.set("选中一行查看来源路径、输出与日志")
+            self.ledger_logs_var.set("")
+            return
+        idx = self.ledger_tree.index(sel[0])
+        rows = getattr(self, "_ledger_rows", [])
+        if idx >= len(rows):
+            return
+        row = rows[idx]
+        lines = [f"来源：{row.get('source_path') or '—'}"]
+        if row.get("status") == "旧批次":
+            lines.append("类型：旧批次记录（只读，来自 .gui_history.json）")
+        else:
+            info = history_output_info(
+                self._ledger_index_path(), row.get("source_path") or "")
+            if info["warning"]:
+                lines.append(f"输出：{info['warning']}")
+            else:
+                lines.append(f"输出：{info['output_name'] or '—'} "
+                             f"[{', '.join(info['formats']) or '无'}]")
+            try:
+                logs = history_read_logs(self._ledger_db_path(), row["file_id"])
+                self.ledger_logs_var.set("\n".join(
+                    f"[{l['created_at']}] {l['level']} {l['message']}" for l in logs))
+            except Exception as exc:
+                self.ledger_logs_var.set(f"日志读取失败：{exc}")
+        self.ledger_detail_var.set("\n".join(lines))
+
+    def _ledger_open_output(self):
+        sel = self.ledger_tree.selection()
+        if not sel:
+            return messagebox.showinfo("提示", "请先选择一本书")
+        row = self._ledger_rows[self.ledger_tree.index(sel[0])]
+        info = history_output_info(
+            self._ledger_index_path(), row.get("source_path") or "")
+        if info["warning"] or not info["output_name"]:
+            return messagebox.showinfo("打开输出目录", "该书的产出索引不可用")
+        # 新布局 output/books/markdown/{stem}.md；旧布局 output/markdown/{stem}.md
+        root = self._ledger_output_root()
+        ext = "md" if "md" in info["formats"] else (
+            info["formats"][0] if info["formats"] else "md")
+        candidates = [
+            os.path.join(root, "books", ext, f"{info['output_name']}.{ext}"),
+            os.path.join(root, ext, f"{info['output_name']}.{ext}"),
+        ]
+        target = next((p for p in candidates if os.path.isfile(p)), None)
+        if not target:
+            return messagebox.showinfo("打开输出目录", "未找到该书的产出文件")
+        try:
+            os.startfile(os.path.dirname(target))
+        except Exception as exc:
+            messagebox.showerror("打开失败", str(exc))
+
+    def _ledger_copy_path(self):
+        sel = self.ledger_tree.selection()
+        if not sel:
+            return messagebox.showinfo("提示", "请先选择一本书")
+        row = self._ledger_rows[self.ledger_tree.index(sel[0])]
+        self.root.clipboard_clear()
+        self.root.clipboard_append(row.get("source_path") or "")
+        self.ledger_detail_var.set("已复制来源路径到剪贴板")
+
     # ── 工具：项目体检 / 全书检索（只读，后台线程不阻塞界面）──
     def _run_health_check(self):
         """跑只读体检（scripts/health_report.py），完成后给结论并可打开报告。"""
@@ -5721,34 +6081,72 @@ class BatchOCRGUI:
         tk.Label(
             tab, text="处理历史", bg=T.BG, fg=T.INK_SOFT, font=self._font(10, bold=True),
         ).pack(anchor="w", pady=(0, 1))
+        self.ledger_count_var = tk.StringVar(value="命中 0 / 共 0")
         tk.Label(
-            tab, text="保留最近 7 天 · 最多 20 条", bg=T.BG, fg=T.MUTED, font=self._font(8),
+            tab, textvariable=self.ledger_count_var, bg=T.BG, fg=T.MUTED,
+            font=self._font(8),
         ).pack(anchor="w", pady=(0, 6))
 
+        # 工具栏：搜索（防抖）+ 状态筛选 + 翻页，全部只读操作
         tb = tk.Frame(tab, bg=T.BG); tb.pack(fill="x", pady=(0, 6))
-        self._btn(tb, "重新处理", self._history_rerun, "accent", icon="refresh").pack(
-            side="left", padx=(0, 4))
-        self._btn(tb, "刷新", self._history_refresh, "ghost", icon="refresh").pack(
-            side="left", padx=3)
-        self._btn(tb, "清空", self._history_clear, "ghost", icon="trash").pack(
-            side="left", padx=3)
+        self.ledger_query_var = tk.StringVar()
+        self.ledger_query_var.trace_add("write", self._ledger_on_search)
+        tk.Entry(tb, textvariable=self.ledger_query_var, width=26,
+                 font=self._font(9)).pack(side="left", padx=(0, 6))
+        self.ledger_status_var = tk.StringVar(value="全部")
+        status_box = ttk.Combobox(
+            tb, textvariable=self.ledger_status_var, state="readonly", width=9,
+            values=("全部", "完成", "失败", "待处理", "旧批次"),
+        )
+        status_box.pack(side="left", padx=(0, 6))
+        status_box.bind("<<ComboboxSelected>>", lambda _e: self._ledger_reset_page())
+        self._btn(tb, "上一页", lambda: self._ledger_turn(-1), "ghost").pack(side="left", padx=2)
+        self.ledger_page_var = tk.StringVar(value="1 / 1")
+        tk.Label(tb, textvariable=self.ledger_page_var, bg=T.BG, fg=T.INK_SOFT,
+                 font=self._font(9)).pack(side="left", padx=4)
+        self._btn(tb, "下一页", lambda: self._ledger_turn(1), "ghost").pack(side="left", padx=2)
+        self._btn(tb, "刷新", self._ledger_load, "ghost", icon="refresh").pack(side="left", padx=6)
 
         tree_wrap = tk.Frame(
             tab, bg=T.SURFACE, highlightthickness=1, highlightbackground=T.LINE, bd=0,
         )
         tree_wrap.pack(fill="both", expand=True)
-        cols = ("time", "input", "mode", "pages", "status")
-        self.history_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=10)
-        self.history_tree.heading("time", text="时间"); self.history_tree.column("time", width=140)
-        self.history_tree.heading("input", text="输入"); self.history_tree.column("input", width=280)
-        self.history_tree.heading("mode", text="模式"); self.history_tree.column("mode", width=80)
-        self.history_tree.heading("pages", text="页数"); self.history_tree.column("pages", width=60)
-        self.history_tree.heading("status", text="状态"); self.history_tree.column("status", width=80)
-        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.history_tree.yview)
-        self.history_tree.configure(yscrollcommand=sb.set)
-        self.history_tree.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+        cols = ("title", "source_dir", "recognize", "output", "pages",
+                "batch", "time", "reason")
+        heads = ("书名", "来源目录", "识别", "生成", "页数", "批次", "时间", "失败原因")
+        widths = (180, 100, 60, 60, 70, 90, 130, 180)
+        self.ledger_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=10)
+        for key, head, width in zip(cols, heads, widths):
+            self.ledger_tree.heading(key, text=head)
+            self.ledger_tree.column(key, width=width)
+        self.ledger_tree.tag_configure("done", foreground=T.SUCCESS)
+        self.ledger_tree.tag_configure("fail", foreground=T.DANGER)
+        self.ledger_tree.tag_configure("pending", foreground=T.MUTED)
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.ledger_tree.yview)
+        self.ledger_tree.configure(yscrollcommand=sb.set)
+        self.ledger_tree.pack(side="left", fill="both", expand=True, padx=1, pady=1)
         sb.pack(side="right", fill="y")
-        self._history_refresh()
+        self.ledger_tree.bind("<<TreeviewSelect>>", self._ledger_show_detail)
+
+        # 状态提示 + 详情面板（完整路径 / 输出 / 日志）+ 只读三件套
+        self.ledger_hint_var = tk.StringVar(value="")
+        tk.Label(tab, textvariable=self.ledger_hint_var, bg=T.BG, fg=T.WARN,
+                 font=self._font(8), anchor="w").pack(fill="x", pady=(3, 0))
+        detail = self._section(tab, "书籍详情", icon="list", pady=(6, 4))
+        self.ledger_detail_var = tk.StringVar(value="选中一行查看来源路径、输出与日志")
+        tk.Label(detail, textvariable=self.ledger_detail_var, bg=T.SURFACE, fg=T.INK,
+                 font=self._font(8), justify="left", anchor="w", wraplength=720,
+                 ).pack(fill="x", pady=(0, 4))
+        self.ledger_logs_var = tk.StringVar(value="")
+        tk.Label(detail, textvariable=self.ledger_logs_var, bg=T.SURFACE, fg=T.MUTED,
+                 font=self._font(8), justify="left", anchor="w", wraplength=720,
+                 ).pack(fill="x", pady=(0, 4))
+        actions = tk.Frame(detail, bg=T.SURFACE); actions.pack(fill="x", pady=(0, 4))
+        self._btn(actions, "打开输出目录", self._ledger_open_output, "ghost").pack(
+            side="left", padx=(0, 4))
+        self._btn(actions, "复制来源路径", self._ledger_copy_path, "ghost").pack(side="left", padx=4)
+        self._ledger_page = 1
+        self._ledger_load()
 
         body = self._section(tab, "从缓存重新输出", icon="refresh", pady=(14, 4))
         tk.Label(
