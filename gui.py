@@ -625,6 +625,12 @@ def should_autoclear_import(error_cnt, skipped_cnt):
 # 数据源是 output/batch_ocr.db 的 files 表；本页只读，不实例化 Database（避免 DDL）。
 HISTORY_PAGE_SIZE = 50
 _HISTORY_STATUS_MAP = {"完成": "done", "失败": "error", "待处理": "pending"}
+_HISTORY_STATE_LABELS = {"done": "完成", "error": "失败", "pending": "处理中", "—": "—"}
+
+
+def _history_state_label(value):
+    """阶段状态英文码 → 中文标签；未知值原样返回（旧批次行是「识别 + 生成」）。"""
+    return _HISTORY_STATE_LABELS.get(value, value)
 
 
 def history_stage_states(row):
@@ -732,14 +738,14 @@ def history_legacy_rows(entries):
 
 def history_output_info(index_path, source_path):
     """只读 ownership 索引 → {formats, output_name, warning}；缺失/损坏不阻断台账。"""
-    empty = {"formats": [], "output_name": "", "warning": "输出索引不可用"}
+    unavailable = {"formats": [], "output_name": "", "warning": "输出索引不可用"}
     try:
         with open(index_path, encoding="utf-8") as fh:
             index = json.load(fh)
     except (OSError, ValueError, TypeError):
-        return empty
+        return unavailable
     if not isinstance(index, dict):
-        return empty
+        return unavailable
     target = os.path.normcase(os.path.normpath(source_path or ""))
     rec = None
     for key, value in index.items():
@@ -747,7 +753,8 @@ def history_output_info(index_path, source_path):
             rec = value
             break
     if not isinstance(rec, dict):
-        return empty
+        # 索引本身可用，只是这本书没有产出记录——不能误报成「索引不可用」
+        return {"formats": [], "output_name": "", "warning": "未找到产出记录"}
     # 真实索引：{stem: str, formats: {md: {...}, txt: {...}}}；
     # 兼容早期扁平记录（格式直接是顶层键）。
     formats = rec.get("formats")
@@ -762,6 +769,23 @@ def history_output_info(index_path, source_path):
     }
 
 
+_HISTORY_OUTPUT_SUBDIR = {"md": "markdown", "epub": "epub", "txt": "txt"}
+
+
+def history_output_paths(root, output_name, formats):
+    """产出文件候选路径：新布局 `books/{markdown|epub|txt}/`，旧布局 `{同子目录}/`。
+
+    注意 md 的目录名是 `markdown` 而不是 `md`（成品布局见 CONTEXT.md）。
+    """
+    formats = formats or ["md"]
+    ext = "md" if "md" in formats else formats[0]
+    subdir = _HISTORY_OUTPUT_SUBDIR.get(ext, ext)
+    return [
+        os.path.join(root, "books", subdir, f"{output_name}.{ext}"),
+        os.path.join(root, subdir, f"{output_name}.{ext}"),
+    ]
+
+
 def _history_ro_connection(db_path):
     """只读连接（mode=ro），不碰 WAL 写锁；库不存在抛 FileNotFoundError。"""
     path = os.path.abspath(db_path)
@@ -774,9 +798,9 @@ def _history_ro_connection(db_path):
 
 def history_read_ledger(db_path, query="", status="全部", page=1,
                         page_size=HISTORY_PAGE_SIZE):
-    """只读查 files 表 → (台账行列表, 命中总数)；LIMIT/OFFSET 分页 + COUNT(*) 计数。
+    """只读查 files 表 → (台账行列表, 命中数, 总书数)。
 
-    命中总数供「命中 X / 共 Y」展示；总页数由 UI 按 page_size 自行计算。
+    「命中 X / 共 Y」= 筛选后命中数 / 全库书数；总页数由 UI 按 page_size 计算。
     """
     con = _history_ro_connection(db_path)
     try:
@@ -794,8 +818,10 @@ def history_read_ledger(db_path, query="", status="全部", page=1,
                 where.append("status=?")
                 params.append(target)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        total = int(con.execute("SELECT COUNT(*) FROM files" + clause, params).fetchone()[0])
-        total_pages = max(1, (total + page_size - 1) // page_size)
+        matched = int(con.execute(
+            "SELECT COUNT(*) FROM files" + clause, params).fetchone()[0])
+        total_all = int(con.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+        total_pages = max(1, (matched + page_size - 1) // page_size)
         page = max(1, min(int(page or 1), total_pages))
         rows = con.execute(
             "SELECT id, path, filename, status, total_pages, processed_pages, "
@@ -803,7 +829,7 @@ def history_read_ledger(db_path, query="", status="全部", page=1,
             " ORDER BY updated_at DESC LIMIT ? OFFSET ?",
             params + [page_size, (page - 1) * page_size],
         ).fetchall()
-        return [history_row_from_file(dict(r)) for r in rows], total
+        return [history_row_from_file(dict(r)) for r in rows], matched, total_all
     finally:
         con.close()
 
@@ -5611,24 +5637,33 @@ class BatchOCRGUI:
         query = (self.ledger_query_var.get() if hasattr(self, "ledger_query_var")
                  else "")
         page = getattr(self, "_ledger_page", 1)
+        # tkinter 变量与可变列表只在主线程取快照，worker 线程不碰控件/共享状态
+        db_path = self._ledger_db_path()
+        legacy_entries = (list(reversed(self.history or []))
+                          if status == "旧批次" else None)
         self._ledger_set_state("loading")
 
         def work():
             try:
-                if status == "旧批次":
-                    entries = list(reversed(self.history or []))
-                    rows = history_filter(history_legacy_rows(entries), query, "旧批次")
-                    total = len(rows)
+                if legacy_entries is not None:
+                    all_rows = history_legacy_rows(legacy_entries)
+                    rows = history_filter(all_rows, query, "旧批次")
+                    matched, total_all = len(rows), len(all_rows)
                     page_rows, total_pages = history_page(rows, page)
                 else:
-                    page_rows, total = history_read_ledger(
-                        self._ledger_db_path(), query=query, status=status, page=page)
-                    total_pages = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+                    page_rows, matched, total_all = history_read_ledger(
+                        db_path, query=query, status=status, page=page)
+                    total_pages = max(
+                        1, (matched + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+                # 钳制页码：越过末页时不能显示 9/8 或继续累积。
+                # 注意用新名字 eff_page——在闭包里重新给 page 赋值会把它变成局部变量，
+                # 前面的 page=page 立即 UnboundLocalError。
+                eff_page = max(1, min(int(page or 1), total_pages))
                 self.root.after(0, lambda: self._ledger_render(
-                    page_rows, total, total_pages, page, None))
+                    page_rows, matched, total_all, total_pages, eff_page, None))
             except Exception as exc:
                 self.root.after(0, lambda err=exc: self._ledger_render(
-                    [], 0, 1, 1, str(err)))
+                    [], 0, 0, 1, 1, str(err)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -5644,7 +5679,7 @@ class BatchOCRGUI:
         }
         self.ledger_hint_var.set(hints.get(state, ""))
 
-    def _ledger_render(self, rows, total, total_pages, page, error):
+    def _ledger_render(self, rows, matched, total_all, total_pages, page, error):
         if not hasattr(self, "ledger_tree"):
             return
         self.ledger_tree.delete(*self.ledger_tree.get_children())
@@ -5654,19 +5689,21 @@ class BatchOCRGUI:
             self._ledger_set_state("error")
             self.ledger_hint_var.set(f"读取台账失败：{error}")
         elif not rows:
-            self._ledger_set_state("empty" if total == 0 and not (
-                self.ledger_query_var.get().strip() or
-                self.ledger_status_var.get() != "全部") else "filtered-empty")
+            filtering = (self.ledger_query_var.get().strip()
+                         or self.ledger_status_var.get() != "全部")
+            self._ledger_set_state("filtered-empty" if total_all and filtering else "empty")
         else:
             self.ledger_hint_var.set("")
             for r in rows:
                 tag = "fail" if r.get("status") == "error" else (
                     "done" if r.get("status") == "done" else "pending")
                 self.ledger_tree.insert("", "end", values=(
-                    r["title"], r["source_dir"], r["recognize_state"],
-                    r["output_state"], r["pages"], r["batch"], r["time"], r["reason"],
+                    r["title"], r["source_dir"],
+                    _history_state_label(r["recognize_state"]),
+                    _history_state_label(r["output_state"]),
+                    r["pages"], r["batch"], r["time"], r["reason"],
                 ), tags=(tag,))
-        self.ledger_count_var.set(f"命中 {len(rows or [])} / 共 {total}")
+        self.ledger_count_var.set(f"命中 {matched} / 共 {total_all}")
         self.ledger_page_var.set(f"{page} / {total_pages}")
         self._ledger_show_detail(None)
 
@@ -5701,6 +5738,7 @@ class BatchOCRGUI:
         lines = [f"来源：{row.get('source_path') or '—'}"]
         if row.get("status") == "旧批次":
             lines.append("类型：旧批次记录（只读，来自 .gui_history.json）")
+            self.ledger_logs_var.set("")   # 别把上一条 DB 行的日志残留过来
         else:
             info = history_output_info(
                 self._ledger_index_path(), row.get("source_path") or "")
@@ -5725,15 +5763,10 @@ class BatchOCRGUI:
         info = history_output_info(
             self._ledger_index_path(), row.get("source_path") or "")
         if info["warning"] or not info["output_name"]:
-            return messagebox.showinfo("打开输出目录", "该书的产出索引不可用")
-        # 新布局 output/books/markdown/{stem}.md；旧布局 output/markdown/{stem}.md
-        root = self._ledger_output_root()
-        ext = "md" if "md" in info["formats"] else (
-            info["formats"][0] if info["formats"] else "md")
-        candidates = [
-            os.path.join(root, "books", ext, f"{info['output_name']}.{ext}"),
-            os.path.join(root, ext, f"{info['output_name']}.{ext}"),
-        ]
+            return messagebox.showinfo(
+                "打开输出目录", info["warning"] or "该书的产出索引不可用")
+        candidates = history_output_paths(
+            self._ledger_output_root(), info["output_name"], info["formats"])
         target = next((p for p in candidates if os.path.isfile(p)), None)
         if not target:
             return messagebox.showinfo("打开输出目录", "未找到该书的产出文件")

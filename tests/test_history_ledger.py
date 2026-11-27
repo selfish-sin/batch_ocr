@@ -191,6 +191,24 @@ def test_output_info_real_nested_formats(tmp_path):
     assert "formats" not in info["formats"]
 
 
+def test_output_info_book_not_found(tmp_path):
+    """索引可用但书中没有产出记录 → 明确「未找到产出记录」，不能误报索引不可用。"""
+    p = tmp_path / "index.json"
+    p.write_text(json.dumps({"D:\\other.pdf": {"stem": "other"}}), encoding="utf-8")
+    info = gui.history_output_info(str(p), "D:\\books\\中医\\伤寒论.pdf")
+    assert info["warning"] == "未找到产出记录"
+
+
+def test_output_paths_use_full_subdir_name():
+    """回归：md 的子目录是 books/markdown，不是 books/md（曾导致打开目录失效）。"""
+    md = gui.history_output_paths("D:\\out", "伤寒论", ["md", "txt"])
+    assert md[0] == os.path.join("D:\\out", "books", "markdown", "伤寒论.md")
+    epub = gui.history_output_paths("D:\\out", "伤寒论", ["epub"])
+    assert epub[0] == os.path.join("D:\\out", "books", "epub", "伤寒论.epub")
+    txt = gui.history_output_paths("D:\\out", "伤寒论", ["txt"])
+    assert txt[0] == os.path.join("D:\\out", "books", "txt", "伤寒论.txt")
+
+
 def test_output_info_missing_index(tmp_path):
     info = gui.history_output_info(str(tmp_path / "none.json"), "D:\\x.pdf")
     assert info == {"formats": [], "output_name": "", "warning": "输出索引不可用"}
@@ -205,17 +223,26 @@ def test_output_info_broken_index(tmp_path):
 
 # ── 只读查询层 ───────────────────────────────────────────
 def test_read_ledger_page(ledger_db):
-    rows, total = gui.history_read_ledger(ledger_db, page=1, page_size=2)
-    assert len(rows) == 2 and total == 4
+    rows, matched, total_all = gui.history_read_ledger(ledger_db, page=1, page_size=2)
+    assert len(rows) == 2 and matched == 4 and total_all == 4
     # 默认按 updated_at 倒序
     assert rows[0]["title"] == "金匮要略.pdf"
 
 
 def test_read_ledger_filter(ledger_db):
-    rows, total = gui.history_read_ledger(ledger_db, query="本草", status="全部")
-    assert total == 2
-    rows, total = gui.history_read_ledger(ledger_db, query="", status="失败")
-    assert total == 2
+    rows, matched, total_all = gui.history_read_ledger(
+        ledger_db, query="本草", status="全部")
+    assert matched == 2 and total_all == 4
+    rows, matched, total_all = gui.history_read_ledger(
+        ledger_db, query="", status="失败")
+    assert matched == 2 and total_all == 4
+
+
+def test_read_ledger_hit_vs_total(ledger_db):
+    """「命中 X / 共 Y」：X=筛选命中，Y=全库总数，不能把当前页行数当 X。"""
+    rows, matched, total_all = gui.history_read_ledger(
+        ledger_db, query="伤寒", status="全部", page=1, page_size=1)
+    assert matched == 1 and total_all == 4
 
 
 def test_read_ledger_logs(ledger_db):
@@ -226,3 +253,10 @@ def test_read_ledger_logs(ledger_db):
 def test_read_ledger_missing_db(tmp_path):
     with pytest.raises(FileNotFoundError):
         gui.history_read_ledger(str(tmp_path / "nope.db"))
+
+
+def test_state_labels_chinese():
+    assert gui._history_state_label("done") == "完成"
+    assert gui._history_state_label("error") == "失败"
+    assert gui._history_state_label("—") == "—"
+    assert gui._history_state_label("识别 + 生成") == "识别 + 生成"
