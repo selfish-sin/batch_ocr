@@ -41,6 +41,15 @@ class TestAssemble(unittest.TestCase):
         self.assertIn("参考文献", chapters[3]["md"])
         self.assertEqual([c["start_page"] for c in chapters], [2, 3, 4, 5])
 
+    def test_mixed_type_toc_pages_from_llm(self):
+        """LLM 把目录页码返回成字符串时不能崩：与质检门同口径，只认 int。"""
+        st = structure_llm(toc_pages=("1",))
+        st["loose_toc_pages"] = [1]
+        r = assemble_blocks(book_a(), st)
+        self.assertEqual(
+            [c["title"] for c in r["chapters"]],
+            ["第一章 绪论", "第二章 方法", "第三章 结论", "附录"])
+
     def test_outline_final(self):
         r = assemble_blocks(book_a(), structure_llm())
         self.assertEqual([e["anchor_page"] for e in r["outline_final"]], [2, 3, 4])
