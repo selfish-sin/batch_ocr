@@ -1,0 +1,3 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": "CONTEXT.md", "reason": "项目引擎路由/质量门/硅基流动下线背景（坑点80、11-26状态）"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "评测脚本错误分类不裸抛，遵循项目错误处理规范"}
