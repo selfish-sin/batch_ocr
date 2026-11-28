@@ -1,6 +1,6 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
-import os, sys, json, subprocess, threading, time, re, sqlite3
+import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
@@ -796,6 +796,24 @@ def _history_ro_connection(db_path):
     return con
 
 
+def _history_where(query="", status="全部"):
+    """搜索/状态筛选的唯一 WHERE 构造；台账分页与 CSV 导出共用，避免口径漂移。"""
+    where, params = [], []
+    q = (query or "").strip().lower()
+    if q:
+        where.append("(lower(filename) LIKE ? OR lower(path) LIKE ?)")
+        params.extend([f"%{q}%", f"%{q}%"])
+    target = _HISTORY_STATUS_MAP.get(status)
+    if target:
+        # 筛选按总体 status，与行契约一致；pending/processing 同归待处理
+        if target == "pending":
+            where.append("status IN ('pending','processing')")
+        else:
+            where.append("status=?")
+            params.append(target)
+    return ((" WHERE " + " AND ".join(where)) if where else ""), params
+
+
 def history_read_ledger(db_path, query="", status="全部", page=1,
                         page_size=HISTORY_PAGE_SIZE):
     """只读查 files 表 → (台账行列表, 命中数, 总书数)。
@@ -804,20 +822,7 @@ def history_read_ledger(db_path, query="", status="全部", page=1,
     """
     con = _history_ro_connection(db_path)
     try:
-        where, params = [], []
-        q = (query or "").strip().lower()
-        if q:
-            where.append("(lower(filename) LIKE ? OR lower(path) LIKE ?)")
-            params.extend([f"%{q}%", f"%{q}%"])
-        target = _HISTORY_STATUS_MAP.get(status)
-        if target:
-            # 筛选按总体 status，与行契约一致；pending/processing 同归待处理
-            if target == "pending":
-                where.append("status IN ('pending','processing')")
-            else:
-                where.append("status=?")
-                params.append(target)
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        clause, params = _history_where(query, status)
         matched = int(con.execute(
             "SELECT COUNT(*) FROM files" + clause, params).fetchone()[0])
         total_all = int(con.execute("SELECT COUNT(*) FROM files").fetchone()[0])
@@ -845,6 +850,64 @@ def history_read_logs(db_path, file_id, limit=20):
         return [dict(r) for r in rows]
     finally:
         con.close()
+
+
+# ── 处理历史导出：只读全量行 → UTF-8 BOM CSV 工作清单 ───────────
+HISTORY_EXPORT_HEADER = (
+    "书名", "来源绝对路径", "产出文件", "识别状态", "生成状态",
+    "页数", "批次", "更新时间", "失败原因",
+)
+
+
+def history_read_export_rows(db_path: str, query: str = "",
+                             status: str = "全部") -> list[dict]:
+    """只读查全部命中行（不分页、不截断失败原因）→ dict 列表。"""
+    con = _history_ro_connection(db_path)
+    try:
+        clause, params = _history_where(query, status)
+        rows = con.execute(
+            "SELECT id, path, filename, status, total_pages, processed_pages, "
+            "error_msg, stage_status, batch_id, updated_at FROM files" + clause +
+            " ORDER BY updated_at DESC", params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def history_export_row(row: dict, output_root: str,
+                       index_path: str) -> list[str]:
+    """台账行 / files 原始行 / 旧批次行 → CSV 一行（产出路径只读解析）。"""
+    is_db_row = "filename" in row
+    base = history_row_from_file(row) if is_db_row else row
+    source = base.get("source_path") or ""
+    output_path = ""
+    if not is_db_row or row.get("status") != "旧批次":
+        info = history_output_info(index_path, source)
+        if not info["warning"] and info["output_name"]:
+            candidates = history_output_paths(
+                output_root, info["output_name"], info["formats"])
+            output_path = next((p for p in candidates if os.path.isfile(p)), "")
+    # 界面列的失败原因截到 60 字；导出必须给下游完整原文，不能截。
+    reason = ((row.get("error_msg") or "").strip() if is_db_row
+              else (base.get("reason") or ""))
+    return [
+        base.get("title") or "", source, output_path,
+        _history_state_label(base.get("recognize_state") or "—"),
+        _history_state_label(base.get("output_state") or "—"),
+        base.get("pages") or "—", base.get("batch") or "—",
+        base.get("time") or "", reason,
+    ]
+
+
+def history_export_csv_text(records: list[list[str]]) -> str:
+    """CSV 正文（表头 + 行，CRLF）；BOM 由调用方写文件时用 utf-8-sig 加。"""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(HISTORY_EXPORT_HEADER)
+    for record in records or []:
+        writer.writerow(["" if value is None else str(value) for value in record])
+    return buf.getvalue()
 
 
 def completed_db_paths(db_path):

@@ -2,6 +2,8 @@
 
 数据来自 output/batch_ocr.db 的 files 表；本测试只用临时库，绝不碰真实库。
 """
+import csv
+import io
 import json
 import os
 import sqlite3
@@ -260,3 +262,103 @@ def test_state_labels_chinese():
     assert gui._history_state_label("error") == "失败"
     assert gui._history_state_label("—") == "—"
     assert gui._history_state_label("识别 + 生成") == "识别 + 生成"
+
+
+# ── CSV 导出（只读全量行 + 契约）─────────────────────────
+def test_export_header_nine_columns():
+    assert len(gui.HISTORY_EXPORT_HEADER) == 9
+    assert gui.HISTORY_EXPORT_HEADER[0] == "书名"
+    assert gui.HISTORY_EXPORT_HEADER[-1] == "失败原因"
+
+
+def test_export_row_keeps_full_reason(tmp_path):
+    long_reason = "云端解析失败：" + "细节" * 60
+    row = gui.history_export_row(
+        _file_row(error_msg=long_reason), str(tmp_path),
+        str(tmp_path / "none-index.json"))
+    assert row[8] == long_reason
+    assert len(row) == len(gui.HISTORY_EXPORT_HEADER)
+    assert row[0] == "伤寒论.pdf"
+    assert row[1] == "D:\\books\\中医\\伤寒论.pdf"
+    assert row[2] == ""              # 索引缺失 → 产出列留空，不能编路径
+    assert row[3:5] == ["完成", "完成"]
+
+
+def test_export_row_resolves_output_from_ownership_index(tmp_path):
+    src = "D:\\books\\中医\\伤寒论.pdf"
+    index = tmp_path / ".output-ownership" / "index.json"
+    index.parent.mkdir(parents=True)
+    index.write_text(json.dumps({src: {"stem": "伤寒论",
+                                       "formats": {"md": {}, "txt": {}}}}),
+                     encoding="utf-8")
+    md = tmp_path / "books" / "markdown" / "伤寒论.md"
+    md.parent.mkdir(parents=True)
+    md.write_text("正文", encoding="utf-8")
+    row = gui.history_export_row(
+        _file_row(), str(tmp_path), str(index))
+    assert row[2] == str(md)
+
+
+def test_export_row_legacy_uses_stored_fields(tmp_path):
+    entry = gui.history_legacy_rows([{
+        "time": "2026-11-10 12:00:00", "input": "D:\\books\\旧书.pdf",
+        "status": "完成"}])[0]
+    row = gui.history_export_row(entry, str(tmp_path), str(tmp_path / "no.json"))
+    assert row[0] == "旧书.pdf"
+    assert row[5] == "—" and row[6] == "旧批次"
+    assert row[8] == "完成"
+    assert row[2] == ""
+
+
+def test_export_csv_escapes_and_uses_crlf():
+    text = gui.history_export_csv_text([
+        ["书,甲.pdf", "D:\\a\"b\\书.pdf", "带\n换行", "", None],
+    ])
+    assert "\r\n" in text and text.count("\r\n") == 2
+    parsed = list(csv.reader(io.StringIO(text)))
+    assert parsed[0] == list(gui.HISTORY_EXPORT_HEADER)
+    assert parsed[1][0] == "书,甲.pdf"
+    assert parsed[1][1] == 'D:\\a"b\\书.pdf'
+    assert parsed[1][2] == "带\n换行"
+    assert parsed[1][3:] == ["", ""]
+
+
+def test_export_csv_empty_has_header_only():
+    parsed = list(csv.reader(io.StringIO(gui.history_export_csv_text([]))))
+    assert parsed == [list(gui.HISTORY_EXPORT_HEADER)]
+
+
+def test_export_csv_bom_when_written(tmp_path):
+    path = tmp_path / "books.csv"
+    path.write_text(gui.history_export_csv_text([]), encoding="utf-8-sig")
+    assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_export_rows_share_page_filter(ledger_db):
+    """导出与页面用同一个 WHERE：全量命中行必须与台账命中数一致。"""
+    for status in ("全部", "失败", "待处理", "完成"):
+        page_rows, matched, _ = gui.history_read_ledger(ledger_db, status=status)
+        export_rows = gui.history_read_export_rows(ledger_db, status=status)
+        assert len(export_rows) == matched
+        assert {r["path"] for r in export_rows} >= {r["source_path"] for r in page_rows}
+    rows = gui.history_read_export_rows(ledger_db, query="本草", status="全部")
+    assert len(rows) == 2
+
+
+def test_export_rows_read_only_connection(ledger_db, monkeypatch):
+    calls = []
+    original = gui.sqlite3.connect
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gui.sqlite3, "connect", spy)
+    assert len(gui.history_read_export_rows(ledger_db)) == 4
+    assert calls and calls[0][1].get("uri") is True
+    assert "mode=ro" in calls[0][0][0]
+
+
+def test_export_rows_missing_db(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        gui.history_read_export_rows(str(tmp_path / "nope.db"))
