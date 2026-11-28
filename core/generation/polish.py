@@ -4,7 +4,7 @@ T4 逐页规整 + outline 缓存
      ② 全书内容 hash 做 outline 缓存 key（re-OCR 后自动失效，纯重输出命中）。
 
 设计约束（.zcode/plans/v2-refactor-final.md T4）：
-- 缓存 key = sha256(file_path + 每页 (page_num, content_hash) 序列)
+- 缓存 key = sha256(file_path + 每页 (page_num, content_hash) 序列 + 结构层配置指纹)
 - 缓存损坏/写失败都不得阻断出书（向后兼容 C10）
 """
 
