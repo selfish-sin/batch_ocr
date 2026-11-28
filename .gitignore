@@ -5,6 +5,9 @@ __pycache__/
 
 # 数据库
 *.db
+# SQLite WAL 附属文件（运行时产物，*.db 匹配不到）
+*.db-shm
+*.db-wal
 
 # 环境变量（含API Key，绝不能提交）
 .env
@@ -51,3 +54,13 @@ tools/epubcheck/*.jar
 # vendor：本地模型与推理运行时（体积大，绝不入 git；重建方式见 docs/CUDA_ENV.md）
 vendor/
 
+# SkillHub 安装的第三方技能：skills/*/config/api-keys.json 里是明文 Key，
+# 整个目录一律不入 git（重装：npx clawhub install <slug> --registry <url>）
+skills/
+# clawhub CLI 的本地状态/锁文件
+.clawhub/
+
+# 本机私有目录：安全沙箱产物 / 界面截图 / 编辑器配置（含本机路径与截图，不入库）
+.security/
+.screenshots/
+.vscode/
