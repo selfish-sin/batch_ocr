@@ -4862,7 +4862,8 @@ class BatchOCRGUI:
                         shown = ", ".join(models[:2])
                         if len(models) > 2:
                             shown += f" …共{len(models)}层"
-                        text = f" 结构恢复：{src_text}" + (f" · {shown}" if shown else "")
+                        head = f" 结构恢复：{src_text}" if src_text else " 结构恢复："
+                        text = head + (f" · {shown}" if shown else "")
                         self.root.after(0, lambda s=text: self.engine_var.set(s))
 
         elif stage == "跳过":
