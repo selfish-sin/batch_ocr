@@ -174,8 +174,10 @@ from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
 from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
-                               auto_lane_page_cap, group_files_by_card,
-                               norm_file_key, read_engine_manifest,
+                               auto_lane_page_cap, card_has_adapter,
+                               group_files_by_card,
+                               norm_file_key, primary_card_problem,
+                               read_engine_manifest,
                                ready_auto_pool, resolve_card_for)
 from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
@@ -3161,6 +3163,15 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     # --- Resolve primary ---
     primary = None
     primary_id = "none"
+    _card_problem, _card_reason = primary_card_problem(card_id, engine_map)
+    if _card_problem == "no_adapter":
+        # 指定了一张「只存在卡片、没有适配器」的卡（如自建 u2-ocr）：
+        # 旧行为是静默退回本地 PaddleOCR，界面与统计还顶着那张卡的名字
+        # （2026-11-29 实测：整批实际在跑本地，用户以为在用云端）。
+        # 宁可启动即失败并点名，也不静默换引擎。
+        raise ValueError(_card_reason)
+    if _card_problem == "not_built":
+        logger.warning("%s，本次识别退回本地兜底", _card_reason)
     if card_id in engine_map:
         primary_id, primary = engine_map[card_id]
     elif paddle_engine is not None:
@@ -3672,6 +3683,9 @@ def main():
     except ValueError as exc:
         logger.error("Invalid OCR model configuration: %s", exc)
         p.error(str(exc))
+        # 卡片没有适配器 / 卡 id 无效时不能再往下走：继续执行会带着
+        # 未赋值的 ocr 崩溃（旧代码只打日志），也会让人误以为批次正常。
+        sys.exit(2)
     # 主 router 复用给同卡片的 lane，避免重复构建本地引擎
     _ROUTER_CACHE[args.primary or args.ocr_card or "__default__"] = ocr
 
@@ -3831,14 +3845,20 @@ def main():
                 # 动态取书：不预分配。行级手选的书固定给该卡片，其余留在
                 # 清单里等某条 lane 空出来（resolved 的卡为 None）。
                 _card = _manifest_card
-                if _card and _fid:
-                    db.set_file_engine(_fid, _card)
             else:
                 _db_card = db.get_file_engine(_fid) if _fid else None
                 _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
                          if (lanes_mode or _db_card) else None)
-                if _card and _fid:
-                    db.set_file_engine(_fid, _card)
+            # 没有适配器的卡（自建卡 / 引擎已删）：不能静默让它落到本地兜底，
+            # 否则这本书实际跑的是 PaddleOCR、账却记在那张卡上。
+            # 点名告警后按本批默认引擎处理（行级选择在这一本上不生效）。
+            if _card and not card_has_adapter(_card):
+                print(f"   [!] 卡片 {_card} 没有 OCR 适配器，本书改按本批引擎处理",
+                      flush=True)
+                logger.warning("行级选卡 %s 无适配器，本书改按默认引擎", _card)
+                _card = None
+            if _card and _fid:
+                db.set_file_engine(_fid, _card)
             resolved.append((_fp, _card))
     except Exception as e:
         logger.warning("写入批次标识/按书选模型失败（不影响处理）: %s", e)

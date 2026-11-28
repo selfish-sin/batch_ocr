@@ -447,6 +447,44 @@ AUTO_POOL_ORDER = (
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
 AUTO_DOCUMENT_CARDS = ("mineru-ocr", "mineru")
 
+# 有真实适配器的卡片 id = main._create_ocr_router 的 engine_map 里会出现的键。
+# ★这是「能不能跑」的唯一判据：卡片只存在于 model_cards.json 不代表可用。
+# 2026-11-29 实测：用户自建卡 u2-ocr（custom_1795848732）有 Key、下拉里能选，
+# 但 engine_map 查不到 → 静默退回本地 PaddleOCR，界面和统计还显示那张卡。
+# 加引擎时必须同步：main._create_ocr_router 的注册 + 这里 + GUI 测试分支。
+ADAPTER_CARDS = frozenset({
+    "auto-ocr", "auto",          # 编排层（AutoDispatchEngine），不是具体引擎
+    "mineru-ocr",                # 文档级云端
+    "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
+    "xiaomi-ocr", "paddleocr", "rapid-ocr",      # 本地
+})
+
+
+def card_has_adapter(card_id: str) -> bool:
+    """该卡片 id 是否有引擎适配器（能否真的拿来识别）。"""
+    return str(card_id or "").strip() in ADAPTER_CARDS
+
+
+def primary_card_problem(card_id: str, built_ids) -> Tuple[str, str]:
+    """指定卡片能否当主引擎：``(问题类型, 说明)``，可解析时返回 ``("", "")``。
+
+    两类问题要分开，处置完全不同：
+    - ``no_adapter``：卡片只存在于 model_cards.json，代码里没有引擎实现。
+      以前会静默退回本地 PaddleOCR（界面/统计仍显示那张卡），必须启动即失败。
+    - ``not_built``：有实现但这次没构建成功（缺 Key / 依赖缺失）。
+      保留原降级行为，但调用方必须显式告警，不能让人以为在用那张卡。
+    """
+    cid = str(card_id or "").strip()
+    built = {str(x) for x in (built_ids or [])}
+    if not cid or cid in built or cid in ("auto-ocr", "auto"):
+        return "", ""
+    if not card_has_adapter(cid):
+        # 只列卡片 id（engine_map 里还有 engine_id 别名，列出来会让人更困惑）
+        choices = sorted(x for x in built if x in ADAPTER_CARDS)
+        return "no_adapter", (
+            f"卡片 {cid!r} 没有 OCR 适配器，不能作为识别引擎"
+            f"（可用: {', '.join(choices) or '无'}）")
+    return "not_built", f"卡片 {cid!r} 的引擎未构建成功（缺 Key/依赖）"
 # 逐页云单本页数上限：超过就不分给它（大书留给文档级云）。
 # 300 页按逐页 2~3s/页 ≈ 10~15 分钟，与 MinerU 一本中等书同量级；
 # 再大就会把整批完成时间拖在这条逐页 lane 上。

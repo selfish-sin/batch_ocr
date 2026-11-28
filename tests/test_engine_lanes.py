@@ -7,12 +7,15 @@ import threading
 import time
 import unittest
 
-from core.engine_lanes import (AUTO_LANE_PAGE_CAP, AutoBookQueue, DocumentWindow,
+from core.engine_lanes import (ADAPTER_CARDS, AUTO_LANE_PAGE_CAP, AUTO_POOL_ORDER,
+                               AutoBookQueue, DocumentWindow,
                                OutputPool, PauseController, WindowRegistry,
                                WindowStopped, assign_books_to_engines,
                                auto_card_ready, auto_lane_page_cap,
-                               auto_pool_cards, group_files_by_card,
-                               norm_file_key, read_engine_manifest,
+                               auto_pool_cards, card_has_adapter,
+                               group_files_by_card,
+                               norm_file_key, primary_card_problem,
+                               read_engine_manifest,
                                ready_auto_pool, resolve_card_for)
 
 
@@ -316,6 +319,31 @@ class AutoDispatchTests(unittest.TestCase):
             {"big.pdf": 900, "small.pdf": 40})
         self.assertEqual(mapping[norm_file_key("big.pdf")], "mineru-ocr")
         self.assertEqual(mapping[norm_file_key("small.pdf")], "xf-ocr")
+
+
+class CardAdapterTests(unittest.TestCase):
+    """卡片有没有适配器：细分「静默退回本地」与「缺 Key 降级」两种情形。"""
+
+    def test_pool_cards_all_have_adapters(self):
+        self.assertTrue(set(AUTO_POOL_ORDER) <= ADAPTER_CARDS,
+                        "自动分发池里的卡必须有适配器，否则会静默跑本地")
+
+    def test_custom_card_has_no_adapter(self):
+        """自建卡只存在于 model_cards.json（2026-11-29 u2-ocr 事故）。"""
+        self.assertFalse(card_has_adapter("custom_1795848732"))
+        self.assertFalse(card_has_adapter("u2-ocr"))
+        self.assertTrue(card_has_adapter("deepseek-ocr"))
+        self.assertTrue(card_has_adapter("auto-ocr"))
+
+    def test_primary_problem_distinguishes_causes(self):
+        built = ["mineru-ocr", "deepseek-ocr"]
+        self.assertEqual(primary_card_problem("custom_1795848732", built)[0],
+                         "no_adapter")
+        # 有实现但这次没构建成功（缺 Key）：降级但不报错
+        self.assertEqual(primary_card_problem("xf-ocr", built)[0], "not_built")
+        self.assertEqual(primary_card_problem("mineru-ocr", built), ("", ""))
+        # 编排层不靠 engine_map 注册
+        self.assertEqual(primary_card_problem("auto-ocr", built), ("", ""))
 
 
 class AutoBookQueueTests(unittest.TestCase):
