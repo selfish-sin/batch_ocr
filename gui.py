@@ -451,10 +451,12 @@ def _is_unisound_async_endpoint(base_url, card=None):
 # 云知声 base_resp.status_code → (是否可用, 标题, 处置建议)。
 # 100105 来自 2026-11-29 实测（上传成功、建任务被拒：模型未开通）。
 _UNISOUND_CODE_HINTS = {
-    100001: (False, "❌ 参数错误（100001）", "请求参数不被接受：核对 model（u2-ocr）与 file_id"),
+    100001: (False, "❌ 参数错误（100001）", "请求参数不被接受：核对 model（u2-flash）与 file_id"),
     100101: (False, "❌ 鉴权失败（100101）", "Key 无效或已过期：去控制台重新生成"),
+    100104: (False, "❌ 账户欠费（100104）",
+             "额度用尽/欠费：去 https://maas.unisound.com/admin/finance/overview 充值后重试"),
     100105: (False, "❌ 模型未开通（100105）",
-             "这个 Key 没有 u2-ocr 权限：去云知声控制台开通该模型后重试"),
+             "这个 Key 没有该模型权限：本账号可用 u2-flash（u2-ocr/u2 需单独开通）"),
     100301: (False, "❌ 路径错误（100301）",
              "接口路径不对：Base URL 应是 https://maas-api.unisound.com/v1"),
     100501: (True, "⚠ 触发限流（100501）", "Key 有效，但 RPM 超限：稍后重试"),
@@ -3645,8 +3647,9 @@ class BatchOCRGUI:
         # 卡片存在 ≠ 能跑：main 的 engine_map 只认有适配器的卡，其余会静默退回
         # 本地 PaddleOCR（2026-11-29 u2-ocr 实测）。启动前直接拦下并点名。
         from core.engine_lanes import card_has_adapter
-        if not card_has_adapter(primary):
-            _name = (self._find_card(primary, "visual") or {}).get("name") or primary
+        _pri_card = self._find_card(primary, "visual") or {}
+        if not card_has_adapter(primary, _pri_card):
+            _name = _pri_card.get("name") or primary
             messagebox.showerror(
                 "引擎不可用",
                 f"「{_name}」这张卡没有 OCR 适配器，不能作为本批引擎。\n\n"
@@ -9426,7 +9429,7 @@ class BatchOCRGUI:
             lines.append(f"   模型: {model_id}")
             try:
                 from core.engine_lanes import card_has_adapter
-                if not card_has_adapter(card.get("id")):
+                if not card_has_adapter(card.get("id"), card):
                     lines.append("   ⚠ 这张卡没有引擎适配器：测试通过也不能用于识别")
             except Exception:
                 pass
@@ -9517,13 +9520,14 @@ class BatchOCRGUI:
                 return
 
             root = _api_root(base_url)
-            model = (model_id or "u2-ocr").strip() or "u2-ocr"
+            # 模型 id 必须是账号开通的那个（本账号 u2-flash 可用，u2-ocr/u2 返回 100105）
+            model = (model_id or "u2-flash").strip() or "u2-flash"
             lines = [f"🔍 {card['name']} 连接测试（云知声异步文档解析）", ""]
             lines.append(f"   上传: {root}/files/upload")
             lines.append(f"   建任务: {root}/files/parser/tasks")
             lines.append(f"   模型: {model}")
-            if not card_has_adapter(card.get("id")):
-                lines.append("   ⚠ 这张卡目前没有引擎适配器：即使接口通，也还不能用于识别")
+            if not card_has_adapter(card.get("id"), card):
+                lines.append("   ⚠ 这张卡还没有绑定引擎（extra.engine），即使接口通也不能用于识别")
             lines.append("")
             headers = {"Authorization": f"Bearer {api_key}"}
             ok = False
