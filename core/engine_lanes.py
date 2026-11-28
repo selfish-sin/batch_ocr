@@ -441,6 +441,7 @@ AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
     "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
     "modelbest-ocr",     # 逐页，MiniCPM-OCR
+    "deepseek-ocr",      # 逐页，硅基流动 DeepSeek-OCR（11-28 复评 p50 3.3s / p95 7.3s）
 )
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
@@ -456,7 +457,7 @@ AUTO_LANE_PAGE_CAP = 300
 # 注意它们的实际代价还包括「挂住时整页等满超时」，所以权重只增不减。
 _AUTO_SPEED_WEIGHT = {
     "mineru-ocr": 1.0, "mineru": 1.0,
-    "xf-ocr": 4.0, "modelbest-ocr": 5.0,
+    "xf-ocr": 4.0, "modelbest-ocr": 5.0, "deepseek-ocr": 4.0,
     "xiaomi-ocr": 6.0, "paddleocr": 20.0, "rapid-ocr": 30.0,
 }
 
@@ -497,6 +498,7 @@ _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
+    "deepseek-ocr": ("SILICONFLOW_EVAL_KEY",),
 }
 
 

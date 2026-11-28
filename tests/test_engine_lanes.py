@@ -286,10 +286,10 @@ class AutoDispatchTests(unittest.TestCase):
             "顺位必须是 MinerU → 讯飞 → ModelBest")
 
     def test_default_pool_order_is_quality_first(self):
-        """3 家云按质量排位（硅基流动 2026-11-26 下线后）。"""
+        """4 家云按质量排位（旧 siliconflow 下线，11-28 加 DeepSeek-OCR）。"""
         self.assertEqual(
             auto_pool_cards(max_lanes=10),
-            ["mineru-ocr", "xf-ocr", "modelbest-ocr"])
+            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "deepseek-ocr"])
 
     def test_retired_siliconflow_never_enters_pool(self):
         """硅基流动已下线：即使旧配置/旧卡片还在，也不能再进 lane 池。"""

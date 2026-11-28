@@ -41,8 +41,21 @@ ocr:
       pending_abort_seconds: 300
     # ── 可插拔云引擎（Agent B 新增；Key 只认 .env，缺 Key 自动跳过）──
     # 逐页引擎，由 core/extra_engines.py 按开关 + 环境变量构建。
-    # ★siliconflow（硅基流动）已于 2026-11-26 下线：60s 读超时 + 冷却 + 熔断，
-    #   它接的书会被路由甩给本地逐页兜底，整批拖成龟速。配置段一并删除。
+    # ★旧 siliconflow 逐页引擎已于 2026-11-26 下线：60s 读超时 + 冷却 + 熔断。
+    #   2026-11-28 复评后改用同平台的 deepseek-ai/DeepSeek-OCR（p50 3.3s / p95 7.3s）。
+    # ── 硅基流动 DeepSeek-OCR（逐页，OpenAI 兼容 /chat/completions）──
+    # Key 只认 .env 的 SILICONFLOW_EVAL_KEY（新 Key，评测验证可用），缺 Key 自动跳过。
+    # prompt 必须显式给 Free OCR.：适配器默认 "OCR:" 与评测口径不符。
+    deepseek:
+      enabled: true
+      api_key_env: SILICONFLOW_EVAL_KEY
+      base_url: "https://api.siliconflow.cn/v1/chat/completions"
+      model: "deepseek-ai/DeepSeek-OCR"
+      prompt: "<image>\nFree OCR."
+      rpm: 60
+      request_timeout: 60
+      max_image_side: 2200
+      strip_marks: true
     modelbest:
       enabled: true
       api_key_env: MODELBEST_API_KEY
@@ -64,14 +77,14 @@ ocr:
     auto_dispatch:
       # 云端文档级顺位（只有 MinerU）。
       document_order: ["mineru-ocr"]
-      # 书级并发的候选引擎：**3 家云按质量排位**（用户 2026-11-26 指定）。
+      # 书级并发的候选引擎：**4 家云按质量排位**（用户 11-26 定 3 家，11-28 加 DeepSeek-OCR）。
       # 语义：每条 lane 各领一本同时跑；谁先跑完谁领下一本（动态取书）。
       # 每一家内部仍「一收一出」——同账号在飞任务数由上面的 max_inflight
       # （界面「同时上传」）统一封顶。
       # 大书（>300 页）优先给文档级云；只有队列里剩下的全是这种书时，
       # 空闲的逐页 lane 才兜底领一本——保证每家云都有活干、不空转。
       # 某家云端临时故障就把它从这行删掉；缺 Key / 冷却中的卡运行期还会自动跳过。
-      lane_order: ["mineru-ocr", "xf-ocr", "modelbest-ocr"]
+      lane_order: ["mineru-ocr", "xf-ocr", "modelbest-ocr", "deepseek-ocr"]
       # 书级并发上限：选 auto-ocr 时最多同时跑几本（界面「同时跑几本书」）。
       # 实际并发 = min(界面上限, 可用引擎数)；池里只有一家时退回单卡模式。
       max_lanes: 4

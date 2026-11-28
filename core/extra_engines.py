@@ -1,13 +1,14 @@
-"""可插拔云引擎工厂：从 config.yaml 构建 ModelBest 适配器。
+"""可插拔云引擎工厂：从 config.yaml 构建逐页云适配器。
 
 契约（与 Agent A 约定）：
     build_extra_engines(cfg) -> dict[str, Any]   # key = engine_id
 - `cfg` 可传 `ocr.engines` 映射，也可传完整配置（自动下钻到 `ocr.engines`）。
 - 缺 Key（环境变量为空）或 `enabled: false` 时不构建，返回空/跳过，**不抛异常**。
-- engine_id 固定为 `modelbest`，落库统计按这个名字聚合。
+- engine_id 落库统计按这个名字聚合。
 
-★硅基流动（siliconflow）已于 2026-11-26 下线：单页请求 60s 读超时 → 冷却 →
-熔断 → 整本被路由甩给本地逐页兜底，留着只会拖慢每一批。
+★旧 siliconflow 逐页引擎 2026-11-26 因 60s 读超时 → 冷却 → 熔断下线；
+2026-11-28 复评后以同平台的 deepseek-ai/DeepSeek-OCR 重新接入（engine_id=`deepseek`，
+p50 3.3s / p95 7.3s），复用 OpenAICompatOCREngine，不新造适配器。
 
 Key 只从环境变量读，绝不写进 json/yaml。
 """
@@ -19,6 +20,7 @@ import os
 from typing import Any, Dict, Optional
 
 from core.modelbest_ocr import ModelBestOCREngine
+from core.openai_compat_ocr import OpenAICompatOCREngine
 
 logger = logging.getLogger(__name__)
 
@@ -67,5 +69,32 @@ def build_extra_engines(cfg: Dict[str, Any],
                 )
             except Exception as exc:
                 logger.error("ModelBest OCR 构建失败: %s", exc, exc_info=True)
+
+    # ── DeepSeek-OCR（硅基流动，逐页 OpenAI 兼容）──
+    ds_cfg = engines_cfg.get("deepseek") or {}
+    if isinstance(ds_cfg, dict) and ds_cfg and ds_cfg.get("enabled", True):
+        env_name = ds_cfg.get("api_key_env") or "SILICONFLOW_EVAL_KEY"
+        api_key = (os.getenv(env_name) or "").strip()
+        if not api_key:
+            logger.info("DeepSeek-OCR 未配置 %s，跳过", env_name)
+        else:
+            try:
+                out["deepseek"] = OpenAICompatOCREngine(
+                    engine_id="deepseek",
+                    api_key=api_key,
+                    api_key_env=env_name,
+                    base_url=ds_cfg.get("base_url") or "",
+                    model=ds_cfg.get("model") or "deepseek-ai/DeepSeek-OCR",
+                    prompt=ds_cfg.get("prompt") or "<image>\nFree OCR.",
+                    max_tokens=int(ds_cfg.get("max_tokens", 4096) or 4096),
+                    max_image_side=int(ds_cfg.get("max_image_side", 2200) or 2200),
+                    rpm=float(ds_cfg.get("rpm", 60) or 60),
+                    request_timeout=float(ds_cfg.get("request_timeout", 60) or 60),
+                    strip_marks=bool(ds_cfg.get("strip_marks", True)),
+                    max_inflight=max_inflight,
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                logger.error("DeepSeek-OCR 构建失败: %s", exc, exc_info=True)
 
     return out

@@ -3139,7 +3139,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         from core.extra_engines import build_extra_engines
         # 卡片 id 带 -ocr 后缀，engine_id 不带：落库统计用 engine_id，
         # 主引擎解析用 card_id，两个键都注册到 engine_map。
-        _extra_card_keys = {"modelbest": "modelbest-ocr"}
+        _extra_card_keys = {"modelbest": "modelbest-ocr", "deepseek": "deepseek-ocr"}
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,
                 cloud_inflight=cloud_inflight_val) or {}).items():

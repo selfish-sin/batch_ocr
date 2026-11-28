@@ -6769,8 +6769,9 @@ class BatchOCRGUI:
                    # 2026-11-26 下线：AI Studio 云端随机 500（同日 43 job 仅 4 成功），
                    # 客户端无重试即整块丢弃，已从引擎/卡片/配置移除
                    "paddle-cloud",
-                   # 2026-11-26 下线：api.siliconflow.cn 单页 60s 读超时 → 冷却 →
-                   # 熔断，接到的书会被甩给本地逐页兜底，整批拖成龟速
+                   # 2026-11-26 下线：api.siliconflow.cn 旧逐页引擎单页 60s 读超时 →
+                   # 冷却 → 熔断，接到的书会被甩给本地逐页兜底，整批拖成龟速。
+                   # 注意：11-28 复评后接入的 deepseek-ocr 走新 id，不在此退役名单。
                    "siliconflow-ocr"}
         cards["visual_cards"] = [
             c for c in cards["visual_cards"]
