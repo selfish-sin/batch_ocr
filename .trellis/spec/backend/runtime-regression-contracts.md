@@ -92,6 +92,7 @@ for pn, img in pdf_to_images(path, only_pages=targets):
 
 ### 2. Signatures
 - `gui.card_display_options(cards, pool_key="visual_cards", max_label=16) -> list[tuple[str, str]]`：`[(显示名, card_id)]`。
+- `gui.slot_id_for_label(label_maps, slot_key, label) -> str`：从当前映射解析 card_id，未命中返回空串。
 - `core.generation.providers.struct_signature(layers: list[LLMLayer]) -> str`：配置指纹（sha256）。
 - `core.generation.polish.compute_cache_key(file_path, page_blocks, structure_signature="") -> str`：第三参可选，默认空串保持旧行为。
 - `pipeline.generate` 的 `llm` stage 事件新增 `structure_source`（`cache|llm|none`）与 `active_models`（`名称(模型)` 列表，脱敏）。
@@ -99,6 +100,7 @@ for pn, img in pdf_to_images(path, only_pages=targets):
 ### 3. Contracts
 - 工作槽位 `slot_vars` 恒存 **card id**（slots / `--ocr-card` / manifest 契约）；Combobox 的 `textvariable` 用独立 label var + `{label: id}` 映射，选中后映射回 id 写入 `slot_vars`。
 - 显示名取 `card.name or card.id`，重名追加 ` [id]` 后缀；改名后 `_render_card_pools()` 必须刷新映射。id 不在选项里（卡片删除）时保留原 id，不静默改选。
+- **Gotcha（审查发现）**：`_render_card_pools()` 刷新时重建 `{label: id}` dict 对象，事件回调若用默认参数捕获初始 dict，卡片池增删后新增卡片会解析成空串、槽位静默不更新。解析必须走 `gui.slot_id_for_label(label_maps, slot_key, label)` 在运行时读当前映射，**不可捕获 dict 对象**。
 - 缓存指纹只取 `base_url/model/temperature/reasoning_effort/max_tokens` 与层顺序；**绝不含 api_key**（不入缓存文件名/日志），也不含 `name`（改显示名不该失效缓存）。qpm/max_concurrent 只影响调度，不入指纹。
 - 配置变化 → 签名变化 → 旧 outline 缓存不命中，下轮重输出真实调 LLM；内容变化仍按原规则失效。`--force` 语义不变。
 - 测试替身（如 `[object()]` / `["L"]`）可能无 LLMLayer 属性：签名与 active_models 用 `getattr` 容错；但测试里两次 generate 必须处于同一 patch 作用域，否则第二次读真实配置、`cache_hit` 按设计变 False。
@@ -119,19 +121,24 @@ for pn, img in pdf_to_images(path, only_pages=targets):
 - Bad：换模型后仍命中旧 outline —— 成品章节沿用旧模型的判断，用户完全看不到差异。
 
 ### 6. Tests Required
-- `tests/test_gui_slot_labels.py`：显示名/id 回退、重名后缀、id 保真。
+- `tests/test_gui_slot_labels.py`：显示名/id 回退、重名后缀、id 保真；映射刷新后新增卡片仍能解析（闭包缺陷回归）。
 - `tests/generation/test_structure_signature.py`：逐字段断言 key 变化、api_key/name 不进 hash、占位对象不崩。
 - `tests/generation/test_structure_visibility.py`：`report` 与 `llm` 事件的 source/models；缓存命中、无层、none 三态。
 - `tests/generation/test_render_report.py`：缓存命中用例须在同 patch 内跑两次（配置一致）。
 
 ### 7. Wrong vs Correct
 ```python
-# Wrong: 下拉直接显示 id；缓存 key 只看内容 → 换模型仍命中旧 outline。
+# Wrong 1: 下拉直接显示 id；缓存 key 只看内容 → 换模型仍命中旧 outline。
 values = [c["id"] for c in cards["visual_cards"]]
 cache_key = compute_cache_key(file_path, blocks)
 
-# Correct: 显示名与存储 id 分离；指纹入 key；事件带来源与生效层。
+# Wrong 2: 事件回调捕获初始映射对象；卡片池刷新后新增卡片选中无效。
+def _on_selected(e, m=label2id):                 # m 永不更新
+    cid = m.get(label_var.get(), "")
+
+# Correct: 显示名与存储 id 分离；映射运行时查；指纹入 key；事件带来源与生效层。
 options = card_display_options(cards)            # [(label, id)]
+cid = slot_id_for_label(self.slot_label_maps, k, lv.get())  # 运行时读当前映射
 var.set(cid)                                     # slot_vars 仍存 id
 cache_key = compute_cache_key(file_path, blocks, struct_signature(layers))
 _emit(cb, {"stage": "llm", "structure_source": "llm",
