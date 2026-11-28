@@ -378,6 +378,15 @@ def card_display_options(cards, pool_key="visual_cards", max_label=16):
     return out
 
 
+def slot_id_for_label(label_maps, slot_key, label):
+    """选中显示名 → card_id；映射不存在/标签未命中返回空串。
+
+    单独成函数是为了让「映射刷新后仍能解析新卡片」可被纯函数测试覆盖——
+    事件回调里若捕获初始 dict，卡片池增删后新增卡片会解析失败（审查发现）。
+    """
+    return (label_maps or {}).get(slot_key, {}).get(label, "")
+
+
 # F4：LLM/引擎 error_type → 人话（日志分类呈现，用户是非工程师）
 _ERROR_TYPE_HUMAN = {
     "missing_api_key": "未配置 API Key",
@@ -7150,8 +7159,10 @@ class BatchOCRGUI:
                               state="readonly", width=26)
             cb.pack(side="left", padx=8)
 
-            def _on_selected(_e, k=slot_key, m=label2id, v=var):
-                cid = m.get(label_var.get(), "")
+            def _on_selected(_e, k=slot_key, v=var, lv=label_var):
+                # 运行时读当前映射：_render_card_pools 会在增删/改名卡片后
+                # 重建 dict，闭包捕获初始对象会漏掉新增卡片（审查发现）。
+                cid = slot_id_for_label(self.slot_label_maps, k, lv.get())
                 if cid:
                     v.set(cid)
                 self._save_cards()
@@ -7163,9 +7174,11 @@ class BatchOCRGUI:
             self.slot_combos[slot_key] = cb
 
             # 外部代码（fallback/删卡）改 slot_vars 时同步显示名
-            def _sync_label(*_a, v=var, lv=label_var, m=label2id):
+            # 同样运行时读当前映射（避免刷新后用到旧 dict）
+            def _sync_label(*_a, k=slot_key, v=var, lv=label_var):
                 cid = v.get()
-                lv.set(next((lab for lab, c in m.items() if c == cid), cid))
+                current = self.slot_label_maps.get(k, {})
+                lv.set(next((lab for lab, c in current.items() if c == cid), cid))
             var.trace_add("write", _sync_label)
 
             hint = tk.Label(row, text="", font=self._font(8), fg=T.WARN, anchor="w", bg=T.SURFACE)

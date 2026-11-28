@@ -2,7 +2,7 @@
 
 import unittest
 
-from gui import card_display_options
+from gui import card_display_options, slot_id_for_label
 
 
 class TestCardDisplayOptions(unittest.TestCase):
@@ -57,6 +57,32 @@ class TestCardDisplayOptions(unittest.TestCase):
         for expected_id in ("custom_1795848732", "mineru-ocr", "auto-ocr"):
             label = next(lab for lab, cid in opts if cid == expected_id)
             self.assertEqual(by_label[label], expected_id)
+
+
+class TestRefreshedLabelMapping(unittest.TestCase):
+    def test_new_card_after_refresh_is_resolvable(self):
+        """审查回归：映射字典被刷新后，新增卡片的显示名必须仍能解析出 id。
+
+        事件回调若捕获初始 dict（默认参数），刷新后新增卡片会解析成空串、
+        槽位静默不更新。
+        """
+        initial_maps = {"ocr": dict(card_display_options({"visual_cards": [
+            {"id": "old", "name": "旧卡"},
+        ]}))}
+        refreshed_maps = {"ocr": dict(card_display_options({"visual_cards": [
+            {"id": "old", "name": "旧卡"},
+            {"id": "new", "name": "新卡"},
+        ]}))}
+        # 模拟 _render_card_pools 重建 dict 对象
+        self.assertIsNot(initial_maps["ocr"], refreshed_maps["ocr"])
+        self.assertEqual(slot_id_for_label(initial_maps, "ocr", "新卡"), "")
+        self.assertEqual(slot_id_for_label(refreshed_maps, "ocr", "新卡"), "new")
+        self.assertEqual(slot_id_for_label(refreshed_maps, "ocr", "旧卡"), "old")
+
+    def test_missing_slot_or_label(self):
+        self.assertEqual(slot_id_for_label({}, "ocr", "任意"), "")
+        self.assertEqual(slot_id_for_label({"ocr": {}}, "ocr", "任意"), "")
+        self.assertEqual(slot_id_for_label(None, "ocr", "任意"), "")
 
 
 if __name__ == "__main__":
