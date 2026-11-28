@@ -47,10 +47,15 @@ def polish_page_blocks(page_blocks: list[dict]) -> list[dict]:
     return polished
 
 
-def compute_cache_key(file_path: str, page_blocks: list[dict]) -> str:
-    """全书内容 hash：文件路径 + 每页 (page_num, 内容 sha256) 序列。
+def compute_cache_key(file_path: str, page_blocks: list[dict],
+                      structure_signature: str = "") -> str:
+    """全书内容 hash：文件路径 + 每页 (page_num, 内容 sha256) 序列 + 结构层指纹。
 
-    纯重输出（内容未变）命中；re-OCR 后任一页内容变化即失效。
+    纯重输出（内容未变、结构层配置未变）命中；re-OCR 后任一页内容变化、
+    或结构层模型/端点/参数变化（signature 变化）即失效。
+
+    structure_signature 可选且默认空串——旧调用方（仅传内容）的 key 不变；
+    指纹由 providers.struct_signature 计算，绝不含 api_key。
     """
     h = hashlib.sha256()
     h.update(str(file_path).encode("utf-8"))
@@ -59,6 +64,7 @@ def compute_cache_key(file_path: str, page_blocks: list[dict]) -> str:
         content = (pb.get("content") or "")
         page_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         h.update(f"{pb.get('page_num')}:{page_hash}\n".encode("utf-8"))
+    h.update(structure_signature.encode("utf-8"))
     return h.hexdigest()
 
 

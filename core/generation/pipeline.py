@@ -27,7 +27,9 @@ from core.generation.polish import (
     polish_page_blocks,
     save_outline_cache,
 )
-from core.generation.providers import LLMCascade, load_struct_layers
+from core.generation.providers import (
+    LLMCascade, load_struct_layers, struct_signature,
+)
 from core.generation.render import pack_epub, render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
 
@@ -142,6 +144,8 @@ def generate(output_dir: str, filename: str, pages: list,
         "cache_hit": False,
         "quality": {},
         "llm_calls": [],
+        "structure_source": None,   # cache / llm / none —— 本次结构恢复的来源
+        "active_models": [],        # 脱敏的生效层「名称(模型)」列表
         "outline_final": [],
         "degradation": None,
         "chapters": [],
@@ -172,7 +176,15 @@ def generate(output_dir: str, filename: str, pages: list,
     # ── ② page_polish + 缓存 key ──
     t0 = time.time()
     blocks = polish_page_blocks(blocks)
-    cache_key = compute_cache_key(options.file_path or filename, blocks)
+    # 结构层配置在缓存 key 之前读一次：换模型/端点后旧 outline 不再命中。
+    # 实例在 ④ 复用，避免同一轮两次读文件拿到不同配置。
+    struct_layers = load_struct_layers()
+    cache_key = compute_cache_key(
+        options.file_path or filename, blocks, struct_signature(struct_layers))
+    # 脱敏展示：只取 name/model，绝不进 api_key（日志规范）
+    report["active_models"] = [
+        f"{l.display_name}({l.model})" for l in struct_layers
+    ]
     stages["polish"] = {"ms": int((time.time() - t0) * 1000), "pages": len(blocks)}
     _emit(progress_cb, {"type": "stage", "stage": "polish", "pages": len(blocks)})
 
@@ -203,7 +215,7 @@ def generate(output_dir: str, filename: str, pages: list,
     }
     if options.structure == "none":
         # 显式跳过 ④：直接走降级切章
-        pass
+        report["structure_source"] = "none"
     else:
         cached = load_outline_cache(options.cache_dir, cache_key)
         if not outline_cache_usable(cached):
@@ -223,13 +235,16 @@ def generate(output_dir: str, filename: str, pages: list,
             })
             # llm_calls 只记「本次运行」的调用——缓存命中 = 本次零调用（C2 口径）
             report["cache_hit"] = True
+            report["structure_source"] = "cache"
         else:
-            cascade = LLMCascade(load_struct_layers())
+            cascade = LLMCascade(struct_layers)
             if not cascade.layers:
                 # 未配置结构层：降级，不假装成品
                 structure["llm_calls"] = []
+                report["structure_source"] = "none"
             else:
                 ran_llm = True
+                report["structure_source"] = "llm"
                 rec_struct = recover_structure(book_title, evidence, blocks, cascade)
                 structure.update({
                     "llm_calls": rec_struct.get("llm_calls") or [],
@@ -257,7 +272,9 @@ def generate(output_dir: str, filename: str, pages: list,
                      "calls": len(structure["llm_calls"])}
     _emit(progress_cb, {"type": "stage", "stage": "llm",
                         "cache_hit": structure["cache_hit"],
-                        "calls": len(structure["llm_calls"])})
+                        "calls": len(structure["llm_calls"]),
+                        "structure_source": report["structure_source"],
+                        "active_models": report["active_models"]})
 
     # ── 书名定稿：LLM 书名（④ 副产物，零额外调用）优先，规则清洗版兜底 ──
     title_info = resolve_book_title(filename, structure.get("llm_book_title"))

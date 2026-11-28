@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -393,3 +394,22 @@ def load_struct_layers(model_cards_path: str | Path | None = None) -> list[LLMLa
         layers.append(LLMLayer(base_url=env_base, api_key=env_key,
                                model=env_model, name="env"))
     return layers
+
+
+def struct_signature(layers: list[LLMLayer]) -> str:
+    """结构层配置指纹：参与 outline 缓存 key，使换模型/端点后自动重跑。
+
+    只取真正影响 LLM 输出的字段（按层顺序）：base_url / model / temperature /
+    reasoning_effort / max_tokens。**绝不含 api_key**（不进缓存文件名、不泄露），
+    也不含 name（显示名改动不该让缓存失效）。qpm/max_concurrent 只影响调度、
+    不影响输出，同样不入指纹。
+    """
+    payload = [
+        {"base_url": l.base_url, "model": l.model,
+         "temperature": l.temperature, "reasoning_effort": l.reasoning_effort,
+         "max_tokens": l.max_tokens}
+        for l in layers
+    ]
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
