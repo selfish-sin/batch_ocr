@@ -1181,8 +1181,8 @@ class BatchOCRGUI:
         self.output_var_stage = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=False)
         self.force_ocr_var = tk.BooleanVar(value=False)
-        self.skip_done_var = tk.BooleanVar(value=True)   # 开始处理时自动跳过已完成
-        self._clear_task_btns = []   # 两处「清空清单」入口统一启停（处理中禁用）
+        self.skip_done_var = tk.BooleanVar(value=True)   # 开始时跳过库里已完成的书
+        self._clear_task_btns = []   # 用户清单标题行的「清空清单」（处理中禁用）
         # 并发三旋钮（与 main.py 命令行一一对应，绝不出现「调了不生效」的项）：
         #   cloud_inflight → --cloud-inflight   同一云端账号同时上传任务数
         #   workers        → --workers          同时处理几个文件
@@ -1810,7 +1810,8 @@ class BatchOCRGUI:
             side="left", padx=(6, 1))
         self._btn(r1, "添加文件夹", self.choose_folder, "ghost", icon="folder").pack(
             side="left", padx=1)
-        self._btn(r1, "清空", self._clear_files, "ghost", icon="trash").pack(side="left", padx=1)
+        self._btn(r1, "清空导入", self._clear_files, "ghost", icon="trash").pack(
+            side="left", padx=1)
 
         r2 = tk.Frame(body, bg=T.SURFACE); r2.pack(fill="x")
         tk.Label(r2, text="输出", width=4, anchor="e", bg=T.SURFACE, fg=T.MUTED,
@@ -1827,24 +1828,33 @@ class BatchOCRGUI:
         # 已导入文件列表（带 × 删除）
         self._build_file_list(body)
 
-        # 处理流程
+        # 开始前挑书：只在这一步过滤输入清单，和「重新跑/不用缓存」不是一回事。
+        skip_row = tk.Frame(body, bg=T.SURFACE)
+        skip_row.pack(fill="x", pady=(2, 0))
+        self.cb_skip_done = tk.Checkbutton(
+            skip_row, text="跳过库里已完成的书（开始前）",
+            variable=self.skip_done_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9),
+        )
+        self.cb_skip_done.pack(side="left")
+        tk.Label(skip_row,
+                 text="只在点「开始处理」时挑书，已识别且已出书的不再排进本批 · "
+                      "结算页「重新处理」不受影响",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                 anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
+
+        # 处理流程：只决定「跑哪几段」；「怎么跑」的开关放在「并发与重跑」。
         body = self._section(m, "处理流程", icon="flow")
         self.lbl_flow = tk.Label(
             body,
-            text="勾选本次要执行的环节。默认「文本识别 → 文档生成」就是完整出书流程；\n"
-                 "只想重新生成书稿（识别结果还在库里）就取消[文本识别]；\n"
-                 "PDF 明明能复制文字、却仍要强制走 OCR，才勾[强制 OCR]。",
+            text="勾选本次要执行的环节。默认两项都勾＝完整出书流程；\n"
+                 "只想重新生成书稿（识别结果还在库里）就取消[文本识别]。",
             bg=T.SURFACE, fg=T.INK_SOFT,
             font=self._font(9), justify="left", anchor="w",
         )
         self.lbl_flow.pack(anchor="w")
         self.custom_stage_frame = tk.Frame(body, bg=T.SURFACE)
-        self.cb_force_ocr = tk.Checkbutton(
-            self.custom_stage_frame, text="强制 OCR（跳过可复制文本）",
-            variable=self.force_ocr_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        )
         self.cb_recognize = tk.Checkbutton(
             self.custom_stage_frame, text="文本识别", variable=self.recognize_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
@@ -1855,66 +1865,50 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
-        # 三个勾选框常驻：原先「标准流程 / 自定义」两个模式只是同一组开关的
-        # 两种显隐——差别只有「能不能只跑一半」，却让人每次都要先想「我现在在哪个
-        # 模式」，而且「强制 OCR」在标准模式下还藏着看不见。合并后默认即全流程。
         self.custom_stage_frame.pack(fill="x", pady=(6, 0))
         self.cb_recognize.pack(side="left", padx=(0, 14))
-        self.cb_output.pack(side="left", padx=(0, 14))
-        self.cb_force_ocr.pack(side="left")
+        self.cb_output.pack(side="left")
 
-        # 「自动跳过已完成」独立一行：它管的是「整批开始前挑哪些书」，
-        # 与三个环节勾选项不是一回事，写在一起容易被当成环节选项。
-        skip_row = tk.Frame(body, bg=T.SURFACE)
-        skip_row.pack(fill="x", pady=(4, 0))
-        self.cb_skip_done = tk.Checkbutton(
-            skip_row, text="自动跳过已完成", variable=self.skip_done_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        )
-        self.cb_skip_done.pack(side="left")
-        # 同一行右端放第二个「清空清单」入口：点开始处理之前就能顺手清掉
-        # 上批堆在用户清单里的 done/error 行（与清单标题行那个共用方法）。
-        self.btn_clear_tasks_flow = self._btn(
-            skip_row, "清空清单", self._clear_task_list, "ghost", icon="trash")
-        self.btn_clear_tasks_flow.pack(side="right")
-        self._clear_task_btns.append(self.btn_clear_tasks_flow)
-        tk.Label(skip_row,
-                 text="库里已出完书的不再重复跑；文件挪过位置也能按同名认出 · "
-                      "结算页「重新处理」不受影响",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                 anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
-
-        # 输出与并发（左：产出 → 右：并发真旋钮 → 底部：本次生效）
-        # 照草图重排：原来四项输出横排、三个旋钮各占一整行，纵向过长且分不清
-        # 「哪一项会真的传给子进程」。现在左边只管产出，右边只管并发，
-        # 底部一条灰底把真正生效的值摊开。
-        body = self._section(m, "输出与并发", icon="download")
-        cols = tk.Frame(body, bg=T.SURFACE); cols.pack(fill="x", pady=(0, 2))
-        left = tk.Frame(cols, bg=T.SURFACE); left.pack(side="left", fill="y", anchor="n")
-        tk.Frame(cols, bg=T.LINE, width=1).pack(side="left", fill="y", padx=(12, 12))
-        right = tk.Frame(cols, bg=T.SURFACE)
-        right.pack(side="left", fill="both", expand=True)
-
-        tk.Label(left, text="产出", anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
+        # 产出格式：只决定交付什么文件，不掺杂重跑开关。
+        body = self._section(m, "产出格式", icon="download")
+        tk.Label(body, text="产出", anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
                  font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
-        for _text, _var, _pad, _cmd in (
-                ("Markdown", self.out_md_var, 0, None),
-                ("EPUB", self.out_epub_var, 0, None),
-                ("TXT", self.out_txt_var, 0, None),
-                ("AI 封面背景（默认关）", self.cover_ai_var, 0,
-                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get()))),
-                ("忽略缓存（重识别）", self.force_var, 4, None)):
+        for _text, _var, _cmd in (
+                ("Markdown", self.out_md_var, None),
+                ("EPUB", self.out_epub_var, None),
+                ("TXT", self.out_txt_var, None),
+                ("AI 封面背景（默认关）", self.cover_ai_var,
+                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get())))):
             tk.Checkbutton(
-                left, text=_text, variable=_var, anchor="w",
+                body, text=_text, variable=_var, anchor="w",
                 bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
                 activebackground=T.SURFACE, font=self._font(9),
                 command=_cmd,
-            ).pack(anchor="w", pady=(_pad, 0))
+            ).pack(anchor="w")
 
-        tk.Label(right, text="并发（每一项都会传给子进程）", anchor="w",
+        # 并发与重跑：两个重跑开关 + 三个真旋钮 + 一行「本次生效」。
+        body = self._section(m, "并发与重跑", icon="flow")
+        tk.Label(body, text="重跑开关（作用在本批要处理的书上）", anchor="w",
                  bg=T.SURFACE, fg=T.INK_SOFT,
                  font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
+        rerun = tk.Frame(body, bg=T.SURFACE); rerun.pack(fill="x")
+        self.cb_force_ocr = tk.Checkbutton(
+            rerun, text="强制 OCR（跳过可复制文本）", variable=self.force_ocr_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9))
+        self.cb_force_ocr.pack(side="left", padx=(0, 14))
+        tk.Checkbutton(
+            rerun, text="重新跑：不用缓存", variable=self.force_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9)).pack(side="left")
+        tk.Label(body, text="「重新跑」＝这次选中的书重新识别/生成，不复用已有结果；"
+                            "「强制 OCR」＝PDF 能复制文字也照样走 OCR。"
+                            "两个都不负责挑书——挑书在导入区的「跳过库里已完成的书」。",
+                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                 justify="left", anchor="w", wraplength=720).pack(
+                     anchor="w", pady=(2, 4))
+
+        right = body
 
         # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
         # 为什么这样排：用户原话「lane 是什么我不知道 / 改了一下午没效果」。
@@ -2040,7 +2034,7 @@ class BatchOCRGUI:
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
         # 标题行右侧：「快速清空」——跑完一批后清单里堆着 done/error 行，
-        # 逐行 × 只能删 pending，导入栏那个「清空」也只清输入路径。
+        # 逐行 × 只能删 pending，导入栏「清空导入」也只清输入路径。
         task_hdr = tk.Frame(left, bg=T.SURFACE)
         task_hdr.pack(fill="x")
         self._caption(task_hdr, "用户清单", "list").pack(side="left")
@@ -2731,7 +2725,7 @@ class BatchOCRGUI:
         if not self.input_var.get():
             messagebox.showerror("错误", "请先导入文件"); return
 
-        # 自动跳过已完成：只在「用户主动点开始处理」时挑书。结算页
+        # 跳过库里已完成的书：只在「用户主动点开始处理」时挑书。结算页
         # 「重新处理 / 重试未成功」带一次性绕过标志，_finish 的自动续跑
         # 也不再过滤（那批路径本来就是刚排进队列的）。
         override = getattr(self, "_force_no_skip_done", False)
@@ -2757,15 +2751,16 @@ class BatchOCRGUI:
                     f"（{'旧位置已失效，按同名跳过' if why == 'moved' else '路径完全一致'}）"
                     for p, why, _old in skipped)
                 self._append_log(
-                    f"自动跳过已完成 {len(skipped)} 本（识别+出书均完成）：\n"
+                    f"跳过库里已完成的书 {len(skipped)} 本（识别+出书均完成）：\n"
                     f"{detail}\n", "info")
                 self._update_status(
-                    f"自动跳过已完成 {len(skipped)} 本，本次处理 {len(kept)} 本")
+                    f"跳过库里已完成的书 {len(skipped)} 本，本次处理 {len(kept)} 本")
             if not kept:
                 messagebox.showinfo(
                     "没有需要处理的书",
                     f"导入的 {len(skipped)} 本都已完成，已跳过。\n"
-                    "要重跑：取消「自动跳过已完成」，或用结算页「重新处理」。")
+                    "要重跑：取消「跳过库里已完成的书（开始前）」或用结算页「重新处理」；"
+                    "已入队的书勾「重新跑：不用缓存」。")
                 return
 
         # 提交窗口：只把前 N 本交给子进程并锁定，其余留在清单里继续选模型。
@@ -3953,7 +3948,7 @@ class BatchOCRGUI:
     def _clear_task_list(self):
         """一键清空用户清单（含已完成/失败行）+ 导入栏残留。
 
-        导入栏那个「清空」只清 input_var（运行中顺带删 pending 行），跑完
+        导入栏「清空导入」只清 input_var（运行中顺带删 pending 行），跑完
         留下的 done/error 行只能靠这里收掉。运行中禁用——批次内文件已交给
         子进程，抹掉行会让状态回写找不到目标。
         """
