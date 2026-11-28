@@ -210,11 +210,13 @@ class TestPipeline(unittest.TestCase):
                        return_value=["L"]), \
                  patch("core.generation.pipeline.LLMCascade", return_value=fake):
                 r1 = generate(td, "测试书", book_pages(), opts)
-            self.assertEqual(r1["report"]["structure_mode"], "llm")
-            self.assertFalse(r1["report"]["cache_hit"])
-            self.assertEqual(fake.calls, 1)
-            # 第二次：缓存命中，零 LLM 调用
-            r2 = generate(td, "测试书", book_pages(), opts)
+                self.assertEqual(r1["report"]["structure_mode"], "llm")
+                self.assertFalse(r1["report"]["cache_hit"])
+                self.assertEqual(fake.calls, 1)
+                # 第二次：同配置 + 同内容 → 缓存命中，零 LLM 调用。
+                # 必须在 patch 内：缓存 key 现含结构层指纹，出 patch 会用真实
+                # model_cards.json 配置，签名变化即按设计失效。
+                r2 = generate(td, "测试书", book_pages(), opts)
             self.assertTrue(r2["report"]["cache_hit"])
             self.assertEqual(fake.calls, 1)  # 没有新增调用
             # 章结构逐字节一致（缓存确定性 C2）

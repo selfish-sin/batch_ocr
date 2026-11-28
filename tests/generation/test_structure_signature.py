@@ -44,6 +44,12 @@ class TestStructSignature(unittest.TestCase):
     def test_no_secret_leaks_into_signature(self):
         self.assertNotIn("SECRET_SENTINEL", struct_signature(_layers()))
 
+    def test_placeholder_objects_do_not_crash(self):
+        # 既有测试用 [object()] 作 load_struct_layers 替身，签名不得因此崩
+        sig = struct_signature([object()])
+        self.assertTrue(sig)
+        self.assertEqual(sig, struct_signature([object()]))
+
     def test_cache_key_uses_signature(self):
         blocks = [{"page_num": 1, "content": "第一章"}]
         k1 = compute_cache_key("a.pdf", blocks, struct_signature(_layers()))

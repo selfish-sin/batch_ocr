@@ -404,10 +404,13 @@ def struct_signature(layers: list[LLMLayer]) -> str:
     也不含 name（显示名改动不该让缓存失效）。qpm/max_concurrent 只影响调度、
     不影响输出，同样不入指纹。
     """
+    # getattr 容错：测试替身/旧配置可能是 dict 或占位对象（无这些属性）。
+    # 真 LLMLayer 走 dataclass 字段；缺字段按空值参与 hash，不影响生产路径。
     payload = [
-        {"base_url": l.base_url, "model": l.model,
-         "temperature": l.temperature, "reasoning_effort": l.reasoning_effort,
-         "max_tokens": l.max_tokens}
+        {"base_url": getattr(l, "base_url", ""), "model": getattr(l, "model", ""),
+         "temperature": getattr(l, "temperature", 0.0),
+         "reasoning_effort": getattr(l, "reasoning_effort", None),
+         "max_tokens": getattr(l, "max_tokens", 8192)}
         for l in layers
     ]
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,

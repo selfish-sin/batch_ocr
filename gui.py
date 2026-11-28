@@ -4401,7 +4401,8 @@ class BatchOCRGUI:
 
         # v2 批次统计（F4）
         self._v2_stats = {"books": 0, "pass": 0, "review": 0,
-                          "degraded": 0, "calls": 0, "cache_hits": 0}
+                          "degraded": 0, "calls": 0, "cache_hits": 0,
+                          "active_models": []}
         self._reset_live_books()
         # 本批「需人工复核」书目明细（结算页直接呈现，不用翻日志）
         self._review_books = []
@@ -4839,6 +4840,21 @@ class BatchOCRGUI:
                         st["cache_hits"] += 1
                     else:
                         st["calls"] += int(data.get("calls") or 0)
+                    models = data.get("active_models") or []
+                    if models:
+                        st["active_models"] = list(models)
+                    source = data.get("structure_source") or ""
+                    src_text = {
+                        "cache": "命中缓存（本轮零 LLM 调用）",
+                        "llm": "实际调用 LLM",
+                        "none": "未配置结构层（降级切章）",
+                    }.get(source, "")
+                    if src_text or models:
+                        shown = ", ".join(models[:2])
+                        if len(models) > 2:
+                            shown += f" …共{len(models)}层"
+                        text = f" 结构恢复：{src_text}" + (f" · {shown}" if shown else "")
+                        self.root.after(0, lambda s=text: self.engine_var.set(s))
 
         elif stage == "跳过":
             self.root.after(0, lambda: (
@@ -4861,7 +4877,8 @@ class BatchOCRGUI:
         st = getattr(self, "_v2_stats", None)
         if st is None:
             st = self._v2_stats = {"books": 0, "pass": 0, "review": 0,
-                                   "degraded": 0, "calls": 0, "cache_hits": 0}
+                                   "degraded": 0, "calls": 0, "cache_hits": 0,
+                                   "active_models": []}
         if name == "book_done":
             st["books"] += 1
             overall = ev.get("overall")
@@ -4939,10 +4956,13 @@ class BatchOCRGUI:
         st = getattr(self, "_v2_stats", None)
         if not st or not st["books"]:
             return
+        active = ", ".join(st.get("active_models") or [])
         self._append_log(
             f"\n📊 批次汇总：结构恢复 {st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
             f"降级 {st['degraded']} 本 · ✅ 可交付 {st['pass']} 本 · "
-            f"⚠️ 需复核 {st['review']} 本\n", "info")
+            f"⚠️ 需复核 {st['review']} 本\n"
+            + (f"   生效层：{active}（换模型后会自动重跑；命中缓存表示本轮未调用）\n"
+               if active else ""), "info")
 
     def _batch_done_notify(self):
         """批次完成通知：每批 1 条，含可交付/需复核/失败计数与耗时。"""

@@ -182,8 +182,11 @@ def generate(output_dir: str, filename: str, pages: list,
     cache_key = compute_cache_key(
         options.file_path or filename, blocks, struct_signature(struct_layers))
     # 脱敏展示：只取 name/model，绝不进 api_key（日志规范）
+    # getattr 容错测试替身/旧配置对象（可能没有 display_name 属性）
     report["active_models"] = [
-        f"{l.display_name}({l.model})" for l in struct_layers
+        f"{getattr(l, 'display_name', '') or getattr(l, 'model', '') or 'L'}"
+        f"({getattr(l, 'model', '')})"
+        for l in struct_layers
     ]
     stages["polish"] = {"ms": int((time.time() - t0) * 1000), "pages": len(blocks)}
     _emit(progress_cb, {"type": "stage", "stage": "polish", "pages": len(blocks)})
