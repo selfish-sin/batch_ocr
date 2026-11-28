@@ -1,6 +1,6 @@
 {
   "slots": {
-    "ocr": "custom_1795848732"
+    "ocr": "auto-ocr"
   },
   "visual_cards": [
     {
@@ -146,7 +146,8 @@
         "prompt": "<image>\nFree OCR.",
         "rpm": 60,
         "max_concurrent": 2,
-        "strip_marks": true
+        "strip_marks": true,
+        "qpm": 60
       },
       "base_url": "https://api.siliconflow.cn/v1/chat/completions"
     }
