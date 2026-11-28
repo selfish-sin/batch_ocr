@@ -1,6 +1,6 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
-import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io
+import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io, queue
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
@@ -877,7 +877,11 @@ def history_read_export_rows(db_path: str, query: str = "",
 
 def history_export_row(row: dict, output_root: str,
                        index_path: str) -> list[str]:
-    """台账行 / files 原始行 / 旧批次行 → CSV 一行（产出路径只读解析）。"""
+    """files 原始行 / 旧批次行 → CSV 一行（产出路径只读解析）。
+
+    导出要用完整失败原因；history_row_from_file 的 reason 已截到 60 字，
+    所以这里只接受 files 原始行或旧批次行，不接收台账展示行。
+    """
     is_db_row = "filename" in row
     base = history_row_from_file(row) if is_db_row else row
     source = base.get("source_path") or ""
@@ -1892,23 +1896,21 @@ class BatchOCRGUI:
                  bg=T.SURFACE, fg=T.INK_SOFT,
                  font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
         rerun = tk.Frame(body, bg=T.SURFACE); rerun.pack(fill="x")
+        tk.Checkbutton(
+            rerun, text="重新跑：不用缓存", variable=self.force_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
+            font=self._font(9)).pack(side="left", padx=(0, 14))
         self.cb_force_ocr = tk.Checkbutton(
             rerun, text="强制 OCR（跳过可复制文本）", variable=self.force_ocr_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9))
-        self.cb_force_ocr.pack(side="left", padx=(0, 14))
-        tk.Checkbutton(
-            rerun, text="重新跑：不用缓存", variable=self.force_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9)).pack(side="left")
+        self.cb_force_ocr.pack(side="left")
         tk.Label(body, text="「重新跑」＝这次选中的书重新识别/生成，不复用已有结果；"
-                            "「强制 OCR」＝PDF 能复制文字也照样走 OCR。"
+                            "「强制 OCR」＝PDF 能复制文字也照样走 OCR（需勾选文本识别）。"
                             "两个都不负责挑书——挑书在导入区的「跳过库里已完成的书」。",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
                  justify="left", anchor="w", wraplength=720).pack(
                      anchor="w", pady=(2, 4))
-
-        right = body
 
         # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
         # 为什么这样排：用户原话「lane 是什么我不知道 / 改了一下午没效果」。
@@ -1917,7 +1919,7 @@ class BatchOCRGUI:
         #   1) 先给一张场景表（自动分发/最稳/只跑本地/自定义），一键全设好；
         #   2) 下面的旋钮与 main.py 命令行参数一一对应，一个不多一个不少；
         #   3) 底部固定一行「本次生效」，实时显示真正传给子进程的三个值。
-        conc = tk.Frame(right, bg=T.SURFACE); conc.pack(fill="x")
+        conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="x")
         tk.Label(conc, text="方案", width=4, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
@@ -1934,7 +1936,7 @@ class BatchOCRGUI:
         self._conc_hint.pack(side="left", fill="x", expand=True)
 
         # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
-        row1 = tk.Frame(right, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
+        row1 = tk.Frame(body, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
         tk.Label(row1, text="同时上传", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.cloud_inflight_spin = tk.Spinbox(
@@ -1950,7 +1952,7 @@ class BatchOCRGUI:
                  anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
 
         # 旋钮 2：同时跑几本书
-        row2 = tk.Frame(right, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
+        row2 = tk.Frame(body, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
         tk.Label(row2, text="同时跑", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.workers_spin = tk.Spinbox(
@@ -1966,7 +1968,7 @@ class BatchOCRGUI:
                  anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
-        row3 = tk.Frame(right, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
+        row3 = tk.Frame(body, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
         tk.Label(row3, text="单页并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
                  font=self._font(9)).pack(side="left")
         self.ocr_workers_spin = tk.Spinbox(
@@ -5703,6 +5705,10 @@ class BatchOCRGUI:
         self._ledger_seq = getattr(self, "_ledger_seq", 0) + 1
         seq = self._ledger_seq
         self._ledger_set_state("loading")
+        # 结果经 queue 回主线程轮询：构造函数里起的线程可能在 mainloop 启动前
+        # 就完成，直接 root.after 会撞 "main thread is not in main loop"，
+        # 让历史页永远停在 loading。
+        result_q = queue.Queue()
 
         def work():
             try:
@@ -5720,13 +5726,22 @@ class BatchOCRGUI:
                 # 注意用新名字 eff_page——在闭包里重新给 page 赋值会把它变成局部变量，
                 # 前面的 page=page 立即 UnboundLocalError。
                 eff_page = max(1, min(int(page or 1), total_pages))
-                self.root.after(0, lambda: seq == self._ledger_seq and self._ledger_render(
-                    page_rows, matched, total_all, total_pages, eff_page, None))
+                result_q.put((page_rows, matched, total_all, total_pages, eff_page, None))
             except Exception as exc:
-                self.root.after(0, lambda err=exc: seq == self._ledger_seq and self._ledger_render(
-                    [], 0, 0, 1, 1, str(err)))
+                result_q.put(([], 0, 0, 1, 1, str(exc)))
+
+        def poll():
+            if seq != getattr(self, "_ledger_seq", 0):
+                return
+            try:
+                result = result_q.get_nowait()
+            except queue.Empty:
+                self.root.after(30, poll)
+                return
+            self._ledger_render(*result)
 
         threading.Thread(target=work, daemon=True).start()
+        self.root.after(0, poll)
 
     def _ledger_set_state(self, state):
         """四态提示：loading / empty / filtered-empty / error。"""

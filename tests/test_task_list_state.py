@@ -49,7 +49,7 @@ def test_should_autoclear_with_both():
     assert should_autoclear_import(1, 1) is False
 
 
-# ── 自动跳过已完成（11-14 整目录搬走后重导的真实场景）─────────────
+# ── 跳过库里已完成的书（11-14 整目录搬走后重导的真实场景）─────────────
 def _done_rows(*paths):
     return {os.path.normcase(os.path.normpath(p)): (p, os.path.basename(p))
             for p in paths}

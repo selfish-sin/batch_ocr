@@ -329,18 +329,39 @@ def test_export_csv_empty_has_header_only():
 
 
 def test_export_csv_bom_when_written(tmp_path):
+    """与生产写法一致：newline='' 时只应有单层 CRLF，不能出现 \\r\\r\\n。"""
     path = tmp_path / "books.csv"
-    path.write_text(gui.history_export_csv_text([]), encoding="utf-8-sig")
-    assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(gui.history_export_csv_text([]))
+    raw = path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    assert b"\r\r\n" not in raw
+    assert raw.endswith(b"\r\n")
+
+
+def test_export_row_full_reason_from_db(ledger_db, tmp_path):
+    """从库里读出的长失败原因不能被 60 字截断，必须原样进 CSV。"""
+    long_reason = "长" * 120
+    con = sqlite3.connect(ledger_db)
+    con.execute("UPDATE files SET error_msg=? WHERE filename='金匮要略.pdf'",
+                (long_reason,))
+    con.commit()
+    con.close()
+    rows = gui.history_read_export_rows(ledger_db, status="失败")
+    target = next(r for r in rows if r["filename"] == "金匮要略.pdf")
+    record = gui.history_export_row(target, str(tmp_path), str(tmp_path / "no.json"))
+    assert record[8] == long_reason
 
 
 def test_export_rows_share_page_filter(ledger_db):
-    """导出与页面用同一个 WHERE：全量命中行必须与台账命中数一致。"""
+    """导出与页面用同一个 WHERE：全量命中行必须与台账命中行完全一致。"""
     for status in ("全部", "失败", "待处理", "完成"):
-        page_rows, matched, _ = gui.history_read_ledger(ledger_db, status=status)
+        page_rows, matched, _ = gui.history_read_ledger(
+            ledger_db, status=status, page_size=100)
         export_rows = gui.history_read_export_rows(ledger_db, status=status)
         assert len(export_rows) == matched
-        assert {r["path"] for r in export_rows} >= {r["source_path"] for r in page_rows}
+        assert {r["path"] for r in export_rows} == {
+            r["source_path"] for r in page_rows}
     rows = gui.history_read_export_rows(ledger_db, query="本草", status="全部")
     assert len(rows) == 2
 

@@ -147,16 +147,17 @@ try:
     assert app._task_items == {} and app._task_order == []
     assert app.input_var.get() == "", app.input_var.get()
 
-    # 7) 处理流程区第二个清空入口：同一方法、统一启停列表、点了真的清
-    assert hasattr(app, "btn_clear_tasks_flow")
-    assert len(app._clear_task_btns) == 2
+    # 7) 清空入口只剩用户清单标题行一处：统一启停列表只有 1 个
+    assert hasattr(app, "btn_clear_tasks")
+    assert not hasattr(app, "btn_clear_tasks_flow")
+    assert len(app._clear_task_btns) == 1
     app.input_var.set("D:/x/c.pdf")
     app._add_task_row("c.pdf", "D:/x/c.pdf")
     assert app._task_items, "前置条件：清单里应有一行"
-    app.btn_clear_tasks_flow.invoke()
+    app.btn_clear_tasks.invoke()
     assert app._task_items == {} and app.input_var.get() == ""
 
-    # 8) 自动跳过已完成的开关默认开、挂在处理流程区
+    # 8) 跳过库里已完成的书：默认开，控件在导入/选书区
     assert app.skip_done_var.get() is True
     assert hasattr(app, "cb_skip_done")
 
