@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查新增纯函数、类型标注与禁止模式"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "检查导出失败路径是否可见且保留原因"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "核对按钮整理后 stages/--force/--force-ocr 传参行为未变"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "核对导出筛选与页面查询共用单一 WHERE 构造，无重复实现"}

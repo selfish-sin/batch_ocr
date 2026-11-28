@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "后端/脚本开发前置检查清单与规范索引"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "代码标准与禁止模式，新增纯函数与 GUI 处理需遵守"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "导出读库/写文件失败必须可见，禁止静默吞错"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "GUI 的 --force/--force-ocr 与输出缓存既有回归契约，按钮整理不得改变行为"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "新增导出辅助函数时先查重复实现，筛选条件须单一出口"}
