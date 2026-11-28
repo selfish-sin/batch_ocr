@@ -435,6 +435,45 @@ def _api_root(url):
     return text
 
 
+def _is_unisound_async_endpoint(base_url, card=None):
+    """是否云知声 MaaS 的「异步文档解析」接口（u2-ocr）。
+
+    按地址判定而不是卡片 id：用户自建卡的 id 是 `custom_<ts>`，不可靠。
+    官方接口是上传 → 建任务 → 轮询，没有同步 /layout_parsing（实测 404
+    path error），所以连接测试不能套 MinerU 那套探针。
+    """
+    if "unisound.com" in str(base_url or "").lower():
+        return True
+    kind = ((card or {}).get("extra") or {}).get("ocr_api")
+    return str(kind or "") == "unisound_async"
+
+
+# 云知声 base_resp.status_code → (是否可用, 标题, 处置建议)。
+# 100105 来自 2026-11-29 实测（上传成功、建任务被拒：模型未开通）。
+_UNISOUND_CODE_HINTS = {
+    100001: (False, "❌ 参数错误（100001）", "请求参数不被接受：核对 model（u2-ocr）与 file_id"),
+    100101: (False, "❌ 鉴权失败（100101）", "Key 无效或已过期：去控制台重新生成"),
+    100105: (False, "❌ 模型未开通（100105）",
+             "这个 Key 没有 u2-ocr 权限：去云知声控制台开通该模型后重试"),
+    100301: (False, "❌ 路径错误（100301）",
+             "接口路径不对：Base URL 应是 https://maas-api.unisound.com/v1"),
+    100501: (True, "⚠ 触发限流（100501）", "Key 有效，但 RPM 超限：稍后重试"),
+    100999: (False, "❌ 服务端错误（100999）", "平台内部错误：稍后重试"),
+}
+
+
+def _unisound_probe_verdict(payload):
+    """把云知声 base_resp 翻译成 (ok, 标题, 说明)。纯函数，便于单测覆盖。"""
+    base = (payload or {}).get("base_resp") or {}
+    code = base.get("status_code")
+    if code in (0, "0"):
+        return True, "✅ 接口可用（base_resp=0）", ""
+    if code in _UNISOUND_CODE_HINTS:
+        return _UNISOUND_CODE_HINTS[code]
+    msg = str(base.get("status_msg") or "").strip()
+    return False, f"❌ 接口返回错误（{code}）", msg[:200] or "未提供错误详情"
+
+
 def _ocr_engine_cfg():
     """config.yaml 的 ocr.engines：与 main.py / extra_engines 同一事实源。
 
@@ -1676,7 +1715,12 @@ class BatchOCRGUI:
             wrap, bg=T.SURFACE, highlightthickness=1,
             highlightbackground=T.LINE, highlightcolor=T.LINE, bd=0, padx=10, pady=8,
         )
-        body.pack(fill="x")
+        # expand=True（并排两栏时给最后一节）让卡片自身也拉高，
+        # 两栏底边才能齐平；否则左栏比右栏短一截，看着像没排版。
+        if pack_kw.get("expand"):
+            body.pack(fill="both", expand=True)
+        else:
+            body.pack(fill="x")
         return body
 
     def _btn(self, parent, text, command=None, kind="ghost", width=None, icon=None, **kw):
@@ -1855,6 +1899,7 @@ class BatchOCRGUI:
         nb_wrap.pack(fill="both", expand=True, padx=8, pady=(2, 8))
         self.notebook = ttk.Notebook(nb_wrap)
         self.notebook.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         self._add_tab("tab_main", "处理", "play", self._build_main_tab)
         self._add_tab("tab_history", "历史", "history", self._build_history_tab)
@@ -1864,6 +1909,19 @@ class BatchOCRGUI:
         # 依赖模型页签的 slot_vars（引擎下拉取当前 OCR 卡），必须排在它后面。
         if ENABLE_BATCH_TAB:
             self._add_tab("tab_batch", "批次", "list", self._build_batch_tab)
+
+    def _on_tab_changed(self, _event=None):
+        """切回「处理」页时刷新分发池摘要。
+
+        模型页与处理页读写同一份 config.yaml；模型页保存后不刷新这边，
+        用户切回来看到的就是旧值（「改了没生效」那类误判）。
+        """
+        try:
+            if self.notebook.index("current") != 0:
+                return
+        except Exception:
+            return
+        self._refresh_conc_pool()
 
     def _add_tab(self, attr, text, icon, builder):
         """加一个带图标的页签（图标不可用时退回纯文字 tab）。
@@ -1995,14 +2053,26 @@ class BatchOCRGUI:
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
                  anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
 
+        # ── 处理与并发：横向两栏，不再把三块竖着堆 ──────────────────
+        # 旧版三块各占满一整行，右侧大片空白、纵向要滚才看得全。
+        # 左栏「跑什么」（环节 / 产出格式），右栏「怎么跑」（重跑开关 + 三个旋钮）。
+        # 控件名保持不变：`_on_conc_preset` / `_refresh_conc_summary` 仍在读它们。
+        cols = tk.Frame(m, bg=T.BG)
+        cols.pack(fill="x")
+        cols.columnconfigure(0, weight=0, minsize=320)
+        cols.columnconfigure(1, weight=1)
+        col_l = tk.Frame(cols, bg=T.BG)
+        col_l.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        col_r = tk.Frame(cols, bg=T.BG)
+        col_r.grid(row=0, column=1, sticky="nsew")
+
         # 处理流程：只决定「跑哪几段」；「怎么跑」的开关放在「并发与重跑」。
-        body = self._section(m, "处理流程", icon="flow")
+        body = self._section(col_l, "处理流程", icon="flow", pady=(0, 2))
         self.lbl_flow = tk.Label(
             body,
-            text="勾选本次要执行的环节。默认两项都勾＝完整出书流程；\n"
-                 "只想重新生成书稿（识别结果还在库里）就取消[文本识别]。",
-            bg=T.SURFACE, fg=T.INK_SOFT,
-            font=self._font(9), justify="left", anchor="w",
+            text="两项都勾＝完整出书\n只重出书稿就取消「文本识别」",
+            bg=T.SURFACE, fg=T.MUTED,
+            font=self._font(8), justify="left", anchor="w", wraplength=250,
         )
         self.lbl_flow.pack(anchor="w")
         self.custom_stage_frame = tk.Frame(body, bg=T.SURFACE)
@@ -2016,47 +2086,43 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
-        self.custom_stage_frame.pack(fill="x", pady=(6, 0))
+        self.custom_stage_frame.pack(fill="x", pady=(3, 0))
         self.cb_recognize.pack(side="left", padx=(0, 14))
         self.cb_output.pack(side="left")
 
         # 产出格式：只决定交付什么文件，不掺杂重跑开关。
-        body = self._section(m, "产出格式", icon="download")
-        tk.Label(body, text="产出", anchor="w", bg=T.SURFACE, fg=T.INK_SOFT,
-                 font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
+        body = self._section(col_l, "产出格式", icon="download", pady=(0, 0),
+                             fill="both", expand=True)
         for _text, _var, _cmd in (
                 ("Markdown", self.out_md_var, None),
                 ("EPUB", self.out_epub_var, None),
                 ("TXT", self.out_txt_var, None),
-                ("AI 封面背景（默认关）", self.cover_ai_var,
+                ("AI 封面背景", self.cover_ai_var,
                  lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get())))):
             tk.Checkbutton(
                 body, text=_text, variable=_var, anchor="w",
                 bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
                 activebackground=T.SURFACE, font=self._font(9),
                 command=_cmd,
-            ).pack(anchor="w")
+            ).pack(anchor="w", pady=0)
 
         # 并发与重跑：两个重跑开关 + 三个真旋钮 + 一行「本次生效」。
-        body = self._section(m, "并发与重跑", icon="flow")
-        tk.Label(body, text="重跑开关（作用在本批要处理的书上）", anchor="w",
-                 bg=T.SURFACE, fg=T.INK_SOFT,
-                 font=self._font(9, bold=True)).pack(anchor="w", pady=(0, 2))
+        body = self._section(col_r, "并发与重跑", icon="flow", pady=(0, 0),
+                             fill="both", expand=True)
         rerun = tk.Frame(body, bg=T.SURFACE); rerun.pack(fill="x")
         tk.Checkbutton(
-            rerun, text="重新跑：不用缓存", variable=self.force_var,
+            rerun, text="重新跑（不用缓存）", variable=self.force_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9)).pack(side="left", padx=(0, 14))
+            font=self._font(9)).pack(side="left", padx=(0, 12))
         self.cb_force_ocr = tk.Checkbutton(
             rerun, text="强制 OCR（跳过可复制文本）", variable=self.force_ocr_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9))
         self.cb_force_ocr.pack(side="left")
-        tk.Label(body, text="「重新跑」＝这次选中的书重新识别/生成，不复用已有结果；"
-                            "「强制 OCR」＝PDF 能复制文字也照样走 OCR（需勾选文本识别）。"
-                            "两个都不负责挑书——挑书在导入区的「跳过库里已完成的书」。",
+        tk.Label(body, text="「重新跑」＝这次选中的书重识别/重生成；「强制 OCR」＝有文字层也走 OCR。"
+                            "挑书在导入区「跳过库里已完成的书」。",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                 justify="left", anchor="w", wraplength=720).pack(
+                 justify="left", anchor="w", wraplength=560).pack(
                      anchor="w", pady=(2, 4))
 
         # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
@@ -2066,81 +2132,99 @@ class BatchOCRGUI:
         #   1) 先给一张场景表（自动分发/最稳/只跑本地/自定义），一键全设好；
         #   2) 下面的旋钮与 main.py 命令行参数一一对应，一个不多一个不少；
         #   3) 底部固定一行「本次生效」，实时显示真正传给子进程的三个值。
+        # 四行共用一张 grid：标签列定宽、控件列定宽、说明列吃剩余宽度。
+        # 旧版每行各自 pack 且标签 width 4/8 混用，导致下拉框与三个旋钮左边缘错开、
+        # 说明文字各起各的头（用户反馈「大小对齐」）。
         conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="x")
-        tk.Label(conc, text="方案", width=4, anchor="e", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(9)).pack(side="left")
+        conc.columnconfigure(0, minsize=62)
+        conc.columnconfigure(1, minsize=152)
+        conc.columnconfigure(2, weight=1)
+
+        def _conc_label(row, text):
+            # 左对齐：五行标签（方案/同时上传/同时跑/单页并发/分发池）左边缘
+            # 落在同一条竖线，右侧说明文字也各成一列——两边都不再参差。
+            tk.Label(conc, text=text, anchor="w", bg=T.SURFACE, fg=T.INK,
+                     font=self._font(9)).grid(
+                         row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+
+        def _conc_hint_label(row, text):
+            lb = tk.Label(conc, text=text, bg=T.SURFACE, fg=T.MUTED,
+                          font=self._font(8), justify="left", anchor="w",
+                          wraplength=360)
+            lb.grid(row=row, column=2, sticky="w", padx=(6, 0), pady=2)
+            return lb
+
+        _conc_label(0, "方案")
         self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
         self.conc_preset_combo = ttk.Combobox(
             conc, textvariable=self.conc_preset_var,
             values=[p["label"] for p in _CONC_PRESETS],
             state="readonly", width=16)
-        self.conc_preset_combo.pack(side="left", padx=(4, 8))
+        self.conc_preset_combo.grid(row=0, column=1, sticky="we", pady=2)
         self.conc_preset_combo.bind("<<ComboboxSelected>>",
                                     lambda e: self._on_conc_preset())
-        self._conc_hint = tk.Label(conc, text=_CONC_PRESETS[0]["hint"],
-                                   bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                                   anchor="w", justify="left", wraplength=360)
-        self._conc_hint.pack(side="left", fill="x", expand=True)
+        self._conc_hint = _conc_hint_label(0, _CONC_PRESETS[0]["hint"])
 
         # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
-        row1 = tk.Frame(body, bg=T.SURFACE); row1.pack(fill="x", pady=(8, 0))
-        tk.Label(row1, text="同时上传", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(9)).pack(side="left")
+        _conc_label(1, "同时上传")
         self.cloud_inflight_spin = tk.Spinbox(
-            row1, from_=1, to=4, width=3, textvariable=self.cloud_inflight_var,
+            conc, from_=1, to=4, width=4, textvariable=self.cloud_inflight_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.cloud_inflight_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row1, text="每个云端账号同时几个任务在飞  ·  1=严格一收一出"
-                            "（前一个返回结果才传下一个）· 默认 2",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
-                 anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
+        self.cloud_inflight_spin.grid(row=1, column=1, sticky="we", pady=2)
+        _conc_hint_label(1, "每账号同时在飞任务数 · 1=严格一收一出 · 默认 2")
 
         # 旋钮 2：同时跑几本书
-        row2 = tk.Frame(body, bg=T.SURFACE); row2.pack(fill="x", pady=(4, 0))
-        tk.Label(row2, text="同时跑", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(9)).pack(side="left")
+        _conc_label(2, "同时跑")
         self.workers_spin = tk.Spinbox(
-            row2, from_=1, to=8, width=3, textvariable=self.workers_var,
+            conc, from_=1, to=8, width=4, textvariable=self.workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.workers_spin.pack(side="left", padx=(4, 8))
-        tk.Label(row2, text="同时跑几本书  ·  自动分发时 = 几条 lane"
-                            "（4 家云各领一本，跑完领下一本）",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
-                 anchor="w", wraplength=430).pack(side="left", fill="x", expand=True)
+        self.workers_spin.grid(row=2, column=1, sticky="we", pady=2)
+        _conc_hint_label(2, "同时跑几本书 · 自动分发时 = 几条 lane")
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
-        row3 = tk.Frame(body, bg=T.SURFACE); row3.pack(fill="x", pady=(4, 0))
-        tk.Label(row3, text="单页并发", width=8, anchor="e", bg=T.SURFACE, fg=T.INK,
-                 font=self._font(9)).pack(side="left")
+        _conc_label(3, "单页并发")
         self.ocr_workers_spin = tk.Spinbox(
-            row3, from_=1, to=8, width=3, textvariable=self.ocr_workers_var,
+            conc, from_=1, to=8, width=4, textvariable=self.ocr_workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.ocr_workers_spin.pack(side="left", padx=(4, 8))
-        self._ocr_workers_hint = tk.Label(
-            row3, text="单个文件内同时识别几页  ·  仅本地引擎生效",
-            bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
-            anchor="w", wraplength=430)
-        self._ocr_workers_hint.pack(side="left", fill="x", expand=True)
+        self.ocr_workers_spin.grid(row=3, column=1, sticky="we", pady=2)
+        self._ocr_workers_hint = _conc_hint_label(
+            3, "单文件内同时识别几页 · 仅本地引擎生效")
 
-        # 「本次生效」：把真正会传给子进程的值摊开，用户不必再猜
+        # 自动分发池入口：参数在「模型」页也能改，但开不开分发是在这一页决定的，
+        # 来回切页很烦——这里放一行摘要 + 编辑，两处读写同一份 config.yaml。
+        # 自动分发池入口：与上面四行同一套列宽（标签列右对齐、内容列同起点），
+        # 参数在「模型」页也能改，但开不开分发是在这一页决定的，来回切页很烦。
+        _conc_label(4, "分发池")
+        pool_row = tk.Frame(conc, bg=T.SURFACE)
+        pool_row.grid(row=4, column=1, columnspan=2, sticky="we", pady=(3, 0))
+        self._conc_pool_label = tk.Label(
+            pool_row, text="", anchor="w", bg=T.SURFACE, fg=T.MUTED,
+            font=self._font(8), justify="left", wraplength=430)
+        self._conc_pool_label.pack(side="left", fill="x", expand=True)
+        self._btn(pool_row, "编辑", self._edit_auto_dispatch, "ghost",
+                  icon="edit").pack(side="left", padx=(4, 0))
+        self._refresh_conc_pool()
+
+        # 「本次生效」横在整页底部：两栏都看得见，也不占任何一张卡片的高度。
+        # 放在右栏里会把右栏撑高，左栏只能靠拉长卡片去对齐，反而多出一块空白。
         self._conc_effective = tk.Label(
-            body, text="", anchor="w", justify="left", bg=T.SURFACE_2, fg=T.INK_SOFT,
+            m, text="", anchor="w", justify="left", bg=T.SURFACE_2, fg=T.INK_SOFT,
             font=self._font(8), padx=8, pady=4)
         self._conc_effective.pack(fill="x", pady=(6, 0))
         self._refresh_conc_summary()
 
         # 操作按钮
         br = tk.Frame(m, bg=T.BG)
-        br.pack(fill="x", pady=(0, 6))
+        br.pack(fill="x", pady=(6, 6))
         self.btn_start = self._btn(br, "开始处理", self.start, "primary", icon="play")
         self.btn_start.pack(side="left", padx=(0, 6))
         self.btn_stop = self._btn(br, "停止", self.stop, "danger", icon="stop")
@@ -3544,6 +3628,18 @@ class BatchOCRGUI:
         primary = self.batch_engine_var.get().strip()
         if not primary:
             messagebox.showerror("错误", "请选择本批次使用的 OCR 引擎")
+            return
+        # 卡片存在 ≠ 能跑：main 的 engine_map 只认有适配器的卡，其余会静默退回
+        # 本地 PaddleOCR（2026-11-29 u2-ocr 实测）。启动前直接拦下并点名。
+        from core.engine_lanes import card_has_adapter
+        if not card_has_adapter(primary):
+            _name = (self._find_card(primary, "visual") or {}).get("name") or primary
+            messagebox.showerror(
+                "引擎不可用",
+                f"「{_name}」这张卡没有 OCR 适配器，不能作为本批引擎。\n\n"
+                "这类卡（自建卡 / 已下线引擎）以前会被静默改跑本地 PaddleOCR，"
+                "界面和用量还显示原卡名，所以现在直接拦下。\n\n"
+                "请换一张卡；确实要用它，需要先给它写引擎适配器。")
             return
         stages, formats = self._batch_stages_formats()
         if not stages:
@@ -7037,6 +7133,32 @@ class BatchOCRGUI:
         except Exception:
             pass
 
+    def _refresh_conc_pool(self, order=None, lanes=None):
+        """把自动分发池现况写成「处理」页的一行摘要。
+
+        与模型页的 `_auto_dispatch_label` 是同一份 config.yaml 的两个视图：
+        任一处保存后两边都要刷，否则会出现「这页改了、那页没变」。
+        """
+        if not hasattr(self, "_conc_pool_label"):
+            return          # 页签尚未建到这一行（构建期回调可能先到）
+        try:
+            if order is None or lanes is None:
+                order, lanes = _load_auto_dispatch()
+            active, inert = _auto_dispatch_active(order)
+            if not active:
+                text = "未配置（自动分发不可用）"
+            else:
+                text = f"{' → '.join(active)}　·　最多同时 {lanes} 本"
+                if inert:
+                    text += f"　·　⚠ 忽略 {len(inert)} 个无适配器项"
+        except Exception as exc:
+            logger.warning("读自动分发配置失败：%s", exc)
+            text = f"读取 config.yaml 失败：{exc}"
+        try:
+            self._conc_pool_label.config(text=text)
+        except Exception:
+            pass
+
     def _sync_concurrency_defaults(self, *_args):
         """OCR 卡片切换时联动并发默认值：文档级→1，本地引擎→1，网络逐页引擎→2。
 
@@ -7060,6 +7182,7 @@ class BatchOCRGUI:
             "ocr": self.slot_ocr_var.get()
         }
         try:
+            self._scrub_card_keys()
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
             self._sync_env_file()
@@ -7149,9 +7272,78 @@ class BatchOCRGUI:
         return ""
 
     def _card_env_names(self, card):
-        """卡片对应的 .env 变量名（有序：池变量在前，单 Key 兜底在后）。"""
+        """卡片对应的 .env 变量名（有序：池变量在前，单 Key 兜底在后）。
+
+        静态表没有的卡按卡片自带的 `api_key_env`（顶层或 extra）兜底：
+        漏了这条，保存时既不会写 .env、也不会清空卡片，明文 Key 直接进 git
+        （2026-11-29 deepseek-ocr 实测被写回明文）。
+        """
         names = self._ENV_KEY_FOR_CARD.get(card.get("id")) or ()
-        return (names,) if isinstance(names, str) else tuple(names)
+        if names:
+            return (names,) if isinstance(names, str) else tuple(names)
+        own = (card.get("api_key_env")
+               or (card.get("extra") or {}).get("api_key_env") or "")
+        return (str(own).strip(),) if str(own).strip() else ()
+
+    @staticmethod
+    def _derived_env_name(card_id):
+        """卡片没声明 api_key_env 时，按 id 派生一个稳定的 .env 变量名。"""
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", str(card_id or "")).strip("_").upper()
+        return f"CARD_KEY_{slug or 'DEFAULT'}"
+
+    def _card_key_env_name(self, card, create=False):
+        """这张卡的 Key 该写进哪个 .env 变量。
+
+        顺序：声明的单 Key 变量（池卡取兜底单 Key）→ 派生名。
+        `create=True` 时把派生名写进卡片 extra.api_key_env（只是变量名，
+        不含 Key），下次保存不必再猜，界面上也能看出 Key 从哪来。
+        """
+        names = self._card_env_names(card)
+        if names:
+            return self._pool_fallback_env(card) or names[0]
+        if not create:
+            return ""
+        name = self._derived_env_name(card.get("id"))
+        # 顶层 api_key_env：结构层（providers.load_struct_layers）只认这一层，
+        # 视觉卡两处都认，统一写顶层最不容易漏。
+        card["api_key_env"] = name
+        return name
+
+    def _scrub_card_keys(self):
+        """落盘前兜底：把卡片里任何残留明文 Key 搬进 .env 并清空。
+
+        不依赖对话框路径——历史文件、手工编辑、旧版本写回的值都在这里被清掉，
+        保证 model_cards.json（git 跟踪）里永远没有 Key。
+        """
+        moved = []
+        groups = (
+            ("CARD_KEY_", self.cards.get("visual_cards") or []),
+            ("CARD_KEY_", self.cards.get("text_cards") or []),
+            ("STRUCT_LLM_KEY_",
+             (self.cards.get("struct_cards") or {}).get("layers") or []),
+        )
+        for prefix, cards in groups:
+            for card in cards:
+                if not isinstance(card, dict):
+                    continue
+                secret = str(card.get("api_key") or "").strip()
+                if not secret:
+                    continue
+                names = self._card_env_names(card)
+                env_name = (self._pool_fallback_env(card) or names[0]
+                            if names else "")
+                if not env_name:
+                    slug = re.sub(r"[^A-Za-z0-9]+", "_",
+                                  str(card.get("id") or card.get("name") or "")
+                                  ).strip("_").upper()
+                    env_name = f"{prefix}{slug or 'DEFAULT'}"
+                    card["api_key_env"] = env_name
+                self._write_env({env_name: secret})
+                card["api_key"] = ""
+                moved.append(env_name)
+        if moved:
+            logger.warning("已把卡片里的明文 Key 搬到 .env：%s",
+                           ", ".join(sorted(set(moved))))
 
     def _pool_env_for_card(self, card):
         """卡片支持 Key 池时返回池变量名，否则空串（目前只有 MinerU）。"""
@@ -7546,6 +7738,7 @@ class BatchOCRGUI:
                 return
             self._auto_dispatch_label.config(
                 text=self._auto_dispatch_text(new_order, new_lanes))
+            self._refresh_conc_pool(new_order, new_lanes)
             self._update_status("自动分发池已保存")
             w.destroy()
 
@@ -7997,6 +8190,7 @@ class BatchOCRGUI:
                                 command=cmd).pack(side="left", padx=1)
 
     def _save_cards_quiet(self):
+        self._scrub_card_keys()
         with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
             json.dump(self.cards, f, ensure_ascii=False, indent=2)
         self._sync_env_file()
@@ -8694,15 +8888,22 @@ class BatchOCRGUI:
         # 改模型/地址/提示词对已起的批次无效（与 Key 池同一条规则）。
         orig_core = {k: (fields[k].get() if k in fields else "")
                      for k in ("model_id", "base_url")}
+        # 输入框里的 Key 只在这里暂存：落盘前写 .env，卡片永远保持空串
+        # （model_cards.json 是 git 跟踪文件，明文 Key 会直接被提交）。
+        pending_key = {"value": ""}
 
-        def _apply_fields(target):
+        def _apply_fields(target, keep_typed_key=False):
             target["name"] = fields["name"].get()
             if not is_local:
                 target["provider"] = fields.get("provider", tk.StringVar(value="")).get()
                 target["model_id"] = fields.get("model_id", tk.StringVar(value="")).get()
                 target["base_url"] = fields.get("base_url", tk.StringVar(value="")).get()
-                # 池卡：Key 全部写 .env，卡片恒为空串（model_cards.json 是 git 文件）
-                target["api_key"] = "" if pool_env else key_var.get()
+                typed = "" if pool_env else key_var.get().strip()
+                pending_key["value"] = typed
+                # 正式保存（keep_typed_key=False）时卡片恒为空；
+                # 只有「测试连接/取模型列表」的内存快照才带上输入值，好让
+                # 用户刚敲的 Key 能立刻被试到（不落盘）。
+                target["api_key"] = typed if keep_typed_key else ""
                 # 保留卡片 extra 的其它键（如「OCR 精度」的 render_dpi / image_quality /
                 # image_format），只覆盖本对话框负责的 qpm / max_concurrent
                 new_extra = dict(target.get("extra") or {})
@@ -8727,25 +8928,29 @@ class BatchOCRGUI:
 
             用户改了 Base URL 直接点「测试连接」时，旧代码测的还是空/旧地址，
             于是出现 Invalid URL '/layout_parsing' 这种假网络故障。
+            刚输入的 Key 也要带上（只在内存里，不落盘）。
             """
             temp = dict(card)
             temp["extra"] = dict(card.get("extra") or {})
-            _apply_fields(temp)
+            _apply_fields(temp, keep_typed_key=True)
             return temp
 
         def _save():
             _apply_fields(card)
-            env_names = self._card_env_names(card)
-            if not pool_env and env_names:
-                # 非池云卡（xf-ocr）：输入的 Key 写 .env，
-                # 卡片里恒为空——model_cards.json 是 git 文件，写进去等于提交 Key
-                typed = (card.get("api_key") or "").strip()
+            if not pool_env and not is_local:
+                # 非池云卡：输入的 Key 只进 .env，卡片恒为空。
+                # 变量名按「静态映射 → 卡片 api_key_env → 派生 CARD_KEY_<id>」解析，
+                # 所以新加的自定义卡也不会把 Key 留在 model_cards.json 里。
+                typed = pending_key["value"]
                 if typed:
-                    self._write_env({env_names[0]: typed})
+                    env_name = self._card_key_env_name(card, create=True)
+                    if env_name:
+                        self._write_env({env_name: typed})
                 card["api_key"] = ""
             self.cards["slots"] = {
                 "ocr": self.slot_vars["ocr"].get()
             }
+            self._scrub_card_keys()
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
             msg = f"已保存 {card['name']}"
@@ -9111,7 +9316,13 @@ class BatchOCRGUI:
             if not base_url:
                 self._show_missing_base(card, dialog, "视觉模型 Base URL")
                 return
-            if _normalize_url(base_url).endswith("/chat/completions"):
+            if _is_unisound_async_endpoint(base_url, card):
+                # 云知声 u2-ocr：上传 → 建任务 → 轮询，不是同步 layout_parsing
+                self._update_status(
+                    f"正在测试 {card['name']}（云知声异步文档解析接口）...")
+                self._test_unisound_async_card(
+                    card, api_key, base_url, model_id, dialog)
+            elif _normalize_url(base_url).endswith("/chat/completions"):
                 # 自定义 OpenAI 兼容视觉卡：不能用 layout_parsing 探针
                 self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
                 self._test_openai_vision_card(
@@ -9201,6 +9412,12 @@ class BatchOCRGUI:
             lines.append(f"   端点: {endpoint}")
             lines.append(f"   模型: {model_id}")
             try:
+                from core.engine_lanes import card_has_adapter
+                if not card_has_adapter(card.get("id")):
+                    lines.append("   ⚠ 这张卡没有引擎适配器：测试通过也不能用于识别")
+            except Exception:
+                pass
+            try:
                 resp = _req.post(
                     endpoint,
                     json={"model": model_id, "file": data_uri},
@@ -9231,7 +9448,9 @@ class BatchOCRGUI:
                 elif code == 404:
                     lines.append(f"❌ 端点不存在（HTTP 404）")
                     lines.append(f"   详情: {resp.text[:200]}")
-                    lines.append("   → 检查 Base URL 是否多了/少了路径段")
+                    lines.append("   → 先确认这张卡是不是 layout_parsing 同步接口"
+                                 "（异步任务型接口，如云知声 u2-ocr，会恒 404）；"
+                                 "再检查 Base URL 的路径段")
                     ok = False
                 elif code in (401, 403):
                     lines.append(f"❌ 鉴权失败（HTTP {code}）")
@@ -9254,6 +9473,109 @@ class BatchOCRGUI:
                 else:
                     lines.append(f"❌ 网络异常: {err}")
                     lines.append("   → 检查代理/VPN/网络")
+                ok = False
+
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_unisound_async_card(self, card, api_key, base_url, model_id, dialog):
+        """云知声 MaaS 异步文档解析探针：上传 → 建任务 → 轮询一次状态。
+
+        三步都按官方文档：`POST /files/upload`（purpose=ocr_async_input）→
+        `POST /files/parser/tasks` → `GET /files/parser/tasks/{task_id}`。
+        真实错误码直接翻译成人话（100105 = 模型未开通），不再笼统提示
+        「检查 Base URL」（2026-11-29 实测：路径根本不存在时才是 100301）。
+        """
+        def _run():
+            import requests as _req
+            from core.engine_lanes import card_has_adapter
+
+            try:
+                from PIL import Image
+                import io as _io
+                buf = _io.BytesIO()
+                Image.new("RGB", (64, 64), (255, 255, 255)).save(buf, format="PNG")
+                png = buf.getvalue()
+            except ImportError:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
+                return
+
+            root = _api_root(base_url)
+            model = (model_id or "u2-ocr").strip() or "u2-ocr"
+            lines = [f"🔍 {card['name']} 连接测试（云知声异步文档解析）", ""]
+            lines.append(f"   上传: {root}/files/upload")
+            lines.append(f"   建任务: {root}/files/parser/tasks")
+            lines.append(f"   模型: {model}")
+            if not card_has_adapter(card.get("id")):
+                lines.append("   ⚠ 这张卡目前没有引擎适配器：即使接口通，也还不能用于识别")
+            lines.append("")
+            headers = {"Authorization": f"Bearer {api_key}"}
+            ok = False
+            try:
+                r = _req.post(
+                    f"{root}/files/upload", headers=headers,
+                    files={"file": ("probe.png", png, "image/png")},
+                    data={"purpose": "ocr_async_input"},
+                    timeout=60, proxies={"http": None, "https": None})
+                payload = {}
+                try:
+                    payload = r.json() if r.text else {}
+                except ValueError:
+                    payload = {}
+                file_id = ((payload or {}).get("file") or {}).get("file_id")
+                if r.status_code != 200 or not file_id:
+                    ok_upload, title, hint = _unisound_probe_verdict(payload)
+                    lines.append(f"❌ 文件上传失败（HTTP {r.status_code}）")
+                    lines.append(f"   {title}")
+                    if hint:
+                        lines.append(f"   → {hint}")
+                    lines.append(f"   详情: {r.text[:200]}")
+                    ok = False
+                else:
+                    lines.append(f"① 上传成功：file_id={file_id}")
+                    t0 = time.time()
+                    r2 = _req.post(
+                        f"{root}/files/parser/tasks",
+                        headers={**headers, "Content-Type": "application/json"},
+                        json={"file_id": file_id, "model": model},
+                        timeout=60, proxies={"http": None, "https": None})
+                    try:
+                        body2 = r2.json() if r2.text else {}
+                    except ValueError:
+                        body2 = {}
+                    ok2, title2, hint2 = _unisound_probe_verdict(body2)
+                    lines.append(f"② 建任务（HTTP {r2.status_code}，"
+                                 f"{time.time() - t0:.1f}s）：{title2}")
+                    if hint2:
+                        lines.append(f"   → {hint2}")
+                    if not ok2:
+                        lines.append(f"   详情: {r2.text[:300]}")
+                    task_id = (body2 or {}).get("task_id")
+                    if ok2 and task_id:
+                        lines.append(f"   task_id={task_id}")
+                        # 只探一次状态：能读到 status 就说明查询链也通，
+                        # 不必等整份文档解析完（测试图也在消耗额度）
+                        r3 = _req.get(f"{root}/files/parser/tasks/{task_id}",
+                                      headers=headers, timeout=60,
+                                      proxies={"http": None, "https": None})
+                        try:
+                            body3 = r3.json() if r3.text else {}
+                        except ValueError:
+                            body3 = {}
+                        st = (body3 or {}).get("status") or "（未返回）"
+                        ok3, title3, hint3 = _unisound_probe_verdict(body3)
+                        lines.append(f"③ 查询（HTTP {r3.status_code}）status={st} {title3}")
+                        if hint3:
+                            lines.append(f"   → {hint3}")
+                        ok = ok3
+                    else:
+                        ok = ok2
+            except Exception as e:  # noqa: BLE001 — 诊断按钮不能把界面打断
+                lines.append(f"❌ 网络异常: {str(e)[:200]}")
+                lines.append("   → 检查代理/VPN/网络")
                 ok = False
 
             self.root.after(0, lambda: self._show_test_result(
