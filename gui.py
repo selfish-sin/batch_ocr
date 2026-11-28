@@ -209,6 +209,116 @@ def _save_cover_ai_enabled(enabled: bool) -> None:
         print(f"[封面] 写回 config.yaml 失败（本次勾选未持久化）：{exc}")
 
 
+def _save_auto_dispatch(lane_order, max_lanes):
+    """把自动分发池顺序与并发上限写回 config.yaml（行式改写，保留注释）。
+
+    只改 `ocr.engines.auto_dispatch.lane_order` 与 `max_lanes`；写盘前先自检
+    （改完的全文必须能解析，且新值确实落在 auto_dispatch 下），校验不过就不
+    写盘，不会留下半截配置。成功返回 None，失败返回错误描述（调用方决定是否弹窗）。
+    """
+    import json
+    import re
+    import yaml
+    try:
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            original = f.read()
+        lines = original.splitlines()
+        # 用 json.dumps 生成合法 YAML 数组：引擎名含引号/反斜杠也不会写坏
+        order_literal = json.dumps([str(c) for c in lane_order], ensure_ascii=False)
+        in_ocr = in_engines = in_dispatch = False
+        dispatch_indent = ""
+        hit_order = hit_lanes = False
+        drop_rows = set()          # 块状列表的 `- "x"` 续行，改写时一并删除
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = line[:len(line) - len(line.lstrip())]
+            if re.match(r"^\S", line):                     # 顶层键：一切归零
+                in_ocr = stripped == "ocr:"
+                in_engines = in_dispatch = False
+                continue
+            if in_dispatch and len(indent) <= len(dispatch_indent) \
+                    and not re.match(r"^(lane_order|max_lanes)\s*:", stripped):
+                in_dispatch = False                        # 离开 auto_dispatch 块
+            if stripped == "engines:" and in_ocr:
+                in_engines = True
+                in_dispatch = False
+            elif stripped == "auto_dispatch:" and in_engines:
+                in_dispatch = True
+                dispatch_indent = indent
+            elif in_dispatch and re.match(r"^lane_order\s*:", stripped) and not hit_order:
+                lines[i] = f"{indent}lane_order: {order_literal}"
+                hit_order = True
+                # 块状写法：紧随其后的 `- "x"` 行属于旧值，必须删掉否则成孤儿
+                j = i + 1
+                while j < len(lines) and re.match(r"^\s*-\s", lines[j]):
+                    drop_rows.add(j)
+                    j += 1
+            elif in_dispatch and re.match(r"^max_lanes\s*:", stripped) and not hit_lanes:
+                # max_lanes 0 = 关闭自动分发，是合法值，不能用 `or 4` 兜底
+                lines[i] = f"{indent}max_lanes: {max(0, int(max_lanes))}"
+                hit_lanes = True
+        kept = [ln for idx, ln in enumerate(lines) if idx not in drop_rows]
+        new_text = "\n".join(kept) + "\n"
+        # 写盘前自检：YAML 必须能解析，且新值确实落到了 auto_dispatch 下
+        parsed = yaml.safe_load(new_text) or {}
+        dispatch = (((parsed.get("ocr") or {}).get("engines") or {})
+                    .get("auto_dispatch") or {})
+        if not (hit_order and hit_lanes):
+            return "配置里没找到 auto_dispatch.lane_order / max_lanes，未写入"
+        if dispatch.get("lane_order") != [str(c) for c in lane_order]:
+            return "写入后校验失败（lane_order 未生效），已放弃本次保存"
+        with open(_GUI_CONFIG_FILE, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        return None
+    except Exception as exc:  # noqa: BLE001 — 写配置失败应回显而不是崩界面
+        return str(exc)
+
+
+def _load_auto_dispatch():
+    """读 config.yaml 的自动分发配置；缺失返回 (空列表, 4)。
+
+    只读 `ocr.engines.auto_dispatch`（与 main.py 实际读取位置一致，
+    不兼容旧的 `ocr.auto_dispatch`——否则能读到却存不回去）。
+    """
+    import yaml
+    with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    ocr = cfg.get("ocr") or {}
+    dispatch = ((ocr.get("engines") or {}).get("auto_dispatch") or {})
+    order = [str(x).strip() for x in (dispatch.get("lane_order") or []) if str(x).strip()]
+    raw_lanes = dispatch.get("max_lanes", 4)
+    try:
+        lanes = int(raw_lanes)
+    except (TypeError, ValueError):
+        lanes = 4
+    return order, lanes
+
+
+def _auto_pool_adapters():
+    """自动分发池允许的卡 id（顺序同 AUTO_POOL_ORDER）。
+
+    只有这里有适配器的卡进得了 main.py 的 engine_map。用户自建卡（如 u2-ocr）
+    虽然能带 Key、在池里看着一切正常，但 `_create_router_for` 找不到适配器时
+    会静默退回本地 PaddleOCR，书照样跑完、统计却记在那张卡名下——所以界面
+    只允许从这些卡里勾选。新增云引擎时同步 core/engine_lanes.AUTO_POOL_ORDER。
+    """
+    from core.engine_lanes import AUTO_POOL_ORDER
+    return tuple(AUTO_POOL_ORDER)
+
+
+def _auto_dispatch_active(order):
+    """把 lane_order 拆成（真正会参与分发的项, 被忽略的无效项）。
+
+    main.py 只按 id 查 engine_map；查不到的卡不会报错，会兜底成本地逐页。
+    界面据此把无效项显式标出来（而不是当成正常参与项显示）。
+    """
+    adapters = _auto_pool_adapters()
+    return ([c for c in order if c in adapters],
+            [c for c in order if c not in adapters])
+
+
 # 自动分发并发（auto-ocr 卡）：config.yaml 的 ocr.auto_dispatch.max_lanes。
 # 0/1 = 关闭（单 lane 串行换引擎）；>1 = 按书分给 N 个引擎同时跑。
 # ★候选池只有一家时直接返回 0：开 lane 只会让「同时处理几本书」失效
@@ -222,7 +332,13 @@ def _auto_lane_count():
         dispatch = ((ocr.get("engines") or {}).get("auto_dispatch")
                     or ocr.get("auto_dispatch") or {})
         order = dispatch.get("lane_order") or []
-        if isinstance(order, (list, tuple)) and len([x for x in order if str(x).strip()]) <= 1:
+        if not isinstance(order, (list, tuple)):
+            order = []
+        # 只数「有适配器」的项：无效项写进 lane_order 也不会被 main 路由过去，
+        # 按原始长度算会让界面以为开了多 lane、实际只有一家在跑。
+        active, _inert = _auto_dispatch_active(
+            [str(x).strip() for x in order if str(x).strip()])
+        if len(active) <= 1:
             return 0
         raw = dispatch.get("max_lanes", 4)
         return max(0, int(raw or 0))
@@ -7213,6 +7329,9 @@ class BatchOCRGUI:
         # ── F3：结构恢复层（v2 章节大纲 LLM cascade，可选）──
         self._build_struct_section(tab)
 
+        # 自动分发池（auto-ocr）：顺序即质量/速度优先级，直接写 config.yaml
+        self._build_auto_dispatch_section(tab)
+
         pools_frame = tk.Frame(tab, bg=T.BG); pools_frame.pack(fill="both", expand=True, pady=4)
 
         self.visual_pool_frame = self._titled_box(
@@ -7231,6 +7350,210 @@ class BatchOCRGUI:
                   icon="globe").pack(side="left", padx=4)
         self._btn(btn_frame, "从 .env 重新加载", self._reload_from_env, "ghost",
                   icon="download").pack(side="left", padx=4)
+
+    # ═══════════════════════════════════════════════════════
+    #  自动分发池（前端可管理）
+    # ═══════════════════════════════════════════════════════
+    def _build_auto_dispatch_section(self, tab):
+        """自动分发池的管理区：显示当前顺序 + 弹窗编辑，写回 config.yaml。
+
+        单人自用场景，只暴露「哪些引擎参与、什么顺序、几本并行」三件事；
+        权重/退役名单这类调度策略不出现在界面（调坏代价大于收益）。
+        """
+        box = self._titled_box(
+            tab, "自动分发（云端主导）", "sliders", padx=14, pady=10,
+            bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+            bd=1, relief="solid", highlightbackground=T.LINE,
+        )
+        box.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(box, bg=T.SURFACE); row.pack(fill="x")
+        # 读配置失败只让这一行显示错误，不能抛出去把整个模型页建崩
+        # （显示层拖垮主流程那一类坑）。
+        try:
+            order, lanes = _load_auto_dispatch()
+            _text = self._auto_dispatch_text(order, lanes)
+        except Exception as exc:
+            logger.warning("读自动分发配置失败：%s", exc)
+            _text = f"读取 config.yaml 失败：{exc}"
+        self._auto_dispatch_label = tk.Label(
+            row, text=_text, anchor="w",
+            bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
+        )
+        self._auto_dispatch_label.pack(side="left", fill="x", expand=True)
+        self._btn(row, "编辑分发池", self._edit_auto_dispatch, "ghost",
+                  icon="edit").pack(side="left", padx=4)
+
+    @staticmethod
+    def _auto_dispatch_text(order, lanes):
+        active, inert = _auto_dispatch_active(order)
+        if not active:
+            return "未配置（自动分发不可用）"
+        text = f"参与引擎（顺序即优先级）：{' → '.join(active)}　·　最多同时 {lanes} 本"
+        # main.py 按 max_lanes 截断（多探一家只作故障备份）：写清楚哪几家真会分书，
+        # 否则用户看到 4 家「参与」而实际只有前 2 家在跑。
+        if lanes >= 1 and len(active) > lanes:
+            text += f"\n（前 {lanes} 家实际分书，后面的只作故障备份）"
+        elif lanes == 0:
+            text += "\n（max_lanes=0：自动分发已关闭，引擎池不生效）"
+        if inert:
+            text += (f"\n⚠ 已忽略无效项：{', '.join(inert)}"
+                     "（无适配器，主流程不会路由到它）")
+        return text
+
+    def _edit_auto_dispatch(self):
+        """弹窗：勾选参与引擎、调整顺序、设置并行上限。"""
+        try:
+            order, lanes = _load_auto_dispatch()
+        except Exception as exc:
+            messagebox.showerror("自动分发池", f"读取 config.yaml 失败：{exc}",
+                                 parent=self.root)
+            return
+        # 候选池：只给「有真实适配器」的云端卡。自建卡/已下线卡即使写进
+        # lane_order，main.py 也查不到适配器，会静默退回本地 PaddleOCR。
+        adapters = _auto_pool_adapters()
+        names = {c.get("id"): c.get("name", c.get("id"))
+                 for c in self.cards.get("visual_cards", []) if c.get("id")}
+        pool = [cid for cid in adapters if cid in names]
+        # 有适配器但卡片已删：不能勾选（选了也必然跑不通），只在说明里列出
+        missing = [cid for cid in adapters if cid not in names]
+
+        w = tk.Toplevel(self.root)
+        w.title("自动分发池")
+        w.geometry("480x540")
+        w.transient(self.root)
+        w.grab_set()
+
+        tk.Label(w, text="勾选参与自动分发的引擎；列表顺序即优先级（上=优先）。",
+                 font=("Microsoft YaHei", 9), anchor="w").pack(
+            fill="x", padx=12, pady=(10, 6))
+
+        list_frame = tk.Frame(w); list_frame.pack(fill="both", expand=True, padx=12)
+        lb = tk.Listbox(list_frame, selectmode="extended", height=10,
+                        font=("Microsoft YaHei", 9), exportselection=False)
+        sb = tk.Scrollbar(list_frame, orient="vertical", command=lb.yview)
+        lb.config(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        # 已选的排前面（按原顺序），未选的排后面；无效项（旧配置残留、自建卡）
+        # 单独列在最后并标黄——静默丢掉它们会让用户以为「保存后什么都没变」
+        chosen = [c for c in order if c in pool]
+        stale = [c for c in order if c not in pool]
+
+        def _stale_reason(cid):
+            return "卡片已删除" if cid in missing else "无适配器"
+
+        # 行号 → card_id 的显式映射（不靠显示名反查，避免重名/后缀误匹配）
+        row_ids = []
+        state = {"order": chosen}
+
+        def _refresh():
+            nonlocal row_ids
+            lb.delete(0, "end")
+            row_ids = []
+            for cid in state["order"]:
+                lb.insert("end", f"☑ {names.get(cid, cid)}")
+                row_ids.append(cid)
+            for cid in pool:
+                if cid not in state["order"]:
+                    lb.insert("end", f"☐ {names.get(cid, cid)}")
+                    row_ids.append(cid)
+            for cid in stale:
+                lb.insert("end", f"⚠ {cid}（{_stale_reason(cid)}，保存后移除）")
+                row_ids.append(cid)
+                lb.itemconfig(len(row_ids) - 1, foreground=T.WARN)
+
+        def _toggle(_e=None):
+            sel = list(lb.curselection())
+            for idx in sel:
+                if idx >= len(row_ids):
+                    continue
+                cid = row_ids[idx]
+                if cid not in pool:
+                    continue        # 无效项不可勾选，只能由保存时清理
+                if cid in state["order"]:
+                    state["order"].remove(cid)
+                else:
+                    state["order"].append(cid)
+            _refresh()
+
+        _refresh()
+
+        lb.bind("<Double-Button-1>", _toggle)
+
+        def _move(delta):
+            sel = list(lb.curselection())
+            if not sel:
+                return
+            i = sel[0]
+            # 只有「已勾选段」（前 len(order) 行）可调序；点未勾选行时不动，
+            # 否则 i 会越过 order 长度导致 IndexError（复审 P1）。
+            if i >= len(state["order"]):
+                return
+            j = i + delta
+            if 0 <= j < len(state["order"]):
+                state["order"][i], state["order"][j] = (
+                    state["order"][j], state["order"][i])
+                _refresh()
+                lb.selection_set(j)
+
+        if stale or missing:
+            _hint = []
+            if stale:
+                _hint.append("⚠ 带警示的项没有可用适配器（主流程不会把书分给它），"
+                             "保存时会从池中移除。")
+            if missing:
+                _hint.append(f"⚠ 以下引擎的卡片已删除，池里无法勾选：{', '.join(missing)}")
+            tk.Label(w, text="\n".join(_hint), font=("Microsoft YaHei", 8),
+                     fg=T.WARN, justify="left", anchor="w", wraplength=420).pack(
+                fill="x", padx=12)
+
+        ops = tk.Frame(w); ops.pack(fill="x", padx=12, pady=6)
+        self._plain_btn(ops, "上移", icon="prev", width=6,
+                        command=lambda: _move(-1)).pack(side="left", padx=2)
+        self._plain_btn(ops, "下移", icon="next", width=6,
+                        command=lambda: _move(1)).pack(side="left", padx=2)
+        self._plain_btn(ops, "勾选/取消", width=10,
+                        command=_toggle).pack(side="left", padx=2)
+
+        lane_row = tk.Frame(w); lane_row.pack(fill="x", padx=12, pady=6)
+        tk.Label(lane_row, text="最多同时几本：", font=("Microsoft YaHei", 9)).pack(side="left")
+        lanes_var = tk.StringVar(value=str(lanes))
+        tk.Spinbox(lane_row, from_=1, to=8, width=4,
+                   textvariable=lanes_var, font=("Microsoft YaHei", 9)).pack(
+            side="left", padx=6)
+        tk.Label(lane_row, text="（实际并发 = min(此值, 可用引擎数)）",
+                 font=("Microsoft YaHei", 8), fg=T.MUTED).pack(side="left")
+
+        def _save():
+            new_order = list(state["order"])
+            if not new_order:
+                messagebox.showwarning("自动分发池", "至少要选一个引擎", parent=w)
+                return
+            if stale and not messagebox.askyesno(
+                    "自动分发池",
+                    "以下项没有可用适配器，保存后会从池中移除：\n"
+                    + "\n".join(f"· {cid}（{_stale_reason(cid)}）" for cid in stale)
+                    + "\n\n继续保存？", parent=w):
+                return
+            try:
+                new_lanes = max(1, int(lanes_var.get()))
+            except ValueError:
+                new_lanes = 4
+            err = _save_auto_dispatch(new_order, new_lanes)
+            if err:
+                messagebox.showerror("写入失败", err, parent=w)
+                return
+            self._auto_dispatch_label.config(
+                text=self._auto_dispatch_text(new_order, new_lanes))
+            self._update_status("自动分发池已保存")
+            w.destroy()
+
+        btn_row = tk.Frame(w); btn_row.pack(fill="x", padx=12, pady=12)
+        self._plain_btn(btn_row, "保存", icon="save", width=8,
+                        command=_save).pack(side="right", padx=4)
+        self._plain_btn(btn_row, "取消", width=8,
+                        command=w.destroy).pack(side="right", padx=4)
 
     # ═══════════════════════════════════════════════════════
     #  OCR 精度（模型通用）
@@ -8191,6 +8514,10 @@ class BatchOCRGUI:
 
         fields = {}
         row = 0
+        # 仅「视觉云卡」才有的提示词输入（下面按条件创建），保存时要与开窗时的
+        # 值比较，判断改动是否会影响引擎构建（只在下一批生效）。
+        prompt_var = None
+        orig_prompt = ""
 
         def _add_field(label, key, default="", show=None, width=36):
             nonlocal row
@@ -8335,6 +8662,23 @@ class BatchOCRGUI:
             tk.Label(w, text="最大并发：", font=("Microsoft YaHei", 9)).grid(row=row, column=2, padx=8, pady=3, sticky="e")
             tk.Entry(w, textvariable=conc_var, width=8).grid(row=row, column=3, padx=8, pady=3, sticky="w")
             row += 1
+
+            # 识别提示词（仅 OpenAI 兼容类云卡有意义）：写入 extra.prompt，
+            # 引擎构建时优先读它（config.yaml 里同名字段只作缺省）。
+            # 显示时把真换行转义成字面 \n：Entry 是单行控件，真换行会被挤掉
+            # （<image>\nFree OCR. 看不出换行位置），保存时再还原成真换行。
+            orig_prompt = str(extra.get("prompt", ""))
+            prompt_var = tk.StringVar(value=orig_prompt.replace("\n", "\\n"))
+            tk.Label(w, text="识别提示词：", font=("Microsoft YaHei", 9)).grid(
+                row=row, column=0, padx=8, pady=3, sticky="e")
+            prompt_entry = tk.Entry(w, textvariable=prompt_var, width=44,
+                                    font=("Microsoft YaHei", 8))
+            prompt_entry.grid(row=row, column=1, columnspan=3, padx=8, pady=3, sticky="w")
+            row += 1
+            tk.Label(w, text="留空用引擎默认；换行可写 \\n（如 <image>\\nFree OCR.）",
+                     font=("Microsoft YaHei", 8), fg=T.MUTED, justify="left").grid(
+                row=row, column=0, columnspan=4, padx=8, pady=(0, 4), sticky="w")
+            row += 1
             # 这张卡的并发与批次面板「同时上传」的关系（用户实测问过）：
             # 这里填的是「块内并行/单客户端并发上限」，实际会不会同时传多个文件
             # 由批次面板的「同一账号同时上传任务数」（--cloud-inflight，默认 1）
@@ -8345,6 +8689,11 @@ class BatchOCRGUI:
                      justify="left").grid(row=row, column=0, columnspan=4,
                                           padx=8, pady=(0, 4), sticky="w")
             row += 1
+
+        # 保存时判断「影响引擎构建」的字段是否改动：批次启动时构建并缓存 router，
+        # 改模型/地址/提示词对已起的批次无效（与 Key 池同一条规则）。
+        orig_core = {k: (fields[k].get() if k in fields else "")
+                     for k in ("model_id", "base_url")}
 
         def _apply_fields(target):
             target["name"] = fields["name"].get()
@@ -8365,6 +8714,12 @@ class BatchOCRGUI:
                     except ValueError: pass
                     try: new_extra["max_concurrent"] = int(conc_var.get())
                     except ValueError: pass
+                    # 提示词：输入框里的字面 \n 还原成真换行；留空则删键回退默认
+                    raw_prompt = prompt_var.get().replace("\\n", "\n").strip()
+                    if raw_prompt:
+                        new_extra["prompt"] = raw_prompt
+                    else:
+                        new_extra.pop("prompt", None)
                 target["extra"] = new_extra
 
         def _snapshot_card():
@@ -8412,6 +8767,24 @@ class BatchOCRGUI:
                             "新 Key 需重启批次才生效。\n", "warning")
                 except Exception:
                     pass
+            # 模型/地址/提示词是引擎构建参数（main._ROUTER_CACHE 在批次启动时缓存），
+            # 正在跑的批次用的是旧值：与 Key 池同一条规则，也明说一句。
+            try:
+                changed = [label for label, key in
+                           (("模型", "model_id"), ("Base URL", "base_url"))
+                           if key in fields
+                           and fields[key].get().strip() != orig_core.get(key, "").strip()]
+                if prompt_var is not None and \
+                        prompt_var.get().replace("\\n", "\n").strip() != orig_prompt.strip():
+                    changed.append("提示词")
+                if changed and is_busy(batch_mutex_name(self.output_var.get())):
+                    joined = "/".join(changed)
+                    msg += f"；{joined}已改，从下一批生效"
+                    self._append_log(
+                        f"{joined}已写入卡片；正在运行的批次用的是启动时构建的引擎，"
+                        "改动需重启批次才生效。\n", "warning")
+            except Exception:
+                pass
             self._render_card_pools()
             self._update_status(msg)
             w.destroy()

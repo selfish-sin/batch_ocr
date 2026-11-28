@@ -3142,7 +3142,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         _extra_card_keys = {"modelbest": "modelbest-ocr", "deepseek": "deepseek-ocr"}
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,
-                cloud_inflight=cloud_inflight_val) or {}).items():
+                cloud_inflight=cloud_inflight_val,
+                cards=cards) or {}).items():
             _cached = shared.get(f"extra:{_eid}")
             if _cached is not None:
                 _eng = _cached

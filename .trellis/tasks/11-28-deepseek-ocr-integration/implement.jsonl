@@ -1,3 +1,4 @@
 {"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
 {"file": "CONTEXT.md", "reason": "引擎档位/兜底链/坑点80-81接入背景"}
 {"file": ".trellis/spec/backend/error-handling.md", "reason": "缺Key跳过不抛、错误语义不新造"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点81：DeepSeek 接入结论与分发池/卡片参数的既有口径"}

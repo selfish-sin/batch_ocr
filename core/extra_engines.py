@@ -35,13 +35,52 @@ def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
+def _card_override(cards: Optional[Dict[str, Any]], card_id: str) -> Dict[str, Any]:
+    """取卡片上用户可编辑的运行时参数（模型/地址/提示词）。
+
+    界面「编辑模型」里改的 model_id / base_url / extra.prompt 要能真正生效，
+    所以卡片优先、config.yaml 只作缺省。只认非空值，空值不覆盖。
+    """
+    if not isinstance(cards, dict):
+        return {}
+    card = None
+    for c in (cards.get("visual_cards") or []):
+        if isinstance(c, dict) and (c.get("id") or "").strip() == card_id:
+            card = c
+            break
+    if card is None:
+        return {}
+    extra = card.get("extra") or {}
+    out: Dict[str, Any] = {}
+    # 界面上的限速字段叫 QPM（每分钟请求数），适配器参数叫 rpm：
+    # 同一单位，两种键名都认，否则界面上改限速对这张卡等于没改。
+    rpm_val = extra.get("rpm")
+    if rpm_val in (None, ""):
+        rpm_val = extra.get("qpm")
+    for key, val in (
+        ("model", card.get("model_id")),
+        ("base_url", card.get("base_url") or extra.get("base_url")),
+        ("prompt", extra.get("prompt")),
+        ("rpm", rpm_val),
+        ("strip_marks", extra.get("strip_marks")),
+        ("max_image_side", extra.get("max_image_side")),
+        ("request_timeout", extra.get("request_timeout")),
+    ):
+        if val not in (None, ""):
+            out[key] = val
+    return out
+
+
 def build_extra_engines(cfg: Dict[str, Any],
                        cancel_check=None,
-                       cloud_inflight: Optional[int] = None) -> Dict[str, Any]:
+                       cloud_inflight: Optional[int] = None,
+                       cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """按开关 + 环境变量构建额外云引擎；缺 Key 自动跳过。
 
     ``cloud_inflight`` = 同一账号同时上传任务数（界面「同时上传」），
     透传给适配器的账号闸门；None 时用适配器默认（2）。
+    ``cards`` = model_cards.json 内容；传了就让卡片上的 model/base_url/prompt
+    等覆盖 config.yaml 缺省值，使「模型配置」页的修改真正生效。
     """
     engines_cfg = _engines_cfg(cfg)
     out: Dict[str, Any] = {}
@@ -78,19 +117,24 @@ def build_extra_engines(cfg: Dict[str, Any],
         if not api_key:
             logger.info("DeepSeek-OCR 未配置 %s，跳过", env_name)
         else:
+            # 卡片优先（界面上能改的 model/base_url/prompt），config 兜底
+            ov = _card_override(cards, "deepseek-ocr")
             try:
                 out["deepseek"] = OpenAICompatOCREngine(
                     engine_id="deepseek",
                     api_key=api_key,
                     api_key_env=env_name,
-                    base_url=ds_cfg.get("base_url") or "",
-                    model=ds_cfg.get("model") or "deepseek-ai/DeepSeek-OCR",
-                    prompt=ds_cfg.get("prompt") or "<image>\nFree OCR.",
+                    base_url=ov.get("base_url") or ds_cfg.get("base_url") or "",
+                    model=ov.get("model") or ds_cfg.get("model") or "deepseek-ai/DeepSeek-OCR",
+                    prompt=ov.get("prompt") or ds_cfg.get("prompt") or "<image>\nFree OCR.",
                     max_tokens=int(ds_cfg.get("max_tokens", 4096) or 4096),
-                    max_image_side=int(ds_cfg.get("max_image_side", 2200) or 2200),
-                    rpm=float(ds_cfg.get("rpm", 60) or 60),
-                    request_timeout=float(ds_cfg.get("request_timeout", 60) or 60),
-                    strip_marks=bool(ds_cfg.get("strip_marks", True)),
+                    max_image_side=int(ov.get("max_image_side")
+                                       or ds_cfg.get("max_image_side", 2200) or 2200),
+                    rpm=float(ov.get("rpm") or ds_cfg.get("rpm", 60) or 60),
+                    request_timeout=float(ov.get("request_timeout")
+                                          or ds_cfg.get("request_timeout", 60) or 60),
+                    strip_marks=bool(ov.get("strip_marks",
+                                            ds_cfg.get("strip_marks", True))),
                     max_inflight=max_inflight,
                     cancel_check=cancel_check,
                 )

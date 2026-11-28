@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from core.extra_engines import build_extra_engines
+from core.extra_engines import _card_override, build_extra_engines
 from core.modelbest_ocr import ModelBestOCREngine
 from core.openai_compat_ocr import OpenAICompatOCREngine, _shared_gate
 
@@ -111,3 +111,68 @@ def test_unavailable_without_key():
     engine = ModelBestOCREngine(api_key="", api_key_env="NO_SUCH_ENV_XYZ")
     assert engine.available is False
     assert engine.ocr_image(_img())["error_type"] == "engine_unavailable"
+
+
+# ── 卡片优先：界面「编辑模型」里改的 prompt/model/base_url 要真正生效 ──
+def test_deepseek_card_overrides_config(monkeypatch):
+    """卡片 extra.prompt / model_id / base_url 覆盖 config 缺省。"""
+    monkeypatch.setenv("SILICONFLOW_EVAL_KEY", "sk-test-key")
+    cfg = {"deepseek": {
+        "enabled": True, "api_key_env": "SILICONFLOW_EVAL_KEY",
+        "base_url": "https://cfg.example/v1", "model": "cfg-model",
+        "prompt": "CFG-PROMPT",
+    }}
+    cards = {"visual_cards": [{
+        "id": "deepseek-ocr", "model_id": "card-model",
+        "base_url": "https://card.example/v1",
+        "extra": {"prompt": "CARD-PROMPT", "rpm": 30},
+    }]}
+    eng = build_extra_engines(cfg, cards=cards)["deepseek"]
+    assert eng.model == "card-model"
+    assert eng.base_url == "https://card.example/v1"
+    assert eng.prompt == "CARD-PROMPT"
+
+
+def test_deepseek_falls_back_to_config_without_card(monkeypatch):
+    """没有卡片（或卡字段为空）时退回 config，不因缺卡片而崩。"""
+    monkeypatch.setenv("SILICONFLOW_EVAL_KEY", "sk-test-key")
+    cfg = {"deepseek": {
+        "enabled": True, "api_key_env": "SILICONFLOW_EVAL_KEY",
+        "base_url": "https://cfg.example/v1", "model": "cfg-model",
+        "prompt": "CFG-PROMPT",
+    }}
+    eng = build_extra_engines(cfg, cards=None)["deepseek"]
+    assert eng.model == "cfg-model"
+    assert eng.prompt == "CFG-PROMPT"
+
+    empty_cards = {"visual_cards": [{"id": "deepseek-ocr", "model_id": "",
+                                     "base_url": "", "extra": {}}]}
+    eng2 = build_extra_engines(cfg, cards=empty_cards)["deepseek"]
+    assert eng2.model == "cfg-model"
+    assert eng2.prompt == "CFG-PROMPT"
+
+
+# ── 卡片可编辑参数 → 适配器参数（键名/布尔值都要对得上）──
+def test_card_override_maps_qpm_to_rpm():
+    """界面限速字段写的是 qpm，适配器要的是 rpm：同一单位必须互相认。"""
+    cards = {"visual_cards": [{"id": "deepseek-ocr", "extra": {"qpm": 25}}]}
+    assert _card_override(cards, "deepseek-ocr")["rpm"] == 25
+
+    cards = {"visual_cards": [{"id": "deepseek-ocr",
+                              "extra": {"rpm": 40, "qpm": 25}}]}
+    assert _card_override(cards, "deepseek-ocr")["rpm"] == 40
+
+
+def test_card_override_keeps_false_and_skips_empty():
+    """strip_marks=False 要保留；空值不覆盖 config 缺省。"""
+    cards = {"visual_cards": [{"id": "deepseek-ocr", "model_id": "",
+                              "extra": {"strip_marks": False, "prompt": ""}}]}
+    ov = _card_override(cards, "deepseek-ocr")
+    assert ov["strip_marks"] is False
+    assert "prompt" not in ov
+    assert "model" not in ov
+
+
+def test_card_override_missing_card_is_empty():
+    assert _card_override(None, "deepseek-ocr") == {}
+    assert _card_override({"visual_cards": []}, "deepseek-ocr") == {}
