@@ -2059,7 +2059,7 @@ class BatchOCRGUI:
         # 控件名保持不变：`_on_conc_preset` / `_refresh_conc_summary` 仍在读它们。
         cols = tk.Frame(m, bg=T.BG)
         cols.pack(fill="x")
-        cols.columnconfigure(0, weight=0, minsize=320)
+        cols.columnconfigure(0, weight=0, minsize=400)
         cols.columnconfigure(1, weight=1)
         col_l = tk.Frame(cols, bg=T.BG)
         col_l.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
@@ -2067,12 +2067,12 @@ class BatchOCRGUI:
         col_r.grid(row=0, column=1, sticky="nsew")
 
         # 处理流程：只决定「跑哪几段」；「怎么跑」的开关放在「并发与重跑」。
-        body = self._section(col_l, "处理流程", icon="flow", pady=(0, 2))
+        body = self._section(col_l, "处理流程", icon="flow", pady=(0, 10))
         self.lbl_flow = tk.Label(
             body,
             text="两项都勾＝完整出书\n只重出书稿就取消「文本识别」",
             bg=T.SURFACE, fg=T.MUTED,
-            font=self._font(8), justify="left", anchor="w", wraplength=250,
+            font=self._font(8), justify="left", anchor="w", wraplength=330,
         )
         self.lbl_flow.pack(anchor="w")
         self.custom_stage_frame = tk.Frame(body, bg=T.SURFACE)
@@ -2093,18 +2093,23 @@ class BatchOCRGUI:
         # 产出格式：只决定交付什么文件，不掺杂重跑开关。
         body = self._section(col_l, "产出格式", icon="download", pady=(0, 0),
                              fill="both", expand=True)
-        for _text, _var, _cmd in (
+        # 四行均分卡片高度：卡片为跟右栏齐平会被拉高，平均分配后不再在
+        # 底部堆一块空白（pack 只能顶对齐，多出来的高度全落到最后一行下面）。
+        _fmt = tk.Frame(body, bg=T.SURFACE)
+        _fmt.pack(fill="both", expand=True)
+        for _i, (_text, _var, _cmd) in enumerate((
                 ("Markdown", self.out_md_var, None),
                 ("EPUB", self.out_epub_var, None),
                 ("TXT", self.out_txt_var, None),
                 ("AI 封面背景", self.cover_ai_var,
-                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get())))):
+                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get()))))):
+            _fmt.rowconfigure(_i, weight=1)
             tk.Checkbutton(
-                body, text=_text, variable=_var, anchor="w",
+                _fmt, text=_text, variable=_var, anchor="w",
                 bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
                 activebackground=T.SURFACE, font=self._font(9),
                 command=_cmd,
-            ).pack(anchor="w", pady=0)
+            ).grid(row=_i, column=0, sticky="w")
 
         # 并发与重跑：两个重跑开关 + 三个真旋钮 + 一行「本次生效」。
         body = self._section(col_r, "并发与重跑", icon="flow", pady=(0, 0),
@@ -2119,8 +2124,7 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9))
         self.cb_force_ocr.pack(side="left")
-        tk.Label(body, text="「重新跑」＝这次选中的书重识别/重生成；「强制 OCR」＝有文字层也走 OCR。"
-                            "挑书在导入区「跳过库里已完成的书」。",
+        tk.Label(body, text="「重新跑」＝本次选中的书重识别/重生成；「强制 OCR」＝有文字层也走 OCR。",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
                  justify="left", anchor="w", wraplength=560).pack(
                      anchor="w", pady=(2, 4))
@@ -2132,20 +2136,18 @@ class BatchOCRGUI:
         #   1) 先给一张场景表（自动分发/最稳/只跑本地/自定义），一键全设好；
         #   2) 下面的旋钮与 main.py 命令行参数一一对应，一个不多一个不少；
         #   3) 底部固定一行「本次生效」，实时显示真正传给子进程的三个值。
-        # 四行共用一张 grid：标签列定宽、控件列定宽、说明列吃剩余宽度。
+        # 一张 grid：标签列定宽、控件列定宽、说明列吃剩余宽度。
         # 旧版每行各自 pack 且标签 width 4/8 混用，导致下拉框与三个旋钮左边缘错开、
         # 说明文字各起各的头（用户反馈「大小对齐」）。
-        conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="x")
+        conc = tk.Frame(body, bg=T.SURFACE); conc.pack(fill="both", expand=True)
         conc.columnconfigure(0, minsize=62)
         conc.columnconfigure(1, minsize=152)
         conc.columnconfigure(2, weight=1)
 
-        def _conc_label(row, text):
-            # 左对齐：五行标签（方案/同时上传/同时跑/单页并发/分发池）左边缘
-            # 落在同一条竖线，右侧说明文字也各成一列——两边都不再参差。
+        def _conc_label(row, text, sticky="w"):
             tk.Label(conc, text=text, anchor="w", bg=T.SURFACE, fg=T.INK,
                      font=self._font(9)).grid(
-                         row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+                         row=row, column=0, sticky=sticky, padx=(0, 8), pady=2)
 
         def _conc_hint_label(row, text):
             lb = tk.Label(conc, text=text, bg=T.SURFACE, fg=T.MUTED,
@@ -2154,58 +2156,64 @@ class BatchOCRGUI:
             lb.grid(row=row, column=2, sticky="w", padx=(6, 0), pady=2)
             return lb
 
-        _conc_label(0, "方案")
-        self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
-        self.conc_preset_combo = ttk.Combobox(
-            conc, textvariable=self.conc_preset_var,
-            values=[p["label"] for p in _CONC_PRESETS],
-            state="readonly", width=16)
-        self.conc_preset_combo.grid(row=0, column=1, sticky="we", pady=2)
-        self.conc_preset_combo.bind("<<ComboboxSelected>>",
-                                    lambda e: self._on_conc_preset())
-        self._conc_hint = _conc_hint_label(0, _CONC_PRESETS[0]["hint"])
-
         # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
-        _conc_label(1, "同时上传")
+        _conc_label(0, "同时上传")
         self.cloud_inflight_spin = tk.Spinbox(
             conc, from_=1, to=4, width=4, textvariable=self.cloud_inflight_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.cloud_inflight_spin.grid(row=1, column=1, sticky="we", pady=2)
-        _conc_hint_label(1, "每账号同时在飞任务数 · 1=严格一收一出 · 默认 2")
+        self.cloud_inflight_spin.grid(row=0, column=1, sticky="we", pady=2)
+        _conc_hint_label(0, "每账号同时在飞任务数 · 1=严格一收一出 · 默认 2")
 
         # 旋钮 2：同时跑几本书
-        _conc_label(2, "同时跑")
+        _conc_label(1, "同时跑")
         self.workers_spin = tk.Spinbox(
             conc, from_=1, to=8, width=4, textvariable=self.workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.workers_spin.grid(row=2, column=1, sticky="we", pady=2)
-        _conc_hint_label(2, "同时跑几本书 · 自动分发时 = 几条 lane")
+        self.workers_spin.grid(row=1, column=1, sticky="we", pady=2)
+        _conc_hint_label(1, "同时跑几本书 · 自动分发时 = 几条 lane")
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
-        _conc_label(3, "单页并发")
+        _conc_label(2, "单页并发")
         self.ocr_workers_spin = tk.Spinbox(
             conc, from_=1, to=8, width=4, textvariable=self.ocr_workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.ocr_workers_spin.grid(row=3, column=1, sticky="we", pady=2)
+        self.ocr_workers_spin.grid(row=2, column=1, sticky="we", pady=2)
         self._ocr_workers_hint = _conc_hint_label(
-            3, "单文件内同时识别几页 · 仅本地引擎生效")
+            2, "单文件内同时识别几页 · 仅本地引擎生效")
 
-        # 自动分发池入口：参数在「模型」页也能改，但开不开分发是在这一页决定的，
-        # 来回切页很烦——这里放一行摘要 + 编辑，两处读写同一份 config.yaml。
-        # 自动分发池入口：与上面四行同一套列宽（标签列右对齐、内容列同起点），
-        # 参数在「模型」页也能改，但开不开分发是在这一页决定的，来回切页很烦。
-        _conc_label(4, "分发池")
+        # 细线把「单项旋钮」和下面这组「整体策略」（方案 / 分发池）分开。
+        tk.Frame(conc, bg=T.LINE, height=1).grid(
+            row=3, column=0, columnspan=3, sticky="we", pady=(3, 3))
+
+        # 方案：它显示的是上面三个旋钮组合出来的场景（改任一旋钮就落回「自定义」），
+        # 所以和分发池一起放在下半段，当「整体怎么跑」来看。
+        _conc_label(4, "方案")
+        self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
+        self.conc_preset_combo = ttk.Combobox(
+            conc, textvariable=self.conc_preset_var,
+            values=[p["label"] for p in _CONC_PRESETS],
+            state="readonly", width=16)
+        self.conc_preset_combo.grid(row=4, column=1, sticky="we", pady=2)
+        self.conc_preset_combo.bind("<<ComboboxSelected>>",
+                                    lambda e: self._on_conc_preset())
+        self._conc_hint = _conc_hint_label(4, _CONC_PRESETS[0]["hint"])
+
+        # 自动分发池：与方案同一组（参数在「模型」页也能改，两处读写同一份
+        # config.yaml；开不开分发是在这一页决定的，来回切页很烦）。
+        # 该行会被「均分行距」拉高，两端贴底（sticky 带 s），否则默认居中
+        # 会让最后一行的离底边比左卡多出几个像素。
+        _conc_label(5, "分发池", sticky="ws")
         pool_row = tk.Frame(conc, bg=T.SURFACE)
-        pool_row.grid(row=4, column=1, columnspan=2, sticky="we", pady=(3, 0))
+        pool_row.grid(row=5, column=1, columnspan=2, sticky="wes", pady=2)
         self._conc_pool_label = tk.Label(
             pool_row, text="", anchor="w", bg=T.SURFACE, fg=T.MUTED,
             font=self._font(8), justify="left", wraplength=430)
@@ -2214,17 +2222,22 @@ class BatchOCRGUI:
                   icon="edit").pack(side="left", padx=(4, 0))
         self._refresh_conc_pool()
 
+        # 行均分卡片多出来的高度：卡片被左栏拉高时，多余行距摊到每一行，
+        # 既不留一段空档，最后一行到卡片底边的距离也跟左卡一致。
+        for _r in (0, 1, 2, 4, 5):
+            conc.rowconfigure(_r, weight=1)
+
         # 「本次生效」横在整页底部：两栏都看得见，也不占任何一张卡片的高度。
         # 放在右栏里会把右栏撑高，左栏只能靠拉长卡片去对齐，反而多出一块空白。
         self._conc_effective = tk.Label(
             m, text="", anchor="w", justify="left", bg=T.SURFACE_2, fg=T.INK_SOFT,
             font=self._font(8), padx=8, pady=4)
-        self._conc_effective.pack(fill="x", pady=(6, 0))
+        self._conc_effective.pack(fill="x", pady=(8, 0))
         self._refresh_conc_summary()
 
         # 操作按钮
         br = tk.Frame(m, bg=T.BG)
-        br.pack(fill="x", pady=(6, 6))
+        br.pack(fill="x", pady=(8, 10))
         self.btn_start = self._btn(br, "开始处理", self.start, "primary", icon="play")
         self.btn_start.pack(side="left", padx=(0, 6))
         self.btn_stop = self._btn(br, "停止", self.stop, "danger", icon="stop")
