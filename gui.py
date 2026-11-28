@@ -356,6 +356,28 @@ def normalize_key_pool(items):
     return out
 
 
+def card_display_options(cards, pool_key="visual_cards", max_label=16):
+    """模型下拉的 [(显示名, card_id)]：显示 name，id 仅用于重名消歧。
+
+    用户改的是卡片「显示名称」，下拉却显示 id（custom_<ts>）会让人误以为
+    改名没生效。此函数把显示与存储分开：展示 name，落盘/传参仍用 id。
+    与行级下拉 `_task_card_options` 共用同一口径，避免两处漂移。
+    """
+    out, seen = [], set()
+    for c in (cards or {}).get(pool_key, []) or []:
+        cid = (c.get("id") or "").strip()
+        if not cid:
+            continue
+        label = (c.get("name") or cid).strip()
+        if len(label) > max_label:
+            label = label[:max_label] + "…"
+        if label in seen:
+            label = f"{label} [{cid}]"
+        seen.add(label)
+        out.append((label, cid))
+    return out
+
+
 # F4：LLM/引擎 error_type → 人话（日志分类呈现，用户是非工程师）
 _ERROR_TYPE_HUMAN = {
     "missing_api_key": "未配置 API Key",
@@ -3766,18 +3788,7 @@ class BatchOCRGUI:
     def _task_card_options(self):
         """用户清单行级下拉选项：[(显示名, card_id)]，首项「跟随本批 · X」。"""
         opts = [(self._follow_label(), "")]
-        seen = set()
-        for c in (getattr(self, "cards", {}) or {}).get("visual_cards", []) or []:
-            cid = (c.get("id") or "").strip()
-            if not cid:
-                continue
-            label = (c.get("name") or cid).strip()
-            if len(label) > 16:
-                label = label[:16] + "…"
-            if label in seen:
-                label = f"{label} [{cid}]"
-            seen.add(label)
-            opts.append((label, cid))
+        opts.extend(card_display_options(getattr(self, "cards", {}) or {}))
         return opts
 
     def _on_batch_card_change(self, *_args):
@@ -7092,7 +7103,9 @@ class BatchOCRGUI:
             ("OCR引擎", "ocr", "visual", self._all_visual_ids),
         ]
 
-        self.slot_vars = {}
+        self.slot_vars = {}          # 存 card_id（下游 20+ 处依赖，契约不变）
+        self.slot_label_vars = {}    # 存显示名（Combobox 的 textvariable）
+        self.slot_label_maps = {}    # {显示名: card_id}
         self.slot_combos = {}
         self.slot_hints = {}
         for label, slot_key, pool_type, id_func in slots_data:
@@ -7102,13 +7115,38 @@ class BatchOCRGUI:
                 font=self._font(9),
             ).pack(side="left")
 
-            ids = id_func()
-            var = tk.StringVar(value=self.cards["slots"].get(slot_key, ids[0] if ids else ""))
-            cb = ttk.Combobox(row, textvariable=var, values=ids, state="readonly", width=26)
+            pool_key = "visual_cards" if pool_type == "visual" else "text_cards"
+            options = card_display_options(self.cards, pool_key)
+            labels = [lab for lab, _ in options]
+            label2id = dict(options)
+            current_id = self.cards["slots"].get(
+                slot_key, options[0][1] if options else "")
+            # 卡片被删/改名导致 id 不在选项里时保留原 id，不静默改选
+            current_label = next(
+                (lab for lab, cid in options if cid == current_id), current_id)
+            var = tk.StringVar(value=current_id)
+            label_var = tk.StringVar(value=current_label)
+            cb = ttk.Combobox(row, textvariable=label_var, values=labels,
+                              state="readonly", width=26)
             cb.pack(side="left", padx=8)
-            cb.bind("<<ComboboxSelected>>", lambda e: self._save_cards())
+
+            def _on_selected(_e, k=slot_key, m=label2id, v=var):
+                cid = m.get(label_var.get(), "")
+                if cid:
+                    v.set(cid)
+                self._save_cards()
+
+            cb.bind("<<ComboboxSelected>>", _on_selected)
             self.slot_vars[slot_key] = var
+            self.slot_label_vars[slot_key] = label_var
+            self.slot_label_maps[slot_key] = label2id
             self.slot_combos[slot_key] = cb
+
+            # 外部代码（fallback/删卡）改 slot_vars 时同步显示名
+            def _sync_label(*_a, v=var, lv=label_var, m=label2id):
+                cid = v.get()
+                lv.set(next((lab for lab, c in m.items() if c == cid), cid))
+            var.trace_add("write", _sync_label)
 
             hint = tk.Label(row, text="", font=self._font(8), fg=T.WARN, anchor="w", bg=T.SURFACE)
             hint.pack(side="left", padx=4)
@@ -7755,19 +7793,31 @@ class BatchOCRGUI:
     def _render_card_pools(self):
         if hasattr(self, "slot_combos") and "ocr" in self.slot_combos:
             for slot_key, pool_type in [("ocr", "visual")]:
-                usable = self._usable_ids(pool_type)
-                self.slot_combos[slot_key]["values"] = usable
+                usable_ids = self._usable_ids(pool_type)
+                # 只展示有 Key/本地可用的卡片，显示名与 id 的映射同步刷新
+                pool_key = "visual_cards" if pool_type == "visual" else "text_cards"
+                all_options = card_display_options(self.cards, pool_key)
+                options = [(lab, cid) for lab, cid in all_options if cid in usable_ids]
+                labels = [lab for lab, _ in options]
+                label2id = dict(options)
+                self.slot_combos[slot_key]["values"] = labels
+                self.slot_label_maps[slot_key] = label2id
+                label_var = self.slot_label_vars.get(slot_key)
+                if label_var is not None:
+                    cid_now = self.slot_vars[slot_key].get()
+                    label_var.set(next(
+                        (lab for lab, c in options if c == cid_now), cid_now))
 
                 current_id = self.slot_vars[slot_key].get()
                 current_card = self._find_card(current_id, pool_type)
                 if current_card and not self._card_has_key(current_card):
-                    fallback = usable[0] if usable else ""
+                    fallback = options[0][1] if options else ""
                     if fallback and fallback != current_id:
                         self.slot_vars[slot_key].set(fallback)
 
                 if hasattr(self, "slot_hints") and slot_key in self.slot_hints:
                     hint = self.slot_hints[slot_key]
-                    if not usable:
+                    if not usable_ids:
                         hint.config(text=" 无可用卡片（请到下方卡片池填 API Key）")
                         self._inline_icon(hint, "warning", T.WARN)
                     else:
