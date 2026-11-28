@@ -5882,6 +5882,57 @@ class BatchOCRGUI:
         box.configure(state="disabled")
         self._btn(win, "关闭", win.destroy, "ghost").pack(anchor="e", padx=12, pady=(0, 12))
 
+    def _ledger_export(self):
+        """导出当前搜索/筛选命中的全部台账行（不限本页 50 条）到 CSV。"""
+        if getattr(self, "_ledger_export_busy", False):
+            self._update_status("正在导出历史清单，请稍候")
+            return
+        status = self.ledger_status_var.get()
+        query = self.ledger_query_var.get()
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出处理历史 CSV", defaultextension=".csv",
+            initialfile=f"books_export_{time.strftime('%Y%m%d_%H%M%S')}.csv",
+            filetypes=(("CSV 文件", "*.csv"), ("所有文件", "*.*")))
+        if not path:
+            return
+        self._ledger_export_busy = True
+        db_path = self._ledger_db_path()
+        output_root = self._ledger_output_root()
+        index_path = self._ledger_index_path()
+        legacy_entries = (list(reversed(self.history or []))
+                          if status == "旧批次" else None)
+
+        def work():
+            try:
+                if legacy_entries is not None:
+                    rows = history_filter(
+                        history_legacy_rows(legacy_entries), query, "旧批次")
+                else:
+                    rows = history_read_export_rows(
+                        db_path, query=query, status=status)
+                records = [history_export_row(r, output_root, index_path) for r in rows]
+                with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                    fh.write(history_export_csv_text(records))
+                self.root.after(
+                    0, lambda: self._ledger_export_done(path, len(records), None))
+            except Exception as exc:
+                logger.exception("导出历史台账失败")
+                self.root.after(0, lambda err=exc: self._ledger_export_done(path, 0, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ledger_export_done(self, path, count, error):
+        self._ledger_export_busy = False
+        if error:
+            messagebox.showerror("导出失败", f"写入 CSV 失败：{error}", parent=self.root)
+            self.ledger_hint_var.set(f"导出失败：{error}")
+            return
+        self._update_status(f"已导出 {count} 行 → {path}")
+        messagebox.showinfo(
+            "导出完成",
+            f"已导出 {count} 行：\n{path}" if count else "没有匹配的书，已导出空清单",
+            parent=self.root)
+
     # ── 工具：项目体检 / 全书检索（只读，后台线程不阻塞界面）──
     def _run_health_check(self):
         """跑只读体检（scripts/health_report.py），完成后给结论并可打开报告。"""
@@ -6237,6 +6288,8 @@ class BatchOCRGUI:
                  font=self._font(9)).pack(side="left", padx=4)
         self._btn(tb, "下一页", lambda: self._ledger_turn(1), "ghost").pack(side="left", padx=2)
         self._btn(tb, "刷新", self._ledger_load, "ghost", icon="refresh").pack(side="left", padx=6)
+        self._btn(tb, "导出 CSV", self._ledger_export, "ghost", icon="download").pack(
+            side="left", padx=2)
 
         tree_wrap = tk.Frame(
             tab, bg=T.SURFACE, highlightthickness=1, highlightbackground=T.LINE, bd=0,
