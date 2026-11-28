@@ -82,3 +82,58 @@ if (item.get("text") or "").strip():
 for pn, img in pdf_to_images(path, only_pages=targets):
     result = _blank_terminal_judge(img, pn, text_fallback)
 ```
+
+## 8. Scenario: 模型配置生效性（GUI 显示 / 结构层缓存 / 事件可见性）
+
+核对日期：2026-11-28。触发：用户反馈「前端填了没用、下拉仍是 CUSTOM」。防御的是「配置看似改了，运行却走老路」这一类静默失效。
+
+### 1. Scope / Trigger
+- 修改模型卡片显示名、工作槽位下拉、结构恢复层配置、outline 缓存 key 或 `[STATUS]` 结构分析字段时读取本节。
+
+### 2. Signatures
+- `gui.card_display_options(cards, pool_key="visual_cards", max_label=16) -> list[tuple[str, str]]`：`[(显示名, card_id)]`。
+- `core.generation.providers.struct_signature(layers: list[LLMLayer]) -> str`：配置指纹（sha256）。
+- `core.generation.polish.compute_cache_key(file_path, page_blocks, structure_signature="") -> str`：第三参可选，默认空串保持旧行为。
+- `pipeline.generate` 的 `llm` stage 事件新增 `structure_source`（`cache|llm|none`）与 `active_models`（`名称(模型)` 列表，脱敏）。
+
+### 3. Contracts
+- 工作槽位 `slot_vars` 恒存 **card id**（slots / `--ocr-card` / manifest 契约）；Combobox 的 `textvariable` 用独立 label var + `{label: id}` 映射，选中后映射回 id 写入 `slot_vars`。
+- 显示名取 `card.name or card.id`，重名追加 ` [id]` 后缀；改名后 `_render_card_pools()` 必须刷新映射。id 不在选项里（卡片删除）时保留原 id，不静默改选。
+- 缓存指纹只取 `base_url/model/temperature/reasoning_effort/max_tokens` 与层顺序；**绝不含 api_key**（不入缓存文件名/日志），也不含 `name`（改显示名不该失效缓存）。qpm/max_concurrent 只影响调度，不入指纹。
+- 配置变化 → 签名变化 → 旧 outline 缓存不命中，下轮重输出真实调 LLM；内容变化仍按原规则失效。`--force` 语义不变。
+- 测试替身（如 `[object()]` / `["L"]`）可能无 LLMLayer 属性：签名与 active_models 用 `getattr` 容错；但测试里两次 generate 必须处于同一 patch 作用域，否则第二次读真实配置、`cache_hit` 按设计变 False。
+
+### 4. Validation & Error Matrix
+| 条件 | 必须发生的行为 |
+|---|---|
+| 编辑卡片显示名 | 下拉立即显示新名；`slots.ocr` 与 `--ocr-card` 仍是 id |
+| 换结构层模型/端点/温度/max_tokens/层顺序 | key 变，旧缓存不命中 |
+| 仅改 api_key 或 name | key 不变（无谓失效要避免；Key 不泄露） |
+| 缓存命中 | `structure_source=cache`，本轮零 LLM 调用 |
+| 未配结构层 / `structure=none` | `structure_source=none`，降级切章 |
+| 无头 Tk 选中显示名 | `slot_vars` 写入对应 id，落盘 `slots` 仍是 id |
+
+### 5. Good / Base / Bad Cases
+- Good：自定义卡改名 `u2-ocr` 后下拉显示它，槽位仍写 `custom_<ts>`，子进程拿到正确 id。
+- Base：同配置、同内容纯重输出命中 outline 缓存，零 LLM 调用。
+- Bad：换模型后仍命中旧 outline —— 成品章节沿用旧模型的判断，用户完全看不到差异。
+
+### 6. Tests Required
+- `tests/test_gui_slot_labels.py`：显示名/id 回退、重名后缀、id 保真。
+- `tests/generation/test_structure_signature.py`：逐字段断言 key 变化、api_key/name 不进 hash、占位对象不崩。
+- `tests/generation/test_structure_visibility.py`：`report` 与 `llm` 事件的 source/models；缓存命中、无层、none 三态。
+- `tests/generation/test_render_report.py`：缓存命中用例须在同 patch 内跑两次（配置一致）。
+
+### 7. Wrong vs Correct
+```python
+# Wrong: 下拉直接显示 id；缓存 key 只看内容 → 换模型仍命中旧 outline。
+values = [c["id"] for c in cards["visual_cards"]]
+cache_key = compute_cache_key(file_path, blocks)
+
+# Correct: 显示名与存储 id 分离；指纹入 key；事件带来源与生效层。
+options = card_display_options(cards)            # [(label, id)]
+var.set(cid)                                     # slot_vars 仍存 id
+cache_key = compute_cache_key(file_path, blocks, struct_signature(layers))
+_emit(cb, {"stage": "llm", "structure_source": "llm",
+           "active_models": ["我的模型(model-a)"]})
+```
