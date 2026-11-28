@@ -1,0 +1,153 @@
+# -*- coding: utf-8 -*-
+"""unisound 异步文档解析适配器：按页回填 / 页码映射 / 错误分类。
+
+真实链路见 `_jobs/u2_ocr_probe/`（2026-11-29 实测：u2-flash 可用，
+u2-ocr/u2 返回 100105）。这里全部用假客户端，不联网。
+"""
+import pytest
+
+from core import unisound_async_adapter as ua
+
+
+class FakeClient:
+    """只实现引擎用到的四个方法；按调用次序返回预设结果。"""
+
+    def __init__(self, payloads, fail_at=None):
+        self.payloads = payloads
+        self.fail_at = fail_at
+        self.calls = 0
+        self.uploads = []
+
+    def upload_file(self, path):
+        self.uploads.append(path)
+        return f"file-{len(self.uploads)}"
+
+    def create_task(self, file_id):
+        if self.fail_at is not None and self.calls == self.fail_at:
+            raise ua.UnisoundApiError("model_permission", "no model permission")
+        self.calls += 1
+        return f"task-{self.calls}"
+
+    def wait(self, task_id):
+        return {"json_file_url": "https://example.invalid/result.json",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                          "total_tokens": 15}}
+
+    def fetch_json(self, url):
+        return self.payloads[self.calls - 1]
+
+
+def _engine(client, **kw):
+    eng = ua.UnisoundAsyncEngine(api_key="k", rpm=6000, **kw)
+    eng.client = client
+    return eng
+
+
+def _block(pn, *texts):
+    return {"page_number": pn, "content": [
+        {"type": "paragraph", "content": t,
+         "sentenceList": [{"content": t}]} for t in texts]}
+
+
+@pytest.fixture(autouse=True)
+def _no_pdf(monkeypatch):
+    """不真造 PDF：子集导出直接返回原路径，删除变空操作。"""
+    monkeypatch.setattr(ua, "_build_chunk_pdf", lambda path, pages: str(path))
+    monkeypatch.setattr(ua, "_safe_remove", lambda path: None)
+
+
+def test_pages_from_json_groups_by_page_without_dup_sentences():
+    payload = [
+        _block(1, "第一页正文"),
+        {"page_number": 2, "content": [
+            {"type": "paragraph", "content": "第二页第一段"},
+            {"type": "table", "content": "<table><tr><td>a</td></tr></table>"},
+        ]},
+        {"page_number": 0, "content": [{"content": "无页码块应忽略"}]},
+    ]
+    pages = ua.pages_from_json(payload)
+    assert set(pages) == {1, 2}
+    assert pages[1] == "第一页正文"          # sentenceList 不重复拼接
+    assert "第二页第一段" in pages[2]
+    assert "<table>" in pages[2]
+
+
+def test_ocr_document_maps_chunk_pages_back_to_book_pages():
+    # 4 页、每块 2 页：云端每块都从 page_number=1 开始
+    client = FakeClient([[_block(1, "A"), _block(2, "B")],
+                         [_block(1, "C"), _block(2, "D")]])
+    eng = _engine(client, chunk_pages=2)
+    res = eng.ocr_document("book.pdf", [5, 6, 7, 8])
+    assert res["ok"] is True
+    assert res["pages"] == {5: "A", 6: "B", 7: "C", 8: "D"}
+    assert res["errors"] == {}
+    assert res["submitted"] is True
+    assert res["engine"] == "unisound"
+
+
+def test_ocr_document_image_single_page():
+    client = FakeClient([[_block(1, "图片页")]])
+    eng = _engine(client)
+    res = eng.ocr_document("scan.png", [3])
+    assert res["pages"] == {3: "图片页"}
+    assert client.uploads == ["scan.png"]
+
+
+def test_model_permission_stops_remaining_chunks():
+    client = FakeClient([], fail_at=0)
+    eng = _engine(client, chunk_pages=2)
+    res = eng.ocr_document("book.pdf", [1, 2, 3, 4, 5])
+    assert res["ok"] is False
+    assert set(res["errors"]) == {1, 2, 3, 4, 5}
+    assert all("model_permission" in v for v in res["errors"].values())
+    assert eng.available() is False          # 永久错误：直接判死，不反复重试
+    assert len(client.uploads) == 1          # 只上传了第一块
+
+
+def test_empty_page_is_reported_not_dropped():
+    client = FakeClient([[_block(1, "只有第一页")]])
+    eng = _engine(client, chunk_pages=2)
+    res = eng.ocr_document("book.pdf", [1, 2])
+    assert res["pages"] == {1: "只有第一页"}
+    assert 2 in res["errors"]
+
+
+def test_ocr_image_fails_fast():
+    eng = _engine(FakeClient([]))
+    res = eng.ocr_image(object())
+    assert res["error_type"] == "internal_error"
+    assert res["error_code"] == "unisound_document_level_only"
+
+
+def test_missing_key_is_unavailable():
+    # 显式指定一个不存在的环境变量名：测试进程可能已经 load_env() 过 .env
+    eng = ua.UnisoundAsyncEngine(api_key="", api_key_env="__NO_SUCH_UNISOUND_KEY__")
+    assert eng.available() is False
+    res = eng.ocr_document("book.pdf", [1])
+    assert res["ok"] is False
+    assert eng.take_usage()[0]["error_type"] == "missing_api_key"
+
+
+def test_arrears_403_maps_to_quota_error():
+    import json as _json
+    body = _json.dumps({"base_resp": {"status_code": 100104,
+                                      "status_msg": "您的账户已欠费"}})
+
+    class _Resp:
+        status_code = 403
+        text = body
+
+        @staticmethod
+        def json():
+            return _json.loads(body)
+
+    with pytest.raises(ua.UnisoundApiError) as ei:
+        ua._raise_for(_Resp(), _json.loads(body), body, "建任务")
+    assert ei.value.error_type == "quota_error"
+
+
+def test_quota_error_cools_down_engine():
+    eng = _engine(FakeClient([]))
+    assert eng.available() is True
+    eng._mark_failure("quota_error")
+    assert eng.available() is False

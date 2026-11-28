@@ -21,11 +21,13 @@ def _resp(status=200, payload=None, text=""):
 
 def test_build_skips_when_keys_missing(monkeypatch):
     monkeypatch.delenv("MODELBEST_API_KEY", raising=False)
+    monkeypatch.delenv("U2OCR_API_KEY", raising=False)
     assert build_extra_engines({}) == {}
     assert build_extra_engines({"ocr": {"engines": {}}}) == {}
 
 
 def test_build_from_env_and_full_config(monkeypatch):
+    monkeypatch.delenv("U2OCR_API_KEY", raising=False)
     monkeypatch.setenv("MODELBEST_API_KEY", "k-mb")
     cfg = {"ocr": {"engines": {
         "modelbest": {"enabled": True, "model": "MiniCPM-OCR-1.0"},

@@ -89,8 +89,12 @@ def test_primary_flag_binds_extra_cloud_engine(monkeypatch):
     assert meta["card"]["id"] == "modelbest-ocr"
 
 
-def test_extra_engines_absent_when_config_omits_them(tmp_path):
+def test_extra_engines_absent_when_config_omits_them(tmp_path, monkeypatch):
     """默认 config 不含新引擎时，工厂返回空，不影响原有主引擎解析。"""
+    # 工厂对 unisound 走「有 Key 就构建」的缺省开关，本机 .env 里有
+    # U2OCR_API_KEY，不清掉就测不到「配置缺省即不构建」。
+    monkeypatch.delenv("U2OCR_API_KEY", raising=False)
+    monkeypatch.delenv("MODELBEST_API_KEY", raising=False)
     config = {"rapid": {"enabled": True}}
     from core.extra_engines import build_extra_engines
     assert build_extra_engines(config) == {}

@@ -328,10 +328,14 @@ class CardAdapterTests(unittest.TestCase):
         self.assertTrue(set(AUTO_POOL_ORDER) <= ADAPTER_CARDS,
                         "自动分发池里的卡必须有适配器，否则会静默跑本地")
 
-    def test_custom_card_has_no_adapter(self):
-        """自建卡只存在于 model_cards.json（2026-11-29 u2-ocr 事故）。"""
+    def test_custom_card_adapter_binding(self):
+        """自建卡靠 ``extra.engine`` 绑定；没绑定就算没适配器（2026-11-29 u2-ocr）。"""
         self.assertFalse(card_has_adapter("custom_1795848732"))
-        self.assertFalse(card_has_adapter("u2-ocr"))
+        bound = {"id": "custom_1795848732", "extra": {"engine": "unisound"}}
+        self.assertTrue(card_has_adapter("custom_1795848732", bound))
+        bogus = {"id": "custom_1", "extra": {"engine": "no-such-engine"}}
+        self.assertFalse(card_has_adapter("custom_1", bogus))
+        self.assertTrue(card_has_adapter("u2-ocr"))
         self.assertTrue(card_has_adapter("deepseek-ocr"))
         self.assertTrue(card_has_adapter("auto-ocr"))
 

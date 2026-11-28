@@ -3155,6 +3155,16 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             _card_key = _extra_card_keys.get(_eid)
             if _card_key:
                 engine_map[_card_key] = (_eid, _eng)
+        # 自建卡（custom_<ts>）靠 extra.engine 绑定：卡片 id 是本机生成的，
+        # 没法写进静态映射表，按声明把该卡注册成对应的引擎。
+        _bound = {}
+        for _c in (cards or {}).get("visual_cards", []) or []:
+            _eng = ((_c.get("extra") or {}).get("engine") or "").strip()
+            if _eng and _eng in engine_map and _c.get("id"):
+                engine_map[str(_c["id"])] = engine_map[_eng]
+                _bound[str(_c["id"])] = _eng
+        if _bound:
+            logger.info("卡片绑定引擎: %s", ", ".join(f"{k}->{v}" for k, v in _bound.items()))
     except ImportError:
         logger.info("core.extra_engines 不存在，跳过可插拔云引擎")
     except Exception as exc:
@@ -3852,7 +3862,9 @@ def main():
             # 没有适配器的卡（自建卡 / 引擎已删）：不能静默让它落到本地兜底，
             # 否则这本书实际跑的是 PaddleOCR、账却记在那张卡上。
             # 点名告警后按本批默认引擎处理（行级选择在这一本上不生效）。
-            if _card and not card_has_adapter(_card):
+            _card_obj = next((c for c in (cards or {}).get("visual_cards", [])
+                              if c.get("id") == _card), None) if _card else None
+            if _card and not card_has_adapter(_card, _card_obj):
                 print(f"   [!] 卡片 {_card} 没有 OCR 适配器，本书改按本批引擎处理",
                       flush=True)
                 logger.warning("行级选卡 %s 无适配器，本书改按默认引擎", _card)

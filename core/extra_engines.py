@@ -20,6 +20,9 @@ import os
 from typing import Any, Dict, Optional
 
 from core.modelbest_ocr import ModelBestOCREngine
+from core.unisound_async_adapter import DEFAULT_BASE_URL as _US_BASE
+from core.unisound_async_adapter import DEFAULT_MODEL as _US_MODEL
+from core.unisound_async_adapter import UnisoundAsyncEngine
 from core.openai_compat_ocr import OpenAICompatOCREngine
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,19 @@ def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(ocr, dict) and isinstance(ocr.get("engines"), dict):
         return ocr["engines"]
     return cfg
+
+
+def _card_for_engine(cards: Optional[Dict[str, Any]], engine_id: str) -> Dict[str, Any]:
+    """找``extra.engine == engine_id``的卡片（自建卡靠它绑定引擎）。"""
+    if not isinstance(cards, dict):
+        return {}
+    for c in (cards.get("visual_cards") or []):
+        if not isinstance(c, dict):
+            continue
+        extra = c.get("extra") or {}
+        if str(extra.get("engine") or "").strip() == engine_id:
+            return c
+    return {}
 
 
 def _card_override(cards: Optional[Dict[str, Any]], card_id: str) -> Dict[str, Any]:
@@ -140,5 +156,34 @@ def build_extra_engines(cfg: Dict[str, Any],
                 )
             except Exception as exc:
                 logger.error("DeepSeek-OCR 构建失败: %s", exc, exc_info=True)
+
+    # ── 云知声异步文档解析（u2-flash，文档级）──
+    # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。模型 id 必须是账号
+    # 开通的那个：本账号 u2-flash 可用，u2-ocr/u2 返回 100105（未开通）。
+    us_cfg = engines_cfg.get("unisound") or {}
+    if isinstance(us_cfg, dict) and us_cfg.get("enabled", True):
+        env_name = us_cfg.get("api_key_env") or "U2OCR_API_KEY"
+        api_key = (os.getenv(env_name) or "").strip()
+        if not api_key:
+            logger.info("Unisound 文档解析未配置 %s，跳过", env_name)
+        else:
+            card = _card_for_engine(cards, "unisound")
+            try:
+                out["unisound"] = UnisoundAsyncEngine(
+                    api_key=api_key,
+                    api_key_env=env_name,
+                    base_url=(card.get("base_url") or us_cfg.get("base_url")
+                              or _US_BASE),
+                    model=(card.get("model_id") or (card.get("extra") or {}).get("model")
+                           or us_cfg.get("model") or _US_MODEL),
+                    chunk_pages=int(us_cfg.get("chunk_pages", 100) or 100),
+                    rpm=float(us_cfg.get("rpm", 20) or 20),
+                    request_timeout=float(us_cfg.get("request_timeout", 60) or 60),
+                    task_timeout=float(us_cfg.get("task_timeout", 600) or 600),
+                    poll_interval=float(us_cfg.get("poll_interval", 3) or 3),
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                logger.error("Unisound 文档解析引擎构建失败: %s", exc, exc_info=True)
 
     return out

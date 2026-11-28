@@ -455,14 +455,39 @@ AUTO_DOCUMENT_CARDS = ("mineru-ocr", "mineru")
 ADAPTER_CARDS = frozenset({
     "auto-ocr", "auto",          # 编排层（AutoDispatchEngine），不是具体引擎
     "mineru-ocr",                # 文档级云端
+    "u2-ocr",                    # 云知声异步文档解析（unisound，u2-flash）
     "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
     "xiaomi-ocr", "paddleocr", "rapid-ocr",      # 本地
 })
 
+# 有真实实现的引擎 id（落库统计用的名字）。自建卡靠 ``extra.engine`` 绑定，
+# 卡片 id 是用户本机的 ``custom_<ts>``，不能进上面那张静态卡片表。
+ADAPTER_ENGINES = frozenset({
+    "auto", "mineru", "unisound", "xf-ocr", "modelbest", "deepseek",
+    "xiaomi", "paddleocr", "rapid",
+})
 
-def card_has_adapter(card_id: str) -> bool:
-    """该卡片 id 是否有引擎适配器（能否真的拿来识别）。"""
-    return str(card_id or "").strip() in ADAPTER_CARDS
+
+def card_engine_id(card) -> str:
+    """卡片声明的引擎 id：``extra.engine``（自建卡绑定用），没有则空串。"""
+    if not isinstance(card, dict):
+        return ""
+    extra = card.get("extra") or {}
+    return str(extra.get("engine") or "").strip()
+
+
+def card_has_adapter(card_id: str, card=None) -> bool:
+    """该卡片是否有引擎适配器（能否真的拿来识别）。
+
+    ``card`` 可传卡片 dict：自建卡没有静态卡片 id，只能靠 ``extra.engine``
+    绑定到 ``ADAPTER_ENGINES`` 里已实现的引擎。
+    """
+    cid = str(card_id or "").strip()
+    if not cid:
+        return False
+    if cid in ADAPTER_CARDS or cid in ADAPTER_ENGINES:
+        return True
+    return card_engine_id(card) in ADAPTER_ENGINES
 
 
 def primary_card_problem(card_id: str, built_ids) -> Tuple[str, str]:
