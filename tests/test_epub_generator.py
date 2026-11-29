@@ -725,5 +725,34 @@ class MarkdownTableStructureTests(unittest.TestCase):
         self.assertEqual(out.count("<table>"), 1)
 
 
+class SalvageUnknownTagTests(unittest.TestCase):
+    """OCR 数学乱码里的「<It」被当成标签：抢救时转义成文本，不能留 <it>。"""
+
+    def test_unknown_tag_escaped_as_text(self):
+        from core.epub_generator import _salvage_balanced
+        bad = "< 11 -2GH)<It\n- r) = 1s-\nIs - B1 > n( +"
+        fixed = _salvage_balanced(bad)
+        self.assertIsNotNone(fixed, "应能抢救为合法 XML")
+        self.assertNotIn("<it", fixed.lower(), "未知元素会让 epubcheck RSC-005")
+        self.assertIn("&lt;It", fixed, "原文 <It 应以字面文本保留")
+        ET.fromstring(
+            f'<div xmlns="http://www.w3.org/1999/xhtml">{fixed}</div>')
+
+    def test_known_tags_stay_elements(self):
+        from core.epub_generator import _salvage_balanced
+        fixed = _salvage_balanced("<p>正文<strong>粗</strong><em>斜</em></p>")
+        self.assertEqual(fixed, "<p>正文<strong>粗</strong><em>斜</em></p>")
+
+
+class DefinitionListStructureTests(unittest.TestCase):
+    """def_list 在术语行是标题时会产出 <dl><dd>，EPUB3 要求 dl 以 dt 开头。"""
+
+    def test_dl_without_dt_gets_empty_dt(self):
+        from core.epub_generator import _chapter_to_xhtml
+        xhtml = _chapter_to_xhtml("测试章", "#2-D21\n: /A-BHA\n+/\nD\n")
+        self.assertNotIn("<dl><dd>", xhtml, "epubcheck 会报 RSC-005")
+        self.assertIn("<dl><dt></dt><dd>", xhtml)
+
+
 if __name__ == "__main__":
     unittest.main()

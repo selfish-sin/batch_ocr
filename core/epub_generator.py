@@ -412,6 +412,21 @@ class _XhtmlBalancer(HTMLParser):
         "col", "embed", "source", "track", "wbr",
     ))
 
+    # EPUB3 内容模型允许的元素。OCR 数学公式里的「<It」这类噪声会被 HTML
+    # 解析器当成标签；若原样重建成 <it>，XML 仍合法但 epubcheck 报 RSC-005
+    # （element "it" not allowed here）。白名单外的标签一律按字面文本转义。
+    _ALLOWED = frozenset("""
+        a abbr address area article aside audio b bdi bdo blockquote br button
+        canvas caption cite code col colgroup data datalist dd del details dfn
+        div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4
+        h5 h6 header hgroup hr i iframe img input ins kbd label legend li link
+        main map mark menu meta meter nav object ol optgroup option output p
+        picture pre progress q rp rt ruby s samp script section select slot
+        small source span strong style sub summary sup table tbody td template
+        textarea tfoot th thead time tr track u ul var video wbr
+        epub:switch math svg
+    """.split())
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self._parts: list[str] = []
@@ -433,6 +448,12 @@ class _XhtmlBalancer(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if not _XML_NAME_OK.match(tag):
             return  # 非法标签名：丢壳留内容
+        if tag not in self._ALLOWED:
+            # 非 XHTML 元素（OCR 噪声如「<It ...>」）：整体按字面文本保留，
+            # 既不丢公式原文，也不产出 epubcheck 不认的元素
+            raw = self.get_starttag_text() or f"<{tag}>"
+            self._parts.append(_xml_escape(raw))
+            return
         rendered = self._render_attrs(attrs)
         if tag in self._VOID:
             # void 元素必须自闭合：markdown 偶发输出 <br>/<hr>（HTML 风格），
@@ -445,10 +466,17 @@ class _XhtmlBalancer(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         if not _XML_NAME_OK.match(tag):
             return
+        if tag not in self._ALLOWED:
+            raw = self.get_starttag_text() or f"<{tag}/>"
+            self._parts.append(_xml_escape(raw))
+            return
         self._parts.append(f"<{tag}{self._render_attrs(attrs)}/>")
 
     def handle_endtag(self, tag):
         if not _XML_NAME_OK.match(tag):
+            return
+        if tag not in self._ALLOWED:
+            self._parts.append(_xml_escape(f"</{tag}>"))
             return
         # 找不到开标签的结束标签直接丢弃；其间未闭合的标签顺带补齐
         if tag in self._stack:
@@ -459,8 +487,9 @@ class _XhtmlBalancer(HTMLParser):
                     break
 
     def handle_data(self, data):
-        # data 里的裸 & 是非法 XML 字符；实体走 handle_entityref，不会重复转义
-        self._parts.append(data.replace("&", "&amp;"))
+        # data 里的裸 & / < / > 是非法或易错 XML 字符（OCR 数学式常见「< 11」）；
+        # 实体走 handle_entityref，不会重复转义
+        self._parts.append(_xml_escape(data))
 
     def handle_entityref(self, name):
         # 没有 DTD 时 XML 只认这 5 个预定义实体；&nbsp; 等 HTML 命名实体会
@@ -738,6 +767,10 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
         return f'<table>{caption}{thead}{body_rows}</table>'
 
     body_html = re.sub(r'<table>(.*?)</table>', _table_thead, body_html, flags=re.S)
+    # def_list 在「术语行是标题/非段落」时会产出 <dl><dd>（缺 dt）。
+    # HTML5 容忍，EPUB3 结构要求 dl 以 dt 开头，epubcheck 报 RSC-005；
+    # 补一个空 dt 保结构（正文内容不动）。
+    body_html = re.sub(r"<dl>\s*<dd>", "<dl><dt></dt><dd>", body_html)
     return body_html
 
 
