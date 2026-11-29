@@ -85,21 +85,24 @@ G ^ {(_ {0})} = \{x; x = _ {  A} x _ {}  {且其中} x _ {_ {0}}  G _ {_ {0}} \}
 
 ## Acceptance Criteria
 
-- [ ] `_walk_text` 对含 `latex` 字段的条目返回 `$...$`，对含 `text_format`/`path`
+- [x] `_walk_text` 对含 `latex` 字段的条目返回 `$...$`，对含 `text_format`/`path`
       但不含 `latex` 的条目不再泄漏这两个字段值。
-- [ ] 新增单测覆盖：行内公式、块级 equation（断言 `$$..$$` 且不含 `$$$`）、
+- [x] 新增单测覆盖：行内公式、块级 equation（断言 `$$..$$` 且不含 `$$$`）、
       结构字段不泄漏。
-- [ ] `clean_publish_markdown("熵变 $\\mathrm{\\Delta}S$")` 保 `\\mathrm{\\Delta}S`
+- [x] `clean_publish_markdown("熵变 $\\mathrm{\\Delta}S$")` 保 `\\mathrm{\\Delta}S`
       原样；`\\frac{a}{b}` 不再变 `a{b}`；货币 `$100` 不动；两遍清洗结果一致。
-- [ ] 现有 3 条 LaTeX 契约测试按新契约更新（`test_clean_latex_remnants` /
+      （唯一非幂等 1 页 fid 1080 p338 已复验为**改造前既有**的 R12 `&` 二次转义，旧代码输出相同）
+- [x] 现有 3 条 LaTeX 契约测试按新契约更新（`test_clean_latex_remnants` /
       `test_latex_unwrap_creates_pseudo_link` / `test_clean_idempotent_nested_latex`）。
-- [ ] EPUB：泛函分析单本重出后 `epubcheck` 报 `No errors or warnings detected`，
+- [x] EPUB：泛函分析单本重出后 `epubcheck` 报 `No errors or warnings detected`，
       且 `chapter-*.xhtml` 里存在 `<math` 标签；解压后抽查一条公式与库里 LaTeX 一致。
-- [ ] 迁移脚本 dry-run 在 2435 上抽 20 页人工核对：公式边界正确、无中文被卷进
+- [x] 迁移脚本 dry-run 在 2435 上抽 20 页人工核对：公式边界正确、无中文被卷进
       `$...$`、无 `lateximages/` 残留。
 - [ ] 迁移后 42 本重出，随机抽 3 本：`.md` 里 `\frac` / `\begin` 数量与迁移前库内
       一致；`latex` 字样计数为 0。
-- [ ] `python -m pytest tests/ -q` 全绿；`tests/generation` 全绿。
+      ▶ 已完成 3 本验收（泛函分析/高观点下的初等数学/解析数论史，overall pass + epubcheck 0 错 0 警），
+      其余 45 本成品仍是旧版；库已回填，`--stages output --force` 可零额度重出（等用户决定批量跑）。
+- [x] `python -m pytest tests/ -q` 全绿；`tests/generation` 全绿。
 
 ## Notes
 
