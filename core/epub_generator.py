@@ -436,6 +436,11 @@ class _XhtmlBalancer(HTMLParser):
         small source span strong style sub summary sup table tbody td template
         textarea tfoot th thead time tr track u ul var video wbr
         epub:switch math svg
+        mi mn mo mtext mrow mfrac msqrt mroot msub msup msubsup munder mover
+        munderover mtable mtr mtd mlabeledtr mstyle mspace mpadded mphantom
+        mfenced menclose maction merror mstack mlongdiv msgroup msrow mscarries
+        mscarry msline semantics annotation annotation-xml mmultiscripts
+        mprescripts maligngroup malignmark none
     """.split())
 
     def __init__(self) -> None:
@@ -803,7 +808,12 @@ def _math_to_mathml(span: str) -> str:
         tex = tex + " \\right." * missing
     try:
         import latex2mathml.converter as _conv
-        return _conv.convert(tex, display="block" if display else "inline")
+        out = _conv.convert(tex, display="block" if display else "inline")
+        # latex2mathml 3.81 会把 `\&` 原样吐成 <mi>&</mi>（未转义），XML 直接
+        # 非法 → 整章 ET 校验失败（实测 1080 高观点下的初等数学 178010 条 RSC-005）。
+        # 这里只补未成实体的裸 `&`。
+        return re.sub(r"&(?!(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)",
+                      "&amp;", out)
     except Exception:
         logger.debug("公式转 MathML 失败，降级为原文: %s", latex[:80])
         return f'<span class="math-raw">{_xml_escape(latex)}</span>'

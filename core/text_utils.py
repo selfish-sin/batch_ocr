@@ -1007,15 +1007,19 @@ def delimit_bare_latex(text: str) -> str:
                 break
             i -= 1
         lead, before, core, after = _split_math_run(text[i:pos])
-        if core and _HAS_MATH_CMD_RE.search(core):
+        if core and _HAS_MATH_CMD_RE.search(core) and "\ue000" not in core:
             body = _hold_formula(core)
         else:
             body = ""
         text = f"{text[:i]}{lead}{before}{body}{after}{text[pos + 1:]}"
 
-    # ② 无标记的裸残片：逐段判断，括号不平衡/像 HTML 就不碰（交回原清洗）
+    # ② 无标记的裸残片：逐段判断，括号不平衡/像 HTML/含已保护公式就不碰
     def _wrap(m):
         seg = m.group(0)
+        # 已经隔离成占位符的公式不能再包一层，否则嵌套占位符泄漏进成品
+        # （实测 fid 619 一页把整段英文包成 $..$，正文只剩 U+E000 索引）
+        if "\ue000" in seg:
+            return seg
         if _NOT_MATH_RE.search(seg):
             return seg
         if not _STRONG_MATH_RE.search(seg):
