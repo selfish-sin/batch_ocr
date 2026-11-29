@@ -794,6 +794,31 @@ _MD_EXTENSIONS = ["abbr", "def_list", "fenced_code", "footnotes",
                   "md_in_html", "tables", "sane_lists"]
 
 
+def _repair_mathml_children(out: str) -> str:
+    """latex2mathml 给 msup/msub 塞了 5 个子元素 → 降成 mrow。
+
+    MathML 内容模型里 `msup/msub/munder/mover` 只许 2 个子元素、
+    `msubsup/munderover/mfrac/mroot` 只许 3/2/2/2 个；latex2mathml 3.81
+    对 `\\pmod` 这类命令会吐出 `<msup><mspace/><mi>mod</mi><mspace/>…</msup>`，
+    epubcheck 报 RSC-005（实测解析数论史 chapter-1）。`mrow` 接受任意子元素，
+    改名保内容、不改语义太多。
+    """
+    ns = "http://www.w3.org/1998/Math/MathML"
+    ET.register_namespace("", ns)
+    root = ET.fromstring(out)
+    fixed = False
+    for el in root.iter():
+        if not isinstance(el.tag, str) or not el.tag.startswith(f"{{{ns}}}"):
+            continue
+        name = el.tag.split("}", 1)[1]
+        limit = {"msup": 2, "msub": 2, "munder": 2, "mover": 2,
+                 "msubsup": 3, "munderover": 3, "mfrac": 2, "mroot": 2}
+        if name in limit and len(el) > limit[name]:
+            el.tag = f"{{{ns}}}mrow"
+            fixed = True
+    return ET.tostring(root, encoding="unicode") if fixed else out
+
+
 def _math_to_mathml(span: str) -> str:
     """`$..$` / `$$..$$` → MathML 片段；转不了就降级成原文文本（不丢内容）。
 
@@ -812,8 +837,9 @@ def _math_to_mathml(span: str) -> str:
         # latex2mathml 3.81 会把 `\&` 原样吐成 <mi>&</mi>（未转义），XML 直接
         # 非法 → 整章 ET 校验失败（实测 1080 高观点下的初等数学 178010 条 RSC-005）。
         # 这里只补未成实体的裸 `&`。
-        return re.sub(r"&(?!(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)",
-                      "&amp;", out)
+        out = re.sub(r"&(?!(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)",
+                     "&amp;", out)
+        return _repair_mathml_children(out)
     except Exception:
         logger.debug("公式转 MathML 失败，降级为原文: %s", latex[:80])
         return f'<span class="math-raw">{_xml_escape(latex)}</span>'
