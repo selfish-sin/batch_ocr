@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from core.database import Database
-from core.output_identity import output_target
+from core.output_identity import _file_lock, output_target
 from main import run_output, run_workflow
 
 # 1×1 透明 GIF：交付测试要真图字节（epubcheck 会校验图片文件本身，坏图 PKG-021）
@@ -45,6 +45,29 @@ def test_separate_batches_never_overwrite_and_rerun_hits_own_cache(books):
         _, cached = run_output(db, source, out, formats=["md", "txt"])
         assert cached["status"] == "skipped"
         assert cached["md"] == result["md"]
+
+
+def test_file_lock_retries_transient_open_error(tmp_path, monkeypatch):
+    """Windows 上并发 open/close 锁文件会偶发 EACCES：必须短重试，不能直接炸。
+
+    实测 workers=2 出书时，另一个线程刚关掉 `index.lock`，这次 `open("a+b")`
+    就抛 PermissionError，整本拿不到 output。锁等待本身有重试，打开文件却没有。
+    """
+    real_open = Path.open
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        if self.name.endswith(".lock") and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky)
+    lock_path = tmp_path / ".output-ownership" / "index.lock"
+    with _file_lock(lock_path):
+        pass
+    assert calls["n"] == 1
+    assert lock_path.exists()
 
 
 def test_same_batch_names_remain_stable_in_later_single_batch(books):

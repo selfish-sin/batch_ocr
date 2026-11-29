@@ -94,11 +94,30 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 OUTPUT_RULES_VERSION = 5
 
 
+def _open_lock_handle(path: Path):
+    """打开锁文件，对 Windows 上瞬时的共享冲突重试。
+
+    `Path.open("a+b")` 在 Windows 上会偶发 `PermissionError(EACCES)`——同一目录下
+    多个线程/进程几乎同时 open/close 同一个锁文件时，CRT 会把短暂的共享冲突报成
+    EACCES（实测 `tests/test_output_identity.py` 的 workers=2 用例必现：另一个
+    线程刚关掉 `index.lock`，这次 open 就失败，隔 50ms 再来就正常）。
+    不重试的后果是整本书的成品归属查询直接异常 → 该本没有 output 结果。
+    """
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return path.open("a+b")
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     """OS locks also serialize threads and release automatically on process exit."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
+    with _open_lock_handle(path) as handle:
         handle.seek(0, os.SEEK_END)
         if not handle.tell():
             handle.write(b"0")
