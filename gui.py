@@ -5086,8 +5086,9 @@ class BatchOCRGUI:
                     else:
                         st["calls"] += int(data.get("calls") or 0)
                     models = data.get("active_models") or []
-                    if models:
-                        st["active_models"] = list(models)
+                    for _m in models:
+                        if _m not in st["active_models"]:
+                            st["active_models"].append(_m)
                     source = data.get("structure_source") or ""
                     src_text = {
                         "cache": "命中缓存（本轮零 LLM 调用）",
@@ -5203,12 +5204,16 @@ class BatchOCRGUI:
         if not st or not st["books"]:
             return
         active = ", ".join(st.get("active_models") or [])
+        if active:
+            layer_line = (f"   生效层：{active}（本轮实际调用；其余后备层未触发）\n")
+        elif st.get("cache_hits"):
+            layer_line = "   生效层：本轮命中缓存，未调用结构模型\n"
+        else:
+            layer_line = ""
         self._append_log(
             f"\n📊 批次汇总：结构恢复 {st['calls']} 次调用 · 命中缓存 {st['cache_hits']} 本 · "
             f"降级 {st['degraded']} 本 · ✅ 可交付 {st['pass']} 本 · "
-            f"⚠️ 需复核 {st['review']} 本\n"
-            + (f"   生效层：{active}（换模型后会自动重跑；命中缓存表示本轮未调用）\n"
-               if active else ""), "info")
+            f"⚠️ 需复核 {st['review']} 本\n" + layer_line, "info")
 
     def _batch_done_notify(self):
         """批次完成通知：每批 1 条，含可交付/需复核/失败计数与耗时。"""

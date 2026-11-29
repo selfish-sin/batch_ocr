@@ -270,6 +270,23 @@ def generate(output_dir: str, filename: str, pages: list,
                                         "file": report["file"],
                                         "error_type": rec_struct.get("error"),
                                         "mode": "glm_headings|single_chapter"})
+    # 生效层口径：只列「本轮真正调用过」的层。配置里的后备链全部列出来会让人
+    # 误以为每层都跑了（2026-11-29 用户实测「一下全列出来」）；缓存命中/未配置
+    # 则为空，由界面显示「未调用」。
+    seen_layers: set[str] = set()
+    actual_layers: list[str] = []
+    for call in structure.get("llm_calls") or []:
+        name = (call.get("layer") or "").strip()
+        model = (call.get("model") or "").strip()
+        label = f"{name}({model})" if model else name
+        if not label:
+            continue
+        if call.get("ok") is False:
+            label += "·失败"
+        if label not in seen_layers:
+            seen_layers.add(label)
+            actual_layers.append(label)
+    report["active_models"] = actual_layers
     stages["llm"] = {"ms": int((time.time() - t0) * 1000),
                      "cache_hit": structure["cache_hit"],
                      "calls": len(structure["llm_calls"])}
