@@ -392,6 +392,30 @@ class CleanTests(unittest.TestCase):
         out = clean_publish_markdown('正文 <a id="锚点">锚</a> 结尾')
         self.assertNotIn("&lt;a", out)
 
+    def test_clean_keeps_blockquote_marker(self):
+        """R12：行首 `>` 是 markdown 引用标记，转义掉整块引用会变成普通段落。"""
+        from core.text_utils import clean_publish_markdown
+        out = clean_publish_markdown("> ⚠️ 识别失败（页 2）：超时\n> 第二行")
+        self.assertTrue(out.startswith("> ⚠️"), out)
+        self.assertIn("\n> 第二行", out)
+        self.assertNotIn("&gt; ⚠️", out)
+
+    def test_clean_lone_brackets_idempotent(self):
+        """R12：同一行多个落单 `<`/`>` 必须一遍转义到位，不能逐遍叠成 `&amp;lt;`。
+
+        实测 fid 1080 p338：`a_{1} < a_{2} < a_{3} < …` 三遍清洗后成了
+        `&amp;lt;`，成品里印出字面量 `&lt;`。
+        """
+        from core.text_utils import clean_publish_markdown
+        md = "a_{1} <   a_{2} <   a_{3} <   , {或} a_{1} > a_{2} > a_{3} >  。"
+        once = clean_publish_markdown(md)
+        twice = clean_publish_markdown(once)
+        self.assertEqual(once, twice)
+        self.assertNotIn("&amp;lt;", once)
+        self.assertNotIn("&amp;gt;", once)
+        self.assertEqual(once.count("&lt;"), 3, once)
+        self.assertEqual(once.count("&gt;"), 3, once)
+
     def test_clean_empty_heading_line_merges_split_sentence(self):
         """R13：孤立空标题行删除，被它劈开的句子重新连成一段。"""
         from core.text_utils import clean_publish_markdown

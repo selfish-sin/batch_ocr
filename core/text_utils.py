@@ -795,18 +795,46 @@ def _escape_stray_brackets(s: str) -> str:
     `<d>` / `<sein>` / `<patrick abercrombie>` / `<january 2003>` 都不是
     合法 HTML 标签，保留原样会被 markdown 当标签透传而毁掉 XHTML；转义后
     在正文里原样显示（内容不丢），EPUB/TXT 都不再因此降级。
-    """
-    def _repl(m: "re.Match[str]") -> str:
-        text = m.group(0)
-        inner = text[1:-1].lstrip("/")
-        name = re.split(r"[\s/]", inner, 1)[0].lower()
-        if name in _HTML_KEEP_TAGS:
-            return text
-        return (text.replace("&", "&amp;")
-                    .replace("<", "&lt;")
-                    .replace(">", "&gt;"))
 
-    return _HTML_ANY_BRACKET_RE.sub(_repl, s)
+    必须**单遍逐字扫描**而不是「正则匹配 `<...>` 再整段转义」：后者只处理
+    有闭合 `>` 的片段，同一行剩下的 `<` 要等下一遍清洗才被转义，而每遍都把
+    已转义的 `&lt;` 再转一层 `&amp;lt;`（实测 fid 1080 p338 的
+    `a_{1} < a_{2} < a_{3} < …`，三遍清洗后变成 `&amp;lt;`，非幂等）。
+    现在每个 `<`/`>` 在**一次**调用里就被定死（白名单标签除外），再跑一遍
+    不会变化；也不再动 `&`，避免把已有实体二次转义。
+
+    例外：**行首的 `>` 是 markdown 引用块标记**，必须原样保留，否则
+    `> 引用` 会先变成 `&gt; 引用`、markdown 再按普通段落渲染（实测
+    `test_epub_error_page_as_quote`：识别失败页的引用块整块丢失）。
+    """
+    def _line_leading(s: str, i: int) -> bool:
+        """i 前到行首只有 ≤3 个空格（CommonMark 引用标记缩进上限）。"""
+        j = i
+        while j > 0 and s[j - 1] == " " and i - j < 3:
+            j -= 1
+        return j == 0 or s[j - 1] == "\n"
+
+    out: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "<":
+            m = _HTML_ANY_BRACKET_RE.match(s, i)
+            if m is not None:
+                text = m.group(0)
+                inner = text[1:-1].lstrip("/")
+                name = re.split(r"[\s/]", inner, 1)[0].lower()
+                out.append(text if name in _HTML_KEEP_TAGS
+                           else text.replace("<", "&lt;").replace(">", "&gt;"))
+                i = m.end()
+                continue
+            out.append("&lt;")
+        elif ch == ">":
+            out.append(">" if _line_leading(s, i) else "&gt;")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
 # R13 孤立空标题行：某个符号被 OCR 识别成单独一行 #（实测中医各家学说
 # 「…甘温之人\n\n#\n参、羊肉…」），会渲染成空的 <h1>，并把一句话劈成
 # 两段（EPUB 里那一章就出现 <h1></h1>，09-18 用户实测）。

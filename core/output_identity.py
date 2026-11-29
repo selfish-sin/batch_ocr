@@ -91,7 +91,10 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 #    + 书名归一（dc:title 用清洗/LLM 书名）——旧成品既没封面也是脏书名，
 #    不 +1 会一直「已跳过」拿不到新成品（2026-10-31）
 # 5: EPUB 元数据补出版社/年份（版权页抽取，core.generation.metadata）
-OUTPUT_RULES_VERSION = 5
+# 6: 公式全链路（解析层产 $..$、清洗层不再销毁公式、EPUB 转 MathML，坑点 86）
+#    + R12 单遍转义落单尖括号（幂等，坑点 87 同批）——旧成品公式是残骸，
+#    不 +1 已有书重输出仍报「已跳过」（2026-11-30）
+OUTPUT_RULES_VERSION = 6
 
 
 def _open_lock_handle(path: Path):
