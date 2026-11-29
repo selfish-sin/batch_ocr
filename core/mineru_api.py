@@ -128,10 +128,14 @@ _FURNITURE_TYPES = {
 #     → 拼出 "images/simple_table" 当正文（实测库里就有这串）；
 #   · v1 空表块 {img_path:"", type:"table"} → 拼出 "table"；
 #   · 正常表块还会把图片绝对路径拼在 HTML 前面，逼得清洗层再加规则去擦。
+# 2026-11-29 追加：行内公式条目 {latex:"…", text_format:"latex", path:"images/x.jpg"}
+#   里 text_format/path 不在名单内，于是每个公式后面都粘着 "lateximages/07189c76"
+#   （实测 1652 页中招、42 本数学书成品被毁）。latex 本身由 _walk_text 专门处理。
 _NON_TEXT_KEYS = frozenset((
     "type", "bbox", "page_idx", "page_no", "index", "label", "score", "angle",
     "img_path", "image_path", "image_source", "page_size",
     "table_type", "table_nest_level", "table_caption", "table_footnote",
+    "text_format", "path", "latex", "equation",
 ))
 
 
@@ -147,6 +151,13 @@ def _walk_text(node) -> str:
     if isinstance(node, dict):
         if isinstance(node.get("text"), str):
             return node["text"]
+        # v2 行内公式条目：{type:"equation", latex:"…", text_format:"latex"}。
+        # latex 才是渲染源（content 可能只是纯文本副本），必须包 $ 定界符，
+        # 否则正文里就是一串裸 LaTeX，输出层无从判断公式边界。
+        latex = node.get("latex")
+        if isinstance(latex, str) and latex.strip():
+            body = latex.strip().strip("$").strip()
+            return f"${body}$" if body else ""
         if "content" in node:
             return _walk_text(node["content"])
         for key in ("paragraph_content", "list_content", "table_content",
@@ -235,7 +246,8 @@ def _render_block(b: dict) -> str:
         ref = _image_path(b)
         return f"![]({ref})" if ref else ""
     if btype == "equation":
-        eq = _walk_text(b).strip()
+        # _walk_text 已把 latex 包成 $..$，这里剥掉再套 $$，避免出现 $$$..$$$
+        eq = _walk_text(b).strip().strip("$").strip()
         return f"$${eq}$$" if eq else ""
     if btype == "code":
         code = _walk_text(b).strip()

@@ -279,6 +279,47 @@ class ParseZipTests(unittest.TestCase):
         ], name="content_list.json")
         self.assertEqual(_parse_zip(v1_aside), {0: ""})
 
+    # ── 行内公式：latex 字段必须变成 $..$，结构字段不得粘进正文 ──
+
+    def test_inline_equation_keeps_dollar_delimiters(self):
+        """公式条目 {latex, text_format, path} → $..$，且不粘 'latex'/'images/x' 噪声。
+
+        实测（2026-11-29，fid 2435/2438 等 42 本）：每个公式后面都粘着
+        `lateximages/07189c76`，全库 mineru 页 `$` 计数为 0——公式在入库前就
+        失去了定界符，输出层只能把 `\\frac` 当噪声删掉。
+        """
+        zip_bytes = _make_zip([[
+            {"type": "paragraph", "content": {"paragraph_content": [
+                {"type": "text", "content": "能量 "},
+                {"type": "equation", "latex": "\\frac{1}{2}mv^{2}",
+                 "text_format": "latex", "path": "images/07189c76.jpg"},
+                {"type": "text", "content": " 守恒。"},
+            ]}},
+        ]])
+        page = _parse_zip(zip_bytes)[0]
+        self.assertIn("$\\frac{1}{2}mv^{2}$", page)
+        self.assertNotIn("latex", page)
+        self.assertNotIn("images/07189c76", page)
+
+    def test_block_equation_wrapped_once(self):
+        """块级 equation 输出 $$..$$，不能出现 $$$（_walk_text 已包过一层 $）。"""
+        zip_bytes = _make_zip([[
+            {"type": "equation", "latex": "p_{M}(x) = \\inf_{\\alpha>0} \\alpha"},
+        ]])
+        page = _parse_zip(zip_bytes)[0]
+        self.assertEqual(page, "$$p_{M}(x) = \\inf_{\\alpha>0} \\alpha$$")
+        self.assertNotIn("$$$", page)
+
+    def test_struct_fields_do_not_leak_without_latex(self):
+        """没有 latex 字段时，text_format/path 也不许当正文。"""
+        zip_bytes = _make_zip([[
+            {"type": "text", "text": "正常正文"},
+            {"type": "text", "text_format": "latex", "path": "images/a.jpg"},
+        ]])
+        page = _parse_zip(zip_bytes)[0]
+        self.assertIn("正常正文", page)
+        self.assertNotIn("images/a.jpg", page)
+
     # ── v2 页号是位置推出来的：页数对不上就必须改走 v1，不能整体错位 ──
 
     def _both_lists_zip(self):
