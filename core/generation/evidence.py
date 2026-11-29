@@ -96,6 +96,23 @@ def collect_body_starts(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES) -> str
     return "\n\n".join(parts)
 
 
+def _as_page_number(value) -> int | None:
+    """把 LLM 结构层给的页码归一化成 int；认不出返回 None。
+
+    结构层 json 里页码偶尔是字符串（``"12"``）或整数值浮点（``12.0``），
+    直接丢会让目录页不被跳过、章锚点落回目录正文。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def expand_toc_page_range(toc_pages: list[int], *, max_gap: int = 2,
                           limit: int = _MAX_SCAN_PAGES) -> list[int]:
     """目录页连续块补齐：两个已确认目录页之间的 ≤max_gap 页空隙整段补上。
@@ -104,7 +121,8 @@ def expand_toc_page_range(toc_pages: list[int], *, max_gap: int = 2,
     单页判据总会漏中间几页（K3 温病学：p9-16 的目录漏了 p10/p13，
     章锚点全落到目录上）。只在全书前 limit 页内扩张，避免误吞正文。
     """
-    pages = sorted(p for p in set(toc_pages) if isinstance(p, int) and 0 < p <= limit)
+    pages = sorted(p for p in {_as_page_number(v) for v in toc_pages}
+                   if p is not None and 0 < p <= limit)
     if len(pages) < 2:
         return pages
     out: list[int] = []

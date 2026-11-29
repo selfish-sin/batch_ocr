@@ -62,6 +62,13 @@ class TestExpandTocRange(unittest.TestCase):
         self.assertEqual(expand_toc_page_range([39, 41]), [39])
         self.assertEqual(expand_toc_page_range([10, 11, 12]), [10, 11, 12])
 
+    def test_string_pages_coerced(self):
+        """结构层给字符串页码时归一化成 int，不静默丢弃（11-27 切章崩溃根因）。"""
+        self.assertEqual(expand_toc_page_range(["9", "11", 12, "14"]),
+                         [9, 10, 11, 12, 13, 14])
+        # 整数值浮点收下；非数字、None、bool 丢弃
+        self.assertEqual(expand_toc_page_range([12.0, "13", "x", None, True]), [12, 13])
+
 
 class TestCollect(unittest.TestCase):
     def test_candidates_include_short_and_struct_lines(self):
