@@ -471,14 +471,17 @@ class CleanTests(unittest.TestCase):
         self.assertIn("后文", out)
 
     def test_clean_latex_remnants(self):
-        """R10：LaTeX 残片清洗；美元金额不动；圈号(R6)不受影响。"""
+        """R10：公式区间原样保留；美元金额不动；圈号(R6)不受影响。
+
+        2026-11-29 契约变更：原先 R10 把 `\\mathrm{\\Delta}S` 删成 `S`（丢 Δ），
+        42 本数学书因此被毁。现在 `$..$` 区间整段保护，只清区间外的残片。
+        """
         from core.text_utils import clean_publish_markdown
         md = "熵变 $\\mathrm{\\Delta}S$ 与能级 $E_{n}$，价 100$ 不动，圈号 $\\textcircled{2}$ 保留。"
         out = clean_publish_markdown(md)
-        self.assertNotIn("\\mathrm", out)
-        self.assertNotIn("\\Delta", out)
+        self.assertIn("$\\mathrm{\\Delta}S$", out)   # 公式不做破坏性清洗
+        self.assertIn("$E_{n}$", out)
         self.assertIn("[^2]", out)          # R6 先于 R10，圈号已转脚注
-        self.assertIn("$", out) or self.assertIn("100", out)
         self.assertIn("100$", out)          # 美元金额原样保留
 
     def test_latex_unwrap_creates_pseudo_link(self):
@@ -494,15 +497,33 @@ class CleanTests(unittest.TestCase):
         self.assertIn("这种民族的责任感", out)
 
     def test_clean_idempotent_nested_latex(self):
-        """幂等：\\epsilon_{\\text{x}} 嵌套花括号在命令剥壳后成 _{x}，
-        同遍末尾再展开——两遍清洗（adapter+输出层）结果必须一致（伽达默尔著作集实测）。"""
+        """幂等：嵌套花括号的公式两遍清洗（adapter+输出层）结果必须一致。"""
         from core.text_utils import clean_publish_markdown
         md = "观点若是由问题所唤醒($\\epsilon_{\\text{povotov}} \\epsilon_{\\text{epołoa}}$)的话。"
         once = clean_publish_markdown(md)
         twice = clean_publish_markdown(once)
         self.assertEqual(once, twice)
-        self.assertNotIn("\\text", once)
-        self.assertNotIn("{povotov}", once)   # 展开为 _povotov，不给 attr_list 留花括号
+        self.assertIn("\\epsilon", once)      # 公式不再被剥壳
+        self.assertIn("{povotov}", once)      # 花括号原样留在数学区间内
+
+    def test_bare_latex_gets_delimiters(self):
+        """无定界符的裸 LaTeX：能截出完整公式的补 $..$，悬空上标/运算符不硬包。"""
+        from core.text_utils import delimit_bare_latex
+        # mineru 遗留的 latex 结束标记 → 右边界可靠
+        md = "由 (3) 我们有\n\n\\begin{array}{r l} x & = y \\end{array}latex\n\n可得"
+        out = delimit_bare_latex(md)
+        self.assertIn("\\begin{array}{r l} x & = y \\end{array}", out)
+        self.assertNotIn("latex", out)
+        self.assertTrue(out.count("$") >= 2)
+        # 悬空上标不许包成公式（会渲染失败、成品里出现 $e^$）
+        self.assertNotIn("$e^$", delimit_bare_latex("即  e^代数数 及"))
+
+    def test_math_span_protected_from_stray_bracket_escape(self):
+        """公式里的 `<` 不能被 R12 当尖括号残片转义（MathML 会收到 &lt;）。"""
+        from core.text_utils import clean_publish_markdown
+        out = clean_publish_markdown("条件 $a<b$ 与 $c>d$ 同时成立。")
+        self.assertIn("$a<b$", out)
+        self.assertIn("$c>d$", out)
 
 
 class CrossPageMergeTests(unittest.TestCase):

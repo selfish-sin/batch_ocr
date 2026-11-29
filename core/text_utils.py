@@ -826,15 +826,219 @@ def _md_link_target_ok(url: str) -> bool:
     return bool(_LINK_TARGET_OK_RE.search(u))
 
 
-# R10 LaTeX 数学残片：\mathrm{Z} → Z、\dot{x} → x、$...$（数学式）→ 内容。
+# R10 LaTeX 残片：\mathrm{Z} → Z、\dot{x} → x、$...$（数学式）→ 内容。
 # 学术书 OCR 常带 LaTeX，渲染后 \mathrm 会变成非法 XHTML 属性（epubcheck RSC-005 实测）
 _LATEX_CMD_BRACE_RE = re.compile(r"\\[a-zA-Z]+\{([^{}]*)\}")
 _LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
 _MATH_DOLLAR_RE = re.compile(r"\$([^$\n]{1,120})\$")
 
+# ── 公式区间保护（2026-11-29）──────────────────────────────────────────
+# 原先 R10 把 LaTeX 一律当 OCR 噪声删掉，对数学书等于销毁公式：
+#   \in/\leq/\sum 整条消失、\frac{a}{b} → a{b}，
+# 42 本数学书的成品就是这样被毁的（泛函分析 2662 行以 "latex" 结尾）。
+# 现在改为：先把 $..$ / $$..$$ 抠成占位符保护 → 只清区间外的残片 → 还原。
+_MATH_HOLD_RE = re.compile("\ue000(\\d+)\ue001")
+# 块级先于行内；行内排除 \$（转义美元）与 $ 后紧跟空白（金额 "$ 100"）
+_BLOCK_MATH_RE = re.compile(r"\$\$.+?\$\$", re.S)
+_INLINE_MATH_RE = re.compile(r"(?<![\\$])\$(?![$\s])[^$\n]{1,2000}?(?<![\\$])\$")
+# mineru_api 的 _walk_text 曾把 text_format 值当正文拼在公式后面（"…\\end{array}latex"），
+# 粘连的图片路径一并吞掉
+_LATEX_MARK_RE = re.compile(r"latex(?:images/[A-Za-z0-9._/-]+)?")
+_MATH_END_SENTINEL = "\ue002"
+# LaTeX 的 \(..\) / \[..\] 定界符统一成 $..$ / $$..$$（MinerU 两种都出现过）
+_PAREN_MATH_RE = re.compile(r"\\\((.*?)\\\)", re.S)
+_BRACKET_MATH_RE = re.compile(r"\\\[(.*?)\\\]", re.S)
+_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_HAS_MATH_CMD_RE = re.compile(r"\\[a-zA-Z]+|\\[{}]|[\^_]")
+# 无标记残片必须「像完整的数学式」才敢包：`e^`（悬空上标）、`K =`（悬空运算符）
+# 包成 $..$ 后 MathML 必失败，还会让成品出现 $e^$ 这种噪声
+_STRONG_MATH_RE = re.compile(r"\\[a-zA-Z]+|\\[{}]|[^\W_]\s*[\^_]\s*(?:[^\W_]|\(|\{)")
+# HTML 残片 / 路径 / 属性赋值绝不可能是公式（`<div><img src="imgs/img_in_x.jpg" />`
+# 里的下划线会被 _STRONG_MATH_RE 误判，实测把整段 HTML 包成了数学）。
+# 注意不能简单禁掉 `<` `>`：`\frac{2}{3} > \frac{\pi}{ab-1}` 这类比较式很常见。
+_NOT_MATH_RE = re.compile(r"</?[a-zA-Z][^>]*>?|://|images/|\b\w+\s*=\s*[\"']")
+# 只靠上下标判定的短片段：限定字符集与长度，避免把 file_name 这类标识符当公式
+_SHORT_MATH_CHARS_RE = re.compile(r"^[\sA-Za-z0-9()\[\]{}^_+\-*/=<>.,|'\\]+$")
+_BARE_MATH_RUN_RE = re.compile(r"[^\u3000-\u303f\u4e00-\u9fff\uff00-\uffef\n]+")
+# 必须带参数、被截断时不能留在公式尾部的命令（`\text` 后面没花括号是非法 LaTeX）
+_ARG_CMDS = (
+    "text", "textrm", "textbf", "textit", "mathrm", "mathbf", "mathit", "mathbb",
+    "mathcal", "operatorname", "left", "right", "begin", "end", "tag", "frac",
+    "sqrt", "overline", "underline", "textcircled", "hat", "bar", "vec", "dot",
+    "hat", "widehat", "widetilde", "boxed", "substack",
+)
+_DANGLING_CMD_RE = re.compile(r"\\(?:{})$".format("|".join(_ARG_CMDS)))
 
-def _strip_latex(s: str) -> str:
-    """LaTeX 残片清洗（须在 R6 圈号转换之后跑，别抢 \\textcircled 的活）。
+
+def _text_group_before(text: str, i: int) -> int | None:
+    """i 处的中文若落在 `\\text{…}` 里，返回该组起点（命令符位置），否则 None。
+
+    公式里的中文注解（`\\text{当}`）会让「向左扫到中文就停」提前截断，
+    `\\begin{array}` 整块被切成两半。整组跳过才能拿到完整公式。
+    """
+    m = re.search(r"(\\[a-zA-Z]+)\s*\{([^{}]*)$", text[:i])
+    if not m:
+        return None
+    close = text.find("}", i)
+    if close < 0 or "{" in text[i:close]:
+        return None
+    return m.start()
+
+
+
+def hold_math_spans(text: str) -> tuple[str, list[str]]:
+    """把 `$$..$$` / `$..$` 换成私有区占位符，返回 (文本, 片段列表)。
+
+    R11 会删控制字符、R12 会转义尖括号、markdown 会吃掉反斜杠——公式内容必须
+    在这之前整段隔离，否则 `\\{` `\\_` 会被当转义或强调拆掉。
+    """
+    spans: list[str] = []
+
+    def _hold(m):
+        spans.append(m.group(0))
+        return f"\ue000{len(spans) - 1}\ue001"
+
+    def _hold_inline(m):
+        # 夹着中文又没有命令符/上下标的不是公式（"$100 元，$" 这类金额配对），不保护
+        inner = m.group(0)[1:-1]
+        if _CJK_RE.search(inner) and not _HAS_MATH_CMD_RE.search(inner):
+            return m.group(0)
+        return _hold(m)
+
+    out = _BLOCK_MATH_RE.sub(_hold, text)
+    out = _INLINE_MATH_RE.sub(_hold_inline, out)
+    return out, spans
+
+
+def release_math_spans(text: str, spans: list[str]) -> str:
+    """还原 hold_math_spans 抠出的公式片段（片段缺失时保留占位符原样）。"""
+    if not spans:
+        return text
+    return _MATH_HOLD_RE.sub(
+        lambda m: spans[int(m.group(1))] if int(m.group(1)) < len(spans) else m.group(0),
+        text)
+
+
+def _trim_math_span(seg: str) -> str:
+    """去掉截断处残留的噪声，但**保留合法花括号**。
+
+    边界只能从「必然非法」的一侧切：公式绝不会以 `}` 开头（那是从 `\\text{中文}`
+    中间切开留下的），却也绝不会以 `{` 结尾。而结尾的 `}` 常常是合法的
+    `\\end{array}`，删了就把公式拆坏（实测 `\\end{array}` → `\\end{array$$}`）。
+    """
+    seg = seg.strip()
+    seg = re.sub(r"^[\s\}\]\),.;:]+", "", seg)      # 前导 } 必然是残片
+    seg = re.sub(r"[\s,.;:=+\-*/<>]+$", "", seg)    # 尾部标点/悬空运算符挪回正文
+    if seg.endswith("{") and seg.count("{") > seg.count("}"):
+        seg = re.sub(r"[\s{]+$", "", seg)
+    # 尾部吊着 `\text` / `\frac` 这类必须带参数的命令 → 该命令是截断残片
+    seg = _DANGLING_CMD_RE.sub("", seg).rstrip()
+    return seg
+
+
+def _split_math_run(seg: str) -> tuple[str, str, str, str]:
+    """把一段候选切成 (前导空白, 公式前噪声, 公式核心, 尾部噪声+空白)。
+
+    尾部标点（`, .`）与残留花括号留在噪声里，不随公式进入 `$..$`——
+    否则把一个逗号卷进 MathML 会让公式解析失败。
+    """
+    lead = seg[:len(seg) - len(seg.lstrip())]
+    tail_ws = seg[len(seg.rstrip()):]
+    body = seg.strip()
+    core = _trim_math_span(body)
+    if not core:
+        return lead, body, "", tail_ws
+    i = body.find(core)
+    if i < 0:
+        return lead, body, "", tail_ws
+    return lead, body[:i], core, body[i + len(core):] + tail_ws
+
+
+def delimit_bare_latex(text: str) -> str:
+    """给无定界符的裸 LaTeX 补 `$..$`，并清掉 mineru 遗留的 `latex` 标记。
+
+    两条来源：
+      1. 已有 `latex` 结束标记的（存量 1652 页）——标记就是右边界，向左扫到中文/
+         空行为起点，可靠；
+      2. 无标记的裸残片（93 页）——按不含中文的连续段切分，段内有命令或上下标
+         才算公式，否则留给原清洗逻辑（不猜）。
+
+    幂等：已带 `$..$` 的先被 hold 成占位符，不在扫描范围内；第 ① 步产出的公式
+    也立刻转成占位符，防止第 ② 步在外面再套一层 `$`。
+    """
+    if not text:
+        return text
+    text = _BRACKET_MATH_RE.sub(lambda m: f"$${m.group(1).strip()}$$", text)
+    text = _PAREN_MATH_RE.sub(lambda m: f"${m.group(1).strip()}$", text)
+    text, kept = hold_math_spans(text)
+
+    def _hold_formula(body: str) -> str:
+        # 跨行或含 \\ 行分隔的必是独立公式 → 用 $$，同时保证二遍清洗不再套一层
+        span = f"$${body}$$" if ("\n" in body or "\\\\" in body) else f"${body}$"
+        kept.append(span)
+        return f"\ue000{len(kept) - 1}\ue001"
+
+    # ① 有 latex 结束标记的：先换哨兵，再从哨兵左扫截取
+    def _mark(m):
+        ctx = text[max(0, m.start() - 40):m.start()]
+        # 英文句子里 "latex" 前面必有空格；公式后面则直接粘连（`…=8 4 。latex`
+        # `…- c,latex`）。再加上「前文有命令符/上下标/等号」这条，覆盖纯算术式
+        # （`7 0 + (1 0 + 4) = 8 4 。latex` 里没有任何反斜杠）。
+        glued = bool(ctx) and not ctx[-1].isspace()
+        if glued or _HAS_MATH_CMD_RE.search(ctx) or re.search(r"[=<>]", ctx):
+            return _MATH_END_SENTINEL
+        return m.group(0)
+
+    text = _LATEX_MARK_RE.sub(_mark, text)
+
+    while _MATH_END_SENTINEL in text:
+        pos = text.index(_MATH_END_SENTINEL)
+        i = pos
+        while i > 0:
+            ch = text[i - 1]
+            if _CJK_RE.match(ch):
+                # 中文若落在 \text{…} 注解里，整组跳过继续左扫，否则公式被切断
+                grp = _text_group_before(text, i)
+                if grp is not None:
+                    i = grp
+                    continue
+                break
+            if ch == "\n" and text[max(0, i - 2):i] == "\n\n":
+                break
+            i -= 1
+        lead, before, core, after = _split_math_run(text[i:pos])
+        if core and _HAS_MATH_CMD_RE.search(core):
+            body = _hold_formula(core)
+        else:
+            body = ""
+        text = f"{text[:i]}{lead}{before}{body}{after}{text[pos + 1:]}"
+
+    # ② 无标记的裸残片：逐段判断，括号不平衡/像 HTML 就不碰（交回原清洗）
+    def _wrap(m):
+        seg = m.group(0)
+        if _NOT_MATH_RE.search(seg):
+            return seg
+        if not _STRONG_MATH_RE.search(seg):
+            return seg
+        if seg.count("{") != seg.count("}"):
+            return seg
+        lead, before, core, after = _split_math_run(seg)
+        if not core or not _STRONG_MATH_RE.search(core):
+            return seg
+        # 没有 LaTeX 命令、只靠上下标判定的，必须是短且字符集干净的片段
+        if (not re.search(r"\\[a-zA-Z]+", core)
+                and (len(core) > 60 or not _SHORT_MATH_CHARS_RE.match(core)
+                     or not re.search(r"[A-Za-z0-9]", core))):
+            return seg
+        return f"{lead}{before}{_hold_formula(core)}{after}"
+
+    text = _BARE_MATH_RUN_RE.sub(_wrap, text)
+    return release_math_spans(text, kept)
+
+
+
+def _strip_latex_residue(s: str) -> str:
+    """确定不是公式的 LaTeX 残片清洗（区间外才跑）。
 
     顺序：先解包 $..$（此时反斜杠还在，能判别数学式），再剥 \\cmd{..} 与裸命令
     ——反过来会先把判别依据吃掉。
@@ -866,6 +1070,9 @@ def clean_publish_markdown(md: str) -> str:
 
     按 R1-R13 顺序应用（每条都有实测样本支撑）：
       R1 删源文件元数据 JSON 块 + 前导英文说明
+      R6 $\textcircled{N}$ → [^N] 脚注引用（**提前**：公式一旦被隔离就看不见它了）
+      R0 公式定界 + 整段保护（**必须在 R3/R4/R12 之前**：R4 会把 `$a<b$ 与 $c>d$`
+          中间的 `<b$ 与 $c>` 当标签吃掉，R12 会把公式里的 `<` 转义成 `&lt;`）
       R2 删来源链接行（annas.blog.org 等）
       R3 删图片占位符死链 ![](page=N,bbox=[...])
       R3.5 HTML 表格 → markdown 表格（**必须先于 R4**：否则去标签会把整张表
@@ -874,14 +1081,15 @@ def clean_publish_markdown(md: str) -> str:
           （也必须先于 R12 转义，否则只剩 `&lt;fcel&gt;` 可认）
       R4 去块级/内联 HTML 标签留内容（含 sub/sup 等 OCR 常用残片）
       R5 删目录点引线+页码（保留标题）
-      R6 $\textcircled{N}$ → [^N] 脚注引用
       R7 删【接上页】/【接下页】
       R8 删孤立页码行
-      R10 LaTeX 残片清洗（先于 R9：解包会拼出新伪链接）
+      R10 公式区间**外**的 LaTeX 残片清洗（解包会拼出新伪链接，故先于 R9）
+      R0' 落定：R4/R10 去掉标签、展开 `^{x}` 后才暴露的公式补一次定界
       R9 伪链接去链接语法留文字（殿后兜 R10 的产物）
       R11 删控制字符
       R12 剥掉白名单外的裸尖括号残片（<d> <sein> 等 OCR 噪声）
       R13 删孤立空标题行（会渲染成空 <h1> 并劈开句子）
+      最后还原被保护的公式
 
     幂等：多次调用结果一致（adapter 清一遍、输出层再清一遍不叠加副作用）。
     """
@@ -894,6 +1102,18 @@ def clean_publish_markdown(md: str) -> str:
     # markdown 库会把 ```json 块渲染成 <pre><code>，元数据若已在代码块里，
     # 上面两条已清掉内容，残留空代码块清掉
     s = re.sub(r"```(?:json)?\s*\n\s*\n\s*```", "", s)
+
+    # R6 圈号 → 脚注引用。**提前到公式保护之前**：`$\textcircled{2}$` 也要转成
+    # `[^2]`，一旦公式被占位符隔离就再也看不见了。
+    s = _LATEX_CIRCLED_RE.sub(r"[^\1]", s)
+
+    # 公式定界 + 整段保护（2026-11-29）。必须早于 R3/R4/R12：
+    #   · R4 去标签会把 `$a<b$ 与 $c>d$` 的 `<b$ 与 $c>` 当 HTML 标签吃掉；
+    #   · R12 会把公式里的 `<` 转义成 `&lt;`，MathML 收到的是坏 LaTeX；
+    #   · R11 会删公式里可能出现的控制字符。
+    # 区间外仍照原规则清洗（见 R10）。
+    s = delimit_bare_latex(s)
+    s, _math_spans = hold_math_spans(s)
 
     # R2 来源链接
     s = _SOURCE_LINK_RE.sub("", s)
@@ -932,9 +1152,6 @@ def clean_publish_markdown(md: str) -> str:
         r5_lines.append(line)
     s = "\n".join(r5_lines)
 
-    # R6 LaTeX 圈号 → 脚注引用
-    s = _LATEX_CIRCLED_RE.sub(r"[^\1]", s)
-
     # R7 接页标记
     s = _PAGE_CONT_RE.sub("", s)
 
@@ -944,8 +1161,15 @@ def clean_publish_markdown(md: str) -> str:
         if not _LONE_PAGE_NUM_RE.match(line.strip())
     )
 
-    # R10 LaTeX 残片（在 R6 之后，避免抢 \textcircled）
-    s = _strip_latex(s)
+    # R10 LaTeX 残片：公式已在入口被隔离，这里只清「确认不是公式」的区间外残片
+    s = _strip_latex_residue(s)
+
+    # 「落定」一次：入口那次定界看到的是带 HTML 标签的原文，`a_n <sub>…</sub>`
+    # 这类被 _NOT_MATH_RE 挡掉；标签去掉、`^{x}` 展开成 `^x` 之后才暴露的公式
+    # 在这里补定界，否则第二遍清洗（adapter + 输出层各一遍）结果不一致。
+    s = release_math_spans(s, _math_spans)
+    s = delimit_bare_latex(s)
+    s, _math_spans = hold_math_spans(s)
 
     # R9 伪链接：非法/死目标去链接语法留文字。
     # 必须在 R10 之后：LaTeX 解包会把「[6]$(p.139\backslash 165)$」拼成
@@ -968,6 +1192,8 @@ def clean_publish_markdown(md: str) -> str:
 
     # 收尾：压掉清洗产生的连续空行（>2 连续空行压成 2）
     s = re.sub(r"\n{3,}", "\n\n", s)
+    # 公式还原放在最后：整条链路（R4/R9/R11/R12/R13）都不能碰公式内容
+    s = release_math_spans(s, _math_spans)
     return s.strip() + "\n" if s.strip() else ""
 
 
