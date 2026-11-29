@@ -526,6 +526,33 @@ class CleanTests(unittest.TestCase):
         self.assertIn("$c>d$", out)
 
 
+class MathMLTests(unittest.TestCase):
+    """EPUB 公式渲染：$..$ → MathML，转不了降级原文（2026-11-29）。"""
+
+    def test_inline_and_block_math_become_mathml(self):
+        from core.epub_generator import _chapter_to_xhtml
+        html = _chapter_to_xhtml(
+            "章", "正文 $x^2$ 结束。\n\n$$\\frac{1}{2}$$\n\n尾部 $y_1$。")
+        self.assertEqual(html.count("<math"), 3)
+        self.assertIn('display="block"', html)
+        self.assertIn("MathML", html)
+        self.assertNotIn("$", html)              # 美元定界符不能漏到成品
+        self.assertNotIn("\ue000", html)         # 占位符不能漏到成品
+
+    def test_markdown_escape_does_not_break_latex(self):
+        """`\\{` `\\_` 必须先隔离，否则 python-markdown 会把反斜杠吃掉。"""
+        from core.epub_generator import _chapter_to_xhtml
+        html = _chapter_to_xhtml("章", r"集合 $A=\{x\_1\}$ 结束。")
+        self.assertIn("<math", html)
+        self.assertNotIn("\\{", html)
+
+    def test_unparsable_math_falls_back_to_text(self):
+        from core.epub_generator import _chapter_to_xhtml
+        html = _chapter_to_xhtml("章", r"残缺公式 $\frac{1}{$ 在此。")
+        self.assertIn("math-raw", html)
+        self.assertIn("frac", html)               # 原文保留，不丢内容
+
+
 class CrossPageMergeTests(unittest.TestCase):
     def test_cross_page_merge(self):
         """跨页断句：上页末段「计划的」+ 下页首段「母体」合并。"""
