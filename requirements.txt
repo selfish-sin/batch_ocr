@@ -22,6 +22,10 @@ click>=8.1.0
 
 # EPUB 生成（Markdown→XHTML 转换，core/epub_generator.py 用）
 markdown>=3.5
+# EPUB 公式渲染（LaTeX→MathML）。缺了不崩，但全部公式会降级成 span.math-raw 原文，
+# 数学书成品等于没渲染公式 —— 必须装。3.81 有两个输出缺陷（裸 & 、msup 子元素超限），
+# 代码侧已兜住，故下限放开。
+latex2mathml>=3.77
 
 # 进度条
 tqdm>=4.65.0

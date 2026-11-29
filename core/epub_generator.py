@@ -793,6 +793,9 @@ def _postprocess_semantic_xhtml(body_html: str) -> str:
 _MD_EXTENSIONS = ["abbr", "def_list", "fenced_code", "footnotes",
                   "md_in_html", "tables", "sane_lists"]
 
+# latex2mathml 缺失时整库公式都会降级，只提示一次（由 _math_to_mathml 置 True）
+_MATHML_IMPORT_WARNED = False
+
 
 def _repair_mathml_children(out: str) -> str:
     """latex2mathml 给 msup/msub 塞了 5 个子元素 → 降成 mrow。
@@ -825,6 +828,7 @@ def _math_to_mathml(span: str) -> str:
     EPUB3 原生支持 MathML，阅读器不需要 JS。实测（泛函分析/解析数论史 3761 条）
     转换成功率 99.7%，失败几乎全是 `\\left\\{…` 少了收尾的 `\\right.`——补上再试一次。
     """
+    global _MATHML_IMPORT_WARNED
     display = span.startswith("$$")
     latex = span[2:-2] if display else span[1:-1]
     tex = latex.strip()
@@ -833,6 +837,14 @@ def _math_to_mathml(span: str) -> str:
         tex = tex + " \\right." * missing
     try:
         import latex2mathml.converter as _conv
+    except ImportError:
+        # 整库降级（不是单条公式失败）：只提醒一次，否则几千条公式刷屏 debug
+        if not _MATHML_IMPORT_WARNED:
+            _MATHML_IMPORT_WARNED = True
+            logger.warning(
+                "缺少 latex2mathml，全部公式降级为原文（pip install latex2mathml）")
+        return f'<span class="math-raw">{_xml_escape(latex)}</span>'
+    try:
         out = _conv.convert(tex, display="block" if display else "inline")
         # latex2mathml 3.81 会把 `\&` 原样吐成 <mi>&</mi>（未转义），XML 直接
         # 非法 → 整章 ET 校验失败（实测 1080 高观点下的初等数学 178010 条 RSC-005）。
