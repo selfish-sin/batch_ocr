@@ -98,3 +98,16 @@ def test_extra_engines_absent_when_config_omits_them(tmp_path, monkeypatch):
     config = {"rapid": {"enabled": True}}
     from core.extra_engines import build_extra_engines
     assert build_extra_engines(config) == {}
+
+
+def test_drain_output_futures_unpacks_run_output_tuple():
+    """池化出书结果必须拆包，否则末尾汇总误报「无输出文件」（11-29 实测）。"""
+    class _Future:
+        def result(self):
+            return (1, {"md": "a.md", "epub": "a.epub", "txt": "a.txt"})
+
+    result = {"file": "a.pdf", "_output_future": _Future(),
+              "output": {"status": "queued"}}
+    main._drain_output_futures([result])
+    assert result["output"] == {"md": "a.md", "epub": "a.epub", "txt": "a.txt"}
+    assert "_output_future" not in result

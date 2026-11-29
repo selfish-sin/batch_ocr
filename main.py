@@ -2413,6 +2413,10 @@ def _drain_output_futures(results):
         except Exception as e:  # noqa: BLE001 — 出书失败只影响该书结果
             logger.exception("出书线程异常: %s", r.get("file"))
             res = {"error": f"output: {e}"}
+        # run_output 返回 (fid, 结果字典)；池化提交处没有拆包，这里补拆。
+        # 不拆会让末尾「输出文件」汇总把三份成品全读成 None、误报「无输出文件」。
+        if isinstance(res, tuple) and len(res) == 2:
+            res = res[1]
         r["output"] = res
         if isinstance(res, dict) and res.get("error"):
             r["error"] = r.get("error") or res["error"]
