@@ -15,7 +15,7 @@ from core.engine_lanes import (ADAPTER_CARDS, AUTO_LANE_PAGE_CAP, AUTO_POOL_ORDE
                                auto_pool_cards, card_has_adapter,
                                group_files_by_card,
                                norm_file_key, primary_card_problem,
-                               read_engine_manifest,
+                               read_engine_manifest, read_engine_manifest_ex,
                                ready_auto_pool, resolve_card_for)
 
 
@@ -106,6 +106,25 @@ class ManifestTests(unittest.TestCase):
                                               None, default), "xf-ocr")
             self.assertEqual(resolve_card_for(os.path.join(td, "b.pdf"), mapping,
                                               "xiaomi-ocr", default), "xiaomi-ocr")
+
+    def test_manifest_explicit_default_overrides_db_card(self):
+        """用户显式选了本批模型：压过 files.ocr_card（上次实际跑到的卡）。"""
+        with tempfile.TemporaryDirectory() as td:
+            mf = os.path.join(td, "m.json")
+            with open(mf, "w", encoding="utf-8") as fh:
+                fh.write('{"version":1,"default":"xf-ocr",'
+                         '"default_explicit":true,"files":{}}')
+            default, mapping, explicit = read_engine_manifest_ex(mf)
+            self.assertEqual((default, explicit), ("xf-ocr", True))
+            self.assertEqual(
+                resolve_card_for(os.path.join(td, "b.pdf"), mapping,
+                                 "mineru-ocr", default, default_wins=explicit),
+                "xf-ocr")
+            # 未显式选定（跟随本批）时仍沿用上次的卡
+            self.assertEqual(
+                resolve_card_for(os.path.join(td, "b.pdf"), mapping,
+                                 "mineru-ocr", default),
+                "mineru-ocr")
 
     def test_manifest_bad_json(self):
         with tempfile.TemporaryDirectory() as td:

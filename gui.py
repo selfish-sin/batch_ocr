@@ -3023,7 +3023,8 @@ class BatchOCRGUI:
 
         # 主批次也过同一道闸：同引擎并发 = 抢额度，同目录清单重叠 = 重复上传。
         # 检查在建行/置 running 之前做，被拦下时界面保持「未启动」，不出现假运行态。
-        card_id_now = self.slot_vars["ocr"].get().strip() if hasattr(self, "slot_vars") else ""
+        card_id_now = (self._effective_card_id()
+                       if hasattr(self, "slot_vars") else "")
         probe_id = (getattr(self, "_main_batch_id", None)
                     if (auto_cont and getattr(self, "_main_batch_id", None))
                     else self._derive_batch_id(self.input_var.get()))
@@ -4828,6 +4829,15 @@ class BatchOCRGUI:
             ocr_card_id = self.slot_vars["ocr"].get().strip()
         if not ocr_card_id:
             raise ValueError("请选择一个 OCR 模型后再开始处理")
+        # 本批模型（用户显式选择）优先作为本次主卡；行级选择仍由 manifest 覆盖。
+        # 旧实现只把本批模型写进 manifest.default，主路由仍按全局槽位构建，
+        # 于是「本批选了讯飞、实际仍跑自动分发」（2026-11-29 用户实测）。
+        label2id = dict(self._task_card_options()) if allow_row_cards else {}
+        batch_card = ""
+        if allow_row_cards:
+            batch_card = label2id.get(
+                self.batch_card_var.get() if hasattr(self, "batch_card_var") else "", "")
+        effective_card = batch_card or ocr_card_id
         if input_str is None:
             input_str = self.input_var.get()
         if output_str is None:
@@ -4848,7 +4858,7 @@ class BatchOCRGUI:
             "--output", output_str,
             "--workers", str(self.workers_var.get()),
             "--stages", ",".join(stages),
-            "--ocr-card", ocr_card_id,
+            "--ocr-card", effective_card,
             "--ocr-workers", str(self.ocr_workers_var.get()),
             # 同一云端账号同时上传任务数：默认 1=严格串行。这是唯一决定
             # 「会不会同时传多个文件」的参数，其余并发都受它封顶。
@@ -4868,11 +4878,6 @@ class BatchOCRGUI:
 
         # 按书选模型：行级覆盖写 manifest；未选的行跟随「本批模型」（缺省=槽位）
         # 只对主批次启用（批次页签有自己的 --ocr-card，不能被主界面清单污染）
-        label2id = dict(self._task_card_options()) if allow_row_cards else {}
-        batch_card = ""
-        if allow_row_cards:
-            batch_card = label2id.get(
-                self.batch_card_var.get() if hasattr(self, "batch_card_var") else "", "")
         wanted = {os.path.normcase(os.path.abspath(p))
                   for p in str(input_str).split("|") if p.strip()}
         row_cards = {}
@@ -4895,6 +4900,9 @@ class BatchOCRGUI:
             manifest_path = os.path.join(logs_dir, f".engine_map_{slug}.json")
             payload = {"version": 1,
                        "default": batch_card or ocr_card_id,
+                       # 本批模型是用户显式选的：main 端要用它压过 files.ocr_card，
+                       # 否则上一轮自动分发落到的引擎会把本次选择覆盖掉
+                       "default_explicit": bool(batch_card),
                        "files": row_cards}
             with open(manifest_path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -7065,6 +7073,21 @@ class BatchOCRGUI:
         except Exception:
             return ""
 
+    def _effective_card_id(self):
+        """本批实际会用的卡：用户显式选的「本批模型」优先，否则回全局槽位。
+
+        界面摘要与批次行必须看这个值。只看槽位会出现「本批模型选了讯飞、
+        下面却写自动分发」的错觉（2026-11-29 用户实测）。
+        """
+        try:
+            label = (self.batch_card_var.get() or "").strip()
+            cid = dict(self._task_card_options()).get(label, "")
+            if cid:
+                return cid
+        except Exception:
+            pass
+        return self._primary_card_id()
+
     def _primary_is_doc_level(self):
         """主引擎是否「整本上传」的文档级云端（并发由引擎强制为 1）。"""
         cid = self._primary_card_id()
@@ -7115,7 +7138,8 @@ class BatchOCRGUI:
             ocr_w = max(1, int(self.ocr_workers_var.get() or 1))
         except Exception:
             ocr_w = 1
-        doc_level = self._primary_is_doc_level()
+        primary_id = self._effective_card_id()
+        doc_level = primary_id in self.PRECISION_DOC_LEVEL or primary_id in ("auto", "auto-ocr")
         if doc_level:
             ocr_text = "1（云端整本上传，固定）"
         else:
@@ -7124,13 +7148,13 @@ class BatchOCRGUI:
                        else f"每家最多 {inflight} 个在飞")
         lanes = 0
         try:
-            if (self._primary_card_id() or "").strip() in ("auto", "auto-ocr"):
+            if primary_id in ("auto", "auto-ocr"):
                 lanes = min(workers, _auto_lane_count())
         except Exception:
             lanes = 0
         if lanes > 1:
             lane_text = f"自动分发 {lanes} 条 lane（每家云各领一本，跑完再领）"
-        elif (self._primary_card_id() or "").strip() in ("auto", "auto-ocr"):
+        elif primary_id in ("auto", "auto-ocr"):
             lane_text = "自动分发（可用引擎不足，实际串行）"
         else:
             lane_text = f"同时跑 {workers} 本"

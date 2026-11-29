@@ -355,11 +355,8 @@ def norm_file_key(path: str) -> str:
         return str(path)
 
 
-def read_engine_manifest(path: str) -> Tuple[Optional[str], Dict[str, str]]:
-    """读取 ``--file-engines`` manifest，返回 (default, {规范化路径: card_id})。
-
-    非法 JSON / 结构不符一律抛 ValueError（中文原因，调用方据此 exit 2）。
-    """
+def _parse_engine_manifest(path: str) -> Tuple[Optional[str], Dict[str, str], bool]:
+    """解析 manifest，返回 (default, {规范化路径: card_id}, default 是否显式指定)。"""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -391,20 +388,42 @@ def read_engine_manifest(path: str) -> Tuple[Optional[str], Dict[str, str]]:
         # 相对路径相对 manifest 所在目录解析（GUI 写绝对路径，手写清单也能用）
         full = raw_path if os.path.isabs(raw_path) else os.path.join(base_dir, raw_path)
         mapping[norm_file_key(full)] = card
-    return (default.strip() if isinstance(default, str) and default.strip() else None), mapping
+    explicit = bool(data.get("default_explicit"))
+    return (default.strip() if isinstance(default, str) and default.strip() else None), mapping, explicit
+
+
+def read_engine_manifest(path: str) -> Tuple[Optional[str], Dict[str, str]]:
+    """读取 ``--file-engines`` manifest，返回 (default, {规范化路径: card_id})。
+
+    非法 JSON / 结构不符一律抛 ValueError（中文原因，调用方据此 exit 2）。
+    """
+    default, mapping, _ = _parse_engine_manifest(path)
+    return default, mapping
+
+
+def read_engine_manifest_ex(path: str) -> Tuple[Optional[str], Dict[str, str], bool]:
+    """同 :func:`read_engine_manifest`，额外返回 default 是否由用户显式选定。"""
+    return _parse_engine_manifest(path)
 
 
 def resolve_card_for(path: str, manifest_map: Dict[str, str],
                      db_card: Optional[str],
-                     default_card: Optional[str]) -> Optional[str]:
-    """优先级：manifest > files.ocr_card > 批次默认。"""
+                     default_card: Optional[str],
+                     *, default_wins: bool = False) -> Optional[str]:
+    """选卡优先级：manifest 行级 > 批次默认（仅显式选定） > files.ocr_card > 批次默认。
+
+    ``files.ocr_card`` 记的是「上次实际跑的卡」，自动分发落到的引擎也会写进去；
+    用户这次显式选了本批模型时，必须压过这条历史，否则改模型永远不生效。
+    """
     hit = (manifest_map or {}).get(norm_file_key(path))
     if hit:
         return hit
+    default = (default_card or "").strip()
+    if default_wins and default:
+        return default
     db_value = (db_card or "").strip()
     if db_value:
         return db_value
-    default = (default_card or "").strip()
     return default or None
 
 

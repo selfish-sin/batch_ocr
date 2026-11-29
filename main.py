@@ -177,7 +177,7 @@ from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
                                auto_lane_page_cap, card_has_adapter,
                                group_files_by_card,
                                norm_file_key, primary_card_problem,
-                               read_engine_manifest,
+                               read_engine_manifest_ex,
                                ready_auto_pool, resolve_card_for)
 from core.scanner import scan_directory, get_file_type
 from core.ocr_engine import RapidOCREngine
@@ -3663,12 +3663,14 @@ def main():
         _cf_raw = ((ocr_eng_cfg.get("mineru") or {}).get("max_inflight", 2) or 2)
     _CLOUD_INFLIGHT = max(1, int(_cf_raw))
     manifest_map: dict[str, str] = {}
+    default_explicit = False       # 本批模型是否由用户显式选定（压过 files.ocr_card）
     shared_engines: dict = {}          # 多卡 router 共享本地引擎实例
     default_card = (args.primary or args.ocr_card
                     or ((cards or {}).get("slots") or {}).get("ocr"))
     if args.file_engines:
         try:
-            m_default, manifest_map = read_engine_manifest(args.file_engines)
+            m_default, manifest_map, default_explicit = read_engine_manifest_ex(
+                args.file_engines)
         except ValueError as exc:
             print(f"[X] {exc}", flush=True)
             sys.exit(2)
@@ -3846,7 +3848,7 @@ def main():
 
     # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
-    # 每本书的卡片优先级：manifest > files.ocr_card（续跑沿用上次） > 批默认。
+    # 每本书的卡片优先级：manifest 行级 > 显式本批模型 > files.ocr_card > 批默认。
     resolved: list[tuple[str, object]] = []
     try:
         for _fp in files:
@@ -3861,7 +3863,8 @@ def main():
                 _card = _manifest_card
             else:
                 _db_card = db.get_file_engine(_fid) if _fid else None
-                _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card)
+                _card = (resolve_card_for(_fp, manifest_map, _db_card, default_card,
+                                          default_wins=default_explicit)
                          if (lanes_mode or _db_card) else None)
             # 没有适配器的卡（自建卡 / 引擎已删）：不能静默让它落到本地兜底，
             # 否则这本书实际跑的是 PaddleOCR、账却记在那张卡上。
