@@ -1005,7 +1005,8 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
                image_names: list[str] | None = None,
                creator: str | None = None,
                publisher: str | None = None,
-               date: str | None = None) -> str:
+               date: str | None = None,
+               mathml_flags: list[bool] | None = None) -> str:
     """content.opf (纯 EPUB3)：manifest 含 nav + css + 各章（+ 图片），spine 含全部章。
 
     EPUB3 必填：version=3.0、dcterms:modified、nav(properties=nav)。
@@ -1016,6 +1017,10 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     rights：版权声明，可配（通用材料覆盖默认 OCR 口径）。
     creator：作者；None 表示「从书名逗号后缀推断」，显式 "" 表示确实没有作者
              （书名已被归一成不含作者的干净书名时必须显式传）。
+    mathml_flags：每章 XHTML 是否真的含 `<math>`（与 chapters 同序）。pack_epub
+             传实际渲染结果；None 时退回按 md 的 `$` 定界符猜（仅直接调用的旧路径）。
+             OPF-015：声明 properties="mathml" 但章内没有 MathML 会判错，所以不能
+             只看源 md——公式可能因 latex2mathml 缺失/坏 LaTeX 降级成 span.math-raw。
     """
     manifest_items = [
         '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
@@ -1038,9 +1043,13 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
         )
     for i, ch in enumerate(chapters):
         # 含公式的章必须在 manifest 声明 properties="mathml"，否则 epubcheck
-        # 报 OPF-014（实测 2026-11-29 泛函分析）。判定用交付前的 md 定界符：
-        # `_chapter_to_xhtml` 会把它转成 <math>，OPF 拿不到生成结果，只能看源。
-        props = ' properties="mathml"' if _md_has_math(ch.get("md") or "") else ""
+        # 报 OPF-014；但声明了却没有 <math> 会报 OPF-015——必须以实际生成的
+        # XHTML 为准（pack_epub 传 mathml_flags）。
+        if mathml_flags is not None and i < len(mathml_flags):
+            has_math = mathml_flags[i]
+        else:
+            has_math = _md_has_math(ch.get("md") or "")
+        props = ' properties="mathml"' if has_math else ""
         manifest_items.append(
             f'<item id="chap-{i}" href="Text/chapter-{i}.xhtml" '
             f'media-type="application/xhtml+xml"{props}/>'

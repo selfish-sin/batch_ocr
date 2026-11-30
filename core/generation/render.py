@@ -140,10 +140,24 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
 
     book_id = "urn:batch_ocr:" + hashlib.sha1(filename.encode("utf-8")).hexdigest()[:16]
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # 先渲染各章 XHTML，再据**实际结果**决定 manifest 的 mathml 声明：
+    # 公式可能因 latex2mathml 缺失或坏 LaTeX 降级成 span.math-raw，此时章内
+    # 没有 <math>，声明 properties="mathml" 会被 epubcheck 判 OPF-015。
+    # 按源 md 的 $ 定界符猜会误报（MinerU 把参考文献包成 $reference_listtext...$）。
+    chapter_xhtml = [
+        _chapter_to_xhtml(
+            ch["title"], ch["md"], ch.get("level", 0),
+            front_matter=ch.get("front_matter", False),
+            options=options,
+            section_slugs=[s["slug"] for s in ch.get("sections", [])],
+        )
+        for ch in chapters
+    ]
     opf = _build_opf(book_id, book_title or filename, chapters, modified,
                      cover_path=cover_path, rights=options.rights,
                      image_names=sorted(images), creator=creator,
-                     publisher=publisher or None, date=date or None)
+                     publisher=publisher or None, date=date or None,
+                     mathml_flags=["<math" in x for x in chapter_xhtml])
     nav = _build_nav(chapters)
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -157,13 +171,7 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
             z.write(cover_path, f"OEBPS/Images/cover.{ext}")
         for name, blob in images.items():
             z.writestr(f"OEBPS/Images/{Path(name).name}", blob)
-        for i, ch in enumerate(chapters):
-            xhtml = _chapter_to_xhtml(
-                ch["title"], ch["md"], ch.get("level", 0),
-                front_matter=ch.get("front_matter", False),
-                options=options,
-                section_slugs=[s["slug"] for s in ch.get("sections", [])],
-            )
+        for i, xhtml in enumerate(chapter_xhtml):
             z.writestr(f"OEBPS/Text/chapter-{i}.xhtml", xhtml)
 
     # epubcheck 硬验收（jar 缺失时 validate_epub 自己返回跳过，不阻断）
