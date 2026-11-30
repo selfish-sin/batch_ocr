@@ -8,8 +8,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from gui import (completed_db_paths, should_autoclear_import,  # noqa: E402
-                 split_completed_paths, task_breakdown)
+from gui import (completed_db_paths, needs_force_flag, rerun_plan,  # noqa: E402
+                 should_autoclear_import, split_completed_paths, task_breakdown)
 
 
 def test_task_breakdown_mixed():
@@ -49,7 +49,7 @@ def test_should_autoclear_with_both():
     assert should_autoclear_import(1, 1) is False
 
 
-# ── 跳过库里已完成的书（11-14 整目录搬走后重导的真实场景）─────────────
+# ── 开始前跳过已完成的书（11-14 整目录搬走后重导的真实场景）─────────────
 def _done_rows(*paths):
     return {os.path.normcase(os.path.normpath(p)): (p, os.path.basename(p))
             for p in paths}
@@ -141,3 +141,56 @@ def test_completed_db_paths_accepts_output_dir(tmp_path):
 
 def test_completed_db_paths_missing_db_is_empty(tmp_path):
     assert completed_db_paths(str(tmp_path / "nope.db")) == {}
+
+
+# ── 重跑开关 → --force 的实际下发规则 ────────────────────────────────
+def test_force_flag_follows_checkbox():
+    assert needs_force_flag(["recognize", "output"], True) is True
+    assert needs_force_flag(["recognize"], True) is True
+    assert needs_force_flag(["recognize", "output"], False) is False
+    assert needs_force_flag(["recognize"], False) is False
+
+
+def test_output_only_implies_force():
+    """只跑文档生成必须带 --force：否则输出缓存必然命中，一个文件都不生成。
+
+    旧版这里静默返回 skipped，用户以为重排版过而实际什么都没发生。
+    """
+    assert needs_force_flag(["output"], False) is True
+
+
+def test_no_stage_never_forces():
+    assert needs_force_flag([], False) is False
+
+
+def test_rerun_plan_warns_without_any_stage():
+    text, level = rerun_plan(False, False, False, False)
+    assert level == "warn" and "未勾选任何环节" in text
+
+
+def test_rerun_plan_output_only_says_always_regenerated():
+    for force in (False, True):
+        text, level = rerun_plan(False, True, force, False)
+        assert level == "info"
+        assert "只重出成品" in text and "无需再勾" in text
+
+
+def test_rerun_plan_recognize_only_variants():
+    assert "只补未完成" in rerun_plan(True, False, False, False)[0]
+    assert "全部重识别" in rerun_plan(True, False, True, False)[0]
+    assert "强制走 OCR" in rerun_plan(True, False, False, True)[0]
+    # 只识别不出书时三种措辞都必须点明「不产出成品」
+    for force, focr in ((False, False), (True, False), (False, True)):
+        assert "不产出成品" in rerun_plan(True, False, force, focr)[0]
+
+
+def test_rerun_plan_full_pipeline_variants():
+    assert "补跑" in rerun_plan(True, True, False, False)[0]
+    assert "全部重识别" in rerun_plan(True, True, True, False)[0]
+    assert "强制走 OCR" in rerun_plan(True, True, False, True)[0]
+
+
+def test_rerun_plan_force_ocr_ignored_when_output_only():
+    """只跑文档生成时强制 OCR 不生效，预告里不能出现它。"""
+    text, level = rerun_plan(False, True, False, True)
+    assert level == "info" and "OCR" not in text

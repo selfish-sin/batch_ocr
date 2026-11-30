@@ -1164,6 +1164,42 @@ def split_completed_paths(paths, done_rows, expand_dirs=None):
     return kept, skipped
 
 
+def needs_force_flag(stages, force):
+    """本次是否要给子进程传 `--force`。
+
+    除用户勾的「忽略缓存重算」外，**只跑文档生成时也算强制**：不 force 就必然
+    命中输出缓存、一个文件都不生成（`main._run_output_target` 的 all_cached
+    分支直接返回 skipped），用户会以为重排版过而实际什么都没发生。
+    此时 `--force` 只传给 `run_output`——识别环节压根不在 stages 里，不会重识别。
+    """
+    return bool(force) or list(stages or []) == ["output"]
+
+
+def rerun_plan(recognize, output, force, force_ocr):
+    """把「跑哪几段 × 忽略缓存 × 强制 OCR」翻译成一句「这次会做什么」。
+
+    返回 (文案, level)，level="warn" 表示这组勾选跑不出任何结果。纯函数，
+    不碰 Tk：GUI 只负责喂布尔值，方便离线单测（gui 里没有窗口级测试）。
+    """
+    rec, out = bool(recognize), bool(output)
+    if not rec and not out:
+        return ("未勾选任何环节：点「开始处理」会被拦下", "warn")
+    if out and not rec:
+        return ("只重出成品：识别结果直接复用，成品必然重新生成"
+                "（无需再勾「忽略缓存重算」）", "info")
+    if rec and not out:
+        if force_ocr:
+            return ("只跑文本识别：所有页强制走 OCR 重识别，不产出成品", "info")
+        if force:
+            return ("只跑文本识别：忽略已有结果全部重识别，不产出成品", "info")
+        return ("只跑文本识别：只补未完成的页，不产出成品", "info")
+    if force_ocr:
+        return ("全部页强制走 OCR 重识别 → 重新出成品", "info")
+    if force:
+        return ("忽略已有结果：全部重识别 → 重新出成品", "info")
+    return ("补跑：识别只补未完成页；成品仅在内容变化时重出", "info")
+
+
 # ═══════════════════════════════════════════════════════════
 #  视觉主题 — 低对比 · 紧凑 · 雅致
 # ═══════════════════════════════════════════════════════════
@@ -1373,7 +1409,7 @@ class BatchOCRGUI:
         self.output_var_stage = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=False)
         self.force_ocr_var = tk.BooleanVar(value=False)
-        self.skip_done_var = tk.BooleanVar(value=True)   # 开始时跳过库里已完成的书
+        self.skip_done_var = tk.BooleanVar(value=True)   # 开始前跳过已完成的书
         self._clear_task_btns = []   # 用户清单标题行的「清空清单」（处理中禁用）
         # 并发三旋钮（与 main.py 命令行一一对应，绝不出现「调了不生效」的项）：
         #   cloud_inflight → --cloud-inflight   同一云端账号同时上传任务数
@@ -2039,19 +2075,19 @@ class BatchOCRGUI:
         # 已导入文件列表（带 × 删除）
         self._build_file_list(body)
 
-        # 开始前挑书：只在这一步过滤输入清单，和「重新跑/不用缓存」不是一回事。
+        # 开始前挑书：只在这一步过滤输入清单，和「忽略缓存重算」不是一回事。
         skip_row = tk.Frame(body, bg=T.SURFACE)
         skip_row.pack(fill="x", pady=(2, 0))
         self.cb_skip_done = tk.Checkbutton(
-            skip_row, text="跳过库里已完成的书（开始前）",
+            skip_row, text="开始前跳过已完成的书",
             variable=self.skip_done_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         )
         self.cb_skip_done.pack(side="left")
         tk.Label(skip_row,
-                 text="只在点「开始处理」时挑书，已识别且已出书的不再排进本批 · "
-                      "结算页「重新处理」不受影响",
+                 text="点「开始处理」时挑书：识别与出书都完成的不再排进本批 · "
+                      "不影响「完成记录」里的重新入队",
                  bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
                  anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
 
@@ -2072,7 +2108,7 @@ class BatchOCRGUI:
         body = self._section(col_l, "处理流程", icon="flow", pady=(0, 10))
         self.lbl_flow = tk.Label(
             body,
-            text="两项都勾＝完整出书\n只重出书稿就取消「文本识别」",
+            text="两项都勾＝完整出书\n只重出书稿：取消「文本识别」，识别结果直接复用",
             bg=T.SURFACE, fg=T.MUTED,
             font=self._font(8), justify="left", anchor="w", wraplength=330,
         )
@@ -2081,12 +2117,14 @@ class BatchOCRGUI:
         self.cb_recognize = tk.Checkbutton(
             self.custom_stage_frame, text="文本识别", variable=self.recognize_var,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
+            font=self._font(9), disabledforeground=T.MUTED,
+            command=self._refresh_rerun_state,
         )
         self.cb_output = tk.Checkbutton(
             self.custom_stage_frame, text="文档生成", variable=self.output_var_stage,
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
+            font=self._font(9), disabledforeground=T.MUTED,
+            command=self._refresh_rerun_state,
         )
         self.custom_stage_frame.pack(fill="x", pady=(3, 0))
         self.cb_recognize.pack(side="left", padx=(0, 14))
@@ -2099,6 +2137,7 @@ class BatchOCRGUI:
         # 底部堆一块空白（pack 只能顶对齐，多出来的高度全落到最后一行下面）。
         _fmt = tk.Frame(body, bg=T.SURFACE)
         _fmt.pack(fill="both", expand=True)
+        self._fmt_checks = []
         for _i, (_text, _var, _cmd) in enumerate((
                 ("Markdown", self.out_md_var, None),
                 ("EPUB", self.out_epub_var, None),
@@ -2106,30 +2145,20 @@ class BatchOCRGUI:
                 ("AI 封面背景", self.cover_ai_var,
                  lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get()))))):
             _fmt.rowconfigure(_i, weight=1)
-            tk.Checkbutton(
+            _cb = tk.Checkbutton(
                 _fmt, text=_text, variable=_var, anchor="w",
                 bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
                 activebackground=T.SURFACE, font=self._font(9),
-                command=_cmd,
-            ).grid(row=_i, column=0, sticky="w")
+                disabledforeground=T.MUTED, command=_cmd,
+            )
+            _cb.grid(row=_i, column=0, sticky="w")
+            # 产出格式只在「文档生成」环节有意义：该环节不勾时整组置灰，
+            # 否则勾了格式再取消文档生成，点开始会被拦下（旧版的硬报错）。
+            self._fmt_checks.append(_cb)
 
-        # 并发与重跑：两个重跑开关 + 三个真旋钮 + 一行「本次生效」。
+        # 并发与重跑：上半「重跑」两开关 + 一行效果预告，下半「并发」三旋钮。
         body = self._section(col_r, "并发与重跑", icon="flow", pady=(0, 0),
                              fill="both", expand=True)
-        rerun = tk.Frame(body, bg=T.SURFACE); rerun.pack(fill="x")
-        tk.Checkbutton(
-            rerun, text="重新跑（不用缓存）", variable=self.force_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9)).pack(side="left", padx=(0, 12))
-        self.cb_force_ocr = tk.Checkbutton(
-            rerun, text="强制 OCR（跳过可复制文本）", variable=self.force_ocr_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9))
-        self.cb_force_ocr.pack(side="left")
-        tk.Label(body, text="「重新跑」＝本次选中的书重识别/重生成；「强制 OCR」＝有文字层也走 OCR。",
-                 bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
-                 justify="left", anchor="w", wraplength=560).pack(
-                     anchor="w", pady=(2, 4))
 
         # ── 并发（一张场景表 + 三个真旋钮 + 一行「本次生效」）──────────────
         # 为什么这样排：用户原话「lane 是什么我不知道 / 改了一下午没效果」。
@@ -2158,64 +2187,99 @@ class BatchOCRGUI:
             lb.grid(row=row, column=2, sticky="w", padx=(6, 0), pady=2)
             return lb
 
+        # ── 重跑：作用范围 = 上面「处理流程」勾了哪几段 ──────────────────
+        # 两个开关与下面的旋钮共用一张 grid（第 0 列名称、第 1 列控件、第 2 列
+        # 说明）。旧版两个勾各自 pack 在卡片最左边，和「同时上传」等标签列错开。
+        _conc_label(0, "重跑")
+        self.cb_force = tk.Checkbutton(
+            conc, text="忽略缓存重算", variable=self.force_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
+            activebackground=T.SURFACE, font=self._font(9),
+            disabledforeground=T.MUTED, command=self._refresh_rerun_state,
+        )
+        self.cb_force.grid(row=0, column=1, sticky="w", pady=2)
+        _conc_hint_label(0, "只作用于勾选的环节：勾识别就重识别，勾文档生成就重出书")
+
+        _conc_label(1, "方式")
+        self.cb_force_ocr = tk.Checkbutton(
+            conc, text="强制走 OCR", variable=self.force_ocr_var,
+            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE,
+            activebackground=T.SURFACE, font=self._font(9),
+            disabledforeground=T.MUTED, command=self._refresh_rerun_state,
+        )
+        self.cb_force_ocr.grid(row=1, column=1, sticky="w", pady=2)
+        self._force_ocr_hint = _conc_hint_label(
+            1, "有文字层也渲染成图再识别；对图片/扫描件等同强制重识别")
+
+        # 效果预告：勾了什么 → 这次到底会跑哪几步，不必等跑完再翻日志确认。
+        self._rerun_effective = tk.Label(
+            conc, text="", bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+            justify="left", anchor="w", wraplength=560)
+        self._rerun_effective.grid(row=2, column=1, columnspan=2,
+                                   sticky="w", pady=(0, 2))
+
+        # 细线把「重跑」和下面的并发旋钮分开：两者互不影响，别让人以为是一组。
+        tk.Frame(conc, bg=T.LINE, height=1).grid(
+            row=3, column=0, columnspan=3, sticky="we", pady=(3, 3))
+
         # 旋钮 1：同一账号同时上传任务数（唯一决定「会不会同时传多个文件」的键）
-        _conc_label(0, "同时上传")
+        _conc_label(4, "同时上传")
         self.cloud_inflight_spin = tk.Spinbox(
             conc, from_=1, to=4, width=4, textvariable=self.cloud_inflight_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.cloud_inflight_spin.grid(row=0, column=1, sticky="we", pady=2)
-        _conc_hint_label(0, "每账号同时在飞任务数 · 1=严格一收一出 · 默认 2")
+        self.cloud_inflight_spin.grid(row=4, column=1, sticky="we", pady=2)
+        _conc_hint_label(4, "每账号同时在飞任务数 · 1=严格一收一出 · 默认 2")
 
         # 旋钮 2：同时跑几本书
-        _conc_label(1, "同时跑")
+        _conc_label(5, "同时跑")
         self.workers_spin = tk.Spinbox(
             conc, from_=1, to=8, width=4, textvariable=self.workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.workers_spin.grid(row=1, column=1, sticky="we", pady=2)
-        _conc_hint_label(1, "同时跑几本书 · 自动分发时 = 几条 lane")
+        self.workers_spin.grid(row=5, column=1, sticky="we", pady=2)
+        _conc_hint_label(5, "同时跑几本书 · 自动分发时 = 几条 lane")
 
         # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
-        _conc_label(2, "单页并发")
+        _conc_label(6, "单页并发")
         self.ocr_workers_spin = tk.Spinbox(
             conc, from_=1, to=8, width=4, textvariable=self.ocr_workers_var,
             font=self._font(9), bg=T.SURFACE, fg=T.INK, relief="flat",
             highlightthickness=1, highlightbackground=T.LINE,
             buttonbackground=T.SURFACE_2, command=self._on_conc_knob_change,
         )
-        self.ocr_workers_spin.grid(row=2, column=1, sticky="we", pady=2)
+        self.ocr_workers_spin.grid(row=6, column=1, sticky="we", pady=2)
         self._ocr_workers_hint = _conc_hint_label(
-            2, "单文件内同时识别几页 · 仅本地引擎生效")
+            6, "单文件内同时识别几页 · 仅本地引擎生效")
 
         # 细线把「单项旋钮」和下面这组「整体策略」（方案 / 分发池）分开。
         tk.Frame(conc, bg=T.LINE, height=1).grid(
-            row=3, column=0, columnspan=3, sticky="we", pady=(3, 3))
+            row=7, column=0, columnspan=3, sticky="we", pady=(3, 3))
 
         # 方案：它显示的是上面三个旋钮组合出来的场景（改任一旋钮就落回「自定义」），
         # 所以和分发池一起放在下半段，当「整体怎么跑」来看。
-        _conc_label(4, "方案")
+        _conc_label(8, "方案")
         self.conc_preset_var = tk.StringVar(value=_CONC_PRESETS[0]["label"])
         self.conc_preset_combo = ttk.Combobox(
             conc, textvariable=self.conc_preset_var,
             values=[p["label"] for p in _CONC_PRESETS],
             state="readonly", width=16)
-        self.conc_preset_combo.grid(row=4, column=1, sticky="we", pady=2)
+        self.conc_preset_combo.grid(row=8, column=1, sticky="we", pady=2)
         self.conc_preset_combo.bind("<<ComboboxSelected>>",
                                     lambda e: self._on_conc_preset())
-        self._conc_hint = _conc_hint_label(4, _CONC_PRESETS[0]["hint"])
+        self._conc_hint = _conc_hint_label(8, _CONC_PRESETS[0]["hint"])
 
         # 自动分发池：与方案同一组（参数在「模型」页也能改，两处读写同一份
         # config.yaml；开不开分发是在这一页决定的，来回切页很烦）。
         # 该行会被「均分行距」拉高，两端贴底（sticky 带 s），否则默认居中
         # 会让最后一行的离底边比左卡多出几个像素。
-        _conc_label(5, "分发池", sticky="ws")
+        _conc_label(9, "分发池", sticky="ws")
         pool_row = tk.Frame(conc, bg=T.SURFACE)
-        pool_row.grid(row=5, column=1, columnspan=2, sticky="wes", pady=2)
+        pool_row.grid(row=9, column=1, columnspan=2, sticky="wes", pady=2)
         self._conc_pool_label = tk.Label(
             pool_row, text="", anchor="w", bg=T.SURFACE, fg=T.MUTED,
             font=self._font(8), justify="left", wraplength=430)
@@ -2226,7 +2290,8 @@ class BatchOCRGUI:
 
         # 行均分卡片多出来的高度：卡片被左栏拉高时，多余行距摊到每一行，
         # 既不留一段空档，最后一行到卡片底边的距离也跟左卡一致。
-        for _r in (0, 1, 2, 4, 5):
+        # 效果预告（2）与两条细线（3、7）不参与均分，否则提示文字会浮在空白中间。
+        for _r in (0, 1, 4, 5, 6, 8, 9):
             conc.rowconfigure(_r, weight=1)
 
         # 「本次生效」横在整页底部：两栏都看得见，也不占任何一张卡片的高度。
@@ -2236,6 +2301,7 @@ class BatchOCRGUI:
             font=self._font(8), padx=8, pady=4)
         self._conc_effective.pack(fill="x", pady=(8, 0))
         self._refresh_conc_summary()
+        self._refresh_rerun_state()
 
         # 操作按钮
         br = tk.Frame(m, bg=T.BG)
@@ -2973,8 +3039,8 @@ class BatchOCRGUI:
         if not self.input_var.get():
             messagebox.showerror("错误", "请先导入文件"); return
 
-        # 跳过库里已完成的书：只在「用户主动点开始处理」时挑书。结算页
-        # 「重新处理 / 重试未成功」带一次性绕过标志，_finish 的自动续跑
+        # 开始前跳过已完成的书：只在「用户主动点开始处理」时挑书。完成记录里
+        # 「重新入队 / 重试未成功」带一次性绕过标志，_finish 的自动续跑
         # 也不再过滤（那批路径本来就是刚排进队列的）。
         override = getattr(self, "_force_no_skip_done", False)
         self._force_no_skip_done = False
@@ -2999,16 +3065,16 @@ class BatchOCRGUI:
                     f"（{'旧位置已失效，按同名跳过' if why == 'moved' else '路径完全一致'}）"
                     for p, why, _old in skipped)
                 self._append_log(
-                    f"跳过库里已完成的书 {len(skipped)} 本（识别+出书均完成）：\n"
+                    f"开始前跳过已完成的书 {len(skipped)} 本（识别+出书均完成）：\n"
                     f"{detail}\n", "info")
                 self._update_status(
-                    f"跳过库里已完成的书 {len(skipped)} 本，本次处理 {len(kept)} 本")
+                    f"跳过已完成的书 {len(skipped)} 本，本次处理 {len(kept)} 本")
             if not kept:
                 messagebox.showinfo(
                     "没有需要处理的书",
                     f"导入的 {len(skipped)} 本都已完成，已跳过。\n"
-                    "要重跑：取消「跳过库里已完成的书（开始前）」或用结算页「重新处理」；"
-                    "已入队的书勾「重新跑：不用缓存」。")
+                    "要重跑：取消「开始前跳过已完成的书」，或在「完成记录」里重新入队；"
+                    "已入队的书勾「忽略缓存重算」。")
                 return
 
         # 提交窗口：只把前 N 本交给子进程并锁定，其余留在清单里继续选模型。
@@ -3536,14 +3602,15 @@ class BatchOCRGUI:
         if self.output_var_stage.get():
             stages.append("output")
         formats = []
-        if self.out_md_var.get():
-            formats.append("md")
-        if self.out_epub_var.get():
-            formats.append("epub")
-        if self.out_txt_var.get():
-            formats.append("txt")
-        if "output" in stages and not formats:
-            formats = ["md"]
+        if "output" in stages:      # 不生成文件时格式无意义，与主入口一致
+            if self.out_md_var.get():
+                formats.append("md")
+            if self.out_epub_var.get():
+                formats.append("epub")
+            if self.out_txt_var.get():
+                formats.append("txt")
+            if not formats:
+                formats = ["md"]
         return stages, formats
 
     def _active_batch_count(self):
@@ -4561,25 +4628,20 @@ class BatchOCRGUI:
             self.root.after(0, lambda: self._finish(""))
             return
 
+        # 产出格式只在「文档生成」环节有意义：该环节没勾就根本不收集，
+        # 避免把「选了格式」误读成「会出文件」（此时格式区已置灰）。
         formats = []
-        if self.out_md_var.get():
-            formats.append("md")
-        if self.out_epub_var.get():
-            formats.append("epub")
-        if self.out_txt_var.get():
-            formats.append("txt")
-        # 文档生成环节下至少保一种格式，避免无输出
-        if "output" in stages and not formats:
-            formats = ["md"]
-            self.out_md_var.set(True)
-
-        if formats and "output" not in stages:
-            self.root.after(0, lambda: messagebox.showwarning(
-                "提示",
-                "已勾选输出格式但未启用[文档生成]环节，输出文件将不会生成。\n\n"
-                "如需生成文件，请在处理流程中勾选[文档生成]。"))
-            self.root.after(0, lambda: self._finish(""))
-            return
+        if "output" in stages:
+            if self.out_md_var.get():
+                formats.append("md")
+            if self.out_epub_var.get():
+                formats.append("epub")
+            if self.out_txt_var.get():
+                formats.append("txt")
+            # 环节开着但一种格式都没勾：保 Markdown，避免零产出
+            if not formats:
+                formats = ["md"]
+                self.out_md_var.set(True)
 
         # 只把「提交窗口」内的书交给子进程；其余留在清单里可继续选模型
         submit_paths = getattr(self, "_submit_paths", None) or [
@@ -4871,9 +4933,12 @@ class BatchOCRGUI:
             cmd.append("--allow-concurrent")
         if formats:
             cmd.extend(["--formats", ",".join(formats)])
-        if self.force_var.get():
+        # 只跑文档生成时 --force 是隐含的：否则输出缓存必然命中、一个文件都
+        # 不生成（旧版静默跳过，用户以为重排版过）。--force-ocr 只在文本识别
+        # 环节存在时才下发，避免命令行里挂一个不会生效的开关。
+        if needs_force_flag(stages, self.force_var.get()):
             cmd.append("--force")
-        if self.force_ocr_var.get():
+        if self.force_ocr_var.get() and "recognize" in stages:
             cmd.append("--force-ocr")
 
         # 按书选模型：行级覆盖写 manifest；未选的行跟随「本批模型」（缺省=槽位）
@@ -5324,7 +5389,7 @@ class BatchOCRGUI:
         self._update_status("处理完成 · 导入列表已自动清空")
 
     def _retry_paths(self, paths):
-        """把指定文件重新放入导入列表并启动处理（结算页重试/重处理共用）。
+        """把指定文件重新放入导入列表并启动处理（完成记录「重新入队/重试」共用）。
 
         paths 取自已结束批次的任务清单（_task_items），与 input_var 无关——
         导入栏可能在整批完成后已被自动清空。
@@ -5339,14 +5404,14 @@ class BatchOCRGUI:
             seen.add(n)
             uniq.append(p)
         self.input_var.set("|".join(uniq))
-        # 「重新处理 / 重试未成功」是明确要重跑：本次绕过自动跳过，
-        # 否则点了按钮却被过滤掉，等于按钮失效。
+        # 「重新入队 / 重试未成功」是明确要把书放回队列：本次绕过开始前筛选，
+        # 否则点了按钮却被过滤掉，等于按钮失效。重跑与否仍由「忽略缓存重算」决定。
         self._force_no_skip_done = True
-        self._update_status(f"重新处理 {len(uniq)} 个文件...")
+        self._update_status(f"重新入队 {len(uniq)} 个文件...")
         self.start()
 
     def _show_completion_summary(self):
-        """F5：整批完成结算页——摘要 + 重新处理 / 一键重试未成功 / 打开输出目录。
+        """F5：整批完成结算页——摘要 + 重新入队 / 一键重试未成功 / 打开输出目录。
 
         仅在整批真正完成时弹出（_finish 干净完成分支触发）；主窗口不可见
         （收托盘 withdrawn / 最小化 iconic）时先恢复再弹，确保结果能在桌面看到。
@@ -5536,19 +5601,31 @@ class BatchOCRGUI:
         btns = tk.Frame(w, bg=T.SURFACE)
         btns.pack(fill="x", padx=pad, pady=(12, 14))
         if all_paths:
-            self._btn(btns, "重新处理",
+            # 「重新入队」只把书带回清单：已完成的书复用已有结果直接跳过，不会
+            # 重跑。旧文案叫「重新处理」，点了之后一本都没动——纯误导。
+            tk.Label(
+                btns,
+                text="「重新入队」不会重跑：已完成的书复用已有结果、直接跳过；"
+                     "要重跑先在主界面勾「忽略缓存重算」。",
+                bg=T.SURFACE, fg=T.MUTED, font=self._font(8),
+                anchor="w", justify="left", wraplength=470,
+            ).pack(fill="x", pady=(0, 8))
+        row = tk.Frame(btns, bg=T.SURFACE)
+        row.pack(fill="x")
+        if all_paths:
+            self._btn(row, "重新入队",
                       lambda: self._close_and_retry(w, all_paths), "accent",
                       icon="refresh").pack(side="left")
         if failed:
-            self._btn(btns, f"重试未成功 {len(failed)} 本",
+            self._btn(row, f"重试未成功 {len(failed)} 本",
                       lambda: self._close_and_retry(
                           w, [snap["paths"][n] for n in failed]),
                       "danger", icon="sync").pack(side="left", padx=(6, 0))
         out = self.output_var.get()
         if os.path.isdir(out):
-            self._btn(btns, "打开输出目录", lambda: os.startfile(out), "ghost",
+            self._btn(row, "打开输出目录", lambda: os.startfile(out), "ghost",
                       icon="folder-open").pack(side="right")
-        self._btn(btns, "关闭", w.destroy, "ghost", icon="close").pack(side="right", padx=(0, 6))
+        self._btn(row, "关闭", w.destroy, "ghost", icon="close").pack(side="right", padx=(0, 6))
 
         # 视口高度：内容再长也只占屏幕 80%，其余靠滚动条/滚轮；短内容不撑高。
         w.update_idletasks()
@@ -5916,7 +5993,7 @@ class BatchOCRGUI:
     def _entry_stages(entry):
         """历史条目 → 本次环节列表。兼容 2026-10-11 之前只存 mode 的旧记录：
         旧记录没有环节明细，一律还原成默认全流程，绝不还原成「一个都没勾」
-        ——那会让「重新处理」一点就报「请至少选择一个环节」。"""
+        ——那会让「重新入队」一点就报「请至少选择一个环节」。"""
         st = entry.get("stages")
         if isinstance(st, list) and st:
             return list(st)
@@ -5953,6 +6030,9 @@ class BatchOCRGUI:
         st = self._entry_stages(e)
         self.recognize_var.set("recognize" in st)
         self.output_var_stage.set("output" in st)
+        # 程序化改勾选不会触发 Checkbutton 的 command，重跑区得手动刷一遍，
+        # 否则置灰状态与效果预告还停在上一条历史的组合上。
+        self._refresh_rerun_state()
         self.notebook.select(0)
 
     def _history_clear(self):
@@ -7127,6 +7207,38 @@ class BatchOCRGUI:
             pass
         self._refresh_conc_summary()
 
+    def _refresh_rerun_state(self):
+        """重跑区联动：勾了哪几段 → 哪些开关真的有用 + 一行效果预告。
+
+        两处置灰都不是砍功能，而是去掉「勾了也不生效」的开关（与并发区把
+        文档级引擎的单页并发固定成 1 是同一套处理）。只置灰、不改值：切回
+        文本识别后按用户原来的勾选恢复。
+        """
+        if not hasattr(self, "_rerun_effective"):
+            return
+        rec = bool(self.recognize_var.get())
+        out = bool(self.output_var_stage.get())
+        try:
+            # 强制 OCR 只在文本识别环节执行；只跑文档生成时 --force 由
+            # needs_force_flag 隐含，这个勾本身不再有意义。
+            self.cb_force_ocr.configure(state="normal" if rec else "disabled")
+            self.cb_force.configure(
+                state="disabled" if (out and not rec) else "normal")
+            for _cb in getattr(self, "_fmt_checks", []):
+                _cb.configure(state="normal" if out else "disabled")
+            self._force_ocr_hint.configure(
+                text=("有文字层也渲染成图再识别；对图片/扫描件等同强制重识别"
+                      if rec else "未勾「文本识别」，本项不生效"))
+        except tk.TclError:
+            return
+        text, level = rerun_plan(rec, out, bool(self.force_var.get()),
+                                 bool(self.force_ocr_var.get()))
+        try:
+            self._rerun_effective.configure(
+                text=text, fg=T.WARN if level == "warn" else T.MUTED)
+        except tk.TclError:
+            pass
+
     def _refresh_conc_summary(self):
         """底部「本次生效」：把真正会传给子进程的值写出来。"""
         if not hasattr(self, "_conc_effective"):
@@ -8099,7 +8211,7 @@ class BatchOCRGUI:
             "· 模型侧是否真的识别更准，只能对照实测：同一页用两种 DPI 各跑一次比识别文本。",
             "· 混合 PDF（文本层页占比 >30%）会自动把 OCR 页 DPI 压到 ≤144，",
             "  实际值以运行日志里的 <N>dpi 为准。",
-            "· 改完 DPI 重跑要勾「忽略缓存」（或「强制 OCR」），否则已缓存页不会重新识别。",
+            "· 改完 DPI 重跑要勾「忽略缓存重算」（或「强制走 OCR」），否则已缓存页不会重新识别。",
         ]
         return "\n".join(lines)
 
