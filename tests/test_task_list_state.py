@@ -172,7 +172,7 @@ def test_rerun_plan_output_only_says_always_regenerated():
     for force in (False, True):
         text, level = rerun_plan(False, True, force, False)
         assert level == "info"
-        assert "只重出成品" in text and "无需再勾" in text
+        assert "只重出成品" in text and "必然重新生成" in text
 
 
 def test_rerun_plan_recognize_only_variants():
