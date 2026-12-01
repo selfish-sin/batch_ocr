@@ -402,8 +402,10 @@ def _thread_local_ocr_router(base):
         cb_cooldown_sec=base._cb_cooldown_sec,
         cb_cooldown_cap=base._cb_cooldown_cap,
         cb_quality_failure_limit=base._cb_quality_limit,
-        # 文档级兜底（MinerU）必须随镜像携带：漏传则多 worker 下逐页链丢
-        # 掉 MinerU 前置补漏，直接退化成 paddle→rapid
+        # 文档级链必须随镜像携带：漏传则多 worker 下丢掉 SoMark 小米前替代
+        # 或 MinerU 后置补漏，直接退化成 xiaomi→rapid。
+        early_document_fallback=list(
+            getattr(base, "early_document_fallbacks", None) or []),
         document_fallback=base.document_fallback,
         document_fallback_wait_seconds=base.document_fallback_wait_seconds,
         quality_gate_enabled=base.quality_gate_enabled,
@@ -753,6 +755,9 @@ def _submission_engines(ocr) -> list:
     """能按任务 ID 回取结果的引擎实例（含 auto 卡内部的候选引擎）。"""
     out, seen = [], set()
     candidates = [getattr(ocr, "primary", None)]
+    # SoMark 这类「小米前文档替代」也可能是异步提交，必须一起回取，
+    # 否则续跑时会把它当新任务重复上传（双倍计费）。
+    candidates.extend(list(getattr(ocr, "early_document_fallbacks", None) or []))
     candidates.extend(list(getattr(ocr, "document_fallbacks", None) or []))
     for eng in candidates:
         if eng is None:
@@ -1030,7 +1035,11 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
     一次就要等满探测上限，白等两轮非常致命）。
     """
     tried: list[str] = []
-    chain = [e for e in (getattr(ocr, "document_fallbacks", None) or [])
+    # 文档级主引擎缺结果时，先试「小米前文档替代」（SoMark），再试后置 MinerU；
+    # 两者都只传剩余未完成页，不会重复计费。
+    _chains = (list(getattr(ocr, "early_document_fallbacks", None) or [])
+               + list(getattr(ocr, "document_fallbacks", None) or []))
+    chain = [e for e in _chains
              if getattr(e, "available", False)
              and e is not getattr(ocr, "primary", None)]
     if not pnums or not chain:
@@ -1062,18 +1071,20 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
 
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
                                    render_dpi, total_pages, filename, used_engine,
-                                   output_dir=None, skip_ids=(), outcome=None):
-    """本地逐页链救不回的页，按顺序交文档级云端链（mineru）。
+                                   output_dir=None, skip_ids=(), outcome=None,
+                                   chain=None, phase="本地链未救回"):
+    """按顺序把失败页交文档级云端链救援。
 
-    顺序（2026-11-25 重构，用户要求 MinerU 后排）：本地免费链已经试过，
-    这里才是云端。链上每个引擎各自 try：一个不可用/失败不影响下一个，
-    单个引擎救回的页立即从待救援集合剔除，不重复上传。
+    默认链是后置 MinerU（2026-11-25 重构，用户要求 MinerU 后排）；传入
+    chain/phase 可复用同一套救援逻辑做「小米前云端替代」（SoMark）。链上每个
+    引擎各自 try：一个不可用/失败不影响下一个，救回的页立即从待救援集合剔除。
     skip_ids：本次已经整本试过的引擎（_try_document_chain 返回值），跳过。
     返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
     """
     if not error_pages:
         return error_pages, used_engine
-    chain = list(getattr(ocr, "document_fallbacks", None) or [])
+    if chain is None:
+        chain = list(getattr(ocr, "document_fallbacks", None) or [])
     for engine in chain:
         if not error_pages:
             break
@@ -1085,8 +1096,8 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
             logger.info("文档级兜底 %s 不可用，跳过", eid)
             continue
         rescue_pages = sorted(set(error_pages))
-        logger.warning("本地链未救回 %d 页 [%s]，交文档级兜底 %s: %s",
-                       len(rescue_pages), filename, eid, rescue_pages)
+        logger.warning("%s %d 页 [%s]，交文档级兜底 %s: %s",
+                       phase, len(rescue_pages), filename, eid, rescue_pages)
         attempt_outcome = {}
         rescued = _document_ocr_pages(
             db, engine, fid, filepath, rescue_pages, results_by_page,
@@ -1750,28 +1761,43 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             })
                             db.increment_processed(fid)
 
-            # ── 2.7) 文档级兜底救援：主引擎熔断/失败后逐页失败的页，整批走 MinerU ──
+            # ── 2.7) 文档级救援：SoMark（小米前）→ 小米/rapid → MinerU（后置）──
+            _early_doc_chain = list(getattr(ocr, "early_document_fallbacks", None) or [])
+            _post_doc_chain = list(getattr(ocr, "document_fallbacks", None) or [])
             if (not skip_flag["skip"] and error_pages
-                    and getattr(ocr, "document_fallback", None) is not None):
-                # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省 MinerU 额度）
+                    and (_early_doc_chain or _post_doc_chain)):
+                # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省云端额度）
                 if _wait_for_primary_recovery(ocr):
                     error_pages, used_engine = _retry_pages_with_primary(
                         db, ocr, fid, error_pages, results_by_page, failed_images,
                         used_engine=used_engine,
                     )
-                _rescue_outcome = {}
-                error_pages, used_engine = _rescue_with_document_fallback(
-                    db, ocr, fid, filepath, error_pages, results_by_page,
-                    render_dpi=render_dpi, total_pages=total_pages,
-                    filename=filename, used_engine=used_engine,
-                    output_dir=output_dir, skip_ids=_tried_doc,
-                    outcome=_rescue_outcome,
-                )
-                if _is_cancelled(_rescue_outcome):
-                    skip_flag["skip"] = True
+                if _early_doc_chain:
+                    _early_outcome = {}
+                    error_pages, used_engine = _rescue_with_document_fallback(
+                        db, ocr, fid, filepath, error_pages, results_by_page,
+                        render_dpi=render_dpi, total_pages=total_pages,
+                        filename=filename, used_engine=used_engine,
+                        output_dir=output_dir, skip_ids=_tried_doc,
+                        outcome=_early_outcome, chain=_early_doc_chain,
+                        phase="小米前云端替代",
+                    )
+                    if _is_cancelled(_early_outcome):
+                        skip_flag["skip"] = True
+                if (not skip_flag["skip"] and error_pages and _post_doc_chain):
+                    _rescue_outcome = {}
+                    error_pages, used_engine = _rescue_with_document_fallback(
+                        db, ocr, fid, filepath, error_pages, results_by_page,
+                        render_dpi=render_dpi, total_pages=total_pages,
+                        filename=filename, used_engine=used_engine,
+                        output_dir=output_dir, skip_ids=_tried_doc,
+                        outcome=_rescue_outcome,
+                    )
+                    if _is_cancelled(_rescue_outcome):
+                        skip_flag["skip"] = True
 
-            # ── 2.8) 文档级补漏后仍失败的页 → 逐页走本地 fallback 链（paddle→rapid）──
-            if not skip_flag["skip"] and getattr(ocr, "document_fallback", None) is not None:
+            # ── 2.8) 前置/后置文档救援后仍失败的页 → 逐页走本地 fallback 链 ──
+            if not skip_flag["skip"] and (_early_doc_chain or _post_doc_chain):
                 error_pages, used_engine = _fallback_rescue_pages(
                     db, ocr, fid, error_pages, results_by_page, failed_images,
                     used_engine=used_engine,
@@ -2950,11 +2976,12 @@ def _warmup_local_engines(ocr) -> None:
             print(f"   [!] 预热异常 {eid}: {exc}", flush=True)
 
 
-# 逐页 fallback 链默认顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
-# 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
-# GLM-OCR 于 2026-10-08 因额度耗尽退役（见 docs/xiaomi_ocr0_feasibility.md §5.1）；
-# 本地 Xiaomi-OCR-0（llama.cpp，0.8B VL）升为首选，取代 glm-ocr / 已退役的 hunyuan-ocr。
-_DEFAULT_FALLBACK_ORDER = ["xiaomi-ocr", "rapid-ocr"]
+# fallback 顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
+# 2026-12-01 用户要求：SoMark 作为 Xiaomi 的云端替代，排在 Xiaomi 之前。
+# 文档级引擎写进 fallback_order 时进入「前置文档替代链」（先整批救援失败页），
+# 不进 router 的逐页链；逐页链仍按列表中的 xiaomi/rapid 顺序执行。
+# GLM-OCR 于 2026-10-08 因额度耗尽退役（见 docs/xiaomi_ocr0_feasibility.md §5.1）。
+_DEFAULT_FALLBACK_ORDER = ["somark-ocr", "xiaomi-ocr", "rapid-ocr"]
 
 
 def _inject_card_precision(engine, card):
@@ -3274,22 +3301,24 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             logger.warning("自动分发：没有任何可用的云端文档级引擎（缺 Key），"
                            "本次退回逐页链，主引擎=%s", primary_id)
 
-    # --- Fallback: Xiaomi-OCR-0 → PaddleOCR → Rapid（顺序可配） ---
+    # --- Fallback: SoMark（小米前文档替代）→ Xiaomi-OCR-0 → Rapid（顺序可配） ---
     fallback_order = ocr_eng_cfg.get("fallback_order") or _DEFAULT_FALLBACK_ORDER
     if not isinstance(fallback_order, (list, tuple)):
         logger.warning(
             "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
         fallback_order = _DEFAULT_FALLBACK_ORDER
-    # 旧配置/旧默认链里的短键名（glm/mineru/xiaomi/hunyuan/rapid）归一化成 engine_map
-    # 的注册键，避免每次启动刷「Fallback 引擎 mineru 未配置或未构建成功」误导日志。
+    # 旧配置/旧默认链里的短键名归一化成 engine_map 的注册键，避免启动刷
+    # 「Fallback 引擎 xxx 未配置或未构建成功」误导日志。
     # glm-ocr 保留归一化：老配置里还写着它，映射后走「未构建成功，跳过」而不是被当成未知卡。
     fallback_order = [
         {"glm": "glm-ocr", "mineru": "mineru-ocr",
          "xiaomi": "xiaomi-ocr", "hunyuan": "hunyuan-ocr",
-         "rapid": "rapid-ocr"}.get(fid, fid)
+         "rapid": "rapid-ocr", "somark": "somark-ocr",
+         "paddleocr-vl": "paddleocr-vl-1.6"}.get(fid, fid)
         for fid in fallback_order
     ]
     fallback_engines: list[tuple[str, Any]] = []
+    early_doc_engines: list[tuple[str, Any]] = []
     seen_ids: set[str] = set()
     for fid in fallback_order:
         if fid == card_id:
@@ -3300,11 +3329,16 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         eid, engine = engine_map[fid]
         if eid in seen_ids or engine is None:
             continue
-        if getattr(engine, "document_level", False):
-            logger.info("Fallback 跳过文档级引擎 %s（只能当主引擎）", eid)
-            continue
         seen_ids.add(eid)
         is_available = getattr(engine, "available", True)
+        if getattr(engine, "document_level", False):
+            # SoMark 这类文档级替代不能进 router 的逐页链；进 main 的前置救援链。
+            early_doc_engines.append((eid, engine))
+            if is_available:
+                logger.info("Fallback 前置文档替代 %s 已就绪（排在 Xiaomi 之前）", eid)
+            else:
+                logger.warning("Fallback 前置文档替代 %s 不可用，仍加入链路以备恢复", eid)
+            continue
         if is_available:
             logger.info("Fallback 引擎 %s 已就绪", eid)
         else:
@@ -3334,7 +3368,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         primary_engine=primary,
         primary_engine_id=primary_id,
         fallback_engines=fallback_engines,
-        # 文档级兜底链：逐页主引擎失败 → 本地链 → 这里（按列表顺序）
+        # 小米前文档替代（SoMark）：router 暂缓逐页链，main 先整批救援失败页。
+        early_document_fallback=[eng for _, eng in early_doc_engines] or None,
+        # 后置文档级兜底链：本地链仍救不回时才轮到 MinerU（按列表顺序）。
         document_fallback=_doc_chain or None,
         # 本地常驻服务引擎：preheat_local_servers() 批次开始前预热（冷启动 ~3~12s）
         local_server_engines=(

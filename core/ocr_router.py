@@ -188,6 +188,7 @@ class OCREngineRouter:
         primary_engine_id: Optional[str] = None,
         fallback_engines: Optional[list[tuple[str, Any]]] = None,
         document_fallback: Any = None,
+        early_document_fallback: Any = None,
         local_server_engines: Optional[list[tuple[str, Any]]] = None,
         hunyuan_engine: Any = None,
         cb_failure_threshold: int = 5,
@@ -225,6 +226,16 @@ class OCREngineRouter:
         # 兼容旧判据：任何「配了文档级兜底吗」的代码继续可用
         self.document_fallback = (
             self.document_fallbacks[0] if self.document_fallbacks else None)
+        # 小米前文档替代链（SoMark）：文档级，不能进逐页链。
+        # 有这条链时 router 暂缓本地逐页链，由 main 先把失败页整批交它救援，
+        # 剩下仍失败的页再走 xiaomi/rapid。后置 MinerU 仍留在 document_fallbacks。
+        _raw_early = early_document_fallback
+        if _raw_early is None:
+            self.early_document_fallbacks: list[Any] = []
+        elif isinstance(_raw_early, (list, tuple)):
+            self.early_document_fallbacks = [e for e in _raw_early if e is not None]
+        else:
+            self.early_document_fallbacks = [_raw_early]
         # 本地常驻服务引擎（llama.cpp llama-server 等），供 preheat_local_servers 预热；
         # 线程镜像路由克隆不传此项 → 预热自然只在主路由发生一次。
         # 泛化为列表：以后再加本地服务引擎（如已接入的 Xiaomi-OCR-0）不必再改 router 签名。
@@ -249,6 +260,7 @@ class OCREngineRouter:
             self._fallbacks.append(("rapid", rapid_engine))
 
         engines = ([self.primary] + [eng for _, eng in self._fallbacks]
+                   + list(self.early_document_fallbacks)
                    + list(self.document_fallbacks))
         self._usage_state = _UsageState(engines=[eng for eng in engines
                                                if callable(getattr(eng, "take_usage", None))])
@@ -837,7 +849,14 @@ class OCREngineRouter:
         # 结构跳过不是降级：来源留空 → main._fb 不记「降级」账，
         # 否则每页多一条 db WARNING 和一条失败页记录，几百页全是并不存在的故障。
         failed_engine = None if primary_structural_skip else primary_id
-        for fallback_id, fallback_engine in self._fallbacks:
+        # 有「小米前文档替代」时，本地逐页链在这里暂缓：main 会先把失败页
+        # 整批交 SoMark，剩余页再调用 ocr_fallback_only 走 xiaomi/rapid。
+        fallback_pairs = [] if self.early_document_fallbacks else self._fallbacks
+        if self.early_document_fallbacks:
+            logger.debug("前置文档替代启用，逐页本地链延后：%s", [
+                getattr(e, "engine_id", "document")
+                for e in self.early_document_fallbacks])
+        for fallback_id, fallback_engine in fallback_pairs:
             if not self._engine_routable(fallback_engine):
                 continue
             error = last_result.get("error") or "empty_ocr_text"
@@ -913,17 +932,20 @@ class OCREngineRouter:
             last_result = fallback_result
             failed_engine = fallback_id
 
-        # ── 本地链全败：交给文档级云端链（run_recognize 的收尾救援）──
-        # 顺序语义（2026-11-25 重构）：主引擎 → 本地逐页链 → 云端文档级。
-        # 云端只接「本地确实救不回」的页，不再像旧逻辑那样主引擎一失败就上云
-        # （旧行为让 7 页小缺口白等 20 分钟云端队列，进程还会被 pending 拖死）。
-        if self.document_fallbacks:
+        # ── 交给文档级云端链（run_recognize 的救援）──
+        # 默认顺序（2026-11-25）：主引擎 → 本地逐页链 → MinerU。
+        # 2026-12-01 用户要求 SoMark 替代 Xiaomi 并排在其前：有前置文档替代链时
+        # 本地链在 router 内暂缓，main 先整批救援，剩余页再走 xiaomi/rapid。
+        if self.early_document_fallbacks or self.document_fallbacks:
             last_result = dict(last_result or {})
             last_result["error_type"] = "document_fallback_needed"
             # 原始失败类型透传：main 据此区分「永久错误」与「页面难页」
             last_result.setdefault("primary_error_type", primary_error_type)
-            # 整条本地链已经试过 → main 不再对该页逐页重试（重试只会再跑一遍同样的链）
-            last_result["local_chain_failed"] = True
+            # 只有真的跑完 router 内联本地链才置 True；前置文档替代场景下
+            # 本地链还没跑，main 后续 _fallback_rescue_pages 必须保留。
+            last_result["local_chain_failed"] = not bool(self.early_document_fallbacks)
+            if self.early_document_fallbacks:
+                last_result["early_document_fallback_needed"] = True
         if isinstance(last_result, dict):
             last_result.setdefault("primary_error_type", primary_error_type)
         return last_result
