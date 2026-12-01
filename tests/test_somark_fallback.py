@@ -113,3 +113,39 @@ def test_create_router_wires_somark_before_local_chain():
 
     assert router.early_document_fallbacks == [doc]
     assert [eid for eid, _ in router._fallbacks] == ["xiaomi"]
+
+
+def test_auto_dispatcher_reads_lane_order_from_gui():
+    """GUI 保存的 lane_order 必须同时驱动 AutoDispatchEngine。"""
+    rapid = _PageFallback("rapid")
+    xiaomi = _PageFallback("xiaomi")
+    mineru = _DocFallback()
+    mineru.engine_id = "mineru"
+    somark = _DocFallback()
+    config = {
+        "rapid": {"enabled": True},
+        "xiaomi": {"enabled": True},
+        "auto_dispatch": {
+            "document_order": ["mineru-ocr"],
+            "lane_order": ["mineru-ocr", "somark-ocr"],
+            "max_lanes": 2,
+        },
+    }
+    cards = {
+        "slots": {"ocr": "auto-ocr"},
+        "visual_cards": [
+            {"id": "auto-ocr", "extra": {"auto_dispatch": True}},
+            {"id": "mineru-ocr", "extra": {}},
+            {"id": "somark-ocr", "extra": {}},
+        ],
+    }
+
+    with patch.object(main, "RapidOCREngine", return_value=rapid), \
+            patch.object(main, "XiaomiOCREngine", return_value=xiaomi), \
+            patch.object(main, "MinerUCloudEngine", return_value=mineru), \
+            patch("core.extra_engines.build_extra_engines",
+                  return_value={"somark": somark}):
+        router, _meta = main._create_ocr_router(config, cards)
+
+    assert router.primary_engine_id == "auto"
+    assert [eid for eid, _ in router.primary.document_engines] == ["mineru", "somark"]

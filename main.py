@@ -3272,11 +3272,18 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     auto_engine = None
     if card_id == "auto-ocr" or bool((card.get("extra") or {}).get("auto_dispatch")):
         _auto_cfg = ocr_eng_cfg.get("auto_dispatch", {}) or {}
-        _auto_order = (_auto_cfg.get("document_order")
+        # GUI「编辑分发池」写的是 lane_order：它必须是唯一生效源，
+        # 否则界面上勾了新引擎、_auto_docs 仍只读 document_order，改了等于没改。
+        # document_order 只作旧配置/旧卡片兼容，lane_order 缺失时才用。
+        _auto_order = (_auto_cfg.get("lane_order")
+                       or _auto_cfg.get("document_order")
                        or (card.get("extra") or {}).get("document_order")
-                       # 顺位依据：MinerU 按份计费(5000 份/天)、表格质量最好
                        or ["mineru-ocr"])
-        _auto_aliases = {"mineru": "mineru-ocr"}
+        _auto_aliases = {
+            "mineru": "mineru-ocr",
+            "paddleocr-vl": "paddleocr-vl-1.6",
+            "somark": "somark-ocr",
+        }
         _auto_docs: list[tuple[str, Any]] = []
         for _cid in _auto_order:
             _key = _auto_aliases.get(str(_cid), str(_cid))

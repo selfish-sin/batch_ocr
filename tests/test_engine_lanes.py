@@ -275,7 +275,8 @@ class AutoDispatchTests(unittest.TestCase):
         self.assertEqual(mapping[norm_file_key("c.pdf")], "mineru-ocr")
 
     def test_pool_truncates_to_max_lanes(self):
-        self.assertEqual(auto_pool_cards(max_lanes=2), ["mineru-ocr", "xf-ocr"])
+        self.assertEqual(auto_pool_cards(max_lanes=2),
+                         ["mineru-ocr", "paddleocr-vl-1.6"])
         self.assertEqual(len(auto_pool_cards(max_lanes=0)), 1,
                          "max_lanes 非法/0 时至少保留一条")
 
@@ -288,6 +289,17 @@ class AutoDispatchTests(unittest.TestCase):
         self.assertTrue(auto_card_ready("xf-ocr", self.CARDS,
                                         env={"XF_MAAS_API_KEY": "k"}))
         self.assertFalse(auto_card_ready("no-such-card", self.CARDS, env={}))
+
+    def test_new_cloud_cards_use_their_own_key_env(self):
+        """新增云卡进池时按各自 .env 变量判可用性，不能靠猜。"""
+        cards = {"visual_cards": [
+            {"id": "paddleocr-vl-1.6"}, {"id": "somark-ocr"}]}
+        self.assertFalse(auto_card_ready("paddleocr-vl-1.6", cards, env={}))
+        self.assertTrue(auto_card_ready(
+            "paddleocr-vl-1.6", cards, env={"PADDLE_AISTUDIO_TOKEN": "k"}))
+        self.assertFalse(auto_card_ready("somark-ocr", cards, env={}))
+        self.assertTrue(auto_card_ready(
+            "somark-ocr", cards, env={"SOMARK_API_KEY": "k"}))
 
     def test_ready_pool_keeps_quality_order(self):
         """有 Key 的卡按质量顺位保留：缺 Key 的直接跳过。"""
@@ -308,10 +320,10 @@ class AutoDispatchTests(unittest.TestCase):
             "顺位必须是 MinerU → 讯飞；ModelBest 已从池中剔除")
 
     def test_default_pool_order_is_quality_first(self):
-        """2026-12-01 起自动池只剩 MinerU + 讯飞两家。"""
+        """2026-12-01 用户追加：新云端模型也进池，文档级排在逐页讯飞之前。"""
         self.assertEqual(
             auto_pool_cards(max_lanes=10),
-            ["mineru-ocr", "xf-ocr"])
+            ["mineru-ocr", "paddleocr-vl-1.6", "somark-ocr", "xf-ocr"])
 
     def test_retired_siliconflow_never_enters_pool(self):
         """硅基流动已下线：即使旧配置/旧卡片还在，也不能再进 lane 池。"""
@@ -359,12 +371,25 @@ class CardAdapterTests(unittest.TestCase):
         self.assertTrue(set(AUTO_POOL_ORDER) <= ADAPTER_CARDS,
                         "自动分发池里的卡必须有适配器，否则会静默跑本地")
 
-    def test_new_document_cards_are_manual_only(self):
-        """PaddleOCR-VL / SoMark 有适配器，但绝不进自动分发池。"""
+    def test_new_document_cards_can_enter_auto_pool(self):
+        """2026-12-01 用户改口：PaddleOCR-VL / SoMark 也可参与自动分发。"""
         for cid in ("paddleocr-vl-1.6", "somark-ocr"):
             self.assertTrue(card_has_adapter(cid))
-            self.assertNotIn(cid, AUTO_POOL_ORDER)
-            self.assertNotIn(cid, auto_pool_cards(max_lanes=10))
+            self.assertIn(cid, AUTO_POOL_ORDER)
+            self.assertIn(cid, auto_pool_cards(max_lanes=10))
+
+    def test_dynamic_candidates_include_bound_cloud_cards(self):
+        """GUI 新增的云卡按 extra.engine 绑定后应出现在自动分发候选里。"""
+        cards = {"visual_cards": [
+            {"id": "custom_cloud", "extra": {"engine": "somark"}},
+            {"id": "custom_local", "is_local": True,
+             "extra": {"engine": "rapid"}},
+            {"id": "custom_bogus", "extra": {"engine": "no-such-engine"}},
+        ]}
+        pool = auto_pool_cards(max_lanes=10, cards=cards)
+        self.assertIn("custom_cloud", pool)
+        self.assertNotIn("custom_local", pool)
+        self.assertNotIn("custom_bogus", pool)
 
     def test_custom_card_adapter_binding(self):
         """自建卡靠 ``extra.engine`` 绑定；没绑定就算没适配器（2026-11-29 u2-ocr）。"""

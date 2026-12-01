@@ -296,25 +296,24 @@ def _load_auto_dispatch():
     return order, lanes
 
 
-def _auto_pool_adapters():
-    """自动分发池允许的卡 id（顺序同 AUTO_POOL_ORDER）。
+def _auto_pool_adapters(cards=None):
+    """自动分发池可选的卡 id：有适配器、非本地/退役的云卡。
 
-    只有这里有适配器的卡进得了 main.py 的 engine_map。用户自建卡（如 u2-ocr）
-    虽然能带 Key、在池里看着一切正常，但 `_create_router_for` 找不到适配器时
-    会静默退回本地 PaddleOCR，书照样跑完、统计却记在那张卡名下——所以界面
-    只允许从这些卡里勾选。新增云引擎时同步 core/engine_lanes.AUTO_POOL_ORDER。
+    过去这里只返回 AUTO_POOL_ORDER 两家，新加的 PaddleOCR-VL / SoMark
+    即使有适配器也显示不出来。现在按当前卡片动态发现，同时保留默认顺序；
+    自建卡只要 `extra.engine` 绑定了已实现引擎，也会出现在候选里。
     """
-    from core.engine_lanes import AUTO_POOL_ORDER
-    return tuple(AUTO_POOL_ORDER)
+    from core.engine_lanes import auto_pool_candidates
+    return auto_pool_candidates(cards)
 
 
-def _auto_dispatch_active(order):
+def _auto_dispatch_active(order, cards=None):
     """把 lane_order 拆成（真正会参与分发的项, 被忽略的无效项）。
 
     main.py 只按 id 查 engine_map；查不到的卡不会报错，会兜底成本地逐页。
     界面据此把无效项显式标出来（而不是当成正常参与项显示）。
     """
-    adapters = _auto_pool_adapters()
+    adapters = _auto_pool_adapters(cards)
     return ([c for c in order if c in adapters],
             [c for c in order if c not in adapters])
 
@@ -7300,7 +7299,7 @@ class BatchOCRGUI:
         try:
             if order is None or lanes is None:
                 order, lanes = _load_auto_dispatch()
-            active, inert = _auto_dispatch_active(order)
+            active, inert = _auto_dispatch_active(order, getattr(self, "cards", None))
             if not active:
                 text = "未配置（自动分发不可用）"
             else:
@@ -7731,7 +7730,7 @@ class BatchOCRGUI:
         # （显示层拖垮主流程那一类坑）。
         try:
             order, lanes = _load_auto_dispatch()
-            _text = self._auto_dispatch_text(order, lanes)
+            _text = self._auto_dispatch_text(order, lanes, getattr(self, "cards", None))
         except Exception as exc:
             logger.warning("读自动分发配置失败：%s", exc)
             _text = f"读取 config.yaml 失败：{exc}"
@@ -7744,8 +7743,8 @@ class BatchOCRGUI:
                   icon="edit").pack(side="left", padx=4)
 
     @staticmethod
-    def _auto_dispatch_text(order, lanes):
-        active, inert = _auto_dispatch_active(order)
+    def _auto_dispatch_text(order, lanes, cards=None):
+        active, inert = _auto_dispatch_active(order, cards)
         if not active:
             return "未配置（自动分发不可用）"
         text = f"参与引擎（顺序即优先级）：{' → '.join(active)}　·　最多同时 {lanes} 本"
@@ -7770,7 +7769,7 @@ class BatchOCRGUI:
             return
         # 候选池：只给「有真实适配器」的云端卡。自建卡/已下线卡即使写进
         # lane_order，main.py 也查不到适配器，会静默退回本地 PaddleOCR。
-        adapters = _auto_pool_adapters()
+        adapters = _auto_pool_adapters(self.cards)
         names = {c.get("id"): c.get("name", c.get("id"))
                  for c in self.cards.get("visual_cards", []) if c.get("id")}
         pool = [cid for cid in adapters if cid in names]
@@ -7905,7 +7904,7 @@ class BatchOCRGUI:
                 messagebox.showerror("写入失败", err, parent=w)
                 return
             self._auto_dispatch_label.config(
-                text=self._auto_dispatch_text(new_order, new_lanes))
+                text=self._auto_dispatch_text(new_order, new_lanes, self.cards))
             self._refresh_conc_pool(new_order, new_lanes)
             self._update_status("自动分发池已保存")
             w.destroy()

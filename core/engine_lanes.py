@@ -460,11 +460,17 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 大书优先给文档级云（AUTO_LANE_PAGE_CAP 是取书优先线，不是硬门槛）。
 AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
+    "paddleocr-vl-1.6",  # 文档级，飞桨 AI Studio（25 页/块，随机 500 有重试）
+    "somark-ocr",        # 文档级，SoMark（≤300 页/块；同时也可作 Xiaomi 前置替代）
     "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
 )
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
-AUTO_DOCUMENT_CARDS = ("mineru-ocr", "mineru")
+AUTO_DOCUMENT_CARDS = (
+    "mineru-ocr", "mineru",
+    "paddleocr-vl-1.6", "paddleocr-vl",
+    "somark-ocr", "somark",
+)
 
 # 有真实适配器的卡片 id = main._create_ocr_router 的 engine_map 里会出现的键。
 # ★这是「能不能跑」的唯一判据：卡片只存在于 model_cards.json 不代表可用。
@@ -560,9 +566,14 @@ def auto_speed_weight(card_id: str) -> float:
 
 
 def auto_pool_cards(order: Optional[Iterable[str]] = None,
-                    max_lanes: int = 4) -> List[str]:
-    """自动分发的候选卡顺序（截到 max_lanes）。"""
-    seq = [str(c).strip() for c in (order or AUTO_POOL_ORDER) if str(c).strip()]
+                    max_lanes: int = 4,
+                    cards: Optional[Dict[str, Any]] = None) -> List[str]:
+    """自动分发的候选卡顺序（截到 max_lanes）。
+
+    `order` 由 config.lane_order 提供；未配置时按当前卡片动态发现，
+    这样新加的云卡不会因为白名单没改而被 silently 排除。
+    """
+    seq = [str(c).strip() for c in (order or auto_pool_candidates(cards)) if str(c).strip()]
     seq = [c for c in seq if c not in RETIRED_CARDS]
     try:
         limit = int(max_lanes)
@@ -577,11 +588,43 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
 RETIRED_CARDS = frozenset({
     "paddle-cloud", "siliconflow-ocr", "modelbest-ocr", "deepseek-ocr"})
 
+_LOCAL_AUTO_ENGINES = frozenset({"xiaomi", "paddleocr", "rapid"})
+_ORCHESTRATOR_CARDS = frozenset({"auto-ocr", "auto"})
+
+
+def auto_pool_candidates(cards: Optional[Dict[str, Any]] = None) -> tuple[str, ...]:
+    """当前可作为自动分发候选的卡片 id（默认顺序优先，再发现新增云卡）。
+
+    GUI 过去只读 `AUTO_POOL_ORDER`，新加的 PaddleOCR-VL / SoMark 有适配器也
+    显示不出来。这里按「有真实适配器 + 非退役 + 非本地/编排层」动态发现，
+    自建卡靠 `extra.engine` 绑定时同样能被发现。
+    """
+    seq = list(AUTO_POOL_ORDER)
+    seen = set(seq)
+    for card in ((cards or {}).get("visual_cards") or []):
+        if not isinstance(card, dict):
+            continue
+        cid = str(card.get("id") or "").strip()
+        if not cid or cid in seen or cid in RETIRED_CARDS or cid in _ORCHESTRATOR_CARDS:
+            continue
+        engine_id = card_engine_id(card) or cid
+        extra = card.get("extra") or {}
+        if (card.get("is_local") or extra.get("local_server")
+                or engine_id in _LOCAL_AUTO_ENGINES):
+            continue
+        if not card_has_adapter(cid, card):
+            continue
+        seq.append(cid)
+        seen.add(cid)
+    return tuple(seq)
+
 
 # 卡片 id → 运行期 Key 所在环境变量（与 main._create_ocr_router 实际读的一致）。
 # 本地卡（xiaomi-ocr / paddleocr）无 Key，不进这张表。
 _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+    "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
+    "somark-ocr": ("SOMARK_API_KEY",),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
     "deepseek-ocr": ("SILICONFLOW_EVAL_KEY",),
@@ -621,7 +664,7 @@ def ready_auto_pool(order: Optional[Iterable[str]] = None, max_lanes: int = 4,
                     cards: Optional[Dict[str, Any]] = None,
                     env: Optional[Dict[str, str]] = None) -> List[str]:
     """候选池里真正有凭据的卡片（保持速度顺序）。"""
-    return [cid for cid in auto_pool_cards(order, max_lanes)
+    return [cid for cid in auto_pool_cards(order, max_lanes, cards=cards)
             if auto_card_ready(cid, cards, env)]
 
 

@@ -89,3 +89,19 @@ def test_auto_lane_count_with_two_real_engines(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "_GUI_CONFIG_FILE", str(p))
 
     assert gui._auto_lane_count() == 4
+
+
+def test_auto_dispatch_candidates_include_new_cloud_cards():
+    """模型页编辑分发池时，新加的云卡必须出现在可勾选列表里。"""
+    cards = {"visual_cards": [
+        {"id": "mineru-ocr"}, {"id": "xf-ocr"},
+        {"id": "paddleocr-vl-1.6"}, {"id": "somark-ocr"},
+    ]}
+    adapters = gui._auto_pool_adapters(cards)
+    assert "paddleocr-vl-1.6" in adapters
+    assert "somark-ocr" in adapters
+
+    active, inert = gui._auto_dispatch_active(
+        ["mineru-ocr", "somark-ocr"], cards)
+    assert active == ["mineru-ocr", "somark-ocr"]
+    assert inert == []
