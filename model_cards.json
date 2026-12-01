@@ -92,26 +92,6 @@
       "api_key_env": "U2OCR_API_KEY"
     },
     {
-      "id": "deepseek-ocr",
-      "name": "DeepSeek-OCR（硅基流动 / 逐页）",
-      "provider": "SiliconFlow 硅基流动",
-      "type": "visual",
-      "model_id": "deepseek-ai/DeepSeek-OCR",
-      "api_key": "",
-      "builtin": true,
-      "note": "手动可选；11-28 复评短页 p50 3.3s / p95 7.3s，密页会退化成 }}} 复读",
-      "extra": {
-        "base_url": "https://api.siliconflow.cn/v1/chat/completions",
-        "api_key_env": "SILICONFLOW_EVAL_KEY",
-        "prompt": "<image>\nFree OCR.",
-        "rpm": 60,
-        "max_concurrent": 2,
-        "strip_marks": true,
-        "qpm": 60
-      },
-      "base_url": "https://api.siliconflow.cn/v1/chat/completions"
-    },
-    {
       "id": "paddleocr-vl-1.6",
       "name": "PaddleOCR-VL 1.6（飞桨 AI Studio / 文档级）",
       "provider": "飞桨 AI Studio",
@@ -169,7 +149,8 @@
     }
   ],
   "removed_builtins": [
-    "paddleocr"
+    "paddleocr",
+    "deepseek-ocr"
   ],
   "struct_cards": {
     "layers": [
