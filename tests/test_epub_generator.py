@@ -576,6 +576,36 @@ class MathMLTests(unittest.TestCase):
         self.assertIn("math-raw", html)
         self.assertIn("frac", html)               # 原文保留，不丢内容
 
+    def test_mathop_limits_emits_valid_mathml(self):
+        """`\\mathop{…}\\limits` 不许产出空 munderover / mo 包 mrow。
+
+        latex2mathml 3.81 会输出 `<mo><mrow>⟷</mrow></mo><munderover />`，两者都
+        违反 MathML 内容模型 → epubcheck RSC-005（2026-12-01 控制工程数学基础
+        p120 实测，整本因此被判「需人工复核」）。
+        """
+        from core.epub_generator import _chapter_to_xhtml
+        html = _chapter_to_xhtml(
+            "章",
+            r"$$H(s)\,=\,\frac{\omega_{0}}{(s+a)^{2}+\omega_{0}^{2}}"
+            r"\mathop{\longleftrightarrow}\limits h(t)\,=\,"
+            r"\mathrm{e}^{-at}\sin\omega_{0}t\xi(t)\quad(a>0)$$")
+        self.assertIn("<math", html)
+        self.assertNotIn("<munderover />", html)
+        self.assertNotIn("<mo><mrow", html)
+        # 符号本身不能丢
+        self.assertIn("&#x027F7;", html)
+
+    def test_repair_mathml_children_fixes_underfilled_nodes(self):
+        from core.epub_generator import _repair_mathml_children
+        bad = ('<math xmlns="http://www.w3.org/1998/Math/MathML">'
+               '<mo><mrow><mi>x</mi></mrow></mo><munderover />'
+               '<msup><mi>a</mi></msup></math>')
+        out = _repair_mathml_children(bad)
+        self.assertNotIn("<munderover", out)
+        self.assertNotIn("<mo><mrow", out)
+        self.assertNotIn("<msup>", out)
+        self.assertIn("<mi>x</mi>", out)
+
 
 class CrossPageMergeTests(unittest.TestCase):
     def test_cross_page_merge(self):

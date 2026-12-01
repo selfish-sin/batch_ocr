@@ -797,14 +797,59 @@ _MD_EXTENSIONS = ["abbr", "def_list", "fenced_code", "footnotes",
 _MATHML_IMPORT_WARNED = False
 
 
-def _repair_mathml_children(out: str) -> str:
-    """latex2mathml 给 msup/msub 塞了 5 个子元素 → 降成 mrow。
+def _strip_mathop(tex: str) -> str:
+    """`\\mathop{X}\\limits` → `X`，并去掉孤立的 `\\limits`。
 
-    MathML 内容模型里 `msup/msub/munder/mover` 只许 2 个子元素、
-    `msubsup/munderover/mfrac/mroot` 只许 3/2/2/2 个；latex2mathml 3.81
-    对 `\\pmod` 这类命令会吐出 `<msup><mspace/><mi>mod</mi><mspace/>…</msup>`，
-    epubcheck 报 RSC-005（实测解析数论史 chapter-1）。`mrow` 接受任意子元素，
-    改名保内容、不改语义太多。
+    latex2mathml 3.81 把 `\\mathop{…}` 渲染成 `<mo><mrow>…</mrow></mo>`（`mo`
+    不许含子元素）外加一个**空** `<munderover/>`（要求 3 个子元素），两条都违反
+    MathML 内容模型 → epubcheck RSC-005（2026-12-01《控制工程数学基础》p120
+    `H(s)=\\mathop{\\longleftrightarrow}\\limits h(t)` 实测）。`\\mathop`/`\\limits`
+    只是排版修饰，去掉后语义不变、输出合法。
+    """
+    out = []
+    i = 0
+    n = len(tex)
+    while True:
+        j = tex.find("\\mathop", i)
+        if j < 0:
+            out.append(tex[i:])
+            break
+        out.append(tex[i:j])
+        k = j + len("\\mathop")
+        while k < n and tex[k] in " \t\n":
+            k += 1
+        if k >= n or tex[k] != "{":
+            # 不是 \mathop{…}（如 \mathop 裸用）：原样保留，交给后续兜底
+            out.append(tex[j:k])
+            i = k
+            continue
+        depth = 0
+        m = k
+        while m < n:
+            if tex[m] == "{":
+                depth += 1
+            elif tex[m] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            m += 1
+        if m >= n:          # 括号不配对：不猜，整段保留
+            out.append(tex[j:])
+            break
+        out.append(tex[k + 1:m])
+        i = m + 1
+    return "".join(out).replace("\\limits", "")
+
+
+def _repair_mathml_children(out: str) -> str:
+    """修 latex2mathml 产出的两类非法结构，否则 epubcheck 报 RSC-005。
+
+    ① 子元素**过多**：`\\pmod` 这类命令会吐出 `<msup><mspace/><mi>mod</mi>…`，
+       `msup/msub/munder/mover` 只许 2 个、`msubsup/munderover` 只许 3 个、
+       `mfrac/mroot` 只许 2 个 → 降成 `mrow`（任意子元素，保内容）。
+    ② 子元素**过少**：`\\mathop{…}\\limits` 会留下空的 `<munderover/>`，
+       同样非法 → 也降成 `mrow`。
+    ③ `mo` 含子元素（latex2mathml 给 `\\mathop` 包了 `<mo><mrow>…`）→ 降成 `mrow`。
     """
     ns = "http://www.w3.org/1998/Math/MathML"
     ET.register_namespace("", ns)
@@ -816,7 +861,10 @@ def _repair_mathml_children(out: str) -> str:
         name = el.tag.split("}", 1)[1]
         limit = {"msup": 2, "msub": 2, "munder": 2, "mover": 2,
                  "msubsup": 3, "munderover": 3, "mfrac": 2, "mroot": 2}
-        if name in limit and len(el) > limit[name]:
+        if name in limit and len(el) != limit[name]:
+            el.tag = f"{{{ns}}}mrow"
+            fixed = True
+        elif name == "mo" and len(el):
             el.tag = f"{{{ns}}}mrow"
             fixed = True
     return ET.tostring(root, encoding="unicode") if fixed else out
@@ -835,6 +883,7 @@ def _math_to_mathml(span: str) -> str:
     missing = tex.count("\\left") - tex.count("\\right")
     if missing > 0:
         tex = tex + " \\right." * missing
+    tex = _strip_mathop(tex)
     try:
         import latex2mathml.converter as _conv
     except ImportError:
