@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误分类与兜底链契约：新增 degenerate_output / 整本降级必须与现有 error_type 口径一致，不得静默吞错"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "run_recognize/run_output 的缓存、页完整性、失败记账契约；0 页门禁与识别后状态变更必须不破坏这些回归契约"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "禁止静默吞错、配置必须有代码读取点；lane_order/max_tokens 与并发默认值改动需遵守"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "退化/降级/0 页门禁的日志级别与文案需符合规范（WARNING/ERROR 口径）"}
+{"file": ".trellis/tasks/12-01-ocr-throughput-rescue/research/deepseek-truncation-probe.md", "reason": "本次实测证据：8192 上限、第 10/30 页 token 计数与 }}} 复读样本，决定不调大 max_tokens"}
+{"file": "CONTEXT.md", "reason": "项目权威说明：OCR 路由、lane 队列、并发参数与坑点表，改动前核对现状"}

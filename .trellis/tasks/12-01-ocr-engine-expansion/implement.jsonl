@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "新适配器的 error_type/兜底/重试口径必须与现有分类一致，禁止静默吞错"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "文档级引擎的页回填、缓存、失败记账契约；新引擎必须复用同一路径"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "密钥不入仓、配置必须有读取点、禁止 except: pass"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "重试/额度/降级的日志级别与文案"}
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "删除本地 Paddle 模型缓存前必须走只读扫描与可恢复删除"}
+{"file": ".trellis/tasks/12-01-ocr-engine-expansion/research/jev-block-probe.md", "reason": "Jev 块级判分的实测证据与整页反例，决定只做块级脚本"}
+{"file": "CONTEXT.md", "reason": "引擎/卡片/路由/坑点的现状，改动前核对"}

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "检查退化/截断/0 页门禁的 error_type 与兜底行为是否与本规范一致"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "检查识别/输出状态、页完整性与缓存契约是否被 0 页门禁或降级逻辑破坏"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查是否有静默吞错、配置无读取点、直接改 DB 等禁止模式"}
+{"file": ".trellis/tasks/12-01-ocr-throughput-rescue/research/deepseek-truncation-probe.md", "reason": "用实测证据核对退化判定阈值与 max_tokens 决策"}

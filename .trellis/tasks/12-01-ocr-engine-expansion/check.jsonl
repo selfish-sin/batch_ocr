@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对新引擎的错误分类、重试与降级是否合规"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "核对页回填、缓存失效、失败状态是否破坏既有契约"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对密钥、配置读取点与静默吞错"}
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "核对本地 Paddle 缓存删除是否走可恢复通道、是否误删 git 跟踪文件"}
+{"file": ".trellis/tasks/12-01-ocr-engine-expansion/research/jev-block-probe.md", "reason": "核对 Jev 用法是否严格块级、整页是否被拒绝"}
