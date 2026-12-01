@@ -18,6 +18,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -42,6 +43,18 @@ _OPTIONAL_PAYLOAD = {
     "useChartRecognition": False,
 }
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
+_IMG_TAG_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\'][^>]*>', re.I)
+_DIV_TAG_RE = re.compile(r'</?div\b[^>]*>', re.I)
+
+
+def _normalize_image_markup(text: str) -> str:
+    """Paddle 返回 HTML `<div><img>`；交付层只认标准 Markdown 图片语法。"""
+    if not text:
+        return ""
+    text = _IMG_TAG_RE.sub(lambda m: f"![]({m.group(1)})", text)
+    text = _DIV_TAG_RE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 class PaddleVLError(Exception):
@@ -137,6 +150,7 @@ def pages_from_jsonl(jsonl_text: str, chunk_pages: List[int],
             if assets_dir and md.get("images"):
                 text = _download_images(text, md.get("images") or {},
                                         assets_dir, timeout=timeout)
+            text = _normalize_image_markup(text)
             if text:
                 pages[chunk_pages[idx]] = text
     return pages

@@ -79,6 +79,16 @@ SoMark 先只回文本。
 - 后续接入点（本任务不实现）：文档级适配器产出 blocks 后，逐块评分，
   `prob_yes < 0.5` 的块标记 `review_reasons`，不自动重跑。
 
+### 5.1 决策模型前台管理（2026-12-01 用户追加）
+
+- `model_cards.json` 新增 `judge_cards`，首卡 `jev-judge` 指向
+  `https://api.modelbest.cn/v1/chat/completions` + `MODELBEST_API_KEY`。
+- 模型页「决策模型」区显示卡片状态、Key 来源、阈值；支持启停、编辑
+  Base URL/模型/Key 环境变量、真实测试。Key 只写 `.env`，卡片 `api_key` 恒空。
+- `core.ocr_judge.judge_settings/build_judge_client` 是卡片→客户端的单一出口；
+  `scripts/jev_score.py` 复用同一配置，避免 GUI 与脚本两套。
+- 仍不接逐页热路径；整页调用硬拒绝。
+
 ## 6. 本地 PaddleOCR 下线
 
 - `model_cards.json`：`removed_builtins` 加入 `"paddleocr"`（GUI 不再补回卡片）。

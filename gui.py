@@ -7018,7 +7018,7 @@ class BatchOCRGUI:
 
     def _default_cards(self):
         return {
-            "slots": {"ocr": "paddleocr"},
+            "slots": {"ocr": "xiaomi-ocr"},
             "visual_cards": [
                 # 自动分发（编排层，不绑定具体引擎）：缺失时补回来，用户仍可在
                 # 槽位/行级下拉里选回任一具体引擎覆盖。
@@ -7028,17 +7028,6 @@ class BatchOCRGUI:
                          "失败页走本地 xiaomi→rapid",
                  "extra": {"auto_dispatch": True,
                            "document_order": ["mineru-ocr"]}},
-                {"id": "paddleocr", "name": "PaddleOCR（中层 / Markdown）",
-                 "provider": "本地引擎", "type": "visual",
-                 "model_id": "PP-OCRv5_mobile", "is_local": True, "builtin": True,
-                 "extra": {
-                     "client_python": r"D:\path\python.exe",
-                     "det_model": "PP-OCRv5_mobile_det",
-                     "rec_model": "PP-OCRv5_mobile_rec",
-                     "lang": "ch", "auto_start": True,
-                     "startup_timeout": 180, "request_timeout": 120,
-                     "output_format": "md", "target_sec_per_page": 3,
-                 }},
                 {"id": "rapid-ocr", "name": "RapidOCR（低档兜底）",
                  "provider": "本地引擎", "type": "visual",
                  "is_local": True, "builtin": True,
@@ -7058,7 +7047,20 @@ class BatchOCRGUI:
                  "extra": {"base_url":
                            "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"}},
             ],
-            "text_cards": []
+            "text_cards": [],
+            "judge_cards": [{
+                "id": "jev-judge",
+                "name": "MiniCPM-OCR-Jev（块级判分）",
+                "provider": "ModelBest",
+                "type": "judge",
+                "model_id": "MiniCPM-OCR-Jev",
+                "base_url": "https://api.modelbest.cn/v1/chat/completions",
+                "api_key": "",
+                "api_key_env": "MODELBEST_API_KEY",
+                "builtin": True,
+                "enabled": True,
+                "extra": {"threshold": 0.5, "category": "text"},
+            }],
         }
 
     def _ensure_builtin_cards(self, cards):
@@ -7068,10 +7070,18 @@ class BatchOCRGUI:
         cards.setdefault("slots", {})
         cards.setdefault("visual_cards", [])
         cards.setdefault("text_cards", [])
+        cards.setdefault("judge_cards", [])
 
         # GLM-OCR 于 2026-10-08 因额度耗尽退役：老配置槽位迁到本地 Xiaomi-OCR-0
         if cards["slots"].get("ocr") == "glm-ocr":
             cards["slots"]["ocr"] = "xiaomi-ocr"
+        # 2026-12-01：本地 PaddleOCR / ModelBest 下线，旧槽位迁到本地小米
+        if cards["slots"].get("ocr") in ("paddleocr", "modelbest-ocr"):
+            cards["slots"]["ocr"] = "xiaomi-ocr"
+        cards["visual_cards"] = [
+            c for c in cards["visual_cards"]
+            if c.get("id") not in ("paddleocr", "modelbest-ocr")
+        ]
 
         # 退役卡：旧 VL 槽位、MinerU 槽位都迁到经典 PaddleOCR 中层
         retired = {"paddleocr-vl", "paddleocr-vl-1.5",
@@ -7088,11 +7098,11 @@ class BatchOCRGUI:
             if c.get("id") not in retired
         ]
         if cards["slots"].get("ocr") in retired or not cards["slots"].get("ocr"):
-            cards["slots"]["ocr"] = "paddleocr"
+            cards["slots"]["ocr"] = "xiaomi-ocr"
         if cards["slots"].get("ocr") == "rapid-ocr":
             # 若用户仍停在纯 Rapid，升级提示为中层默认（不强制改用户主动选择）
             pass
-        cards["slots"].setdefault("ocr", "paddleocr")
+        cards["slots"].setdefault("ocr", "xiaomi-ocr")
 
         defaults = self._default_cards()
         # 用户删掉的内置卡（2026-11-26）：内置卡只当「首次安装模板」，
@@ -7465,6 +7475,7 @@ class BatchOCRGUI:
         groups = (
             ("CARD_KEY_", self.cards.get("visual_cards") or []),
             ("CARD_KEY_", self.cards.get("text_cards") or []),
+            ("JUDGE_KEY_", self.cards.get("judge_cards") or []),
             ("STRUCT_LLM_KEY_",
              (self.cards.get("struct_cards") or {}).get("layers") or []),
         )
@@ -7666,6 +7677,9 @@ class BatchOCRGUI:
         # ── 卡片池 ──
         # ── F3：结构恢复层（v2 章节大纲 LLM cascade，可选）──
         self._build_struct_section(tab)
+
+        # 决策模型（Jev 块级质检）：只做管理/测试，不接逐页热路径
+        self._build_judge_section(tab)
 
         # 自动分发池（auto-ocr）：顺序即质量/速度优先级，直接写 config.yaml
         self._build_auto_dispatch_section(tab)
@@ -8217,6 +8231,230 @@ class BatchOCRGUI:
         self._btn(frame, "添加层", self._add_struct_layer, "ghost", icon="add").pack(
             anchor="e", padx=4, pady=(2, 0))
         self._render_struct_layers()
+
+    # ── 决策模型（Jev 块级质检）──────────────────────────────────
+    def _build_judge_section(self, tab):
+        frame = self._titled_box(
+            tab, "决策模型（OCR 块级质检，可选）", "chip",
+            bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+            padx=12, pady=8, bd=1, relief="solid", highlightbackground=T.LINE)
+        frame.pack(fill="x", pady=(0, 8))
+        self._judge_frame = frame
+        self._judge_body = tk.Frame(frame, bg=T.SURFACE)
+        self._judge_body.pack(fill="x")
+        self._render_judge_section()
+
+    def _judge_cards(self):
+        cards = self.cards.get("judge_cards")
+        if not isinstance(cards, list):
+            cards = self.cards["judge_cards"] = []
+        return cards
+
+    def _judge_card(self):
+        for card in self._judge_cards():
+            if isinstance(card, dict):
+                return card
+        return None
+
+    def _judge_key_source(self, card):
+        """返回 (card|env|None, env 变量名)。Key 只允许进 .env。"""
+        if (card.get("api_key") or "").strip():
+            return "card", None
+        env_name = (card.get("api_key_env")
+                    or (card.get("extra") or {}).get("api_key_env") or "")
+        if env_name and self._struct_env_value(env_name):
+            return "env", env_name
+        return None, env_name or None
+
+    def _render_judge_section(self):
+        body = getattr(self, "_judge_body", None)
+        if body is None:
+            return
+        for child in body.winfo_children():
+            child.destroy()
+        tk.Label(
+            body,
+            text="这里不是 OCR 引擎：Jev 只对「bbox 裁剪块 + 该块文本」评分，"
+                 "用于后续块级质检/候选选优；整页图会误判，因此不接逐页热路径。",
+            font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
+            anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 5))
+        card = self._judge_card()
+        if card is None:
+            tk.Label(body, text="未配置决策模型卡片。", font=self._font(8),
+                     fg=T.MUTED, bg=T.SURFACE, anchor="w").pack(
+                fill="x", padx=8, pady=4)
+            self._btn(body, "添加决策模型", self._add_judge_card, "ghost",
+                      icon="add").pack(anchor="w", padx=8, pady=(0, 6))
+            return
+
+        row = tk.Frame(body, bg=T.SURFACE)
+        row.pack(fill="x", padx=8, pady=2)
+        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+        tk.Checkbutton(
+            row, text="启用", variable=enabled,
+            command=lambda v=enabled, c=card: self._toggle_judge(c, v),
+            font=self._font(8), bg=T.SURFACE).pack(side="left")
+        key_src, env_name = self._judge_key_source(card)
+        key_text = f"Key 来自 .env({env_name})" if key_src == "env" else (
+            "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
+        info = (f"{card.get('name') or card.get('id')} · "
+                f"{card.get('model_id') or card.get('model') or ''} @ "
+                f"{card.get('base_url') or ''} · {key_text}")
+        tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
+                 bg=T.SURFACE, anchor="w", justify="left").pack(
+            side="left", padx=6, fill="x", expand=True)
+
+        row2 = tk.Frame(body, bg=T.SURFACE)
+        row2.pack(fill="x", padx=8, pady=(2, 6))
+        tk.Label(row2, text="通过阈值", font=self._font(8), fg=T.MUTED,
+                 bg=T.SURFACE).pack(side="left")
+        threshold = tk.DoubleVar(value=float(
+            (card.get("extra") or {}).get("threshold", 0.5)))
+        spin = tk.Spinbox(
+            row2, from_=0.0, to=1.0, increment=0.05, width=5,
+            textvariable=threshold, font=self._font(8),
+            command=lambda c=card, v=threshold: self._set_judge_threshold(c, v))
+        spin.pack(side="left", padx=5)
+        tk.Label(row2, text="(prob_yes ≥ 阈值判通过)", font=self._font(8),
+                 fg=T.MUTED, bg=T.SURFACE).pack(side="left", padx=(0, 10))
+        self._btn(row2, "编辑", lambda c=card: self._edit_judge_card(c),
+                  "ghost", icon="edit").pack(side="left", padx=2)
+        self._btn(row2, "测试", self._test_judge_card, "accent",
+                  icon="globe").pack(side="left", padx=2)
+
+    def _toggle_judge(self, card, enabled):
+        card["enabled"] = bool(enabled.get())
+        self._save_cards_quiet()
+
+    def _set_judge_threshold(self, card, value):
+        try:
+            val = float(value.get())
+        except (TypeError, ValueError):
+            return
+        card.setdefault("extra", {})["threshold"] = round(
+            min(1.0, max(0.0, val)), 2)
+        self._save_cards_quiet()
+
+    def _add_judge_card(self):
+        self._judge_cards().append({
+            "id": "jev-judge",
+            "name": "MiniCPM-OCR-Jev（块级判分）",
+            "provider": "ModelBest",
+            "type": "judge",
+            "model_id": "MiniCPM-OCR-Jev",
+            "base_url": "https://api.modelbest.cn/v1/chat/completions",
+            "api_key": "",
+            "api_key_env": "MODELBEST_API_KEY",
+            "builtin": True,
+            "enabled": True,
+            "extra": {"threshold": 0.5, "category": "text"},
+        })
+        self._save_cards_quiet()
+        self._render_judge_section()
+
+    def _edit_judge_card(self, card):
+        w = tk.Toplevel(self.root)
+        w.title("编辑决策模型")
+        w.geometry("560x360")
+        w.transient(self.root)
+        w.grab_set()
+        fields = {}
+        specs = (
+            ("显示名称", "name", None),
+            ("Base URL", "base_url", None),
+            ("模型 ID", "model_id", None),
+            ("Key 环境变量", "api_key_env", None),
+            ("API Key（留空保持 .env 现有）", "api_key", "*"),
+        )
+        for r, (label, key, show) in enumerate(specs):
+            tk.Label(w, text=label, font=self._font(9),
+                     anchor="e").grid(row=r, column=0, sticky="e", padx=8, pady=5)
+            var = tk.StringVar(value=("" if key == "api_key" else card.get(key, "")))
+            ent = tk.Entry(w, textvariable=var, font=self._font(9), show=show)
+            ent.grid(row=r, column=1, sticky="we", padx=8, pady=5)
+            fields[key] = var
+        tk.Label(w, text="通过阈值", font=self._font(9), anchor="e").grid(
+            row=5, column=0, sticky="e", padx=8, pady=5)
+        threshold = tk.StringVar(value=str(
+            (card.get("extra") or {}).get("threshold", 0.5)))
+        tk.Entry(w, textvariable=threshold, font=self._font(9)).grid(
+            row=5, column=1, sticky="we", padx=8, pady=5)
+        tk.Label(w, text="类别", font=self._font(9), anchor="e").grid(
+            row=6, column=0, sticky="e", padx=8, pady=5)
+        category = tk.StringVar(value=(card.get("extra") or {}).get("category", "text"))
+        ttk.Combobox(w, textvariable=category, values=["text", "formula", "table"],
+                     state="readonly").grid(row=6, column=1, sticky="we", padx=8, pady=5)
+        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+        tk.Checkbutton(w, text="启用", variable=enabled).grid(
+            row=7, column=1, sticky="w", padx=8, pady=5)
+        w.columnconfigure(1, weight=1)
+
+        def _save():
+            try:
+                val = min(1.0, max(0.0, float(threshold.get())))
+            except ValueError:
+                messagebox.showerror("参数错误", "阈值必须是 0~1 的数字", parent=w)
+                return
+            card.update({
+                "name": fields["name"].get().strip() or card.get("name"),
+                "base_url": fields["base_url"].get().strip(),
+                "model_id": fields["model_id"].get().strip(),
+                "api_key_env": fields["api_key_env"].get().strip(),
+                "enabled": bool(enabled.get()),
+            })
+            card.setdefault("extra", {})["threshold"] = round(val, 2)
+            card["extra"]["category"] = category.get() or "text"
+            key = fields["api_key"].get().strip()
+            if key:
+                card["api_key"] = key
+            self._scrub_card_keys()
+            self._save_cards()
+            self._render_judge_section()
+            w.destroy()
+
+        btns = tk.Frame(w)
+        btns.grid(row=8, column=0, columnspan=2, pady=12)
+        self._btn(btns, "保存", _save, "primary", icon="save").pack(side="left", padx=5)
+        self._btn(btns, "取消", w.destroy, "ghost").pack(side="left", padx=5)
+
+    def _test_judge_card(self):
+        from core.ocr_judge import build_judge_client, JevError
+        card = self._judge_card()
+        if card is None:
+            messagebox.showwarning("决策模型", "尚未配置决策模型卡片")
+            return
+        try:
+            client = build_judge_client(self.cards)
+            if not client.available:
+                messagebox.showwarning(
+                    "决策模型", f"缺少 {client.api_key_env}，请先在 .env 配置 Key")
+                return
+            from PIL import Image, ImageDraw, ImageFont
+            import io
+            text = "价值哲学对犯罪论的影响"
+            img = Image.new("RGB", (1000, 300), "white")
+            draw = ImageDraw.Draw(img)
+            font = None
+            for path in ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simhei.ttf"):
+                try:
+                    font = ImageFont.truetype(path, 36)
+                    break
+                except OSError:
+                    continue
+            draw.text((30, 100), text, fill="black", font=font)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            category = (card.get("extra") or {}).get("category", "text")
+            res = client.score(buf.getvalue(), text, category=category)
+            messagebox.showinfo(
+                "决策模型测试",
+                f"prob_yes = {res['prob_yes']:.6f}\n"
+                f"verdict = {res['verdict']}\n"
+                f"阈值 = {client.threshold:.2f}")
+        except JevError as exc:
+            messagebox.showerror("决策模型测试失败", f"{exc.error_type}: {exc}")
+        except Exception as exc:
+            messagebox.showerror("决策模型测试失败", str(exc))
 
     def _struct_layers(self):
         sc = self.cards.get("struct_cards")

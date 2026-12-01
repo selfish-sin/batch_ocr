@@ -32,7 +32,8 @@ python -m pytest tests/test_paddleocr_vl_cloud.py -q
 python main.py --help
 ```
 - 结果：`7 passed`；路由接入用例通过。
-- 未做：真实 25 页样本（缺 `PADDLE_AISTUDIO_TOKEN`）。
+- 真实 3 页冒烟：22.0s，页 1/2/3 均返回；第 10 页 151.9s、727 字；期间服务端
+  500 重试 1 次后成功。25 页整本样本未跑。
 
 ## 阶段 2：SoMark 适配器
 
@@ -46,8 +47,9 @@ python main.py --help
 ```bash
 python -m pytest tests/test_somark_cloud.py -q
 ```
-- 结果：`6 passed`。
-- 未做：真实 ≤300 页样本（缺 `SOMARK_API_KEY`）。
+- 结果：`8 passed`。
+- 真实 3 页冒烟：53.5s，页 1/2/3 均返回；`somark.ai` 对该 Key 返回 1107，
+  `somark.cn` 返回 code 0，默认域名已改 `.cn`。≤300 页整本样本未跑。
 
 ## 阶段 3：本地 PaddleOCR 下线（破坏性，执行前再确认一次）
 
@@ -78,6 +80,11 @@ python main.py --help
       - 本次用合成块图做真实 API 自测（正确 0.9975 / 错误 2.26e-05 / 整页拒绝）；
         第 10/30 页真实块截图未跑（需从 PDF 裁剪，本轮未做）。
 
+- [x] 4.4 决策模型进前台：模型页新增「决策模型」区，读写
+      `model_cards.json -> judge_cards`；启停/阈值/端点/模型/Key 环境变量可编辑，
+      Key 只进 `.env`；测试按钮走真实 `score`；脚本复用同一卡片配置。
+      真实自测：正确 `0.9975`、错误 `2.26e-05`、整页拒绝。
+
 验证：
 ```bash
 python scripts/jev_score.py --selftest
@@ -87,9 +94,11 @@ python scripts/jev_score.py --selftest
 ## 阶段 5：真实样本验收
 
 - [ ] 5.1 PaddleOCR-VL：一本 25 页样本端到端，记录耗时/页数/重试次数。
+      - 已做 3 页冒烟（22s，含 1 次 500 重试）与第 10 页（727 字）；25 页整本未跑。
 - [ ] 5.2 SoMark：一本 ≤300 页样本，抽查首尾页号与内容。
+      - 已做 3 页冒烟（53.5s，页号 1/2/3 正确）；≤300 页整本未跑。
 - [ ] 5.3 两者都只在手动下拉选，确认 `动态取书` 仍是 mineru/xf。
-      - 代码层已保证不进 `AUTO_POOL_ORDER` / `lane_order`；真实下拉待有 Key 后确认。
+      - 代码层已保证不进 `AUTO_POOL_ORDER` / `lane_order`；GUI 下拉待最终人工确认。
 
 ## 阶段 6：收尾
 
@@ -101,6 +110,7 @@ python scripts/jev_score.py --selftest
 ## 验证结果（2026-12-01）
 
 - 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）。
-- 全量：`1116 passed, 63 subtests passed`（2026-12-01，最终代码）。
-- 真实：Jev 自测通过；PaddleOCR-VL / SoMark 真实样本因缺 Key 未跑。
+- 全量：`1120 passed, 63 subtests passed`（2026-12-01，含决策模型 UI；Quick VERIFY OK）。
+- Tk 冒烟：`judge_section True / cards 1`。
+- 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05。
 - 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。

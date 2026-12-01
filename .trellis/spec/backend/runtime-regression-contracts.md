@@ -160,8 +160,10 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - `main.default_ocr_workers_for_primary(primary_engine_id, primary_engine=None) -> int`
 - `PaddleVLEngine.ocr_document(filepath, page_nums, assets_dir=None) -> dict`
 - `SoMarkEngine.ocr_document(filepath, page_nums, assets_dir=None) -> dict`
-- `JevJudgeClient.score(image, text, category="text", threshold=0.5) -> dict`
+- `JevJudgeClient.score(image, text, category="text", threshold=None) -> dict`
 - `JevJudgeClient.score_best(image, candidates, category="text") -> dict`
+- `core.ocr_judge.judge_settings(cards) -> dict` / `build_judge_client(cards, api_key_env=None)`
+- `model_cards.json -> judge_cards[]`：`id/name/base_url/model_id/api_key_env/enabled/extra.threshold/extra.category`
 
 ### 3. Contracts
 
@@ -173,6 +175,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
 - **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
 - **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
+- **Jev 管理**：GUI「模型 → 决策模型」读写 `model_cards.json -> judge_cards[0]`；启停、阈值（0~1）、Base URL/模型/Key 环境变量可编辑，Key 只写 `.env`。测试按钮走真实 `score`；脚本 `scripts/jev_score.py` 复用同一卡片配置。
+- **SoMark 域名**：本机 Key 在 `https://somark.cn/api/v1` 返回 code 0，在 `somark.ai` 返回 1107；默认/卡片使用 `.cn`，换账号时以 `/usage` 实测为准。
 - **页级并发**：未显式给 `--ocr-workers` 且 config 为 0 时，云端逐页引擎默认 2；本地、文档级、编排层默认 1。显式 CLI/Config 仍优先。
 - **本地 PaddleOCR**：`paddleocr` 从 `model_cards.json` 删除并加入 `removed_builtins`；`engines.paddleocr.enabled: false`；`fallback_order` 与 `_DEFAULT_FALLBACK_ORDER` 只剩 `xiaomi-ocr → rapid-ocr`。源码保留（C 级禁删）。
 
@@ -207,7 +211,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - `tests/test_engine_lanes.py`：自动池不含 modelbest/deepseek；新卡在 `ADAPTER_CARDS` 但不在池。
 - `tests/test_paddleocr_vl_cloud.py`：25 页切块、失败重试、页映射、无 Token。
 - `tests/test_somark_cloud.py`：0 基映射、blocks 拼接、1108/1123、超时转异步、300 页切块。
-- `tests/test_ocr_judge.py`：评分解析、整页/超长文本拒绝、`score_best` 选最高分。
+- `tests/test_ocr_judge.py`：评分解析、整页/超长文本拒绝、`score_best` 选最高分、`judge_cards` 阈值/端点读取。
+- `tests/test_gui_card_keys.py`：决策卡明文 Key 搬进 `.env` 并清空卡片。
 
 ### 7. Wrong vs Correct
 

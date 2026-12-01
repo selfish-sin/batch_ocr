@@ -11,6 +11,14 @@ def _result(pages):
     return {"outputs": {"json": {"pages": pages}}}
 
 
+def test_wrapped_data_result_is_unwrapped():
+    wrapped = {"result": _result([{"page_num": 0, "blocks": [
+        {"idx": 1, "type": "text", "content": "外层 result"}]}])}
+    pages, errors = pages_from_result(wrapped, [9])
+    assert pages == {9: "外层 result"}
+    assert errors == {}
+
+
 def test_zero_based_page_num_maps_to_original_page():
     result = _result([{
         "page_num": 0,
@@ -63,6 +71,11 @@ class FakeClient:
 
     def wait_async(self, task_id):
         return {"status": "success", "result": self.async_result or {}}
+
+
+def test_invalid_api_key_code_is_auth_error():
+    from core.somark_cloud import _classify
+    assert _classify(1107, 200, "Invalid API key.") == "auth_error"
 
 
 def test_quota_error_is_explicit_and_not_swallowed(monkeypatch):

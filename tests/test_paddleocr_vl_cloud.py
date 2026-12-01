@@ -90,7 +90,7 @@ def test_ocr_document_chunks_25_pages_and_maps_original_numbers(monkeypatch):
 
 
 def test_ocr_document_without_token_is_unavailable():
-    engine = PaddleVLEngine(token="")
+    engine = PaddleVLEngine(token="", token_env="NO_SUCH_PADDLE_TOKEN")
     res = engine.ocr_document("book.pdf", [1])
     assert res["ok"] is False
     assert engine.take_usage()[0]["error_type"] == "missing_api_key"
@@ -99,7 +99,7 @@ def test_ocr_document_without_token_is_unavailable():
 def test_pages_from_jsonl_downloads_images(tmp_path):
     payload = json.dumps({"result": {"layoutParsingResults": [{
         "markdown": {
-            "text": "正文\n![](images/fig1.jpg)",
+            "text": "正文\n<div style=\"text-align:center\"><img src=\"images/fig1.jpg\" /></div>",
             "images": {"images/fig1.jpg": "http://img/fig1.jpg"},
         }
     }]}}) + "\n"
@@ -111,7 +111,8 @@ def test_pages_from_jsonl_downloads_images(tmp_path):
 
     with patch("core.paddleocr_vl_cloud.requests.get", return_value=Resp()):
         pages = pages_from_jsonl(payload, [3], assets_dir=str(tmp_path))
-    assert "images/" in pages[3]
+    assert "![](images/" in pages[3]
+    assert "<img" not in pages[3] and "<div" not in pages[3]
     assert "images/fig1.jpg" not in pages[3]
     files = list((Path(tmp_path) / "images").iterdir())
     assert len(files) == 1

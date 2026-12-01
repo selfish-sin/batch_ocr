@@ -6,7 +6,12 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from core.ocr_judge import JevInputError, JevJudgeClient
+from core.ocr_judge import (
+    JevInputError,
+    JevJudgeClient,
+    build_judge_client,
+    judge_settings,
+)
 
 
 def _png(width=1000, height=300):
@@ -67,6 +72,25 @@ def test_score_best_picks_highest_probability():
         out = client.score_best(_png(), ["错误文本", "正确文本"])
     assert out["best_index"] == 1
     assert out["scores"] == [0.001, 0.88]
+
+
+def test_judge_settings_reads_managed_card(monkeypatch):
+    cards = {"judge_cards": [{
+        "id": "jev-judge", "enabled": True,
+        "base_url": "https://judge.example/v1",
+        "model_id": "judge-model",
+        "api_key_env": "JUDGE_TEST_KEY",
+        "extra": {"threshold": 0.72, "category": "table"},
+    }]}
+    monkeypatch.setenv("JUDGE_TEST_KEY", "k")
+    settings = judge_settings(cards)
+    assert settings["enabled"] is True
+    assert settings["base_url"] == "https://judge.example/v1"
+    assert settings["model"] == "judge-model"
+    assert settings["threshold"] == 0.72
+    client = build_judge_client(cards)
+    assert client.available is True
+    assert client.threshold == 0.72
 
 
 def test_missing_key_is_explicit(monkeypatch):

@@ -86,6 +86,20 @@ def test_scrub_moves_plaintext_keys_and_blanks_cards():
     assert f.cards["visual_cards"][1]["api_key_env"] == "CARD_KEY_CUSTOM_999"
 
 
+def test_scrub_moves_judge_card_key_to_env():
+    f = _Fake({
+        "visual_cards": [], "text_cards": [],
+        "judge_cards": [{
+            "id": "jev-judge", "api_key": "judge-leak-value",
+            "api_key_env": "MODELBEST_API_KEY",
+        }],
+        "struct_cards": {"layers": []},
+    })
+    f._scrub_card_keys()
+    assert f.written == {"MODELBEST_API_KEY": "judge-leak-value"}
+    assert f.cards["judge_cards"][0]["api_key"] == ""
+
+
 def test_scrub_is_noop_when_cards_have_no_keys():
     f = _Fake({"visual_cards": [{"id": "xf-ocr", "api_key": ""}],
                "text_cards": [], "struct_cards": {"layers": []}})

@@ -22,7 +22,9 @@ from core.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BASE_URL = "https://somark.ai/api/v1"
+# 本机实测：同一个 Key 在 somark.ai 返回 1107，在 somark.cn 返回 code 0。
+# 默认按本账号可用的 .cn 域名；换账号/换域名时改 config 或卡片，不要写死 Key。
+DEFAULT_BASE_URL = "https://somark.cn/api/v1"
 DEFAULT_CHUNK_PAGES = 300
 DEFAULT_REQUEST_TIMEOUT = 120.0
 DEFAULT_TASK_TIMEOUT = 900.0
@@ -53,8 +55,14 @@ class SoMarkError(Exception):
 
 
 def _classify(code: int | None, status: int, message: str) -> str:
+    if code == 1107:
+        return "auth_error"          # 官方错误码：无效的 API Key
     if code in (1108, 1123):
         return "quota_error"
+    if code in (1101, 1124):
+        return "rate_limited"
+    if code in (1102, 1144):
+        return "timeout"
     if status in (401, 403):
         return "auth_error"
     if status == 429:
@@ -118,7 +126,14 @@ def _block_text(block: dict) -> str:
 
 
 def pages_from_result(result: dict, chunk_pages: List[int]) -> Tuple[Dict[int, str], Dict[int, str]]:
-    """把 SoMark ``data.result`` 转成 ``{原书页号: markdown}``（页号 0 基）。"""
+    """把 SoMark ``data.result`` 转成 ``{原书页号: markdown}``（页号 0 基）。
+
+    同步/异步接口的外层都是 ``data``，真正结果在 ``data.result``；这里兼容
+    直接传 ``result`` 与传整层 ``data`` 两种形态，避免「code 0 但 0 页」。
+    """
+    if isinstance(result, dict) and "outputs" not in result \
+            and isinstance(result.get("result"), dict):
+        result = result["result"]
     outputs = (result or {}).get("outputs") or {}
     json_out = outputs.get("json") or {}
     raw_pages = json_out.get("pages") if isinstance(json_out, dict) else []

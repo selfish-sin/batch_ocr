@@ -98,12 +98,13 @@ class JevJudgeClient:
 
     def __init__(self, api_key: str = "", api_key_env: str = "MODELBEST_API_KEY",
                  base_url: str = DEFAULT_BASE_URL, model: str = DEFAULT_MODEL,
-                 request_timeout: float = 60.0):
+                 request_timeout: float = 60.0, threshold: float = 0.5):
         self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
         self.api_key_env = api_key_env
         self.base_url = (base_url or DEFAULT_BASE_URL).strip()
         self.model = model or DEFAULT_MODEL
         self.request_timeout = max(10.0, float(request_timeout or 60.0))
+        self.threshold = min(1.0, max(0.0, float(threshold or 0.5)))
         self._lock = threading.Lock()
         self._usage_log: list[dict] = []
 
@@ -160,9 +161,11 @@ class JevJudgeClient:
         return parsed
 
     def score(self, image: Any, text: str, category: str = "text",
-              threshold: float = 0.5) -> Dict[str, Any]:
+              threshold: float | None = None) -> Dict[str, Any]:
         if category not in CATEGORIES:
             raise JevInputError(f"category 必须是 {sorted(CATEGORIES)}")
+        threshold = self.threshold if threshold is None else min(
+            1.0, max(0.0, float(threshold)))
         blob, fmt = _validate_block(image, text)
         body = {
             "model": self.model,
@@ -217,3 +220,42 @@ class JevJudgeClient:
         best = max(range(len(scores)), key=scores.__getitem__) if scores else -1
         return {"best_index": best, "scores": scores, "verdicts": verdicts,
                 "raw": parsed}
+
+
+def judge_card(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """取第一张启用的决策卡；没有则空 dict。"""
+    for card in ((cards or {}).get("judge_cards") or []):
+        if isinstance(card, dict) and card.get("enabled", True):
+            return card
+    return {}
+
+
+def judge_settings(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    card = judge_card(cards)
+    extra = card.get("extra") or {}
+    try:
+        threshold = float(extra.get("threshold", card.get("threshold", 0.5)))
+    except (TypeError, ValueError):
+        threshold = 0.5
+    return {
+        "enabled": bool(card),
+        "name": card.get("name") or "MiniCPM-OCR-Jev",
+        "base_url": card.get("base_url") or DEFAULT_BASE_URL,
+        "model": card.get("model_id") or card.get("model") or DEFAULT_MODEL,
+        "api_key_env": (card.get("api_key_env")
+                        or extra.get("api_key_env") or "MODELBEST_API_KEY"),
+        "threshold": min(1.0, max(0.0, threshold)),
+        "category": extra.get("category") or "text",
+    }
+
+
+def build_judge_client(cards: Optional[Dict[str, Any]] = None,
+                       api_key_env: str | None = None) -> JevJudgeClient:
+    """按 `model_cards.json -> judge_cards` 构建 Jev 客户端。"""
+    settings = judge_settings(cards)
+    return JevJudgeClient(
+        api_key_env=api_key_env or settings["api_key_env"],
+        base_url=settings["base_url"],
+        model=settings["model"],
+        threshold=settings["threshold"],
+    )

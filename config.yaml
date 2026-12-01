@@ -82,7 +82,8 @@ ocr:
     somark:
       enabled: true
       api_key_env: SOMARK_API_KEY
-      base_url: "https://somark.ai/api/v1"
+      # 本机 Key 在 .cn 可用；.ai 返回 1107 Invalid API key（2026-12-01 实测）。
+      base_url: "https://somark.cn/api/v1"
       chunk_pages: 300
       request_timeout: 120
       task_timeout: 900

@@ -29,7 +29,8 @@ from core.ocr_judge import (
     DEFAULT_MAX_ITEMS,
     JevError,
     JevInputError,
-    JevJudgeClient,
+    build_judge_client,
+    judge_settings,
 )
 
 
@@ -70,8 +71,8 @@ def _read_text(args) -> str:
     raise JevInputError("必须提供 --text 或 --text-file")
 
 
-def _run_item(client, item: dict) -> dict:
-    category = item.get("category") or "text"
+def _run_item(client, item: dict, default_category: str = "text") -> dict:
+    category = item.get("category") or default_category
     text = item.get("text")
     if text is None and item.get("text_file"):
         text = Path(item["text_file"]).read_text(encoding="utf-8")
@@ -82,7 +83,7 @@ def _run_item(client, item: dict) -> dict:
     return client.score(image, text, category=category)
 
 
-def _selftest(client: JevJudgeClient) -> dict:
+def _selftest(client) -> dict:
     text = "价值哲学对犯罪论的影响"
     image = Image.new("RGB", (1000, 300), "white")
     draw = ImageDraw.Draw(image)
@@ -120,21 +121,31 @@ def main(argv=None) -> int:
     parser.add_argument("--bbox", help="裁剪框 x0,y0,x1,y1（PDF points）")
     parser.add_argument("--text", help="该块 OCR 文本")
     parser.add_argument("--text-file", help="从文件读取该块文本")
-    parser.add_argument("--category", default="text",
+    parser.add_argument("--category", default=None,
                         choices=["text", "formula", "table"])
     parser.add_argument("--json", dest="json_file",
                         help=f"批量 items JSON（≤{DEFAULT_MAX_ITEMS}）")
     parser.add_argument("--dpi", type=int, default=200)
     parser.add_argument("--selftest", action="store_true",
                         help="合成块图验证正确/错误/整页拒绝")
-    parser.add_argument("--api-key-env", default="MODELBEST_API_KEY")
+    parser.add_argument("--api-key-env", default=None,
+                        help="覆盖 model_cards.json 决策卡里的 Key 环境变量名")
     args = parser.parse_args(argv)
 
-    client = JevJudgeClient(api_key_env=args.api_key_env)
+    cards_file = ROOT / "model_cards.json"
+    cards = None
+    if cards_file.exists():
+        try:
+            cards = json.loads(cards_file.read_text(encoding="utf-8"))
+        except ValueError:
+            cards = None
+    settings = judge_settings(cards)
+    category = args.category or settings.get("category") or "text"
+    client = build_judge_client(cards, api_key_env=args.api_key_env)
     try:
         if not client.available:
             raise JevError("missing_api_key",
-                           f"缺少 {args.api_key_env}，无法调用 Jev")
+                           f"缺少 {client.api_key_env}，无法调用 Jev")
         if args.selftest:
             out = _selftest(client)
         elif args.json_file:
@@ -144,13 +155,13 @@ def main(argv=None) -> int:
                 raise JevInputError("--json 必须是 items 数组")
             if len(items) > DEFAULT_MAX_ITEMS:
                 raise JevInputError(f"批量最多 {DEFAULT_MAX_ITEMS} 项")
-            out = {"items": [_run_item(client, item) for item in items]}
+            out = {"items": [_run_item(client, item, category) for item in items]}
         else:
             if not args.pdf or not args.page:
                 raise JevInputError("单块模式需要 --pdf 和 --page")
             image = crop_block(args.pdf, args.page, _parse_bbox(args.bbox),
                                dpi=args.dpi)
-            out = client.score(image, _read_text(args), category=args.category)
+            out = client.score(image, _read_text(args), category=category)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     except JevInputError as exc:
