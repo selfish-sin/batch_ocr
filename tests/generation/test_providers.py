@@ -221,6 +221,19 @@ class TestClassifyError(unittest.TestCase):
         self.assertEqual(
             classify_llm_error(has_api_key=False)["error_type"], "missing_api_key")
 
+    def test_empty_403_is_not_auth_failure(self):
+        """空 body 的 403 是边缘/WAF 限流，不是鉴权失败。
+
+        2026-12-01 MinerU 事故：三把 key 各吃一次空 403 被判死，整本 182 页白跑，
+        事后 key 全部有效（quota 接口 200）。
+        """
+        self.assertEqual(classify_llm_error(403, "")["error_type"], "rate_limited")
+        self.assertEqual(classify_llm_error(403, "   ")["error_type"], "rate_limited")
+        # 带错误体的 403 仍然是鉴权/权限问题
+        self.assertEqual(
+            classify_llm_error(403, '{"code":-1,"msg":"forbidden"}')["error_type"],
+            "auth_error")
+
     def test_glm_prefix_compat(self):
         """glm 前缀：error_code/unknown 兜底与旧口径一致。"""
         err = classify_llm_error(500, "", code_prefix="glm")

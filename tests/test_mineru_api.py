@@ -408,12 +408,87 @@ class ClientRequestFlowTests(unittest.TestCase):
         resp = MagicMock(status_code=200)
         resp.json.return_value = {"data": {"batch_id": "b1", "file_urls": ["https://up/1"]}}
         c._session.post.return_value = resp
-        batch_id, url = c._request_upload_urls("demo.pdf", "abc")
+        batch_id, url, key_used = c._request_upload_urls("demo.pdf", "abc")
         self.assertEqual(batch_id, "b1")
         self.assertEqual(url, "https://up/1")
+        # 建任务用的 key 要回传：轮询必须钉在同一把上（跨账号查会 code=-60012）。
+        # 比的是「实际发出去的 Authorization」——测试进程可能已被 conftest 灌入
+        # 真实 MINERU_API_KEYS，不能假设池里就是 API_KEY。
+        sent = c._session.post.call_args.kwargs["headers"]["Authorization"]
+        self.assertEqual(sent, f"Bearer {key_used}")
         payload = c._session.post.call_args.kwargs["json"]
         self.assertEqual(payload["files"][0]["name"], "demo.pdf")
         self.assertEqual(payload["model_version"], "vlm")
+
+    def test_poll_batch_uses_owner_key(self):
+        """轮询钉在提交 key 上，不随 _key_index 漂移（2026-12-01 fb5099de 事故）。"""
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._session = MagicMock()
+        done = MagicMock(status_code=200)
+        done.json.return_value = {"data": {"extract_result": [
+            {"state": "done", "full_zip_url": "https://zip/1"}]}}
+        c._session.get.return_value = done
+        c._poll_batch("b1", owner_key="k2")
+        auth = c._session.get.call_args.kwargs["headers"]["Authorization"]
+        self.assertEqual(auth, "Bearer k2")
+
+    def test_poll_batch_key_error_marks_dead_without_switching(self):
+        """归属 key 鉴权失败：判死它，但不拿别的 key 继续查这个 batch。"""
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._session = MagicMock()
+        c._session.get.return_value = MagicMock(status_code=401, text="unauthorized")
+        with self.assertRaises(MinerUApiError) as ctx:
+            c._poll_batch("b1", owner_key="k1")
+        self.assertEqual(ctx.exception.error_type, "auth_error")
+        self.assertIn("batch b1", str(ctx.exception))
+        self.assertIn(0, c._dead_keys)
+        # 只打了一次接口：没换 k2 接着轮询
+        self.assertEqual(c._session.get.call_count, 1)
+
+    def test_poll_batch_nonzero_code_raises_task_not_found(self):
+        """HTTP 200 + code=-60012 是「任务不属于本 key」，必须立刻失败而不是干等。"""
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._session = MagicMock()
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"code": -60012, "msg": "task not found or expire"}
+        c._session.get.return_value = resp
+        with patch("core.mineru_api.time.sleep") as sleep:
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._poll_batch("b1", owner_key="k2")
+        self.assertEqual(ctx.exception.error_type, "task_not_found")
+        self.assertIn("-60012", str(ctx.exception))
+        self.assertEqual(sleep.call_count, 0)
+        self.assertEqual(c._session.get.call_count, 1)
+
+    def test_fetch_submission_resolves_owner_key(self):
+        """恢复取回：第一把 key 看不到就换下一把探测，命中后用该 key 轮询。"""
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._session = MagicMock()
+        not_found = MagicMock(status_code=200)
+        not_found.json.return_value = {"code": -60012, "msg": "task not found or expire"}
+        done = MagicMock(status_code=200)
+        done.json.return_value = {"code": 0, "data": {"extract_result": [
+            {"state": "done", "full_zip_url": "https://zip/1"}]}}
+        c._session.get.side_effect = [not_found, done, done]
+        c._download_zip = MagicMock(return_value=b"zip")
+        with patch("core.mineru_api._parse_zip_with_images",
+                   return_value=({0: "md"}, {})):
+            out = c.fetch_submission("b1", [7])
+        self.assertEqual(out, {7: "md"})
+        auths = [call.kwargs["headers"]["Authorization"]
+                 for call in c._session.get.call_args_list]
+        self.assertEqual(auths, ["Bearer k1", "Bearer k2", "Bearer k2"])
+
+    def test_fetch_submission_no_key_owns_batch(self):
+        """所有 key 都看不到这个 batch：报 task_not_found，不空转。"""
+        c = MinerUClient(api_keys=["k1", "k2"])
+        c._session = MagicMock()
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"code": -60012, "msg": "task not found or expire"}
+        c._session.get.return_value = resp
+        with self.assertRaises(MinerUApiError) as ctx:
+            c.fetch_submission("b1", [7])
+        self.assertEqual(ctx.exception.error_type, "task_not_found")
 
     def test_poll_batch_done(self):
         c = self._client()
@@ -717,8 +792,8 @@ class ChunkSizeLimitTests(unittest.TestCase):
         c = self._client()
         bases = iter([[1], [3]])
 
-        def _poll(_batch_id, *_args):
-            # *_args：_extract_chunk 还会传提交记录（心跳落账用），替身不关心
+        def _poll(_batch_id, *_args, **_kwargs):
+            # *_args/**kwargs：_extract_chunk 还会传提交记录与归属 key，替身不关心
             base = next(bases)[0]
             return {"full_zip_url": f"https://z/{base}"}
 
@@ -785,7 +860,7 @@ class ChunkSizeLimitTests(unittest.TestCase):
         self.assertEqual(c.submissions_this_call, 1, "单块 = 1 份")
 
         c2 = MinerUClient(api_key=API_KEY, chunk_pages=2)  # [1,2] / [3] 两块
-        c2._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c2._request_upload_urls = MagicMock(return_value=("b", "https://up/1", API_KEY))
         c2._upload_file = MagicMock()
         c2._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
         c2._download_zip = MagicMock(return_value=b"zip")
@@ -797,7 +872,7 @@ class ChunkSizeLimitTests(unittest.TestCase):
 
     def test_submission_ids_survive_poll_timeout(self):
         c = self._client()
-        c._request_upload_urls = MagicMock(return_value=("batch-123", "https://up/1"))
+        c._request_upload_urls = MagicMock(return_value=("batch-123", "https://up/1", API_KEY))
         c._upload_file = MagicMock()
         c._poll_batch = MagicMock(side_effect=MinerUApiError("poll timed out", "timeout"))
         with patch("core.mineru_api._build_chunk_pdf", side_effect=self._fake_build(1024)), \
@@ -886,7 +961,7 @@ class SplitResilienceTests(unittest.TestCase):
 
     def _client(self):
         c = MinerUClient(api_key=API_KEY)
-        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1", API_KEY))
         c._upload_file = MagicMock()
         c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
         c._download_zip = MagicMock(return_value=b"zip")
@@ -958,7 +1033,7 @@ class SplitResilienceTests(unittest.TestCase):
     def test_cancel_check_aborts_polling(self):
         """用户点「跳过/停止」→ 轮询中途中断，且类型为 cancelled 不重试。"""
         c = MinerUClient(api_key=API_KEY, cancel_check=lambda: True)
-        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1", API_KEY))
         c._upload_file = MagicMock()
         c._session.get = MagicMock(return_value=MagicMock(status_code=200, json=lambda: {
             "data": {"extract_result": [{"state": "running"}]}}))
@@ -1025,7 +1100,7 @@ class UploadTimeoutAndSplitTests(unittest.TestCase):
 
     def _client(self):
         c = MinerUClient(api_key=API_KEY)
-        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1"))
+        c._request_upload_urls = MagicMock(return_value=("b", "https://up/1", API_KEY))
         c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
         c._download_zip = MagicMock(return_value=b"zip")
         return c
@@ -1153,7 +1228,7 @@ class ImageDeliveryTests(unittest.TestCase):
         assets = os.path.join("root", "out", "assets")
         with patch("core.mineru_api._build_chunk_pdf", return_value="dummy.pdf"), \
              patch("core.mineru_api._file_size", return_value=1024), \
-             patch.object(c, "_request_upload_urls", return_value=("b1", "u1")), \
+             patch.object(c, "_request_upload_urls", return_value=("b1", "u1", API_KEY)), \
              patch.object(c, "_upload_file"), patch.object(c, "_poll_batch",
                                return_value={"full_zip_url": "z"}), \
              patch.object(c, "_download_zip", return_value=b"ZIP"), \
@@ -1214,7 +1289,7 @@ class AccountSerializationTests(unittest.TestCase):
             leave("download")
             return b"ZIP"
 
-        client._request_upload_urls = MagicMock(return_value=("b1", "u1"))
+        client._request_upload_urls = MagicMock(return_value=("b1", "u1", API_KEY))
         client._upload_file = MagicMock(side_effect=fake_upload)
         client._poll_batch = MagicMock(side_effect=fake_poll)
         client._download_zip = MagicMock(side_effect=fake_download)

@@ -68,6 +68,24 @@ DAILY_FILE_CAP = 5000
 # ★timeout / server_error / rate_limited = 服务端或链路问题 → **绝不换 key**：
 #   11-24 夜实测两把 key 同时 pending = 服务端整体停摆，换 key 只会白烧额度。
 _KEY_LEVEL_ERRORS = frozenset({"auth_error", "quota_error"})
+# 业务错误码：MinerU 用 HTTP 200 包业务错误，只看 HTTP 状态码会把
+# 「任务不属于本 key」当成空结果一直等（2026-12-01 fb5099de 实测）。
+_CODE_TASK_NOT_FOUND = -60012  # task not found or expire
+
+
+def _coerce_code(data: Dict | None):
+    """取响应里的业务 code；缺字段或不是整数时返回 None（按成功处理）。"""
+    raw = (data or {}).get("code")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _code_error_type(code: int) -> str:
+    return "task_not_found" if code == _CODE_TASK_NOT_FOUND else "invalid_response"
 
 
 class MinerUApiError(Exception):
@@ -696,11 +714,15 @@ class MinerUClient:
                 return True
             return False
 
+    @staticmethod
+    def _fingerprint_key(key: str) -> str:
+        """任意一把 key 的指纹（只露前缀，绝不打印完整 key）。"""
+        return (key[:8] + "…") if key else "(none)"
+
     def _fingerprint_of(self, idx: int) -> str:
         if not self.api_keys:
             return "(none)"
-        k = self.api_keys[idx % len(self.api_keys)]
-        return (k[:8] + "…") if k else "(none)"
+        return self._fingerprint_key(self.api_keys[idx % len(self.api_keys)])
 
     def _mark_key_dead(self, reason: str, key: str | None = None) -> bool:
         """把实际失败的 key 判死（本次进程内不再用），并尝试切到下一把。
@@ -956,7 +978,7 @@ class MinerUClient:
                         self._notify_submission(rec)
                         if e.error_type in ("auth_error", "missing_api_key",
                                             "bad_request", "invalid_response",
-                                            "cancelled"):
+                                            "task_not_found", "cancelled"):
                             raise  # 永久性错误/用户中断，重试无意义
                         if e.error_type == "task_failed" and not _is_transient_task_failure(e):
                             raise  # 云端确定性失败（如文件损坏），重试无意义
@@ -989,7 +1011,7 @@ class MinerUClient:
         必须在账号闸门内调用：这个函数的生命周期就是「一个云端任务在飞」。
         任何一步失败都抛 MinerUApiError，重试/重切/中止由调用方决定。
         """
-        batch_id, upload_url = self._request_upload_urls(name, data_id)
+        batch_id, upload_url, submit_key = self._request_upload_urls(name, data_id)
         rec["submission_id"] = batch_id
         # 提交即占用 1 份额度（含重试），记账要用这个数
         with self._submission_lock:
@@ -997,7 +1019,9 @@ class MinerUClient:
             self.submission_ids_this_call.append(batch_id)
         self._notify_submission(rec)
         self._upload_file(upload_url, tmp_path)
-        result = self._poll_batch(batch_id, rec)
+        # 轮询必须钉在提交用的 key 上：池里可能是不同账号，换 key 后查不到这个
+        # batch（实测 code=-60012），结果永远等不到。
+        result = self._poll_batch(batch_id, rec, owner_key=submit_key)
         zip_bytes = self._download_zip(result["full_zip_url"])
         md_by_idx, images_by_idx = _parse_zip_with_images(
             zip_bytes, expected_pages=len(chunk))
@@ -1021,6 +1045,47 @@ class MinerUClient:
         # 0 基页 idx（块内顺序）→ 原页码
         return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
 
+    def _resolve_batch_key(self, batch_id: str) -> str:
+        """找出 batch 的归属 key（重启恢复用）。
+
+        任务属于创建它的账号，池里可能混着不同账号的 key：拿错 key 查只会得到
+        `HTTP 200 + code=-60012`。这里逐个只读探一次，探不到不算 key 坏
+        （不判死），全部探不到才报 task_not_found。
+        """
+        url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
+        with self._key_lock:
+            keys = [self.api_keys[i] for i in range(len(self.api_keys))
+                    if i not in self._dead_keys]
+        last_err = "key 池为空"
+        for key in keys:
+            headers = {"Authorization": f"Bearer {key}"}
+            try:
+                resp = self._session.get(url, headers=headers,
+                                         timeout=self.request_timeout,
+                                         proxies={"http": None, "https": None})
+            except Exception as e:  # noqa: BLE001 — 探测失败换下一把
+                last_err = f"{type(e).__name__}: {e}"
+                continue
+            if resp.status_code >= 300:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                data = {}
+            code = _coerce_code(data)
+            if code is not None and code != 0:
+                last_err = f"code={code}: {data.get('msg') or ''}"
+                continue
+            if (data.get("data") or {}).get("extract_result"):
+                logger.info("MinerU 恢复取回: batch %s 归属 key %s",
+                            batch_id, self._fingerprint_key(key))
+                return key
+            last_err = "响应里没有 extract_result"
+        raise MinerUApiError(
+            f"没有任何可用 key 能看到 batch {batch_id}"
+            f"（可能已过期或不属于本机账号）: {last_err}", "task_not_found")
+
     def fetch_submission(self, batch_id: str, page_nums: List[int],
                          assets_dir: str | None = None) -> Dict[int, str]:
         """取回**已提交**批次的页面（重启恢复用：不重新上传、不新增计费）。
@@ -1031,7 +1096,9 @@ class MinerUClient:
         chunk = list(page_nums)
         if not chunk:
             return {}
-        result = self._poll_batch(batch_id, timeout_sec=RECOVERY_POLL_TIMEOUT_SEC)
+        owner_key = self._resolve_batch_key(batch_id)
+        result = self._poll_batch(batch_id, timeout_sec=RECOVERY_POLL_TIMEOUT_SEC,
+                                  owner_key=owner_key)
         zip_bytes = self._download_zip(result["full_zip_url"])
         md_by_idx, images_by_idx = _parse_zip_with_images(
             zip_bytes, expected_pages=len(chunk))
@@ -1047,7 +1114,12 @@ class MinerUClient:
                 "invalid_response")
         return {pn: (md_by_idx.get(i) or "") for i, pn in enumerate(chunk)}
 
-    def _request_upload_urls(self, name: str, data_id: str) -> Tuple[str, str]:
+    def _request_upload_urls(self, name: str, data_id: str) -> Tuple[str, str, str]:
+        """建任务并返回 `(batch_id, 上传链接, 实际建任务的 key)`。
+
+        第三个返回值不能省：换 key 重试后，调用方必须知道 batch 归哪把 key，
+        否则轮询会用别的账号去查（不同账号的池子实测回 `code=-60012`）。
+        """
         url = f"{self.base_url}/api/v4/file-urls/batch"
         key = self.api_key
         headers = {"Authorization": f"Bearer {key}",
@@ -1076,13 +1148,18 @@ class MinerUClient:
             data = resp.json()
         except Exception:
             data = {}
+        code = _coerce_code(data)
+        if code is not None and code != 0:
+            raise MinerUApiError(
+                f"MinerU 建任务失败 code={code}（key {self._fingerprint_key(key)}）: "
+                f"{data.get('msg') or resp.text[:160]}", _code_error_type(code))
         d = data.get("data") or {}
         batch_id = d.get("batch_id")
         urls = d.get("file_urls") or []
         if not batch_id or not urls:
             raise MinerUApiError(f"响应缺少 batch_id/file_urls: {resp.text[:200]}",
                                  "invalid_response")
-        return batch_id, urls[0]
+        return batch_id, urls[0], key
 
     def _upload_file(self, upload_url: str, path: str):
         """PUT 到预签名链接（链接由 _request_upload_urls 现开，隔离性差）。
@@ -1123,7 +1200,13 @@ class MinerUClient:
                     (size / 1048576) / elapsed)
 
     def _poll_batch(self, batch_id: str, rec: Dict | None = None,
-                    timeout_sec: float | None = None) -> Dict:
+                    timeout_sec: float | None = None,
+                    owner_key: str | None = None) -> Dict:
+        """轮询批次结果。
+
+        owner_key: 创建该 batch 的 key。给定时全程只用这一把——批次属于账号，
+        换 key 只会查到 `code=-60012`，永远等不到结果（2026-12-01 实测）。
+        """
         limit = float(timeout_sec or self.task_timeout)
         url = f"{self.base_url}/api/v4/extract-results/batch/{batch_id}"
         t0 = time.time()
@@ -1134,9 +1217,9 @@ class MinerUClient:
         pending_warned = False
         last_state = ""
         while time.time() - t0 < limit:
-            # headers 必须每轮重算：换 key 后仍发旧 key 会一直 401，
-            # 且循环里没有 sleep，等于在整个 task_timeout 内空转打接口。
-            key = self.api_key
+            # 有归属 key 就固定用它；没有（旧调用路径）才按当前索引取。
+            # headers 必须每轮重算：换了 key 仍发旧 key 会一直 401。
+            key = owner_key or self.api_key
             headers = {"Authorization": f"Bearer {key}"}
             # 文档级调用是一段无返回的长阻塞（正常几十秒~几十分钟），
             # 逐页循环里的跳过检查在这里够不着——不接进来，用户点「跳过/停止」
@@ -1162,16 +1245,31 @@ class MinerUClient:
                 continue
             if resp.status_code >= 300:
                 err = classify_llm_error(resp.status_code, resp.text, code_prefix="mineru")
-                # 鉴权失败 = key 级故障 → 判死这把 key 再换下一把（下一轮用新 headers）。
-                # 判死保证最多换「池大小」次，池空立即失败，不会无限轮询。
-                if (err["error_type"] in _KEY_LEVEL_ERRORS
-                        and self._mark_key_dead(err["error_type"], key)):
-                    continue
+                # 鉴权失败 = key 级故障。有归属 key 时只判死它（让新任务避开），
+                # 绝不换 key 继续查——换过去查到的是别人的账号，白等到超时。
+                if err["error_type"] in _KEY_LEVEL_ERRORS:
+                    if owner_key:
+                        self._mark_key_dead(err["error_type"], key)
+                        raise MinerUApiError(
+                            f"{err['error']}（batch {batch_id} 归属 key "
+                            f"{self._fingerprint_key(key)} 已判死，本进程取不回该批次；"
+                            "续跑会先按 batch id 恢复取回）",
+                            err["error_type"], err["error_code"])
+                    if self._mark_key_dead(err["error_type"], key):
+                        continue
                 raise MinerUApiError(err["error"], err["error_type"], err["error_code"])
             try:
                 data = resp.json()
             except Exception:
                 data = {}
+            # HTTP 200 也可能是业务错误：任务不属于本 key 时 MinerU 回
+            # code=-60012 且 extract_result 为空，以前被当成 state=unknown 干等。
+            code = _coerce_code(data)
+            if code is not None and code != 0:
+                hint = f"，key {self._fingerprint_key(key)}" if owner_key else ""
+                raise MinerUApiError(
+                    f"MinerU 轮询返回错误 code={code}{hint}（batch {batch_id}）: "
+                    f"{data.get('msg') or ''}", _code_error_type(code))
             results = (data.get("data") or {}).get("extract_result") or []
             r = results[0] if results else {}
             state = (r.get("state") or "").lower()

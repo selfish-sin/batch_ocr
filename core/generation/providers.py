@@ -86,6 +86,11 @@ def classify_llm_error(status_code=None, body="", exception=None, *,
         error_type = "missing_api_key"
     elif status_code == 429 or "429" in low or "rate" in low or "限流" in text:
         error_type = "rate_limited"
+    elif status_code == 403 and not text.strip():
+        # 空 body 的 403 是边缘/WAF 限流，不是鉴权失败：MinerU 的鉴权/额度错误
+        # 会回带 code/msg 的 JSON（实测 2026-12-01：三把 key 各吃一次空 403 被
+        # 判死，整本 182 页白跑，事后 key 全部有效）。按可重试处理。
+        error_type = "rate_limited"
     elif status_code in (401, 403) or "unauthorized" in low or "forbidden" in low or "鉴权" in text or "权限" in text:
         error_type = "auth_error"
     elif status_code == 404:

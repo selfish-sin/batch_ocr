@@ -91,6 +91,8 @@ class FetchSubmissionTests(unittest.TestCase):
 
     def test_mineru_fetch_submission_keeps_chunk_order(self):
         c = MinerUClient(api_key="k")
+        # 归属 key 探测走真实网络，这里单独测页序映射，直接钉住归属
+        c._resolve_batch_key = MagicMock(return_value="k")
         c._poll_batch = MagicMock(return_value={"full_zip_url": "https://z/1"})
         c._download_zip = MagicMock(return_value=b"zip")
         with patch("core.mineru_api._parse_zip_with_images",

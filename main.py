@@ -619,6 +619,10 @@ def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
             return f"{et}（部分页失败）", True
     if requested and not written:
         first = next(iter((errors or {}).values()), "") or res.get("error") or ""
+        if not str(first).strip():
+            # 云端 done、ZIP 也解出来了，但整本零文本：不是报错，是该页真没字
+            # （整页图/空白）。2026-12-01 控制论 p19 就是这样，日志只剩空冒号。
+            first = "云端返回空文本（该页可能无文字/整页图）"
         return f"整本云端解析未出结果，已退回逐页链：{str(first)[:160]}", False
     return None
 
