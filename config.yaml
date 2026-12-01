@@ -43,6 +43,7 @@ ocr:
     # 逐页引擎，由 core/extra_engines.py 按开关 + 环境变量构建。
     # ★旧 siliconflow 逐页引擎已于 2026-11-26 下线：60s 读超时 + 冷却 + 熔断。
     #   2026-11-28 复评后改用同平台的 deepseek-ai/DeepSeek-OCR（p50 3.3s / p95 7.3s）。
+    #   2026-12-01 起 DeepSeek 退出自动分发（密页复读，整本最慢 lane），卡片保留供手动选。
     # ── 硅基流动 DeepSeek-OCR（逐页，OpenAI 兼容 /chat/completions）──
     # Key 只认 .env 的 SILICONFLOW_EVAL_KEY（新 Key，评测验证可用），缺 Key 自动跳过。
     # prompt 必须显式给 Free OCR.：适配器默认 "OCR:" 与评测口径不符。
@@ -55,9 +56,13 @@ ocr:
       rpm: 60
       request_timeout: 60
       max_image_side: 2200
+      # 保持 4096：实测正常页 ~426 tokens，有 10 倍余量；密页失败是模型复读
+      # 把 token 用尽，不是长度不够。调大只会让 `}}}` 更长、单页更慢。
+      max_tokens: 4096
       strip_marks: true
+    # ★2026-12-01 彻底停用：历史 0 页产出，自动分发领走整本后识别 0 页。
     modelbest:
-      enabled: true
+      enabled: false
       api_key_env: MODELBEST_API_KEY
       base_url: "https://api.modelbest.cn/v1/document-parse"
       model: "MiniCPM-OCR-1.0"
@@ -77,14 +82,15 @@ ocr:
     auto_dispatch:
       # 云端文档级顺位（只有 MinerU）。
       document_order: ["mineru-ocr"]
-      # 书级并发的候选引擎：**4 家云按质量排位**（用户 11-26 定 3 家，11-28 加 DeepSeek-OCR）。
+      # 书级并发的候选引擎：**2 家**——MinerU（文档级）+ 讯飞（逐页限免）。
+      # 2026-12-01 移除 ModelBest（识别 0 页）与 DeepSeek（密页复读成最慢 lane）。
       # 语义：每条 lane 各领一本同时跑；谁先跑完谁领下一本（动态取书）。
       # 每一家内部仍「一收一出」——同账号在飞任务数由上面的 max_inflight
       # （界面「同时上传」）统一封顶。
       # 大书（>300 页）优先给文档级云；只有队列里剩下的全是这种书时，
       # 空闲的逐页 lane 才兜底领一本——保证每家云都有活干、不空转。
       # 某家云端临时故障就把它从这行删掉；缺 Key / 冷却中的卡运行期还会自动跳过。
-      lane_order: ["mineru-ocr", "xf-ocr", "modelbest-ocr", "deepseek-ocr"]
+      lane_order: ["mineru-ocr", "xf-ocr"]
       # 书级并发上限：选 auto-ocr 时最多同时跑几本（界面「同时跑几本书」）。
       # 实际并发 = min(界面上限, 可用引擎数)；池里只有一家时退回单卡模式。
       max_lanes: 4

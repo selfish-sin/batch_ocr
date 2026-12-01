@@ -304,20 +304,32 @@ class AutoDispatchTests(unittest.TestCase):
                             env={"MINERU_API_KEYS": "k",
                                  "XF_MAAS_API_KEY": "k",
                                  "MODELBEST_API_KEY": "k"}),
-            ["mineru-ocr", "xf-ocr", "modelbest-ocr"],
-            "顺位必须是 MinerU → 讯飞 → ModelBest")
+            ["mineru-ocr", "xf-ocr"],
+            "顺位必须是 MinerU → 讯飞；ModelBest 已从池中剔除")
 
     def test_default_pool_order_is_quality_first(self):
-        """4 家云按质量排位（旧 siliconflow 下线，11-28 加 DeepSeek-OCR）。"""
+        """2026-12-01 起自动池只剩 MinerU + 讯飞两家。"""
         self.assertEqual(
             auto_pool_cards(max_lanes=10),
-            ["mineru-ocr", "xf-ocr", "modelbest-ocr", "deepseek-ocr"])
+            ["mineru-ocr", "xf-ocr"])
 
     def test_retired_siliconflow_never_enters_pool(self):
         """硅基流动已下线：即使旧配置/旧卡片还在，也不能再进 lane 池。"""
         self.assertNotIn("siliconflow-ocr", auto_pool_cards(max_lanes=10))
         self.assertFalse(auto_card_ready("siliconflow-ocr", self.CARDS,
                                          env={"SILICONFLOW_API_KEY": "k"}))
+
+    def test_modelbest_and_deepseek_never_enter_auto_pool(self):
+        """旧 lane_order 里残留这两家也必须被 RETIRED_CARDS 过滤。"""
+        self.assertEqual(
+            auto_pool_cards(
+                order=["mineru-ocr", "xf-ocr", "modelbest-ocr", "deepseek-ocr"],
+                max_lanes=10),
+            ["mineru-ocr", "xf-ocr"])
+        self.assertFalse(auto_card_ready("modelbest-ocr", self.CARDS,
+                                         env={"MODELBEST_API_KEY": "k"}))
+        self.assertFalse(auto_card_ready("deepseek-ocr", self.CARDS,
+                                         env={"SILICONFLOW_EVAL_KEY": "k"}))
 
     def test_page_cap_only_for_per_page_clouds(self):
         self.assertEqual(auto_lane_page_cap("mineru-ocr"), 0,

@@ -1248,6 +1248,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     filename = Path(filepath).stem
     fr = db.add_file(filepath)
     fid = fr["id"]
+    # 整本降级是按书生效的：这里清位，避免上一本的 DeepSeek 复读拖累下一本。
+    if hasattr(ocr, "clear_book_demotion"):
+        ocr.clear_book_demotion()
 
     expected_pages = fr.get("total_pages") or (1 if file_type != "pdf" else 0)
     if file_type == "pdf" and not expected_pages:
@@ -1860,6 +1863,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
         db.add_log(fid, "ERROR", f"文本识别中断: {e}")
         _flush_ocr_usage(db, ocr, fid=fid)
         _sync_processed_pages(db, fid)
+        if hasattr(ocr, "clear_book_demotion"):
+            ocr.clear_book_demotion()
         if _CURRENT_RUN_ID and total_pages:
             try:
                 db.update_run_pages(_CURRENT_RUN_ID, total_pages)
@@ -1881,6 +1886,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             db.update_run_pages(_CURRENT_RUN_ID, total_pages)
         except Exception:
             pass
+    if hasattr(ocr, "clear_book_demotion"):
+        ocr.clear_book_demotion()
 
     return fid, all_text, {"pages": total_pages, "errors": error_pages,
                             "engine": used_engine, "integrity": integ}
@@ -2325,6 +2332,17 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     break
                 if stats.get("fatal_error"):
                     fr["error"] = stats["fatal_error"]
+                    break
+                # 0 页硬门禁：识别阶段没写回任何 done 页时，必须在识别阶段就失败。
+                # 旧行为会继续进 output，最后只在 assemble 报「page_blocks 为空」，
+                # 把「引擎根本没产出」伪装成「生成失败」（2026-12-01 ModelBest 事故）。
+                done_pages = db.get_done_pages(fid)
+                if not done_pages:
+                    msg = "识别阶段 0 页产出（检查引擎是否真的写回），已跳过生成"
+                    logger.error("%s: %s", Path(fp).name, msg)
+                    db.update_file_status(fid, "error", error_msg=msg)
+                    db.add_log(fid, "ERROR", msg)
+                    fr["error"] = msg
                     break
                 if stats.get("errors"):
                     fr["partial"] = True

@@ -163,6 +163,10 @@ class _CircuitState:
     # 不能和基础设施故障（网络/鉴权/5xx）共用 fail_count，否则 1~3 张坏页
     # 就能打爆熔断、正常页被一起拖死（2026-11-25 实测）。
     quality_fails: int = 0
+    # 单本书的退化计数/整本降级标记：DeepSeek 复读连续 3 页后，该书剩余页
+    # 不再调用主引擎。随 _breaker 一起在线程镜像间共享，书边界由外部清零。
+    degenerate_in_book: int = 0
+    book_demoted: bool = False
     lock: Any = field(default_factory=threading.Lock)
 
 
@@ -327,6 +331,21 @@ class OCREngineRouter:
             self._breaker = base._breaker
             self._cb_lock = base._cb_lock
             self._cb_quality_limit = base._cb_quality_limit
+
+    def demote_primary_for_book(self) -> None:
+        """当前书剩余页跳过主引擎（连续退化止损），只打一次日志。"""
+        with self._cb_lock:
+            if self._breaker.book_demoted:
+                return
+            self._breaker.book_demoted = True
+        logger.warning("OCR 整本降级: engine=%s 连续 %d 页输出复读，本书剩余页直接走兜底",
+                       self.primary_engine_id, self._breaker.degenerate_in_book)
+
+    def clear_book_demotion(self) -> None:
+        """书边界清位；下一本书重新给主引擎机会。"""
+        with self._cb_lock:
+            self._breaker.book_demoted = False
+            self._breaker.degenerate_in_book = 0
 
     def preheat_local_servers(self) -> None:
         """后台预热本地常驻服务（Xiaomi-OCR-0 / 历史 HunyuanOCR 的 llama-server）。
@@ -647,10 +666,14 @@ class OCREngineRouter:
         # 30s→60s 冷却空转（2026-10-10 实测）。此时不碰熔断状态机——结构上
         # 没这个接口不是引擎故障。
         skip_primary = not self._primary_has_per_page
+        book_demoted = False
         half_open_probe = False
         if not skip_primary:
             with self._cb_lock:
-                if self._cb_half_open:
+                book_demoted = self._breaker.book_demoted
+                if book_demoted:
+                    skip_primary = True
+                elif self._cb_half_open:
                     skip_primary = True
                 elif self._cb_open_until > 0 and time.monotonic() < self._cb_open_until:
                     skip_primary = True
@@ -707,6 +730,7 @@ class OCREngineRouter:
                         self._cb_half_open = False
                         self._cb_open_count = 0
                     self._cb_quality_fails = 0
+                    self._breaker.degenerate_in_book = 0
                 return primary_result
 
             # 主引擎失败 → 更新熔断计数（内容拒绝不计入熔断）
@@ -720,7 +744,7 @@ class OCREngineRouter:
                     # （2026-11-25：xf-ocr 全标记输出已归到这里，别再算基础设施故障）。
                     if half_open_probe:
                         self._cb_half_open = False
-                elif error_type == "low_quality":
+                elif error_type in ("low_quality", "degenerate_output"):
                     # 质检不过（复读/乱码）首先是**页面**属性，不是基础设施故障：
                     # 2026-11-25 实测同一页 xiaomi/paddleocr/rapid 三个独立引擎全判
                     # repetition_loop——把它算进 fail_count 会让 1~3 张坏页打爆熔断，
@@ -758,11 +782,21 @@ class OCREngineRouter:
                         self._cb_open_until = time.monotonic() + self._cb_next_cooldown()
                         logger.warning(
                             "OCR 熔断触发: engine=%s 连续失败%d次，暂停%.0fs 直接走fallback（第%d次熔断）",
-                            primary_id, self._cb_fail_count, self._cb_next_cooldown(),
+                            primary_id,                             self._cb_fail_count, self._cb_next_cooldown(),
                             self._cb_open_count)
 
+            if error_type == "degenerate_output":
+                # 连续退化达到阈值后，本书剩余页不再调用主引擎；成功页会清零计数。
+                demote_now = False
+                with self._cb_lock:
+                    self._breaker.degenerate_in_book += 1
+                    demote_now = (self._breaker.degenerate_in_book >= 3
+                                  and not self._breaker.book_demoted)
+                if demote_now:
+                    self.demote_primary_for_book()
+
         else:
-            # 熔断中 / 文档级主引擎，构造一个跳过结果
+            # 熔断中 / 整本降级 / 文档级主引擎，构造一个跳过结果
             primary_structural_skip = not self._primary_has_per_page
             if primary_structural_skip:
                 # 主引擎没有逐页接口：这不是熔断、也不是「降级」——它压根没被调用过。
@@ -777,6 +811,16 @@ class OCREngineRouter:
                     "error_type": "document_level_only",
                     "elapsed_sec": 0.0,
                 }
+            elif book_demoted:
+                primary_result = {
+                    "text": "",
+                    "confidence": 0,
+                    "words": [],
+                    "engine": primary_id,
+                    "error": "book_demoted: 本书已因连续复读降级，剩余页直接走兜底",
+                    "error_type": "book_demoted",
+                    "elapsed_sec": 0.0,
+                }
             else:
                 primary_result = {
                     "text": "",
@@ -788,6 +832,7 @@ class OCREngineRouter:
                     "elapsed_sec": 0.0,
                 }
 
+        primary_error_type = primary_result.get("error_type") or None
         last_result = primary_result
         # 结构跳过不是降级：来源留空 → main._fb 不记「降级」账，
         # 否则每页多一条 db WARNING 和一条失败页记录，几百页全是并不存在的故障。
@@ -836,6 +881,7 @@ class OCREngineRouter:
                     fallback_from=failed_engine,
                     fallback_error_type=error_type,
                 )
+            fallback_result.setdefault("primary_error_type", primary_error_type)
             if fallback_result.get("text") and not fallback_result.get("error"):
                 fb_gate = self._gate_text_quality(fallback_id, fallback_result["text"], image)
                 if fb_gate is None:
@@ -855,6 +901,7 @@ class OCREngineRouter:
                     "fallback_reason": error,
                     "fallback_error_type": error_type,
                 }
+                fallback_result.setdefault("primary_error_type", primary_error_type)
             # fallback 也失败了，记录错误详情
             fb_error = fallback_result.get("error") or "empty_ocr_text"
             logger.warning(
@@ -874,11 +921,11 @@ class OCREngineRouter:
             last_result = dict(last_result or {})
             last_result["error_type"] = "document_fallback_needed"
             # 原始失败类型透传：main 据此区分「永久错误」与「页面难页」
-            last_result.setdefault(
-                "primary_error_type",
-                (primary_result or {}).get("error_type") or None)
+            last_result.setdefault("primary_error_type", primary_error_type)
             # 整条本地链已经试过 → main 不再对该页逐页重试（重试只会再跑一遍同样的链）
             last_result["local_chain_failed"] = True
+        if isinstance(last_result, dict):
+            last_result.setdefault("primary_error_type", primary_error_type)
         return last_result
 
     def ocr_fallback_only(self, image: Any) -> dict[str, Any]:

@@ -40,6 +40,33 @@ DEFAULT_RPM = 60
 _REVIEW_CODES = frozenset({"10040", "10014"})
 _REVIEW_HINTS = ("根据相关法律法规", "不予显示", "无法提供关于以下相关内容的图像")
 
+# DeepSeek-OCR 实测：部分密页会退化成 `}}}` 复读，直到 max_tokens 用尽。
+# 判据保守，宁可漏判：短页不参与；只有「字符种类极少」或「同一行占半壁」
+# 才判退化。正常正文/表格不会命中（2026-12-01 探针，见任务 research）。
+_DEGENERATE_TAIL_CHARS = 2000
+_DEGENERATE_MIN_CHARS = 200
+_DEGENERATE_UNIQUE_RATIO = 0.05
+_DEGENERATE_LINE_RATIO = 0.5
+_DEGENERATE_MIN_LINES = 10
+
+
+def is_degenerate_output(text: str) -> bool:
+    """输出是否疑似模型复读（如满页 `}}}`）。只做保守判定。"""
+    if len(text or "") < _DEGENERATE_MIN_CHARS:
+        return False
+    sample = text[-_DEGENERATE_TAIL_CHARS:]
+    lines = [line.strip() for line in sample.splitlines() if line.strip()]
+    counts: Dict[str, int] = {}
+    for line in lines:
+        counts[line] = counts.get(line, 0) + 1
+    line_ratio = (max(counts.values()) / len(lines)) if lines else 1.0
+    # 表格/目录的字符集也很小，但行内容各不相同：不能只凭 unique_ratio 定罪。
+    if (len(set(sample)) / max(1, len(sample)) < _DEGENERATE_UNIQUE_RATIO
+            and not (len(lines) >= _DEGENERATE_MIN_LINES
+                     and line_ratio <= _DEGENERATE_LINE_RATIO)):
+        return True
+    return len(lines) >= _DEGENERATE_MIN_LINES and line_ratio > _DEGENERATE_LINE_RATIO
+
 
 class _RpmGate:
     """进程内共享的匀速节流器（按 rpm 间隔排队，多线程共用一份配额）。"""
@@ -233,17 +260,31 @@ class OpenAICompatOCREngine:
         if not raw_text:
             return self._error_result("empty_result", f"{self.engine_id}_empty",
                                       "返回为空（模型未输出文字）")
-        if finish == "length":
+        degenerate = is_degenerate_output(raw_text)
+        if degenerate or finish == "length":
+            # 先判复读再判截断：DeepSeek 的 `}}}` 复读会把 max_tokens 用尽，
+            # 旧文案「输出被截断」会把排查方向引到「调大 max_tokens」（错误方向）。
+            if degenerate:
+                error_type = "degenerate_output"
+                error_code = f"{self.engine_id}_degenerate"
+                if finish == "length":
+                    message = f"模型复读（{len(raw_text)} 字，最大 token 已用尽）"
+                else:
+                    message = f"模型复读（{len(raw_text)} 字，finish_reason={finish}）"
+                logger.warning("%s 输出退化: %s", self.engine_id, message)
+            else:
+                error_type = "output_truncated"
+                error_code = f"{self.engine_id}_truncated"
+                message = (f"输出被 max_tokens={self.max_tokens} 截断"
+                           f"（{len(raw_text)} 字）")
             self._push_usage({"engine": self.engine_id, "model": self.model,
                               "stage": "recognize", "elapsed_sec": elapsed,
                               "prompt_tokens": usage.get("prompt_tokens"),
                               "completion_tokens": usage.get("completion_tokens"),
                               "total_tokens": usage.get("total_tokens"),
-                              "status": "error", "error_type": "output_truncated",
+                              "status": "error", "error_type": error_type,
                               "page_num": None, "extra": {"chars": len(raw_text)}})
-            return self._error_result("output_truncated", f"{self.engine_id}_truncated",
-                                      f"输出被 max_tokens={self.max_tokens} 截断"
-                                      f"（{len(raw_text)} 字）")
+            return self._error_result(error_type, error_code, message)
 
         marks = len(_VL_MARK_RE.findall(raw_text))
         text = strip_vl_marks(raw_text) if self.strip_marks else raw_text

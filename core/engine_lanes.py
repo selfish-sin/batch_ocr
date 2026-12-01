@@ -444,23 +444,23 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 两本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，
 # 不是同一账号的多个上传）。
 
-# 默认引擎池：**3 家云，按质量排顺位**（用户 2026-11-26 指定）。
+# 默认引擎池：**2 家云**（2026-12-01 吞吐止损后）。
 #
 # 语义（用户原话）：「不同的账号、不同的模型本身互相隔离 → 云之间实质并行，
 # 但每一家内部严格一收一出」。并发单位是**书**：每条 lane 各领一本，
 # 谁先跑完谁领下一本（AutoBookQueue），同一家云同时只有一本在跑。
 #
-# 顺位 = 质量优先：MinerU（文档级，表格最好）→ 讯飞（逐页，限免）→
-# ModelBest（逐页）。
-# ★硅基流动（siliconflow-ocr）已于 2026-11-26 下线：60s 读超时 + 熔断，
-# 整本被路由甩给本地逐页兜底，留着只会拖慢每一批。
+# 顺位 = 质量优先：MinerU（文档级，表格最好）→ 讯飞（逐页，限免）。
+# ★ModelBest（modelbest-ocr）2026-12-01 下线：历史 0 页产出，领走整本却在
+#   识别阶段静默 0 页，最后在生成阶段才报「page_blocks 为空」。
+# ★DeepSeek（deepseek-ocr）同日退出自动分发：正常页很快，但密页退化成 `}}}`，
+#   一本 190 页能拖成 39 分钟最慢 lane；卡片保留供手动选择。
+# ★硅基流动旧 siliconflow-ocr 已于 2026-11-26 下线：60s 读超时 + 熔断。
 # ★逐页云优先接小额书：一本 1000 页按逐页 2~3s/页要 45 分钟，而文档级只要 15 分钟，
 # 大书优先给文档级云（AUTO_LANE_PAGE_CAP 是取书优先线，不是硬门槛）。
 AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
     "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
-    "modelbest-ocr",     # 逐页，MiniCPM-OCR
-    "deepseek-ocr",      # 逐页，硅基流动 DeepSeek-OCR（11-28 复评 p50 3.3s / p95 7.3s）
 )
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
@@ -569,9 +569,11 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
     return seq[:max(1, limit)]
 
 
-# 已下线引擎：旧卡片 / 旧 config 里即使还留着，也绝不进自动分发池。
-# paddle-cloud：AI Studio 随机 500；siliconflow-ocr：60s 超时 + 熔断。
-RETIRED_CARDS = frozenset({"paddle-cloud", "siliconflow-ocr"})
+# 已下线 / 已退出自动分发的引擎：旧卡片、旧 config 里即使还留着，也绝不进池。
+# paddle-cloud：AI Studio 随机 500；siliconflow-ocr：60s 超时 + 熔断；
+# modelbest-ocr：识别 0 页；deepseek-ocr：密页复读拖慢整批（卡片保留手动可选）。
+RETIRED_CARDS = frozenset({
+    "paddle-cloud", "siliconflow-ocr", "modelbest-ocr", "deepseek-ocr"})
 
 
 # 卡片 id → 运行期 Key 所在环境变量（与 main._create_ocr_router 实际读的一致）。
