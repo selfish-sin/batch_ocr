@@ -1,0 +1,96 @@
+"""决策页签的前台入口回归（2026-12-01 用户反馈「前台其实没见」）。
+
+Jev 管理区曾经埋在模型页结构层下方，整窗滚动很靠后，代码有但用户找不到。
+这里锁住：独立「决策」页签存在，Jev 控件确实挂在该页签下，模型页留有入口。
+"""
+
+import json
+
+import tkinter as tk
+
+import gui
+
+SAMPLE_CONFIG = """ocr:
+  engines:
+    auto_dispatch:
+      lane_order: ["mineru-ocr"]
+      max_lanes: 2
+"""
+
+
+def _descendants(widget):
+    out = []
+    for child in widget.winfo_children():
+        out.append(child)
+        out.extend(_descendants(child))
+    return out
+
+
+def _texts(widgets):
+    texts = []
+    for widget in widgets:
+        try:
+            text = str(widget.cget("text"))
+        except Exception:
+            continue
+        if text:
+            texts.append(text)
+    return texts
+
+
+def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
+    try:
+        root = tk.Tk()
+    except Exception:
+        import pytest
+        pytest.skip("无可用 Tcl/Tk 环境")
+    root.withdraw()
+
+    cards = {
+        "visual_cards": [{"id": "mineru-ocr", "name": "MinerU", "builtin": True}],
+        "text_cards": [],
+        "struct_cards": {"layers": []},
+        "judge_cards": [{
+            "id": "jev-judge", "name": "Jev", "api_key": "",
+            "api_key_env": "MODELBEST_API_KEY", "extra": {"threshold": 0.5},
+        }],
+        "slots": {"ocr": "mineru-ocr"},
+        "removed_builtins": [],
+    }
+    cards_path = tmp_path / "cards.json"
+    cards_path.write_text(json.dumps(cards, ensure_ascii=False), encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(SAMPLE_CONFIG, encoding="utf-8")
+
+    monkeypatch.setattr(gui, "MODEL_CARDS_FILE", str(cards_path))
+    monkeypatch.setattr(gui, "_GUI_CONFIG_FILE", str(config_path))
+    monkeypatch.setattr(gui, "HISTORY_FILE", str(tmp_path / "history.json"))
+    monkeypatch.setattr(gui, "SKIP_SIGNAL_FILE", str(tmp_path / "skip_signal"))
+    monkeypatch.setattr(gui, "PAUSE_SIGNAL_FILE", str(tmp_path / "pause_signal"))
+    monkeypatch.setattr(gui, "TrayIcon", None)
+    monkeypatch.setattr(gui, "create_show_event", lambda: None)
+    monkeypatch.setattr(gui, "_load_gui_config", lambda: {
+        "tray": {"enabled": False, "close_to_tray": False},
+        "notifications": {"enabled": False, "min_interval_seconds": 10},
+        "batches": {"max_concurrent": 4},
+    })
+
+    app = gui.BatchOCRGUI(root)
+    try:
+        root.update_idletasks()
+        tab_names = [app.notebook.tab(t, "text").strip()
+                     for t in app.notebook.tabs()]
+        assert "决策" in tab_names
+        assert app.notebook.tab(app.tab_decision, "text").strip() == "决策"
+
+        decision_widgets = _descendants(app.tab_decision)
+        assert app._judge_body in decision_widgets, "Jev 区必须挂在决策页下"
+        decision_texts = _texts(decision_widgets)
+        assert any("MiniCPM-OCR-Jev" in t for t in decision_texts)
+        assert any("通过阈值" in t for t in decision_texts)
+        assert any(t.strip() == "测试" for t in decision_texts)
+
+        model_texts = _texts(_descendants(app.tab_model))
+        assert any("打开决策页" in t for t in model_texts)
+    finally:
+        root.destroy()

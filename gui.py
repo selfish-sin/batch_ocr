@@ -1942,6 +1942,8 @@ class BatchOCRGUI:
         self._add_tab("tab_history", "历史", "history", self._build_history_tab)
         self._add_tab("tab_usage", "用量", "chart", self._build_usage_tab)
         self._add_tab("tab_model", "模型", "chip", self._build_model_tab)
+        # Jev 决策模型独立成页：原先藏在模型页很靠后的位置，用户实际找不到。
+        self._add_tab("tab_decision", "决策", "chip", self._build_decision_tab)
         # 批次页签默认隐藏（ENABLE_BATCH_TAB=False，界面与旧版一致）。
         # 依赖模型页签的 slot_vars（引擎下拉取当前 OCR 卡），必须排在它后面。
         if ENABLE_BATCH_TAB:
@@ -7678,8 +7680,14 @@ class BatchOCRGUI:
         # ── F3：结构恢复层（v2 章节大纲 LLM cascade，可选）──
         self._build_struct_section(tab)
 
-        # 决策模型（Jev 块级质检）：只做管理/测试，不接逐页热路径
-        self._build_judge_section(tab)
+        # 决策模型已提升为独立页签；这里留显式入口，避免用户只在模型页里找。
+        nav_row = tk.Frame(tab, bg=T.BG)
+        nav_row.pack(fill="x", pady=(0, 8))
+        tk.Label(nav_row, text="Jev 块级判分已移到「决策」页签。",
+                 font=self._font(8), fg=T.MUTED, bg=T.BG).pack(side="left")
+        self._btn(nav_row, "打开决策页",
+                  lambda: self.notebook.select(self.tab_decision),
+                  "ghost", icon="chip").pack(side="left", padx=6)
 
         # 自动分发池（auto-ocr）：顺序即质量/速度优先级，直接写 config.yaml
         self._build_auto_dispatch_section(tab)
@@ -8232,10 +8240,37 @@ class BatchOCRGUI:
             anchor="e", padx=4, pady=(2, 0))
         self._render_struct_layers()
 
+    def _build_decision_tab(self):
+        """独立「决策」页：Jev 前台管理入口。
+
+        原先这块在模型页结构层下方、整窗滚动很靠后的位置，用户反馈
+        「前台其实没见」。独立页签让入口和「模型」平级，打开即可管理。
+        这里只放管理/测试，不改变「不接逐页热路径」的边界。
+        """
+        tab = self.tab_decision
+        tab.configure(bg=T.BG)
+        tk.Label(
+            tab, text="决策模型", bg=T.BG, fg=T.INK_SOFT,
+            font=self._font(10, bold=True),
+        ).pack(anchor="w", pady=(0, 1))
+        tk.Label(
+            tab,
+            text="配置 Jev 块级质检：启停、阈值、端点、Key 环境变量和真实测试。",
+            bg=T.BG, fg=T.MUTED, font=self._font(8),
+        ).pack(anchor="w", pady=(0, 6))
+        self._build_judge_section(tab)
+        tk.Label(
+            tab,
+            text=("配置落 model_cards.json → judge_cards；Key 只进 .env。"
+                  "脚本 scripts/jev_score.py 复用同一张卡。"),
+            bg=T.BG, fg=T.MUTED, font=self._font(8),
+            anchor="w", justify="left",
+        ).pack(fill="x", pady=(4, 0))
+
     # ── 决策模型（Jev 块级质检）──────────────────────────────────
     def _build_judge_section(self, tab):
         frame = self._titled_box(
-            tab, "决策模型（OCR 块级质检，可选）", "chip",
+            tab, "MiniCPM-OCR-Jev（块级判分）", "chip",
             bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
             padx=12, pady=8, bd=1, relief="solid", highlightbackground=T.LINE)
         frame.pack(fill="x", pady=(0, 8))
