@@ -60,12 +60,12 @@
 - 新增文档级适配器 `core/somark_cloud.py`：同步优先、超时/大文件走异步。
 - `pages[].page_num + 1` 映射到原书页号；blocks 拼成该页 markdown。
 - 单块 ≤300 页切分；QPS 4 闸门；免费额度用尽（1108/1123）时明确报错，不静默降级。
-- 卡片 `somark-ocr` 只做手动选卡。
+- 卡片 `somark-ocr` 不进自动分发；2026-12-01 用户追加：作为 Xiaomi 的前置云端替代写进 `fallback_order` 第一项，走文档级前置救援，不进 router 逐页链。
 
 ### R3 本地 PaddleOCR 下线（必须）
 
 - GUI 卡片加入 `removed_builtins`（启动不再补回）；
-- `ocr.fallback_order` 去掉 `paddleocr`，本地兜底变 `xiaomi → rapid`；
+- `ocr.fallback_order` 去掉 `paddleocr`；现为 `somark → xiaomi → rapid`（SoMark 是文档级前置替代，逐页链仍 `xiaomi → rapid`）；
 - `C:\Users\21886\.paddlex\official_models` 走可恢复删除（回收站），删前确认无进程使用；
 - 源码 `core/paddleocr_adapter.py` / `paddleocr_worker.py` 保留（git 跟踪，C 级禁删）。
 

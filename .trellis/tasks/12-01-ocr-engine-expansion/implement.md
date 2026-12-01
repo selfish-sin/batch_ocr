@@ -98,8 +98,15 @@ python scripts/jev_score.py --selftest
       - 已做 3 页冒烟（22s，含 1 次 500 重试）与第 10 页（727 字）；25 页整本未跑。
 - [ ] 5.2 SoMark：一本 ≤300 页样本，抽查首尾页号与内容。
       - 已做 3 页冒烟（53.5s，页号 1/2/3 正确）；≤300 页整本未跑。
-- [ ] 5.3 两者都只在手动下拉选，确认 `动态取书` 仍是 mineru/xf。
+- [ ] 5.3 PaddleOCR-VL 仅手动下拉；SoMark 不进自动池但按用户要求进入 `fallback_order`，确认 `动态取书` 仍是 mineru/xf。
       - 代码层已保证不进 `AUTO_POOL_ORDER` / `lane_order`；GUI 下拉待最终人工确认。
+
+## 阶段 7：SoMark 作为 Xiaomi 前置替代（2026-12-01 用户追加）
+
+- [x] 7.1 `config.yaml` / `main._DEFAULT_FALLBACK_ORDER` 改为 `somark-ocr → xiaomi-ocr → rapid-ocr`；短键名归一化补 `somark`，自动分发池不变。
+- [x] 7.2 `OCREngineRouter` 新增 `early_document_fallback`：有这条链时 router 暂缓 xiaomi/rapid 逐页链，标记 `early_document_fallback_needed` 且 `local_chain_failed=False`；线程镜像与 usage/submission 收集同步带上前置链。
+- [x] 7.3 `main.run_recognize` 先调 SoMark 整批救援剩余失败页，再回落到本地逐页链，MinerU 仍排最后；`_rescue_with_document_fallback` 抽 `chain/phase` 复用同一逻辑，避免重复上传。
+- [x] 7.4 `tests/test_somark_fallback.py` 锁住默认顺序、router 暂缓本地链、显式前置救援链与 `_create_ocr_router` 装配；提交 `4e1124d`。
 
 ## 阶段 6：收尾
 
@@ -111,7 +118,7 @@ python scripts/jev_score.py --selftest
 ## 验证结果（2026-12-01）
 
 - 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）。
-- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）；独立「决策」页签后 `1121 passed, 63 subtests passed`（2026-12-01 全量；Quick VERIFY OK）。
+- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）→ `1121 passed`（独立「决策」页签）→ `1122 passed, 3 skipped, 63 subtests passed`（SoMark 前置替代后；3 skipped 为既有 Tk 环境跳过；Quick VERIFY OK）。
 - Tk 冒烟：真实窗口截图确认「决策」页签首屏可见 Jev 卡片、启用、阈值、编辑、测试；模型页「打开决策页」入口存在。
 - 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05。
 - 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。

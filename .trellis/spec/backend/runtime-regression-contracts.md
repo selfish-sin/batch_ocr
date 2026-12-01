@@ -171,14 +171,14 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - **整本降级**：router 在本书内累计 3 页 `degenerate_output` 后置 `book_demoted=True`；后续页跳过主引擎，返回 `primary_error_type="book_demoted"`。`run_recognize` 在书开始、正常结束、异常结束都调 `clear_book_demotion()`；成功页会清零连续退化计数。
 - **0 页门禁**：`run_workflow.do` 在 `run_recognize` 返回且无 `fatal_error` 后查 `db.get_done_pages(fid)`；为空则标 `error`、写日志、跳过 output（同步与 `output_pool` 分支都适用）。
 - **自动分发池**：`AUTO_POOL_ORDER` / `lane_order` 只允许 `mineru-ocr`、`xf-ocr`；`modelbest-ocr`、`deepseek-ocr` 在 `RETIRED_CARDS` 中，旧配置也无法拉回。DeepSeek 与 ModelBest 卡片均已删除，不再补回。
-- **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` 只在 `ADAPTER_CARDS` / `ADAPTER_ENGINES`，**绝不进** `AUTO_POOL_ORDER` / `lane_order`。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
+- **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` **绝不进** `AUTO_POOL_ORDER` / `lane_order`。SoMark 例外：按用户要求进入 `fallback_order` 第一项，装配成 router 的 `early_document_fallbacks`（小米前整批救援），不进 `_fallbacks` 逐页链；PaddleOCR-VL 仍只手动。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
 - **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
 - **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
 - **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
 - **Jev 管理**：GUI 独立「决策」页签（模型页有「打开决策页」入口）读写 `model_cards.json -> judge_cards[0]`；启停、阈值（0~1）、Base URL/模型/Key 环境变量可编辑，Key 只写 `.env`。测试按钮走真实 `score`；脚本 `scripts/jev_score.py` 复用同一卡片配置。
 - **SoMark 域名**：本机 Key 在 `https://somark.cn/api/v1` 返回 code 0，在 `somark.ai` 返回 1107；默认/卡片使用 `.cn`，换账号时以 `/usage` 实测为准。
 - **页级并发**：未显式给 `--ocr-workers` 且 config 为 0 时，云端逐页引擎默认 2；本地、文档级、编排层默认 1。显式 CLI/Config 仍优先。
-- **本地 PaddleOCR**：`paddleocr` 从 `model_cards.json` 删除并加入 `removed_builtins`；`engines.paddleocr.enabled: false`；`fallback_order` 与 `_DEFAULT_FALLBACK_ORDER` 只剩 `xiaomi-ocr → rapid-ocr`。源码保留（C 级禁删）。
+- **本地 PaddleOCR**：`paddleocr` 从 `model_cards.json` 删除并加入 `removed_builtins`；`engines.paddleocr.enabled: false`。源码保留（C 级禁删）。`fallback_order` / `_DEFAULT_FALLBACK_ORDER` 现为 `somark-ocr → xiaomi-ocr → rapid-ocr`；其中 SoMark 是文档级前置替代，真正的逐页链仍是 `xiaomi-ocr → rapid-ocr`。
 
 ### 4. Validation & Error Matrix
 
