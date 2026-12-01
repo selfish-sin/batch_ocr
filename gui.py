@@ -440,8 +440,12 @@ def _is_unisound_async_endpoint(base_url, card=None):
     按地址判定而不是卡片 id：用户自建卡的 id 是 `custom_<ts>`，不可靠。
     官方接口是上传 → 建任务 → 轮询，没有同步 /layout_parsing（实测 404
     path error），所以连接测试不能套 MinerU 那套探针。
+
+    主机名判定复用 `core.engine_lanes.is_unisound_endpoint`，避免 GUI 与
+    自动分发池两处口径漂移（子串匹配会把 `unisound.com.example` 也算进来）。
     """
-    if "unisound.com" in str(base_url or "").lower():
+    from core.engine_lanes import is_unisound_endpoint
+    if is_unisound_endpoint(base_url):
         return True
     kind = ((card or {}).get("extra") or {}).get("ocr_api")
     return str(kind or "") == "unisound_async"
@@ -9901,14 +9905,15 @@ class BatchOCRGUI:
     def _test_unisound_async_card(self, card, api_key, base_url, model_id, dialog):
         """云知声 MaaS 异步文档解析探针：上传 → 建任务 → 轮询一次状态。
 
-        三步都按官方文档：`POST /files/upload`（purpose=ocr_async_input）→
-        `POST /files/parser/tasks` → `GET /files/parser/tasks/{task_id}`。
+        三步都按官方文档：`POST /v1/files/upload`（purpose=ocr_async_input）→
+        `POST /v1/files/parser/tasks` → `GET /v1/files/parser/tasks/{task_id}`。
         真实错误码直接翻译成人话（100105 = 模型未开通），不再笼统提示
         「检查 Base URL」（2026-11-29 实测：路径根本不存在时才是 100301）。
         """
         def _run():
             import requests as _req
             from core.engine_lanes import card_has_adapter
+            from core.unisound_async_adapter import endpoint_urls, normalize_model
 
             try:
                 from PIL import Image
@@ -9921,21 +9926,22 @@ class BatchOCRGUI:
                     False, card['name'], "Pillow 未安装，无法生成测试图", dialog))
                 return
 
-            root = _api_root(base_url)
-            # 模型 id 必须是账号开通的那个（本账号 u2-flash 可用，u2-ocr/u2 返回 100105）
-            model = (model_id or "u2-flash").strip() or "u2-flash"
+            # 与真实适配器同口径：/v1 由 endpoint_urls 统一补，探针不自己拼路径。
+            upload_url, task_url = endpoint_urls(base_url)
+            # 卡片写 U2-OCR 是权益名，适配器统一归一到账号可用的 u2-flash。
+            model = normalize_model(model_id)
             lines = [f"🔍 {card['name']} 连接测试（云知声异步文档解析）", ""]
-            lines.append(f"   上传: {root}/files/upload")
-            lines.append(f"   建任务: {root}/files/parser/tasks")
+            lines.append(f"   上传: {upload_url}")
+            lines.append(f"   建任务: {task_url}")
             lines.append(f"   模型: {model}")
             if not card_has_adapter(card.get("id"), card):
-                lines.append("   ⚠ 这张卡还没有绑定引擎（extra.engine），即使接口通也不能用于识别")
+                lines.append("   ⚠ 这张卡还没有绑定引擎（extra.engine 或云知声端点），即使接口通也不能用于识别")
             lines.append("")
             headers = {"Authorization": f"Bearer {api_key}"}
             ok = False
             try:
                 r = _req.post(
-                    f"{root}/files/upload", headers=headers,
+                    upload_url, headers=headers,
                     files={"file": ("probe.png", png, "image/png")},
                     data={"purpose": "ocr_async_input"},
                     timeout=60, proxies={"http": None, "https": None})
@@ -9957,7 +9963,7 @@ class BatchOCRGUI:
                     lines.append(f"① 上传成功：file_id={file_id}")
                     t0 = time.time()
                     r2 = _req.post(
-                        f"{root}/files/parser/tasks",
+                        task_url,
                         headers={**headers, "Content-Type": "application/json"},
                         json={"file_id": file_id, "model": model},
                         timeout=60, proxies={"http": None, "https": None})
@@ -9977,7 +9983,7 @@ class BatchOCRGUI:
                         lines.append(f"   task_id={task_id}")
                         # 只探一次状态：能读到 status 就说明查询链也通，
                         # 不必等整份文档解析完（测试图也在消耗额度）
-                        r3 = _req.get(f"{root}/files/parser/tasks/{task_id}",
+                        r3 = _req.get(f"{task_url}/{task_id}",
                                       headers=headers, timeout=60,
                                       proxies={"http": None, "https": None})
                         try:

@@ -1,12 +1,12 @@
 """自动分发引擎（core/auto_dispatch.py）与装配接线。
 
 锁三件事：
-1. 分派顺序：云端文档级按候选顺序依次尝试（当前配置只有 MinerU）；
+1. 分派顺序：云端文档级按候选顺序依次尝试（默认四家，另有自建云卡）；
 2. **只有 0 产出才换下一家** —— 部分成功换人等于整本重传第二家、双倍计费；
 3. 逐页路径不进本引擎（per_page_supported=False），由 router 的本地链接管。
 
-多候选场景用 ``backup-ocr`` 替身（当前配置里只有 mineru-ocr 一家云端，
-但编排层的「换下一家」逻辑仍须被锁住）。
+多候选场景用 ``backup-ocr`` 替身（默认配置已有多家，替身仍用于锁住
+「换下一家」逻辑，不依赖真实 Key）。
 """
 
 import os
@@ -302,6 +302,32 @@ class AutoDispatchWiringTests(unittest.TestCase):
         self.assertEqual(router.document_fallbacks, [])
         self.assertEqual([eid for eid, _ in router.primary.document_engines],
                          ["mineru"])
+
+    @patch("core.extra_engines.build_extra_engines")
+    @patch("main.RapidOCREngine", StubEngine)
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.XiaomiOCREngine", StubEngine)
+    def test_auto_card_registers_unisound_custom_card(self, build_extra):
+        """后期新增的云知声卡没写 extra.engine，也能按端点进自动分发池。"""
+        uni = StubDocEngine()
+        uni.engine_id = "unisound"
+        build_extra.return_value = {"unisound": uni}
+        cards = self._cards()
+        cards["visual_cards"].append({
+            "id": "custom_unisound", "name": "云知声",
+            "model_id": "U2-OCR", "base_url": "https://maas-api.unisound.com/v1",
+            "api_key": "", "api_key_env": "CARD_KEY_UNISOUND_PROBE", "extra": {},
+        })
+        config = {
+            "rapid": {"enabled": True}, "xiaomi": {"enabled": False},
+            "paddleocr": {"enabled": False},
+            "auto_dispatch": {"lane_order": ["custom_unisound"]},
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            router, _meta = main._create_ocr_router(config, cards)
+        self.assertEqual(router.primary_engine_id, "auto")
+        self.assertEqual([eid for eid, _ in router.primary.document_engines],
+                         ["unisound"])
 
     @patch("main.MinerUCloudEngine", StubDocEngine)
     @patch("main.PaddleOCREngine", StubEngine)

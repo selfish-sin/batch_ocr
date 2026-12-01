@@ -23,6 +23,7 @@ from concurrent.futures import (FIRST_COMPLETED, Future, ThreadPoolExecutor,
                                 as_completed, wait)
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -467,10 +468,13 @@ AUTO_POOL_ORDER = (
 )
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
+# 云知声（unisound）走「整份上传 → 建任务 → 按页回填」，同属文档级；
+# 自定义卡 id 靠 auto_is_document_level 的 card/engine 参数识别。
 AUTO_DOCUMENT_CARDS = (
     "mineru-ocr", "mineru",
     "paddleocr-vl-1.6", "paddleocr-vl",
     "somark-ocr", "somark",
+    "u2-ocr", "unisound",
 )
 
 # 有真实适配器的卡片 id = main._create_ocr_router 的 engine_map 里会出现的键。
@@ -496,19 +500,49 @@ ADAPTER_ENGINES = frozenset({
 })
 
 
-def card_engine_id(card) -> str:
-    """卡片声明的引擎 id：``extra.engine``（自建卡绑定用），没有则空串。"""
+def is_unisound_endpoint(base_url: Any) -> bool:
+    """Base URL 是否指向云知声 MaaS（按主机名判定，不做子串匹配）。
+
+    ``gw.corp/unisound.com``、``unisound.com.example`` 这类「路径或域名里恰好
+    出现 unisound.com」的地址不算，避免把别家网关误判成云知声。
+    """
+    text = str(base_url or "").strip()
+    if not text:
+        return False
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        host = (urlsplit(text).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "unisound.com" or host.endswith(".unisound.com")
+
+
+def card_engine_id(card: Any) -> str:
+    """卡片实际绑定的引擎 id：显式 ``extra.engine`` 优先，云知声按端点推断。
+
+    GUI 新增自建卡不会自动写 ``extra.engine``；只要 Base URL 指向 unisound.com
+    （或声明 ``extra.ocr_api=unisound_async``），就等价于绑定 ``unisound``，
+    否则「加了云知声卡仍进不了自动分发候选」。
+    """
     if not isinstance(card, dict):
         return ""
     extra = card.get("extra") or {}
-    return str(extra.get("engine") or "").strip()
+    bound = str(extra.get("engine") or "").strip()
+    if bound:
+        return bound
+    kind = str(extra.get("ocr_api") or "").strip().lower()
+    base = card.get("base_url") or extra.get("base_url") or ""
+    if kind == "unisound_async" or is_unisound_endpoint(base):
+        return "unisound"
+    return ""
 
 
 def card_has_adapter(card_id: str, card=None) -> bool:
     """该卡片是否有引擎适配器（能否真的拿来识别）。
 
-    ``card`` 可传卡片 dict：自建卡没有静态卡片 id，只能靠 ``extra.engine``
-    绑定到 ``ADAPTER_ENGINES`` 里已实现的引擎。
+    ``card`` 可传卡片 dict：自建卡没有静态卡片 id，靠 ``extra.engine`` 或
+    （云知声）端点推断绑定到 ``ADAPTER_ENGINES`` 里已实现的引擎。
     """
     cid = str(card_id or "").strip()
     if not cid:
@@ -518,7 +552,8 @@ def card_has_adapter(card_id: str, card=None) -> bool:
     return card_engine_id(card) in ADAPTER_ENGINES
 
 
-def primary_card_problem(card_id: str, built_ids) -> Tuple[str, str]:
+def primary_card_problem(card_id: str, built_ids,
+                         card: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
     """指定卡片能否当主引擎：``(问题类型, 说明)``，可解析时返回 ``("", "")``。
 
     两类问题要分开，处置完全不同：
@@ -526,12 +561,15 @@ def primary_card_problem(card_id: str, built_ids) -> Tuple[str, str]:
       以前会静默退回本地 PaddleOCR（界面/统计仍显示那张卡），必须启动即失败。
     - ``not_built``：有实现但这次没构建成功（缺 Key / 依赖缺失）。
       保留原降级行为，但调用方必须显式告警，不能让人以为在用那张卡。
+
+    ``card`` 传入卡片 dict 时按 ``extra.engine``/云知声端点判定绑定：
+    自建卡的 id 是 ``custom_<ts>``，只看 id 会误报「没有适配器」并整批启动失败。
     """
     cid = str(card_id or "").strip()
     built = {str(x) for x in (built_ids or [])}
     if not cid or cid in built or cid in ("auto-ocr", "auto"):
         return "", ""
-    if not card_has_adapter(cid):
+    if not card_has_adapter(cid, card):
         # 只列卡片 id（engine_map 里还有 engine_id 别名，列出来会让人更困惑）
         choices = sorted(x for x in built if x in ADAPTER_CARDS)
         return "no_adapter", (
@@ -553,13 +591,26 @@ _AUTO_SPEED_WEIGHT = {
 }
 
 
-def auto_is_document_level(card_id: str) -> bool:
-    return str(card_id or "").strip() in AUTO_DOCUMENT_CARDS
+def auto_is_document_level(card_id: str, card: Optional[Dict[str, Any]] = None,
+                           engine: Any = None) -> bool:
+    """该 lane 是否整份上传（文档级），从而不受逐页 300 页上限约束。
+
+    ``card``：自定义卡 id 先按端点归一成引擎 id（``custom_<ts>`` → unisound）；
+    ``engine``：路由层已构建的引擎实例，``document_level=True`` 即文档级——
+    新增文档级引擎不用再回来改这张表。
+    """
+    cid = str(card_id or "").strip()
+    if cid in AUTO_DOCUMENT_CARDS:
+        return True
+    if isinstance(card, dict) and card_engine_id(card) in AUTO_DOCUMENT_CARDS:
+        return True
+    return bool(getattr(engine, "document_level", False))
 
 
-def auto_lane_page_cap(card_id: str) -> int:
+def auto_lane_page_cap(card_id: str, card: Optional[Dict[str, Any]] = None,
+                       engine: Any = None) -> int:
     """该引擎能领多大页数的书。0 = 不限（文档级云）。"""
-    return 0 if auto_is_document_level(card_id) else AUTO_LANE_PAGE_CAP
+    return 0 if auto_is_document_level(card_id, card, engine) else AUTO_LANE_PAGE_CAP
 
 
 def auto_speed_weight(card_id: str) -> float:
@@ -599,12 +650,20 @@ def auto_pool_candidates(cards: Optional[Dict[str, Any]] = None) -> tuple[str, .
     GUI 过去只读 `AUTO_POOL_ORDER`，新加的 PaddleOCR-VL / SoMark 有适配器也
     显示不出来。这里按「有真实适配器 + 非退役 + 非本地/编排层」动态发现，
     自建卡靠 `extra.engine` 绑定时同样能被发现。
+
+    同一引擎只保留一张卡：引擎实例按引擎 id 建（`engine_map` 一个 id 一个实例），
+    两张卡绑到同一个 unisound 时，第二张会用第一张的 Key/账号跑、还会共用
+    提交账本，所以宁可只留第一张并告警，也不让 lane_order 选到它。
     """
     seq = list(AUTO_POOL_ORDER)
     seen = set(seq)
-    for card in ((cards or {}).get("visual_cards") or []):
-        if not isinstance(card, dict):
-            continue
+    visual = [c for c in ((cards or {}).get("visual_cards") or [])
+              if isinstance(c, dict)]
+    by_id = {str(c.get("id") or "").strip(): c for c in visual
+             if str(c.get("id") or "").strip()}
+    taken_engines = {
+        card_engine_id(by_id[cid]) or cid for cid in seq if cid in by_id}
+    for card in visual:
         cid = str(card.get("id") or "").strip()
         if not cid or cid in seen or cid in RETIRED_CARDS or cid in _ORCHESTRATOR_CARDS:
             continue
@@ -615,8 +674,14 @@ def auto_pool_candidates(cards: Optional[Dict[str, Any]] = None) -> tuple[str, .
             continue
         if not card_has_adapter(cid, card):
             continue
+        if engine_id in taken_engines:
+            logger.warning(
+                "自动分发：卡片 %s 与已有卡共用引擎 %s，只保留先出现的那张"
+                "（第二张的 Key/模型不会生效）", cid, engine_id)
+            continue
         seq.append(cid)
         seen.add(cid)
+        taken_engines.add(engine_id)
     return tuple(seq)
 
 

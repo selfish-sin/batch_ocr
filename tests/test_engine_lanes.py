@@ -12,7 +12,7 @@ from core.engine_lanes import (ADAPTER_CARDS, AUTO_LANE_PAGE_CAP, AUTO_POOL_ORDE
                                OutputPool, PauseController, WindowRegistry,
                                WindowStopped, assign_books_to_engines,
                                auto_card_ready, auto_lane_page_cap,
-                               auto_pool_cards, card_has_adapter,
+                               auto_pool_cards, card_engine_id, card_has_adapter,
                                group_files_by_card,
                                norm_file_key, primary_card_problem,
                                read_engine_manifest, read_engine_manifest_ex,
@@ -398,9 +398,45 @@ class CardAdapterTests(unittest.TestCase):
         self.assertTrue(card_has_adapter("custom_1795848732", bound))
         bogus = {"id": "custom_1", "extra": {"engine": "no-such-engine"}}
         self.assertFalse(card_has_adapter("custom_1", bogus))
+        # 2026-12-01：GUI 后期新增的云知声卡没写 extra.engine，按端点推断也要能进池。
+        us_card = {"id": "custom_1796122902", "model_id": "U2-OCR",
+                   "base_url": "https://maas-api.unisound.com/v1",
+                   "extra": {"qpm": 60}}
+        self.assertEqual(card_engine_id(us_card), "unisound")
+        self.assertTrue(card_has_adapter("custom_1796122902", us_card))
+        pool = auto_pool_cards(max_lanes=10, cards={"visual_cards": [us_card]})
+        self.assertIn("custom_1796122902", pool)
         self.assertTrue(card_has_adapter("u2-ocr"))
         self.assertTrue(card_has_adapter("deepseek-ocr"))
         self.assertTrue(card_has_adapter("auto-ocr"))
+        # 端点判定按主机名，不做子串匹配：别家网关/相似域名不能被误判。
+        self.assertEqual(card_engine_id(
+            {"base_url": "https://unisound.com.example/v1"}), "")
+        self.assertEqual(card_engine_id(
+            {"base_url": "https://gw.corp/unisound.com/v1"}), "")
+        self.assertEqual(card_engine_id(
+            {"base_url": "https://maas-api.unisound.com.cn/v1"}), "")
+        # 两张云知声卡共用同一个引擎实例：池里只留第一张，避免按错账号计费。
+        second = {"id": "custom_second", "model_id": "u2-med",
+                  "base_url": "https://maas-api.unisound.com/v1", "extra": {}}
+        dedup = auto_pool_cards(
+            max_lanes=10, cards={"visual_cards": [us_card, second]})
+        self.assertIn("custom_1796122902", dedup)
+        self.assertNotIn("custom_second", dedup)
+
+    def test_auto_lane_page_cap_knows_document_engines(self):
+        """云知声与自建云知声卡都是文档级：不吃逐页 300 页上限。"""
+        us_card = {"id": "custom_1796122902",
+                   "base_url": "https://maas-api.unisound.com/v1", "extra": {}}
+
+        class _Eng:
+            document_level = True
+
+        self.assertEqual(auto_lane_page_cap("u2-ocr"), 0)
+        self.assertEqual(auto_lane_page_cap("custom_1796122902", us_card), 0)
+        # 路由层已构建的引擎实例同样能判（新文档级引擎不用回来改静态表）
+        self.assertEqual(auto_lane_page_cap("custom_new", engine=_Eng()), 0)
+        self.assertEqual(auto_lane_page_cap("xf-ocr"), AUTO_LANE_PAGE_CAP)
 
     def test_primary_problem_distinguishes_causes(self):
         built = ["mineru-ocr", "deepseek-ocr"]
@@ -411,6 +447,11 @@ class CardAdapterTests(unittest.TestCase):
         self.assertEqual(primary_card_problem("mineru-ocr", built), ("", ""))
         # 编排层不靠 engine_map 注册
         self.assertEqual(primary_card_problem("auto-ocr", built), ("", ""))
+        # 端点绑定卡（缺 Key 尚未构建）：属 not_built，不能误报 no_adapter
+        us_card = {"id": "custom_1796122902",
+                   "base_url": "https://maas-api.unisound.com/v1", "extra": {}}
+        self.assertEqual(primary_card_problem("custom_1796122902", [], us_card)[0],
+                         "not_built")
 
 
 class AutoBookQueueTests(unittest.TestCase):

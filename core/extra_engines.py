@@ -19,6 +19,7 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
+from core.engine_lanes import card_engine_id
 from core.modelbest_ocr import ModelBestOCREngine
 from core.paddleocr_vl_cloud import (
     DEFAULT_BASE_URL as _PVL_BASE,
@@ -28,7 +29,7 @@ from core.paddleocr_vl_cloud import (
 from core.somark_cloud import DEFAULT_BASE_URL as _SM_BASE, SoMarkEngine
 from core.unisound_async_adapter import DEFAULT_BASE_URL as _US_BASE
 from core.unisound_async_adapter import DEFAULT_MODEL as _US_MODEL
-from core.unisound_async_adapter import UnisoundAsyncEngine
+from core.unisound_async_adapter import UnisoundAsyncEngine, normalize_model
 from core.openai_compat_ocr import OpenAICompatOCREngine
 
 logger = logging.getLogger(__name__)
@@ -45,14 +46,13 @@ def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _card_for_engine(cards: Optional[Dict[str, Any]], engine_id: str) -> Dict[str, Any]:
-    """找``extra.engine == engine_id``的卡片（自建卡靠它绑定引擎）。"""
+    """找绑定到 engine_id 的卡片（显式 extra.engine 或云知声端点推断）。"""
     if not isinstance(cards, dict):
         return {}
     for c in (cards.get("visual_cards") or []):
         if not isinstance(c, dict):
             continue
-        extra = c.get("extra") or {}
-        if str(extra.get("engine") or "").strip() == engine_id:
+        if card_engine_id(c) == engine_id:
             return c
     return {}
 
@@ -220,29 +220,62 @@ def build_extra_engines(cfg: Dict[str, Any],
                 logger.error("SoMark 构建失败: %s", exc, exc_info=True)
 
     # ── 云知声异步文档解析（u2-flash，文档级）──
-    # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。模型 id 必须是账号
-    # 开通的那个：本账号 u2-flash 可用，u2-ocr/u2 返回 100105（未开通）。
+    # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。卡片写 U2-OCR 是权益名，
+    # API model 由适配器归一到 u2-flash；base_url 尾段 /v1 也由适配器去掉。
     us_cfg = engines_cfg.get("unisound") or {}
     if isinstance(us_cfg, dict) and us_cfg.get("enabled", True):
-        env_name = us_cfg.get("api_key_env") or "U2OCR_API_KEY"
+        card = _card_for_engine(cards, "unisound")
+        extra = (card.get("extra") or {}) if isinstance(card, dict) else {}
+        _us_bound = [c for c in ((cards or {}).get("visual_cards") or [])
+                     if isinstance(c, dict) and card_engine_id(c) == "unisound"]
+        if len(_us_bound) > 1:
+            # 引擎实例按引擎 id 只有一个：多张卡时只有第一张的 Key/模型生效，
+            # 说清楚比让用户在 lane_order 里选到第二张、却按第一张账号计费好。
+            logger.warning(
+                "检测到 %d 张云知声卡，只有 %s 生效（其余卡共用一个引擎实例）",
+                len(_us_bound), card.get("id"))
+        card_env = str(card.get("api_key_env") or extra.get("api_key_env")
+                       or "").strip()
+        fallback_env = str(us_cfg.get("api_key_env") or "U2OCR_API_KEY").strip() \
+            or "U2OCR_API_KEY"
+        env_name = card_env or fallback_env
         api_key = (os.getenv(env_name) or "").strip()
+        if not api_key and fallback_env != env_name:
+            # 卡片声明了变量但 .env 里没填：回落共享变量，别让「配了 Key 却不构建」
+            api_key = (os.getenv(fallback_env) or "").strip()
+            if api_key:
+                logger.info("Unisound 卡片变量 %s 为空，回落 %s",
+                            env_name, fallback_env)
+                env_name = fallback_env
         if not api_key:
             logger.info("Unisound 文档解析未配置 %s，跳过", env_name)
         else:
-            card = _card_for_engine(cards, "unisound")
+            raw_model = (card.get("model_id") or extra.get("model")
+                         or us_cfg.get("model") or _US_MODEL)
+            if normalize_model(raw_model) != str(raw_model).strip():
+                logger.info("Unisound 卡片模型 %s 归一为 %s（账号实测只有 u2-flash 可建任务）",
+                            raw_model, normalize_model(raw_model))
+            rpm_raw = extra.get("rpm")
+            if rpm_raw in (None, ""):
+                rpm_raw = extra.get("qpm")
+            if rpm_raw in (None, ""):
+                rpm_raw = us_cfg.get("rpm", 20)
             try:
                 out["unisound"] = UnisoundAsyncEngine(
                     api_key=api_key,
                     api_key_env=env_name,
-                    base_url=(card.get("base_url") or us_cfg.get("base_url")
-                              or _US_BASE),
-                    model=(card.get("model_id") or (card.get("extra") or {}).get("model")
-                           or us_cfg.get("model") or _US_MODEL),
-                    chunk_pages=int(us_cfg.get("chunk_pages", 100) or 100),
-                    rpm=float(us_cfg.get("rpm", 20) or 20),
-                    request_timeout=float(us_cfg.get("request_timeout", 60) or 60),
-                    task_timeout=float(us_cfg.get("task_timeout", 600) or 600),
-                    poll_interval=float(us_cfg.get("poll_interval", 3) or 3),
+                    base_url=(card.get("base_url") or extra.get("base_url")
+                              or us_cfg.get("base_url") or _US_BASE),
+                    model=raw_model,
+                    chunk_pages=int(extra.get("chunk_pages")
+                                    or us_cfg.get("chunk_pages", 100) or 100),
+                    rpm=float(rpm_raw or 20),
+                    request_timeout=float(extra.get("request_timeout")
+                                          or us_cfg.get("request_timeout", 60) or 60),
+                    task_timeout=float(extra.get("task_timeout")
+                                       or us_cfg.get("task_timeout", 600) or 600),
+                    poll_interval=float(extra.get("poll_interval")
+                                        or us_cfg.get("poll_interval", 3) or 3),
                     cancel_check=cancel_check,
                 )
             except Exception as exc:

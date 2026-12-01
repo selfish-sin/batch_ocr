@@ -2,6 +2,7 @@
 
 from unittest.mock import Mock, patch
 
+import pytest
 from PIL import Image
 
 from core.extra_engines import _card_override, build_extra_engines
@@ -59,6 +60,54 @@ def test_new_document_engines_skip_without_keys(monkeypatch):
     })
     assert "paddleocr-vl" not in engines
     assert "somark" not in engines
+
+
+def test_unisound_custom_card_endpoint_binding(monkeypatch):
+    """后期新增卡没写 extra.engine 也要能构建：端点/模型归一，Key 读卡片 env。"""
+    monkeypatch.setenv("CARD_KEY_UNISOUND_PROBE", "k-custom")
+    cards = {"visual_cards": [{
+        "id": "custom_unisound", "name": "云知声",
+        "model_id": "U2-OCR",
+        "base_url": "https://maas-api.unisound.com/v1",
+        "api_key": "", "api_key_env": "CARD_KEY_UNISOUND_PROBE",
+        "extra": {"qpm": 60},
+    }]}
+    engines = build_extra_engines({}, cards=cards)
+    eng = engines["unisound"]
+    assert eng.api_key == "k-custom"
+    assert eng.api_key_env == "CARD_KEY_UNISOUND_PROBE"
+    assert eng.model == "u2-flash"
+    assert eng.client.base_url == "https://maas-api.unisound.com"
+    # 卡片里的 QPM 必须真的接到限速器上（别只认 rpm 键名）
+    assert eng.limiter.interval == pytest.approx(60.0 / 60)
+
+
+def test_unisound_card_env_falls_back_to_shared_key(monkeypatch):
+    """卡片声明的变量在 .env 里为空时回落 U2OCR_API_KEY，不能静默不构建。"""
+    monkeypatch.delenv("CARD_KEY_UNISOUND_EMPTY", raising=False)
+    monkeypatch.setenv("U2OCR_API_KEY", "k-shared")
+    cards = {"visual_cards": [{
+        "id": "custom_unisound2", "model_id": "U2-OCR",
+        "base_url": "https://maas-api.unisound.com/v1",
+        "api_key": "", "api_key_env": "CARD_KEY_UNISOUND_EMPTY",
+        "extra": {},
+    }]}
+    eng = build_extra_engines({}, cards=cards)["unisound"]
+    assert eng.api_key == "k-shared"
+    assert eng.api_key_env == "U2OCR_API_KEY"
+
+
+def test_non_unisound_card_not_inferred_as_unisound(monkeypatch):
+    """只有端点/ocr_api 命中才推断 unisound，普通自建卡不能被误绑。"""
+    monkeypatch.setenv("CARD_KEY_PLAIN", "k-plain")
+    monkeypatch.delenv("U2OCR_API_KEY", raising=False)
+    cards = {"visual_cards": [{
+        "id": "custom_plain", "model_id": "some-model",
+        "base_url": "https://api.example.com/v1",
+        "api_key": "", "api_key_env": "CARD_KEY_PLAIN", "extra": {},
+    }]}
+    # 普通卡不会被当成云知声卡取 Key：共享变量为空时不应构建出 unisound。
+    assert "unisound" not in build_extra_engines({}, cards=cards)
 
 
 def test_disabled_engine_not_built(monkeypatch):

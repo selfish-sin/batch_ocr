@@ -151,3 +151,17 @@ def test_quota_error_cools_down_engine():
     assert eng.available() is True
     eng._mark_failure("quota_error")
     assert eng.available() is False
+
+
+def test_endpoint_urls_keep_v1_prefix():
+    """GUI 探针与适配器同口径：卡片写 /v1 不能变成 /v1/v1 或丢掉 /v1。
+
+    2026-12-01：探针曾自己拼 `root + '/files/upload'`，把 /v1 剥掉后必得
+    100301 path error，让一张配置正确的卡在界面上「测试失败」。
+    """
+    upload, task = ua.endpoint_urls("https://maas-api.unisound.com/v1")
+    assert upload == "https://maas-api.unisound.com/v1/files/upload"
+    assert task == "https://maas-api.unisound.com/v1/files/parser/tasks"
+    upload2, task2 = ua.endpoint_urls("https://maas-api.unisound.com")
+    assert upload2 == upload
+    assert task2 == task

@@ -9,8 +9,9 @@
 4. 取 ``json_file_url``：**块列表**，每块带 ``page_number``，块内 ``content`` 是
    段落/表格条目 → 按页聚合成 markdown
 
-★模型 id 是 ``u2-flash``（本账号有权限）；``u2-ocr`` / ``u2`` 返回
-``100105 no model ... permission``，按「账号没开通」处理，不要反复重试。
+★模型 id 是 ``u2-flash``（本账号有权限）；``u2-ocr`` / ``u2``（含卡片写的
+``U2-OCR``）返回 ``100105 no model ... permission``，统一由 ``normalize_model``
+归一到 u2-flash，不要反复重试。
 ★JSON 的 ``page_number`` 是**本次上传文件内**的页码（1 基），所以按页取子集
 上传时要自己映射回原书页号（见 ``ocr_document``）。
 """
@@ -35,7 +36,43 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://maas-api.unisound.com"
 DEFAULT_MODEL = "u2-flash"      # 实测本账号可用；u2-ocr/u2 无权限
 UPLOAD_PATH = "/v1/files/upload"
+
+
+def normalize_base_url(base_url: str) -> str:
+    """把卡片里的 OpenAI 风格 `/v1` 收敛成适配器根地址。
+
+    适配器自己拼 `/v1/files/...`；卡片若填 `https://maas-api.unisound.com/v1`
+    会变成 `/v1/v1/...`（100301 path error），这里统一去掉尾段 `/v1`。
+    """
+    text = str(base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+    if text.endswith("/v1"):
+        text = text[:-3]
+    return text or DEFAULT_BASE_URL
+
+
+def normalize_model(model: str) -> str:
+    """U2-OCR 是订阅权益名；异步解析接口真正接受的 model 是 u2-flash。
+
+    2026-12-01 实测 `/v1/models` 只列 u2-flash / u2-med / u2-radimed，
+    写 U2-OCR 建任务会返回 100105（模型未开通）。
+    """
+    text = str(model or DEFAULT_MODEL).strip()
+    if text.lower() in {"u2-ocr", "u2", "u2_ocr"}:
+        return DEFAULT_MODEL
+    return text or DEFAULT_MODEL
+
 TASK_PATH = "/v1/files/parser/tasks"
+
+
+def endpoint_urls(base_url: str) -> Tuple[str, str]:
+    """``(上传, 建任务)`` 的绝对 URL。
+
+    GUI「测试」探针必须走这个函数，不能自己拼 ``root + '/files/upload'``：
+    适配器自己带 ``/v1``，探针少一段会得到 100301 path error，把一张正确的
+    卡误判成「地址填错」。
+    """
+    root = normalize_base_url(base_url)
+    return root + UPLOAD_PATH, root + TASK_PATH
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
 
@@ -120,8 +157,8 @@ class UnisoundAsyncClient:
                  task_timeout: float = 600.0, poll_interval: float = 3.0,
                  cancel_check=None):
         self.api_key = (api_key or "").strip()
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
-        self.model = (model or DEFAULT_MODEL).strip()
+        self.base_url = normalize_base_url(base_url)
+        self.model = normalize_model(model)
         self.request_timeout = max(5.0, float(request_timeout or 60.0))
         self.task_timeout = max(30.0, float(task_timeout or 600.0))
         self.poll_interval = max(1.0, float(poll_interval or 3.0))
@@ -282,7 +319,7 @@ class UnisoundAsyncEngine:
                  poll_interval: float = 3.0, cancel_check=None):
         self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
         self.api_key_env = api_key_env
-        self.model = (model or DEFAULT_MODEL).strip()
+        self.model = normalize_model(model)
         self.chunk_pages = max(1, int(chunk_pages or 100))
         self.client = UnisoundAsyncClient(
             api_key=self.api_key, base_url=base_url, model=self.model,

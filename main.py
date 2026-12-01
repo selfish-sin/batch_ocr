@@ -174,7 +174,8 @@ from tqdm import tqdm
 from core.env_loader import load_env; load_env()
 from core.database import Database
 from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
-                               auto_lane_page_cap, card_has_adapter,
+                               auto_lane_page_cap, card_engine_id,
+                               card_has_adapter,
                                group_files_by_card,
                                norm_file_key, primary_card_problem,
                                read_engine_manifest_ex,
@@ -2537,7 +2538,7 @@ def run_auto_lanes(db, routers, groups, queue, lane_cards, output_dir, *,
                     preview=preview, show_progress=preview, **kwargs)
                 with results_lock:
                     results.extend(part)
-            cap = auto_lane_page_cap(card_id)
+            cap = auto_lane_page_cap(card_id, engine=getattr(ocr, "primary", None))
             while True:
                 # 引擎当下不可用（缺 Key / 冷却 / 熔断）就别领书：领了也会被
                 # 路由甩给本地兜底，一本 300 页逐页跑成几十页的龟速，看起来
@@ -2671,18 +2672,22 @@ def _book_page_counts(files) -> dict:
     return counts
 
 
-def _print_auto_dynamic_plan(files, counts, pool):
+def _print_auto_dynamic_plan(files, counts, pool, cards=None):
     """打印动态取书方案：哪几家并行、各自能领多大的书。
 
     不再逐本打印归属——书是运行中才被领走的（跑完一本领下一本），
     开跑前写死「某本 → 某家」反而是错的。
     """
-    from core.engine_lanes import (AUTO_LANE_PAGE_CAP, auto_is_document_level)
+    from core.engine_lanes import AUTO_LANE_PAGE_CAP, auto_lane_page_cap
 
+    by_id = {str(c.get("id") or "").strip(): c
+             for c in ((cards or {}).get("visual_cards") or [])
+             if isinstance(c, dict)}
     caps = []
     for cid in pool:
-        caps.append(f"{cid}（不限）" if auto_is_document_level(cid)
-                    else f"{cid}（≤{AUTO_LANE_PAGE_CAP} 页）")
+        cap = auto_lane_page_cap(cid, by_id.get(str(cid).strip()))
+        caps.append(f"{cid}（不限）" if cap == 0
+                    else f"{cid}（≤{cap} 页）")
     print(f"\n[*] 自动分发：{len(pool)} 条 lane 动态取书，谁空谁领本", flush=True)
     print(f"    {' / '.join(caps)}", flush=True)
     big = sum(1 for p in files if int(counts.get(p, 1) or 1) > AUTO_LANE_PAGE_CAP)
@@ -3216,6 +3221,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             "deepseek": "deepseek-ocr",
             "paddleocr-vl": "paddleocr-vl-1.6",
             "somark": "somark-ocr",
+            "unisound": "u2-ocr",
         }
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,
@@ -3230,11 +3236,11 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             _card_key = _extra_card_keys.get(_eid)
             if _card_key:
                 engine_map[_card_key] = (_eid, _eng)
-        # 自建卡（custom_<ts>）靠 extra.engine 绑定：卡片 id 是本机生成的，
-        # 没法写进静态映射表，按声明把该卡注册成对应的引擎。
+        # 自建卡（custom_<ts>）靠 extra.engine 或云知声端点推断绑定：卡片 id 是本机生成的，
+        # 没法写进静态映射表，按实际引擎把该卡注册进 engine_map。
         _bound = {}
         for _c in (cards or {}).get("visual_cards", []) or []:
-            _eng = ((_c.get("extra") or {}).get("engine") or "").strip()
+            _eng = card_engine_id(_c)
             if _eng and _eng in engine_map and _c.get("id"):
                 engine_map[str(_c["id"])] = engine_map[_eng]
                 _bound[str(_c["id"])] = _eng
@@ -3248,7 +3254,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     # --- Resolve primary ---
     primary = None
     primary_id = "none"
-    _card_problem, _card_reason = primary_card_problem(card_id, engine_map)
+    _card_problem, _card_reason = primary_card_problem(card_id, engine_map, card)
     if _card_problem == "no_adapter":
         # 指定了一张「只存在卡片、没有适配器」的卡（如自建 u2-ocr）：
         # 旧行为是静默退回本地 PaddleOCR，界面与统计还顶着那张卡的名字
@@ -3284,6 +3290,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             "mineru": "mineru-ocr",
             "paddleocr-vl": "paddleocr-vl-1.6",
             "somark": "somark-ocr",
+            "u2-ocr": "unisound",
         }
         _auto_docs: list[tuple[str, Any]] = []
         for _cid in _auto_order:
@@ -3931,7 +3938,7 @@ def main():
             print(f"   自动分发: 统计页数（{len(files)} 本）...", flush=True)
             auto_counts = _book_page_counts(files)
             auto_dynamic = True
-            _print_auto_dynamic_plan(files, auto_counts, auto_pool)
+            _print_auto_dynamic_plan(files, auto_counts, auto_pool, cards=cards)
 
     # 批次维度落库 + 按书选模型解析：识别开始前先把本批文件登记好（add_file 幂等），
     # 这样 --list-batches / GUI 批次面板在跑第一页前就能看到本批总量。
