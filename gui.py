@@ -355,8 +355,8 @@ def _auto_lane_count():
 #   ocr_workers    = 单个文件内同时识别几页（main.py --ocr-workers，仅本地逐页引擎）
 _CONC_PRESETS = (
     {"label": "自动分发（推荐）", "cloud_inflight": 2, "workers": 4,
-     "ocr_workers": 1,
-     "hint": "各家云各跑一本（谁先跑完谁领下一本），每家最多 2 个任务在飞"},
+     "ocr_workers": 2,
+     "hint": "各家云各跑一本（谁先跑完谁领下一本），逐页云单本内 2 页并行"},
     {"label": "最稳（一收一出）", "cloud_inflight": 1, "workers": 1,
      "ocr_workers": 1,
      "hint": "同一账号前一个任务返回结果才传下一个，一次只跑 1 本"},
@@ -2245,7 +2245,7 @@ class BatchOCRGUI:
         self.workers_spin.grid(row=2, column=1, sticky="we")
         _conc_hint_label(2, "同时跑几本书 · 自动分发时 = 几条 lane")
 
-        # 旋钮 3：单页识别并发（只对本地逐页引擎生效）
+        # 旋钮 3：单文件内页级识别并发（云端逐页默认 2，本地/文档级仍为 1）
         _conc_label(3, "单页并发")
         self.ocr_workers_spin = tk.Spinbox(
             conc, from_=1, to=8, width=4, textvariable=self.ocr_workers_var,
@@ -2255,7 +2255,7 @@ class BatchOCRGUI:
         )
         self.ocr_workers_spin.grid(row=3, column=1, sticky="we")
         self._ocr_workers_hint = _conc_hint_label(
-            3, "单文件内同时识别几页 · 仅本地引擎生效")
+            3, "单文件内同时识别几页 · 云端逐页默认 2")
         # 四行定高：左卡也是四行，两边逐行对齐。
         for _r in range(4):
             conc.rowconfigure(_r, minsize=30)

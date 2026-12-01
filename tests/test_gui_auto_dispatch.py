@@ -58,15 +58,16 @@ def test_save_reports_missing_keys(tmp_path, monkeypatch):
 
 
 def test_auto_dispatch_active_splits_stale_ids():
-    """没有适配器的卡（自建卡/已下线卡）必须被拆出去，不能算参与分发。
+    """没有适配器或已退出自动池的卡都必须被拆出去。
 
-    这类卡写进 lane_order 后 main.py 查不到适配器，会静默退回本地 PaddleOCR，
+    这类卡写进 lane_order 后 main.py 查不到可用适配器，会静默退回本地 PaddleOCR，
     还顶着那张卡的名字记账——界面必须显式标成无效项。
+    2026-12-01 起 DeepSeek 也退出自动池（卡片保留手动可选），算无效项。
     """
     active, inert = gui._auto_dispatch_active(
         ["mineru-ocr", "custom_1795848732", "deepseek-ocr", "paddle-cloud"])
-    assert active == ["mineru-ocr", "deepseek-ocr"]
-    assert inert == ["custom_1795848732", "paddle-cloud"]
+    assert active == ["mineru-ocr"]
+    assert inert == ["custom_1795848732", "deepseek-ocr", "paddle-cloud"]
 
 
 def test_auto_lane_count_ignores_stale_entries(tmp_path, monkeypatch):

@@ -2025,6 +2025,24 @@ def _run_output_target(db, filepath, force, formats, target):
 # ═══════════════════════════════════════════════════════════
 #  批量工作流
 # ═══════════════════════════════════════════════════════════
+
+
+def default_ocr_workers_for_primary(primary_engine_id, primary_engine=None) -> int:
+    """未显式配置时的页级并发默认值。
+
+    云端逐页引擎（xf / deepseek / modelbest）默认 2；本地引擎、文档级云、
+    编排层都保持 1。判据只看 ``primary_engine_id`` 与真实 engine_id 文本，
+    不另维护一张「哪些卡是云」的名单（名单会和卡片池漂移）。
+    """
+    parts = [str(primary_engine_id or ""),
+             str(getattr(primary_engine, "engine_id", "") or "")]
+    ids = " ".join(p for p in parts if p).lower()
+    if not ids:
+        return 1
+    local_or_single = ("xiaomi", "paddle", "rapid", "mineru", "auto", "unisound", "u2")
+    return 1 if any(key in ids for key in local_or_single) else 2
+
+
 # 无历史样本时的每页耗时默认值（秒）：MinerU 实测 8 页 20.6s≈2.6s/页，
 # 本地 xiaomi 热 2.7s/页、paddle 冷启 8~82s，再加出书阶段，取保守 6s/页。
 DEFAULT_SEC_PER_PAGE = 6.0
@@ -3914,12 +3932,10 @@ def main():
         if cfg_ocr_workers > 0:
             effective_ocr_workers = cfg_ocr_workers
         else:
-            # 未配置时：Rapid 可 2；PaddleOCR / Xiaomi 共享 worker 保持 1
-            # （Xiaomi 适配器内部 _ocr_lock 已串行化请求，多 worker 无收益）
-            if ocr.primary_engine_id == "rapid":
-                effective_ocr_workers = 2
-            else:
-                effective_ocr_workers = 1
+            # 未配置时：云端逐页引擎 2 页并发（rpm=60，实测远未跑满）；
+            # 本地引擎、文档级云与编排层保持 1（后者由 requires_single_worker 再兜一道）。
+            effective_ocr_workers = default_ocr_workers_for_primary(
+                ocr.primary_engine_id, getattr(ocr, "primary", None))
 
     # 预渲染上限：CLI > config.yaml > 自动(ocr_workers × 2)
     if args.max_inflight is not None:

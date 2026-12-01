@@ -15,11 +15,20 @@ from main import run_workflow
 
 
 def _make_recognize_mock(fail_file):
-    """run_recognize 替身：对 fail_file 抛错（模拟前置段 DB 异常），其余正常返回。"""
+    """run_recognize 替身：对 fail_file 抛错，其余写 1 页 done 后正常返回。
+
+    0 页门禁已把「识别 0 页」判成失败；这里的成功替身必须真的落一页，
+    否则测的是失败路径，而不是「一本书抛错不影响其他书」。
+    """
     def fake_run_recognize(db, ocr, filepath, output_dir, **kw):
         if filepath == fail_file:
             raise RuntimeError("database is locked")
-        return 1, [], {"pages": 0, "engine": "mock", "time": "0s"}
+        fr = db.add_file(filepath)
+        fid = fr["id"]
+        db.add_page(fid, 1)
+        db.update_page_ocr(fid, 1, "done", text="mock", md_text="",
+                           confidence=1.0, engine="mock", words=[])
+        return fid, [], {"pages": 1, "engine": "mock", "time": "0s"}
     return fake_run_recognize
 
 
