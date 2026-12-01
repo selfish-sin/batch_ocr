@@ -149,8 +149,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 
 ### 1. Scope / Trigger
 
-- 修改 DeepSeek/ModelBest 自动分发、逐页并发默认值、识别 0 页门禁、文档级适配器（PaddleOCR-VL / SoMark）或 Jev 判分时读本节。
-- 目标：避免「整本 0 页却进生成阶段」「DeepSeek 复读拖成最慢 lane」，并让新文档级引擎只做手动卡。
+- 修改自动分发池（含新增云卡）、逐页并发默认值、识别 0 页门禁、文档级适配器（PaddleOCR-VL / SoMark）或 Jev 判分时读本节。
+- 目标：避免「整本 0 页却进生成阶段」「DeepSeek 复读拖成最慢 lane」，并让新文档级引擎能按 `lane_order` 进入自动分发池。
 
 ### 2. Signatures
 
@@ -163,6 +163,7 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - `JevJudgeClient.score(image, text, category="text", threshold=None) -> dict`
 - `JevJudgeClient.score_best(image, candidates, category="text") -> dict`
 - `core.ocr_judge.judge_settings(cards) -> dict` / `build_judge_client(cards, api_key_env=None)`
+- `core.engine_lanes.auto_pool_candidates(cards=None) -> tuple[str, ...]` / `auto_pool_cards(order=None, max_lanes=4, cards=None) -> List[str]`
 - `model_cards.json -> judge_cards[]`：`id/name/base_url/model_id/api_key_env/enabled/extra.threshold/extra.category`
 
 ### 3. Contracts
@@ -170,8 +171,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - **DeepSeek 退化**：`finish_reason` 为 `length` 或 `stop` 时都先调 `is_degenerate_output`；命中返回 `error_type="degenerate_output"`，不再报 `output_truncated`。`degenerate_output` 计入 `quality_fails`，**不增加** `fail_count`。
 - **整本降级**：router 在本书内累计 3 页 `degenerate_output` 后置 `book_demoted=True`；后续页跳过主引擎，返回 `primary_error_type="book_demoted"`。`run_recognize` 在书开始、正常结束、异常结束都调 `clear_book_demotion()`；成功页会清零连续退化计数。
 - **0 页门禁**：`run_workflow.do` 在 `run_recognize` 返回且无 `fatal_error` 后查 `db.get_done_pages(fid)`；为空则标 `error`、写日志、跳过 output（同步与 `output_pool` 分支都适用）。
-- **自动分发池**：`AUTO_POOL_ORDER` / `lane_order` 只允许 `mineru-ocr`、`xf-ocr`；`modelbest-ocr`、`deepseek-ocr` 在 `RETIRED_CARDS` 中，旧配置也无法拉回。DeepSeek 与 ModelBest 卡片均已删除，不再补回。
-- **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` **绝不进** `AUTO_POOL_ORDER` / `lane_order`。SoMark 例外：按用户要求进入 `fallback_order` 第一项，装配成 router 的 `early_document_fallbacks`（小米前整批救援），不进 `_fallbacks` 逐页链；PaddleOCR-VL 仍只手动。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
+- **自动分发池**：默认 `AUTO_POOL_ORDER` = `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`；`auto_pool_candidates()` 按「有真实适配器 + 非退役 + 非本地/编排层」动态发现新增云卡。`lane_order` 是 GUI 与 `main._create_ocr_router` 的唯一生效源，`document_order` 仅旧配置兼容；`modelbest-ocr`、`deepseek-ocr` 仍在 `RETIRED_CARDS` 中硬过滤，旧配置也无法拉回。DeepSeek 与 ModelBest 卡片均已删除，不再补回。
+- **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` 默认进 `AUTO_POOL_ORDER` / `lane_order`，可在 GUI 自动分发池勾选/排序；SoMark 另按用户要求进入 `fallback_order` 第一项，装配成 router 的 `early_document_fallbacks`（小米前整批救援），不进 `_fallbacks` 逐页链。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
 - **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
 - **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
 - **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
@@ -189,7 +190,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 | 下一本书开始 | `clear_book_demotion` 清位，主引擎重新获得机会 |
 | 识别 0 done 页 | 文件标 error，消息含「识别阶段 0 页产出」，不调 `run_output` |
 | 旧 lane_order 含 modelbest/deepseek | `auto_pool_cards` / `ready_auto_pool` 过滤掉 |
-| 手动选 `paddleocr-vl-1.6` / `somark-ocr` | 走文档级分支；不进入自动池 |
+| 手动选 `paddleocr-vl-1.6` / `somark-ocr` | 走文档级分支；写入 `lane_order` 时也可进入自动分发池 |
+| GUI 编辑分发池勾选新增云卡并保存 | `config.yaml.lane_order` 生效；`AutoDispatchEngine` 与 GUI 摘要同顺序显示；缺 Key/冷却的运行期跳过 |
 | SoMark 返回 page_num=0 | 映射到块内第一页 |
 | SoMark 返回 1108/1123 | `quota_error`，不静默降级 |
 | Jev 收到 2200×3000 整页图 | 客户端拒绝，不发请求 |

@@ -55,13 +55,15 @@ SoMark 先只回文本。
 - `model_cards.json` 增加两张 `visual_cards`（`builtin: true`）：
   `paddleocr-vl-1.6`、`somark-ocr`；`api_key` 恒空串，只写 `api_key_env`。
 - `core/engine_lanes.py`：`ADAPTER_CARDS` / `ADAPTER_ENGINES` 加入两个 id；
-  **不进** `AUTO_POOL_ORDER` / `lane_order`（手动选卡）。
+  初版不进自动池，2026-12-01 晚追加后默认进 `AUTO_POOL_ORDER` / `lane_order`
+  （GUI 可勾选/排序，`document_order` 仅旧配置兼容）。
 - `core/extra_engines.py`：按 `engines.paddleocr_vl` / `engines.somark` 构建；
   卡片 `extra.engine` 覆盖 model/base_url。
 - `main._create_ocr_router`：把 `paddleocr-vl-1.6` / `somark-ocr` 映射到对应引擎，
   并注册进 `engine_map`；`available=False` 时启动日志明确提示。
 - `config.yaml`：新增两个 `enabled: true` 的段，`document_level: true` 注释；
-  `lane_order` 不动（12-01 提速任务已改为 mineru/xf）。
+  `lane_order` 更新为 `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`，
+  `document_order` 仅作旧配置兼容。
 
 ## 5. Jev 块级判分
 

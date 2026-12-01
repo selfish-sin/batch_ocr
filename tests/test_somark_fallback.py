@@ -1,7 +1,8 @@
 """SoMark 作为 Xiaomi 前置云端替代的链路回归（2026-12-01 用户要求）。
 
-约束：SoMark 不进自动分发池，只进 fallback_order；文档级引擎不能进 router
-的逐页链，所以 router 必须暂缓 xiaomi/rapid，由 main 先整批救援失败页。
+约束：SoMark 既进默认自动分发池，也进 fallback_order 作 Xiaomi 前置替代；
+文档级引擎不能进 router 的逐页链，所以 router 必须暂缓 xiaomi/rapid，
+由 main 先整批救援失败页。
 """
 
 from pathlib import Path

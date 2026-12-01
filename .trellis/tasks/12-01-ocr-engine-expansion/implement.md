@@ -92,33 +92,45 @@ python scripts/jev_score.py --selftest
 ```
 - 结果：真实 API 自测通过，详见 `research/jev-block-probe.md`。
 
-## 阶段 5：真实样本验收
+## 阶段 5：真实样本验收（自动分发池口径见阶段 8）
 
 - [ ] 5.1 PaddleOCR-VL：一本 25 页样本端到端，记录耗时/页数/重试次数。
       - 已做 3 页冒烟（22s，含 1 次 500 重试）与第 10 页（727 字）；25 页整本未跑。
 - [ ] 5.2 SoMark：一本 ≤300 页样本，抽查首尾页号与内容。
       - 已做 3 页冒烟（53.5s，页号 1/2/3 正确）；≤300 页整本未跑。
-- [ ] 5.3 PaddleOCR-VL 仅手动下拉；SoMark 不进自动池但按用户要求进入 `fallback_order`，确认 `动态取书` 仍是 mineru/xf。
-      - 代码层已保证不进 `AUTO_POOL_ORDER` / `lane_order`；GUI 下拉待最终人工确认。
+- [x] 5.3 自动分发池支持新增云卡（2026-12-01 晚用户追加，覆盖初版「仅手动」约束）：`lane_order` 默认 `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`，GUI 编辑器动态发现候选；`document_order` 仅旧配置兼容。Tk 列表实测四项全可选，定向 75 passed。
 
 ## 阶段 7：SoMark 作为 Xiaomi 前置替代（2026-12-01 用户追加）
 
-- [x] 7.1 `config.yaml` / `main._DEFAULT_FALLBACK_ORDER` 改为 `somark-ocr → xiaomi-ocr → rapid-ocr`；短键名归一化补 `somark`，自动分发池不变。
+- [x] 7.1 `config.yaml` / `main._DEFAULT_FALLBACK_ORDER` 改为 `somark-ocr → xiaomi-ocr → rapid-ocr`；短键名归一化补 `somark`，自动分发池随后在阶段 8 扩展为四卡。
 - [x] 7.2 `OCREngineRouter` 新增 `early_document_fallback`：有这条链时 router 暂缓 xiaomi/rapid 逐页链，标记 `early_document_fallback_needed` 且 `local_chain_failed=False`；线程镜像与 usage/submission 收集同步带上前置链。
 - [x] 7.3 `main.run_recognize` 先调 SoMark 整批救援剩余失败页，再回落到本地逐页链，MinerU 仍排最后；`_rescue_with_document_fallback` 抽 `chain/phase` 复用同一逻辑，避免重复上传。
 - [x] 7.4 `tests/test_somark_fallback.py` 锁住默认顺序、router 暂缓本地链、显式前置救援链与 `_create_ocr_router` 装配；提交 `4e1124d`。
+
+## 阶段 8：自动分发池支持新增云卡（2026-12-01 晚用户追加）
+
+- [x] 8.1 `core/engine_lanes.py`：`AUTO_POOL_ORDER` / `AUTO_DOCUMENT_CARDS` 加入
+      `paddleocr-vl-1.6` / `somark-ocr`；新增 `auto_pool_candidates(cards)` 按
+      「有适配器 + 非退役 + 非本地/编排层」动态发现新增云卡；Key env 映射补齐。
+- [x] 8.2 `gui.py::_auto_pool_adapters/_auto_dispatch_active` 接收当前 `cards`；
+      编辑器与只读摘要都走动态候选，新增云卡可勾选并正确显示。
+- [x] 8.3 `main._create_ocr_router` 以 `auto_dispatch.lane_order` 为唯一生效源，
+      `document_order` 仅旧配置兼容；补 `paddleocr-vl` / `somark` 别名。
+- [x] 8.4 `config.yaml` 默认 `lane_order` 扩为四家；提交 `19579d3`。
+      验证：定向 `75 passed`；Tk 列表实测四卡（`mineru-ocr`、
+      `paddleocr-vl-1.6`、`somark-ocr`、`xf-ocr`）；全量 `1129 passed`。
 
 ## 阶段 6：收尾
 
 - [x] 6.1 `trellis-update-spec`：把「Jev 只能块级」「飞桨随机 500 要分块重试」
       「SoMark 页号 0 基」写进 `runtime-regression-contracts.md`。
-- [x] 6.2 回写 `CONTEXT.md`：新引擎、卡片、Key 位置、坑点编号（坑点 88/89）。
+- [x] 6.2 回写 `CONTEXT.md`：新引擎、卡片、Key 位置、坑点编号（坑点 88/89/90）；自动分发池口径按 `19579d3` 更新。
 - [x] 6.3 按工作流 3.4 批量确认后提交，不 push（`8fa701d` / `0dd4c49`）。
 
 ## 验证结果（2026-12-01）
 
-- 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）。
-- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）→ `1121 passed`（独立「决策」页签）→ `1122 passed, 3 skipped, 63 subtests passed`（SoMark 前置替代后；3 skipped 为既有 Tk 环境跳过；Quick VERIFY OK）。
+- 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）；自动分发修复后 `75 passed`（`test_engine_lanes` / `test_gui_auto_dispatch` / `test_auto_dispatch` / `test_somark_fallback`）。
+- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）→ `1121 passed`（独立「决策」页签）→ `1122 passed, 3 skipped, 63 subtests passed`（SoMark 前置替代后；3 skipped 为既有 Tk 环境跳过）→ `1129 passed, 7 warnings, 63 subtests passed`（自动分发池修复后；Quick VERIFY OK）。
 - Tk 冒烟：真实窗口截图确认「决策」页签首屏可见 Jev 卡片、启用、阈值、编辑、测试；模型页「打开决策页」入口存在。
 - 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05。
 - 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。

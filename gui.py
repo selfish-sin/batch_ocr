@@ -1235,7 +1235,7 @@ def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=Fa
 
 
 def cloud_quota_text(usage, mineru_cap=MINERU_DAILY_FILE_CAP):
-    """剩余两家云引擎的当日额度，一行展示。
+    """MinerU 与讯飞的当日额度，一行展示（仅这两家有可展示口径）。
 
     单位不同（MinerU 份 / 讯飞 页），逐段带名字写，绝不做总和。
     返回 (text, level)，level∈{ok, warn, full}，与 mineru_quota_text 同口径。
@@ -7749,7 +7749,7 @@ class BatchOCRGUI:
             return "未配置（自动分发不可用）"
         text = f"参与引擎（顺序即优先级）：{' → '.join(active)}　·　最多同时 {lanes} 本"
         # main.py 按 max_lanes 截断（多探一家只作故障备份）：写清楚哪几家真会分书，
-        # 否则用户看到 4 家「参与」而实际只有前 2 家在跑。
+        # 否则用户看到多家「参与」而实际只有前 max_lanes 家在跑。
         if lanes >= 1 and len(active) > lanes:
             text += f"\n（前 {lanes} 家实际分书，后面的只作故障备份）"
         elif lanes == 0:

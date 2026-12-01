@@ -3022,12 +3022,13 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     档位：
       高 = MinerU（云端文档级，可选卡 mineru-ocr）
       本 = Xiaomi-OCR-0（llama.cpp 本地，09-30 接入；10-08 GLM-OCR 退役后为本地首选）
-      中 = 经典 PaddleOCR（本地，非 VL）
+      中 = （空档）经典 PaddleOCR 已于 2026-12-01 下线
       低 = RapidOCR 兜底
     本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代；
     GLM-OCR 因额度耗尽于 2026-10-08 退役（适配器与卡片已删，回滚见 git 历史）。
-    PaddleOCR-VL / SoMark 是 2026-12-01 新增的**文档级手动卡**，不进自动池。
-    Fallback 顺序：Xiaomi-OCR-0 → Rapid（文档级引擎不进 fallback），
+    PaddleOCR-VL / SoMark 是 2026-12-01 新增的文档级云卡，可手动选，也可经
+    `auto_dispatch.lane_order` 进自动池（`document_order` 仅旧配置兼容）。
+    Fallback 顺序：SoMark 前置文档替代 → Xiaomi-OCR-0 → Rapid → MinerU 后置，
     顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)

@@ -2,9 +2,10 @@
 
 ## Goal
 
-在不影响现有自动分发（mineru + xf）的前提下，增加两个可手动选择的云端文档级引擎
+在不影响现有自动分发的前提下，增加两个云端文档级引擎
 （PaddleOCR-VL AI Studio、SoMark），下线本机 PaddleOCR，并验证 MiniCPM-OCR-Jev
-作为 OCR 质量判分器的可行用法。
+作为 OCR 质量判分器的可行用法。初版只做手动选卡；2026-12-01 晚按用户追加要求，
+两张新卡也进入自动分发池并可在 GUI 勾选/排序。
 
 ## Background（2026-12-01 实测）
 
@@ -23,7 +24,7 @@
 - `POST /api/v1/parse/sync` 或 `/parse/async` + `/parse/async_check`。
 - 返回 `outputs.json.pages[]`，每页带 `page_num`（0 基）、`blocks`、`bbox`。
 - 限制：单请求 ≤300 页 / ≤200MB，QPS 4；免费 500 页/日、2000 页/月，付费 $0.015/页。
-- 用户决定：只做手动选卡，不进自动分发。
+- 初版用户决定：只做手动选卡；2026-12-01 晚追加要求：新加云卡必须能在自动分发池勾选，现已落地。
 
 ### 本地 PaddleOCR
 
@@ -53,14 +54,14 @@
   指数退避；429 按提示退避；成功块不重跑。
 - 结果按 `layoutParsingResults` 顺序映射回块内页号；写库走现有逐页回填路径。
 - Token 只从 `.env` 的 `PADDLE_AISTUDIO_TOKEN` 读取，绝不进 `model_cards.json`。
-- 卡片 `paddleocr-vl-1.6` 只在手动下拉出现，不进 `lane_order` / `AUTO_POOL_ORDER`。
+- 卡片 `paddleocr-vl-1.6` 初版只手动；2026-12-01 晚追加后默认进 `AUTO_POOL_ORDER` / `lane_order`，可在 GUI 勾选/排序。
 
 ### R2 SoMark 手动卡（必须）
 
 - 新增文档级适配器 `core/somark_cloud.py`：同步优先、超时/大文件走异步。
 - `pages[].page_num + 1` 映射到原书页号；blocks 拼成该页 markdown。
 - 单块 ≤300 页切分；QPS 4 闸门；免费额度用尽（1108/1123）时明确报错，不静默降级。
-- 卡片 `somark-ocr` 不进自动分发；2026-12-01 用户追加：作为 Xiaomi 的前置云端替代写进 `fallback_order` 第一项，走文档级前置救援，不进 router 逐页链。
+- 卡片 `somark-ocr` 初版不进自动分发；2026-12-01 晚追加：默认进 `AUTO_POOL_ORDER` / `lane_order`，同时作为 Xiaomi 的前置云端替代写进 `fallback_order` 第一项，走文档级前置救援，不进 router 逐页链。
 
 ### R3 本地 PaddleOCR 下线（必须）
 
@@ -87,8 +88,8 @@
 
 ## Non-goals
 
-- 不把新引擎加入自动分发（用户明确手动选卡）。
-- 不改现有 mineru/xf 路由。
+- 不把新引擎加入自动分发：**初版约束，已于 2026-12-01 晚被用户追加要求覆盖**；新卡现可进池。
+- 不改现有 mineru/xf 引擎实现本身；仅扩展自动分发池与装配顺序。
 - 不删除 git 跟踪的适配器源码。
 - 不做 OXR 本地部署。
 
@@ -101,3 +102,4 @@
 - [ ] Jev：脚本对正确块给高分、对 `}}}` 给低分；整页调用被拒绝。
 - [ ] 现有 `tests/` 全绿。
 - [ ] `CONTEXT.md` 与相关 spec 回写新引擎与坑点。
+- [x] 自动分发池：GUI 勾选项含 MinerU / PaddleOCR-VL / SoMark / 讯飞；`lane_order` 为生效源，定向 `75 passed`、全量 `1129 passed`。

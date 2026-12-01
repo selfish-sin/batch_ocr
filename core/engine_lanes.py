@@ -444,13 +444,14 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 两本同时跑。同一账号仍由 DocumentWindow 保证一次一本（并发的是不同引擎，
 # 不是同一账号的多个上传）。
 
-# 默认引擎池：**2 家云**（2026-12-01 吞吐止损后）。
+# 默认引擎池：**4 家云**（2026-12-01 晚新增 PaddleOCR-VL / SoMark 后）。
 #
 # 语义（用户原话）：「不同的账号、不同的模型本身互相隔离 → 云之间实质并行，
 # 但每一家内部严格一收一出」。并发单位是**书**：每条 lane 各领一本，
 # 谁先跑完谁领下一本（AutoBookQueue），同一家云同时只有一本在跑。
 #
-# 顺位 = 质量优先：MinerU（文档级，表格最好）→ 讯飞（逐页，限免）。
+# 顺位 = 质量/成本优先：MinerU（文档级，表格最好）→ PaddleOCR-VL（文档级）
+# → SoMark（文档级，也可作 Xiaomi 前置救援）→ 讯飞（逐页，限免）。
 # ★ModelBest（modelbest-ocr）2026-12-01 下线：历史 0 页产出，领走整本却在
 #   识别阶段静默 0 页，最后在生成阶段才报「page_blocks 为空」。
 # ★DeepSeek（deepseek-ocr）同日退出自动分发：正常页很快，但密页退化成 `}}}`，
