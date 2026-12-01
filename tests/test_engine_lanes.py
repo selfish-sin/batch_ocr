@@ -359,6 +359,13 @@ class CardAdapterTests(unittest.TestCase):
         self.assertTrue(set(AUTO_POOL_ORDER) <= ADAPTER_CARDS,
                         "自动分发池里的卡必须有适配器，否则会静默跑本地")
 
+    def test_new_document_cards_are_manual_only(self):
+        """PaddleOCR-VL / SoMark 有适配器，但绝不进自动分发池。"""
+        for cid in ("paddleocr-vl-1.6", "somark-ocr"):
+            self.assertTrue(card_has_adapter(cid))
+            self.assertNotIn(cid, AUTO_POOL_ORDER)
+            self.assertNotIn(cid, auto_pool_cards(max_lanes=10))
+
     def test_custom_card_adapter_binding(self):
         """自建卡靠 ``extra.engine`` 绑定；没绑定就算没适配器（2026-11-29 u2-ocr）。"""
         self.assertFalse(card_has_adapter("custom_1795848732"))

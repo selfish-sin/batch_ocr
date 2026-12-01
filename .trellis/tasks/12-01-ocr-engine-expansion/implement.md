@@ -8,47 +8,57 @@
 - [ ] 0.1 `.env` 写入/更新：`PADDLE_AISTUDIO_TOKEN`、`SOMARK_API_KEY`；
       校验 `MODELBEST_API_KEY` 对新 Key `sk-live-...` 是否有效（`GET /v1/models`，
       只打「是否含 MiniCPM-OCR-Jev」，不打印 Key）。
-- [ ] 0.2 确认 `.env` 被 git 忽略：`git check-ignore .env`。
+      - 2026-12-01 复核：`.env` 有 `MODELBEST_API_KEY` / `SILICONFLOW_EVAL_KEY`；
+        `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY` **未配置**，真实样本验收因此阻塞。
+- [x] 0.2 确认 `.env` 被 git 忽略：`git check-ignore .env`。
 - [ ] 0.3 提示用户：飞桨 Token 已在对话中暴露，建议控制台重置后再写入。
+      - 本次未写入任何暴露 Token；需用户重置后自行填入 `.env`。
 
 ## 阶段 1：PaddleOCR-VL 适配器
 
-- [ ] 1.1 新建 `core/paddleocr_vl_cloud.py`：
+- [x] 1.1 新建 `core/paddleocr_vl_cloud.py`：
       `document_level=True`、`per_page_supported=False`、`requires_single_worker=True`、
       `ocr_document(filepath, page_nums, assets_dir=None)`；
       25 页切块、失败重提 5 次（2/4/8/16/32s）、429 冷却、页映射、usage。
-- [ ] 1.2 `core/extra_engines.py` 构建；`main._create_ocr_router` 注册
+- [x] 1.2 `core/extra_engines.py` 构建；`main._create_ocr_router` 注册
       `paddleocr-vl-1.6` → `paddleocr-vl`；`available=False` 时启动日志说明。
-- [ ] 1.3 `model_cards.json` 加卡片（`api_key:""`, `api_key_env:"PADDLE_AISTUDIO_TOKEN"`）；
+- [x] 1.3 `model_cards.json` 加卡片（`api_key:""`, `api_key_env:"PADDLE_AISTUDIO_TOKEN"`）；
       `config.yaml` 加 `engines.paddleocr_vl` 段。
-- [ ] 1.4 `tests/test_paddleocr_vl_cloud.py`：切块、失败重试、页映射、无 Token 跳过。
+- [x] 1.4 `tests/test_paddleocr_vl_cloud.py`：切块、失败重试、页映射、无 Token 跳过。
 
 验证：
 ```bash
 python -m pytest tests/test_paddleocr_vl_cloud.py -q
 python main.py --help
 ```
+- 结果：`7 passed`；路由接入用例通过。
+- 未做：真实 25 页样本（缺 `PADDLE_AISTUDIO_TOKEN`）。
 
 ## 阶段 2：SoMark 适配器
 
-- [ ] 2.1 新建 `core/somark_cloud.py`：sync 优先、超时走 async；
+- [x] 2.1 新建 `core/somark_cloud.py`：sync 优先、超时走 async；
       `pages[].page_num + 1`；blocks 拼 md（table=html、formula=latex）；
       300 页切块、QPS 4 闸门、1108/1123 明确报错、usage。
-- [ ] 2.2 注册卡片 `somark-ocr` + `config.yaml engines.somark` + `engine_map`。
-- [ ] 2.3 `tests/test_somark_cloud.py`：0 基映射、blocks 拼接、额度错误、切块。
+- [x] 2.2 注册卡片 `somark-ocr` + `config.yaml engines.somark` + `engine_map`。
+- [x] 2.3 `tests/test_somark_cloud.py`：0 基映射、blocks 拼接、额度错误、切块。
 
 验证：
 ```bash
 python -m pytest tests/test_somark_cloud.py -q
 ```
+- 结果：`6 passed`。
+- 未做：真实 ≤300 页样本（缺 `SOMARK_API_KEY`）。
 
 ## 阶段 3：本地 PaddleOCR 下线（破坏性，执行前再确认一次）
 
-- [ ] 3.1 `model_cards.json` 的 `removed_builtins` 加 `"paddleocr"`；
-      `config.yaml fallback_order` 去掉 `paddleocr`。
+- [x] 3.1 `model_cards.json` 删除 `paddleocr` 卡片并把 `"paddleocr"` 加入
+      `removed_builtins`；`config.yaml fallback_order` 改为 `["xiaomi-ocr", "rapid-ocr"]`，
+      `engines.paddleocr.enabled: false`；`main._DEFAULT_FALLBACK_ORDER` 同步。
 - [ ] 3.2 查进程无 `paddleocr_worker`，把 `C:\Users\21886\.paddlex\official_models`
       移入回收站（`mavis-trash.cmd`）；记录删除前后大小。
-- [ ] 3.3 启动 GUI/CLI 冒烟：卡片列表无 PaddleOCR，兜底链为 xiaomi → rapid。
+      - 已确认无 worker；缓存 357MB 仍在。用户批准后调用 Windows 回收站 API 被安全策略
+        拦截（`Add-Type` 禁止），未绕过，未删除。
+- [x] 3.3 启动 GUI/CLI 冒烟：卡片列表无 PaddleOCR，兜底链为 xiaomi → rapid。
 
 验证：
 ```bash
@@ -58,28 +68,39 @@ python main.py --help
 
 ## 阶段 4：Jev 块级判分试验
 
-- [ ] 4.1 新建 `scripts/jev_score.py`：
+- [x] 4.1 新建 `scripts/jev_score.py`：
       `--pdf --page --bbox --text-file/--text --category text|formula|table`；
       `--json` 批量（≤64）；整页尺寸请求直接拒绝。
-- [ ] 4.2 `--selftest`：合成块图 + 正确文本 → prob_yes ≥ 0.9；
-      错误文本/`}}}` → ≤ 0.1；整页调用 → 拒绝。
+- [x] 4.2 `--selftest`：合成块图 + 正确文本 → prob_yes ≥ 0.9；
+      错误文本/`}}}` → ≤0.1；整页调用 → 拒绝。
 - [ ] 4.3 用第 10/30 页真实块的截图各跑一次，把结果写进
       `research/jev-block-probe.md` 的验证段。
+      - 本次用合成块图做真实 API 自测（正确 0.9975 / 错误 2.26e-05 / 整页拒绝）；
+        第 10/30 页真实块截图未跑（需从 PDF 裁剪，本轮未做）。
 
 验证：
 ```bash
 python scripts/jev_score.py --selftest
 ```
+- 结果：真实 API 自测通过，详见 `research/jev-block-probe.md`。
 
 ## 阶段 5：真实样本验收
 
 - [ ] 5.1 PaddleOCR-VL：一本 25 页样本端到端，记录耗时/页数/重试次数。
 - [ ] 5.2 SoMark：一本 ≤300 页样本，抽查首尾页号与内容。
 - [ ] 5.3 两者都只在手动下拉选，确认 `动态取书` 仍是 mineru/xf。
+      - 代码层已保证不进 `AUTO_POOL_ORDER` / `lane_order`；真实下拉待有 Key 后确认。
 
 ## 阶段 6：收尾
 
-- [ ] 6.1 `trellis-update-spec`：把「Jev 只能块级」「飞桨随机 500 要分块重试」
+- [x] 6.1 `trellis-update-spec`：把「Jev 只能块级」「飞桨随机 500 要分块重试」
       「SoMark 页号 0 基」写进 `runtime-regression-contracts.md`。
-- [ ] 6.2 回写 `CONTEXT.md`：新引擎、卡片、Key 位置、坑点编号。
+- [x] 6.2 回写 `CONTEXT.md`：新引擎、卡片、Key 位置、坑点编号（坑点 88/89）。
 - [ ] 6.3 按工作流 3.4 批量确认后提交，不 push。
+
+## 验证结果（2026-12-01）
+
+- 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）。
+- 全量：`1116 passed, 63 subtests passed`（2026-12-01，最终代码）。
+- 真实：Jev 自测通过；PaddleOCR-VL / SoMark 真实样本因缺 Key 未跑。
+- 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。

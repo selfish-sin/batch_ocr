@@ -3,9 +3,9 @@
 
 ocr:
   engines:
-    # 中层默认：经典 PaddleOCR（PP-OCRv5 mobile，非 VL）
+    # 本地经典 PaddleOCR 已于 2026-12-01 下线（保留源码，卡片从 GUI 移除）。
     paddleocr:
-      enabled: true
+      enabled: false
     rapid:
       enabled: true                  # 低档兜底
       confidence_threshold: 0.0
@@ -68,13 +68,35 @@ ocr:
       model: "MiniCPM-OCR-1.0"
       rpm: 60
       request_timeout: 60
+    # ── 文档级云端手动卡（2026-12-01）：不进 lane_order / AUTO_POOL_ORDER ──
+    paddleocr_vl:
+      enabled: true
+      api_key_env: PADDLE_AISTUDIO_TOKEN
+      base_url: "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+      model: "PaddleOCR-VL-1.6"
+      chunk_pages: 25
+      request_timeout: 60
+      task_timeout: 1800
+      poll_interval: 5
+      max_retries: 5
+    somark:
+      enabled: true
+      api_key_env: SOMARK_API_KEY
+      base_url: "https://somark.ai/api/v1"
+      chunk_pages: 300
+      request_timeout: 120
+      task_timeout: 900
+      poll_interval: 4
+      async_over_bytes: 104857600
+      qps: 4
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）
       # 旧的 hunyuan.enabled 配置键已退役；若仍存在会被忽略（引擎已从链路移除）
     # 逐页 fallback 链顺序（卡片 id；文档级引擎 mineru-ocr 只能当主引擎，不进此链）
     # GLM-OCR 已于 2026-10-08 因额度耗尽退役；残留的 glm 配置键会被忽略
-    fallback_order: ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
+    # 本地 PaddleOCR 已下线（2026-12-01）：兜底链只保留 xiaomi → rapid。
+    fallback_order: ["xiaomi-ocr", "rapid-ocr"]
     # 自动分发（auto-ocr 卡）：书级在**云端文档级**引擎之间分派，只有 0 产出才换下一家
     # （部分成功换人 = 整本重传第二家、双倍计费）；某家不可用/冷却/额度耗尽自动跳过。
     # 2026-11-26 起云端文档级只剩 MinerU（按份计费 5,000 份/天、表格质量最好）。
@@ -134,7 +156,7 @@ ocr:
 
 batch:
   max_workers: 1
-  ocr_workers: 0                     # 0=自动（Rapid→2，PaddleOCR/Xiaomi→1）
+  ocr_workers: 0                     # 0=自动（云端逐页→2，本地/文档级→1）
   file_filter:
     extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"]
     min_size: 0

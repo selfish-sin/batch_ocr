@@ -184,7 +184,7 @@ class AssemblyOrderTests(unittest.TestCase):
     @patch("main.PaddleOCREngine", _Stub)
     @patch("main.XiaomiOCREngine", _Stub)
     @patch("main.RapidOCREngine", _Stub)
-    def test_xiaomi_before_paddle_in_default_chain(self):
+    def test_default_chain_has_xiaomi_without_retired_paddle(self):
         config = {
             "rapid": {"enabled": True},
             "paddleocr": {"enabled": True},
@@ -197,13 +197,12 @@ class AssemblyOrderTests(unittest.TestCase):
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
         self.assertIn("xiaomi", ids)
-        self.assertIn("paddleocr", ids)
-        self.assertLess(ids.index("xiaomi"), ids.index("paddleocr"))
+        self.assertNotIn("paddleocr", ids, "PaddleOCR 已于 2026-12-01 下线")
 
     @patch("main.PaddleOCREngine", _Stub)
     @patch("main.XiaomiOCREngine", _Stub)
     @patch("main.RapidOCREngine", _Stub)
-    def test_xiaomi_disabled_falls_back_to_old_chain(self):
+    def test_xiaomi_disabled_leaves_only_rapid_primary(self):
         config = {
             "rapid": {"enabled": True},
             "paddleocr": {"enabled": True},
@@ -216,7 +215,7 @@ class AssemblyOrderTests(unittest.TestCase):
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
         self.assertNotIn("xiaomi", ids)
-        self.assertEqual(ids, ["paddleocr"])
+        self.assertEqual(ids, [], "默认链只剩 xiaomi/rapid；rapid 是主引擎时链为空")
 
     def test_dpi_recommendation(self):
         eng = HunyuanOCREngine(port=_free_port(), auto_start=False)

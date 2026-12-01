@@ -257,8 +257,8 @@ class MainEngineSelectionTests(unittest.TestCase):
         del config["fallback_order"]
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["xiaomi", "paddleocr"],
-                         "默认顺序：xiaomi → paddle（10-08 GLM-OCR 退役后 Xiaomi-OCR-0 为首选）")
+        self.assertEqual(ids, ["xiaomi"],
+                         "默认顺序：xiaomi → rapid；paddle 已于 2026-12-01 下线")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.XiaomiOCREngine", StubEngine)
@@ -289,7 +289,7 @@ class MainEngineSelectionTests(unittest.TestCase):
         config["xiaomi"] = {"enabled": True}
         router, _meta = main._create_ocr_router(config, cards)
         ids = [eid for eid, _ in router._fallbacks]
-        self.assertEqual(ids, ["xiaomi", "paddleocr"], "非法 fallback_order 回退默认链")
+        self.assertEqual(ids, ["xiaomi"], "非法 fallback_order 回退默认链（paddle 已下线）")
 
     @patch("main.PaddleOCREngine", StubEngine)
     @patch("main.XiaomiOCREngine", StubEngine)
@@ -424,6 +424,31 @@ class WarmupScopeTests(unittest.TestCase):
 
     def test_none_router_is_noop(self):
         main._warmup_local_engines(None)
+
+
+def test_new_document_cards_route_as_primary(monkeypatch):
+    monkeypatch.setenv("PADDLE_AISTUDIO_TOKEN", "paddle-token")
+    monkeypatch.setenv("SOMARK_API_KEY", "somark-key")
+    config = {
+        "rapid": {"enabled": False},
+        "paddleocr": {"enabled": False},
+        "xiaomi": {"enabled": False},
+        "mineru": {"enabled": False},
+        "paddleocr_vl": {"enabled": True},
+        "somark": {"enabled": True},
+    }
+    cards = {
+        "slots": {"ocr": "paddleocr-vl-1.6"},
+        "visual_cards": [
+            {"id": "paddleocr-vl-1.6", "model_id": "PaddleOCR-VL-1.6",
+             "extra": {}},
+            {"id": "somark-ocr", "extra": {}},
+        ],
+    }
+    router, _meta = main._create_ocr_router(config, cards)
+    assert router.primary_engine_id == "paddleocr-vl"
+    assert router.primary.document_level is True
+    assert router.primary.chunk_pages == 25
 
 
 if __name__ == "__main__":

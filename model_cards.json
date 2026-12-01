@@ -9,7 +9,7 @@
       "provider": "编排层",
       "type": "visual",
       "builtin": true,
-      "note": "不选引擎：按书自动分派 MinerU 云；失败页走本地 xiaomi→paddle→rapid",
+      "note": "不选引擎：按书自动分派 MinerU 云；失败页走本地 xiaomi→rapid",
       "extra": {
         "auto_dispatch": true,
         "document_order": [
@@ -33,26 +33,6 @@
         "startup_timeout": 120,
         "request_timeout": 600,
         "output_format": "md"
-      }
-    },
-    {
-      "id": "paddleocr",
-      "name": "PaddleOCR（中层 / Markdown）",
-      "provider": "本地引擎",
-      "type": "visual",
-      "model_id": "PP-OCRv5_mobile",
-      "is_local": true,
-      "builtin": true,
-      "extra": {
-        "client_python": "D:\\projects\\batch_ocr\\vendor\\runtime\\paddle-venv\\Scripts\\python.exe",
-        "det_model": "PP-OCRv5_mobile_det",
-        "rec_model": "PP-OCRv5_mobile_rec",
-        "lang": "ch",
-        "auto_start": true,
-        "startup_timeout": 180,
-        "request_timeout": 120,
-        "output_format": "md",
-        "target_sec_per_page": 3
       }
     },
     {
@@ -130,9 +110,44 @@
         "qpm": 60
       },
       "base_url": "https://api.siliconflow.cn/v1/chat/completions"
+    },
+    {
+      "id": "paddleocr-vl-1.6",
+      "name": "PaddleOCR-VL 1.6（飞桨 AI Studio / 文档级）",
+      "provider": "飞桨 AI Studio",
+      "type": "visual",
+      "model_id": "PaddleOCR-VL-1.6",
+      "api_key": "",
+      "builtin": true,
+      "note": "手动选卡 · 25 页切块 · 服务端随机 500 自动重试；Token 只存 .env",
+      "extra": {
+        "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+        "api_key_env": "PADDLE_AISTUDIO_TOKEN",
+        "chunk_pages": 25
+      },
+      "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+    },
+    {
+      "id": "somark-ocr",
+      "name": "SoMark（文档级 / 手动）",
+      "provider": "SoMark",
+      "type": "visual",
+      "model_id": "document-parse",
+      "api_key": "",
+      "builtin": true,
+      "note": "手动选卡 · ≤300 页切块 · 页号 0 基已映射 · 免费 500 页/日",
+      "extra": {
+        "base_url": "https://somark.ai/api/v1",
+        "api_key_env": "SOMARK_API_KEY",
+        "chunk_pages": 300
+      },
+      "base_url": "https://somark.ai/api/v1"
     }
   ],
   "text_cards": [],
+  "removed_builtins": [
+    "paddleocr"
+  ],
   "struct_cards": {
     "layers": [
       {

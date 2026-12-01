@@ -39,6 +39,10 @@ def test_env_names_from_static_map_and_card_declaration():
     assert f._card_env_names(
         {"id": "deepseek-ocr", "extra": {"api_key_env": "SILICONFLOW_EVAL_KEY"}}) == (
         "SILICONFLOW_EVAL_KEY",)
+    # 新增文档级手动卡：GUI 保存的 Key 必须落到适配器读取的变量
+    assert f._card_env_names({"id": "paddleocr-vl-1.6"}) == (
+        "PADDLE_AISTUDIO_TOKEN",)
+    assert f._card_env_names({"id": "somark-ocr"}) == ("SOMARK_API_KEY",)
     # 都没有 → 空
     assert f._card_env_names({"id": "custom_2"}) == ()
 

@@ -20,6 +20,12 @@ import os
 from typing import Any, Dict, Optional
 
 from core.modelbest_ocr import ModelBestOCREngine
+from core.paddleocr_vl_cloud import (
+    DEFAULT_BASE_URL as _PVL_BASE,
+    DEFAULT_MODEL as _PVL_MODEL,
+    PaddleVLEngine,
+)
+from core.somark_cloud import DEFAULT_BASE_URL as _SM_BASE, SoMarkEngine
 from core.unisound_async_adapter import DEFAULT_BASE_URL as _US_BASE
 from core.unisound_async_adapter import DEFAULT_MODEL as _US_MODEL
 from core.unisound_async_adapter import UnisoundAsyncEngine
@@ -156,6 +162,62 @@ def build_extra_engines(cfg: Dict[str, Any],
                 )
             except Exception as exc:
                 logger.error("DeepSeek-OCR 构建失败: %s", exc, exc_info=True)
+
+    # ── PaddleOCR-VL AI Studio（文档级，手动选卡；Token 只从 .env 读）──
+    pvl_cfg = engines_cfg.get("paddleocr_vl") or {}
+    if isinstance(pvl_cfg, dict) and pvl_cfg and pvl_cfg.get("enabled", True):
+        env_name = pvl_cfg.get("api_key_env") or "PADDLE_AISTUDIO_TOKEN"
+        token = (os.getenv(env_name) or "").strip()
+        if not token:
+            logger.info("PaddleOCR-VL 未配置 %s，跳过", env_name)
+        else:
+            ov = _card_override(cards, "paddleocr-vl-1.6")
+            try:
+                out["paddleocr-vl"] = PaddleVLEngine(
+                    token=token,
+                    token_env=env_name,
+                    base_url=ov.get("base_url") or pvl_cfg.get("base_url") or _PVL_BASE,
+                    model=ov.get("model") or pvl_cfg.get("model") or _PVL_MODEL,
+                    chunk_pages=int(pvl_cfg.get("chunk_pages", 25) or 25),
+                    request_timeout=float(
+                        ov.get("request_timeout")
+                        or pvl_cfg.get("request_timeout", 60) or 60),
+                    task_timeout=float(pvl_cfg.get("task_timeout", 1800) or 1800),
+                    poll_interval=float(pvl_cfg.get("poll_interval", 5) or 5),
+                    max_retries=int(pvl_cfg.get("max_retries", 5) or 5),
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                logger.error("PaddleOCR-VL 构建失败: %s", exc, exc_info=True)
+
+    # ── SoMark 文档解析（手动选卡；同步优先，超时走异步）──
+    sm_cfg = engines_cfg.get("somark") or {}
+    if isinstance(sm_cfg, dict) and sm_cfg and sm_cfg.get("enabled", True):
+        env_name = sm_cfg.get("api_key_env") or "SOMARK_API_KEY"
+        api_key = (os.getenv(env_name) or "").strip()
+        if not api_key:
+            logger.info("SoMark 未配置 %s，跳过", env_name)
+        else:
+            ov = _card_override(cards, "somark-ocr")
+            try:
+                out["somark"] = SoMarkEngine(
+                    api_key=api_key,
+                    api_key_env=env_name,
+                    base_url=ov.get("base_url") or sm_cfg.get("base_url") or _SM_BASE,
+                    chunk_pages=int(sm_cfg.get("chunk_pages", 300) or 300),
+                    request_timeout=float(
+                        ov.get("request_timeout")
+                        or sm_cfg.get("request_timeout", 120) or 120),
+                    task_timeout=float(sm_cfg.get("task_timeout", 900) or 900),
+                    poll_interval=float(sm_cfg.get("poll_interval", 4) or 4),
+                    async_over_bytes=int(
+                        sm_cfg.get("async_over_bytes", 100 * 1024 * 1024)
+                        or 100 * 1024 * 1024),
+                    qps=float(sm_cfg.get("qps", 4) or 4),
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                logger.error("SoMark 构建失败: %s", exc, exc_info=True)
 
     # ── 云知声异步文档解析（u2-flash，文档级）──
     # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。模型 id 必须是账号

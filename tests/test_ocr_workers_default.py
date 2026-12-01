@@ -15,7 +15,7 @@ class OcrWorkersDefaultTests(unittest.TestCase):
 
     def test_local_document_and_auto_lanes_stay_at_one(self):
         for pid in ("xiaomi-ocr", "paddleocr", "rapid", "mineru-ocr",
-                    "auto-ocr", "u2-ocr"):
+                    "auto-ocr", "u2-ocr", "paddleocr-vl-1.6", "somark-ocr"):
             with self.subTest(pid=pid):
                 self.assertEqual(main.default_ocr_workers_for_primary(pid), 1)
 

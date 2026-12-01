@@ -1,0 +1,118 @@
+"""PaddleOCR-VL 文档级适配器（全离线 mock）。"""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from core.paddleocr_vl_cloud import (
+    PaddleVLEngine,
+    PaddleVLError,
+    pages_from_jsonl,
+)
+
+
+def _jsonl(one_page_texts):
+    results = [{"markdown": {"text": text, "images": {}}}
+               for text in one_page_texts]
+    return json.dumps({"result": {"layoutParsingResults": results}}) + "\n"
+
+
+class FakeClient:
+    def __init__(self, fail_times=0):
+        self.fail_times = fail_times
+        self.submits = []
+        self.max_retries = 5
+        self.request_timeout = 1.0
+
+    def submit(self, path):
+        self.submits.append(path)
+        return f"job-{len(self.submits)}"
+
+    def wait(self, job_id):
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise PaddleVLError("task_failed", "服务端 500", retryable=True)
+        return {"state": "done", "resultUrl": {"jsonUrl": "http://result"}}
+
+    def download_jsonl(self, url):
+        return _jsonl(["第一页正文", "第二页正文"])
+
+
+def test_pages_from_jsonl_maps_in_chunk_order():
+    assert pages_from_jsonl(_jsonl(["甲", "乙"]), [7, 9]) == {7: "甲", 9: "乙"}
+
+
+def test_pages_from_jsonl_ignores_extra_results():
+    assert pages_from_jsonl(_jsonl(["甲", "乙", "丙"]), [7]) == {7: "甲"}
+
+
+def test_engine_retries_retryable_server_failure():
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient(fail_times=2)
+    with patch("core.paddleocr_vl_cloud.time.sleep") as sleep:
+        got, attempts = engine._parse_one("book.pdf", [1, 2], None)
+    assert got == {1: "第一页正文", 2: "第二页正文"}
+    assert attempts == 3
+    assert sleep.call_count == 2
+    assert len(engine.submission_ids_this_call) == 3
+
+
+def test_engine_gives_up_after_max_retries():
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient(fail_times=10)
+    with patch("core.paddleocr_vl_cloud.time.sleep"):
+        try:
+            engine._parse_one("book.pdf", [1], None)
+        except PaddleVLError as exc:
+            assert exc.retryable is True
+        else:
+            raise AssertionError("应当重试耗尽后失败")
+
+
+def test_ocr_document_chunks_25_pages_and_maps_original_numbers(monkeypatch):
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    seen = []
+
+    def fake_parse(path, chunk_pages, assets_dir):
+        seen.append(list(chunk_pages))
+        return ({pn: f"text-{pn}" for pn in chunk_pages}, 1)
+
+    monkeypatch.setattr(engine, "_parse_one", fake_parse)
+    monkeypatch.setattr("core.paddleocr_vl_cloud._build_chunk_pdf",
+                        lambda path, pages: (f"tmp-{len(seen)}", True))
+    monkeypatch.setattr("core.paddleocr_vl_cloud._safe_remove", lambda path: None)
+
+    res = engine.ocr_document("book.pdf", list(range(1, 31)))
+    assert [len(c) for c in seen] == [25, 5]
+    assert res["pages"][1] == "text-1"
+    assert res["pages"][30] == "text-30"
+    assert res["ok"] is True
+
+
+def test_ocr_document_without_token_is_unavailable():
+    engine = PaddleVLEngine(token="")
+    res = engine.ocr_document("book.pdf", [1])
+    assert res["ok"] is False
+    assert engine.take_usage()[0]["error_type"] == "missing_api_key"
+
+
+def test_pages_from_jsonl_downloads_images(tmp_path):
+    payload = json.dumps({"result": {"layoutParsingResults": [{
+        "markdown": {
+            "text": "正文\n![](images/fig1.jpg)",
+            "images": {"images/fig1.jpg": "http://img/fig1.jpg"},
+        }
+    }]}}) + "\n"
+
+    class Resp:
+        status_code = 200
+        headers = {"Content-Type": "image/jpeg"}
+        content = b"\xff\xd8\xff" + b"x" * 20
+
+    with patch("core.paddleocr_vl_cloud.requests.get", return_value=Resp()):
+        pages = pages_from_jsonl(payload, [3], assets_dir=str(tmp_path))
+    assert "images/" in pages[3]
+    assert "images/fig1.jpg" not in pages[3]
+    files = list((Path(tmp_path) / "images").iterdir())
+    assert len(files) == 1
+    assert files[0].read_bytes().startswith(b"\xff\xd8\xff")

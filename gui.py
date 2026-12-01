@@ -352,7 +352,7 @@ def _auto_lane_count():
 # 选完就不再需要理解后面三个数字；只有「自定义」才需要自己动。
 #   cloud_inflight = 同一云端账号同时上传任务数（main.py --cloud-inflight）
 #   workers        = 同时处理几个文件（main.py --workers）
-#   ocr_workers    = 单个文件内同时识别几页（main.py --ocr-workers，仅本地逐页引擎）
+#   ocr_workers    = 单个文件内同时识别几页（main.py --ocr-workers；云端逐页默认 2）
 _CONC_PRESETS = (
     {"label": "自动分发（推荐）", "cloud_inflight": 2, "workers": 4,
      "ocr_workers": 2,
@@ -369,7 +369,7 @@ _CONC_PRESETS = (
 # 本地逐页引擎（多批共用一份，允许并行；排队即可）。
 # 口径与 config.yaml 的 ocr.fallback_order 一致——那张表就是本地兜底链，
 # 改引擎归属只改 config，不要在这里另立一份名单。
-_LOCAL_OCR_FALLBACK = ("xiaomi-ocr", "paddleocr", "rapid-ocr")
+_LOCAL_OCR_FALLBACK = ("xiaomi-ocr", "rapid-ocr")
 _local_ocr_cache = None
 
 
@@ -1415,7 +1415,7 @@ class BatchOCRGUI:
         #   workers        → --workers          同时处理几个文件
         #   ocr_workers    → --ocr-workers      单个文件内同时识别几页（本地逐页引擎）
         self.workers_var = tk.IntVar(value=4)        # 同时跑几本书（自动分发时 = lane 数）
-        self.ocr_workers_var = tk.IntVar(value=1)    # 页面级 OCR 并发（随 OCR 卡片联动）
+        self.ocr_workers_var = tk.IntVar(value=2)    # 页面级 OCR 并发（自动分发默认 2）
         self.cloud_inflight_var = tk.IntVar(value=2)  # 同一账号在飞任务数（1=严格一收一出）
         self.out_md_var = tk.BooleanVar(value=True)
         # EPUB 默认勾选（2026-10-10 起，恢复默认产出）：原先因「章节 XHTML 不合法
@@ -7025,7 +7025,7 @@ class BatchOCRGUI:
                 {"id": "auto-ocr", "name": "自动分发（云端主导）",
                  "provider": "编排层", "type": "visual", "builtin": True,
                  "note": "不选引擎：按书自动分派 MinerU 云；"
-                         "失败页走本地 xiaomi→paddle→rapid",
+                         "失败页走本地 xiaomi→rapid",
                  "extra": {"auto_dispatch": True,
                            "document_order": ["mineru-ocr"]}},
                 {"id": "paddleocr", "name": "PaddleOCR（中层 / Markdown）",
@@ -7396,6 +7396,8 @@ class BatchOCRGUI:
         # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读 env，
         # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
         "modelbest-ocr": ("MODELBEST_API_KEY",),
+        "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
+        "somark-ocr": ("SOMARK_API_KEY",),
     }
 
     def _env_value(self, name):

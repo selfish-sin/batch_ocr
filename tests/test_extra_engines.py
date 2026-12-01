@@ -37,6 +37,30 @@ def test_build_from_env_and_full_config(monkeypatch):
     assert engines["modelbest"].engine_id == "modelbest"
 
 
+def test_build_paddleocr_vl_and_somark_from_env(monkeypatch):
+    monkeypatch.setenv("PADDLE_AISTUDIO_TOKEN", "paddle-token")
+    monkeypatch.setenv("SOMARK_API_KEY", "somark-key")
+    engines = build_extra_engines({
+        "paddleocr_vl": {"enabled": True},
+        "somark": {"enabled": True},
+    })
+    assert engines["paddleocr-vl"].engine_id == "paddleocr-vl"
+    assert engines["somark"].engine_id == "somark"
+    assert engines["paddleocr-vl"].available is True
+    assert engines["somark"].available is True
+
+
+def test_new_document_engines_skip_without_keys(monkeypatch):
+    monkeypatch.delenv("PADDLE_AISTUDIO_TOKEN", raising=False)
+    monkeypatch.delenv("SOMARK_API_KEY", raising=False)
+    engines = build_extra_engines({
+        "paddleocr_vl": {"enabled": True},
+        "somark": {"enabled": True},
+    })
+    assert "paddleocr-vl" not in engines
+    assert "somark" not in engines
+
+
 def test_disabled_engine_not_built(monkeypatch):
     monkeypatch.setenv("MODELBEST_API_KEY", "k-mb")
     engines = build_extra_engines(

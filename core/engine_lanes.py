@@ -475,6 +475,8 @@ ADAPTER_CARDS = frozenset({
     "auto-ocr", "auto",          # 编排层（AutoDispatchEngine），不是具体引擎
     "mineru-ocr",                # 文档级云端
     "u2-ocr",                    # 云知声异步文档解析（unisound，u2-flash）
+    "paddleocr-vl-1.6",          # 飞桨 AI Studio 文档级（手动选卡）
+    "somark-ocr",                # SoMark 文档级（手动选卡）
     "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
     "xiaomi-ocr", "paddleocr", "rapid-ocr",      # 本地
 })
@@ -483,7 +485,7 @@ ADAPTER_CARDS = frozenset({
 # 卡片 id 是用户本机的 ``custom_<ts>``，不能进上面那张静态卡片表。
 ADAPTER_ENGINES = frozenset({
     "auto", "mineru", "unisound", "xf-ocr", "modelbest", "deepseek",
-    "xiaomi", "paddleocr", "rapid",
+    "paddleocr-vl", "somark", "xiaomi", "paddleocr", "rapid",
 })
 
 

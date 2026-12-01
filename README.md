@@ -19,7 +19,7 @@ AI 校订、翻译、术语表是 2026-07 的规划，**没有实现**，别按�
   官方频控：**提交 50 份/分钟、取结果 1000 次/分钟**（两者各自共用一个频控；官方保留按系统负载动态调整限流的权利，超限即被拒绝；单用户 5000 份/天，其中 html ≤100 份/天）。
   完整口径与本项目用量对照见 CONTEXT.md 的「MinerU 使用策略」。
   事故复盘：docs/mineru_incident_2026-11-24.md（11-24 夜「全线 pending」停摆 8h40m 的完整时间线与证据）。
-- 兜底链：`xiaomi-ocr` → `paddleocr` → `rapid-ocr`（本地，免 Key）。
+- 兜底链：`xiaomi-ocr` → `rapid-ocr`（本地，免 Key；PaddleOCR 已于 2026-12-01 下线）。
 - 结构恢复：三层 LLM（`model_cards.json → struct_cards.layers`），只影响章节划分；
   不配也能出书，会标「需复核」。
 - 交付硬线：epubcheck 0 错 0 警、字数守恒 ≥95%、结构有依据、识别完整。

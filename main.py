@@ -2039,7 +2039,8 @@ def default_ocr_workers_for_primary(primary_engine_id, primary_engine=None) -> i
     ids = " ".join(p for p in parts if p).lower()
     if not ids:
         return 1
-    local_or_single = ("xiaomi", "paddle", "rapid", "mineru", "auto", "unisound", "u2")
+    local_or_single = ("xiaomi", "paddle", "rapid", "mineru", "auto",
+                       "unisound", "u2", "paddleocr-vl", "somark")
     return 1 if any(key in ids for key in local_or_single) else 2
 
 
@@ -2953,7 +2954,7 @@ def _warmup_local_engines(ocr) -> None:
 # 文档级引擎（mineru-ocr）只能当主引擎，不进此链。
 # GLM-OCR 于 2026-10-08 因额度耗尽退役（见 docs/xiaomi_ocr0_feasibility.md §5.1）；
 # 本地 Xiaomi-OCR-0（llama.cpp，0.8B VL）升为首选，取代 glm-ocr / 已退役的 hunyuan-ocr。
-_DEFAULT_FALLBACK_ORDER = ["xiaomi-ocr", "paddleocr", "rapid-ocr"]
+_DEFAULT_FALLBACK_ORDER = ["xiaomi-ocr", "rapid-ocr"]
 
 
 def _inject_card_precision(engine, card):
@@ -2996,9 +2997,10 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
       本 = Xiaomi-OCR-0（llama.cpp 本地，09-30 接入；10-08 GLM-OCR 退役后为本地首选）
       中 = 经典 PaddleOCR（本地，非 VL）
       低 = RapidOCR 兜底
-    PaddleOCR-VL / 本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代；
+    本地 MinerU / VLM-OCR 已退役；HunyuanOCR-1.5 已被 Xiaomi-OCR-0 取代；
     GLM-OCR 因额度耗尽于 2026-10-08 退役（适配器与卡片已删，回滚见 git 历史）。
-    Fallback 顺序：Xiaomi-OCR-0 → PaddleOCR → Rapid（文档级引擎不进 fallback），
+    PaddleOCR-VL / SoMark 是 2026-12-01 新增的**文档级手动卡**，不进自动池。
+    Fallback 顺序：Xiaomi-OCR-0 → Rapid（文档级引擎不进 fallback），
     顺序可用 config ocr.engines.fallback_order 覆盖；熔断参数见 config ocr.circuit_breaker。
     """
     card, config_source = _resolve_ocr_card(cards, requested_card_id)
@@ -3181,7 +3183,12 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         from core.extra_engines import build_extra_engines
         # 卡片 id 带 -ocr 后缀，engine_id 不带：落库统计用 engine_id，
         # 主引擎解析用 card_id，两个键都注册到 engine_map。
-        _extra_card_keys = {"modelbest": "modelbest-ocr", "deepseek": "deepseek-ocr"}
+        _extra_card_keys = {
+            "modelbest": "modelbest-ocr",
+            "deepseek": "deepseek-ocr",
+            "paddleocr-vl": "paddleocr-vl-1.6",
+            "somark": "somark-ocr",
+        }
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,
                 cloud_inflight=cloud_inflight_val,
@@ -3534,7 +3541,7 @@ def main():
     p.add_argument("--input", "-i", default=None, help="输入文件夹或文件")
     p.add_argument("--output", "-o", default="./output", help="输出目录")
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
-    p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：Rapid→2，本地→1）")
+    p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：云端逐页→2，本地/文档级→1）")
     p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")
     p.add_argument("--cloud-inflight", type=int, default=None,
                    help="同一云端账号同时上传任务数（默认 2；0/不传=读 config "
