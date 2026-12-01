@@ -36,7 +36,7 @@
       - `config.yaml`：`lane_order` 改为 `["mineru-ocr", "xf-ocr"]`（modelbest / deepseek 都移除）
         并加日期与原因注释；`engines.deepseek` 显式写 `max_tokens: 4096` + 复读注释；
       - `core/engine_lanes.py`：`AUTO_POOL_ORDER` 移除 modelbest/deepseek；
-        `RETIRED_CARDS` 加入 `"modelbest-ocr"`（DeepSeek 也一并退役出池，卡片保留手动可选）。
+        `RETIRED_CARDS` 加入 `"modelbest-ocr"`（DeepSeek 也一并退役出池；2026-12-01 用户后续删除卡片，不再保留手动卡）。
 - [x] 1.8 `tests/test_engine_lanes.py`：断言自动分发池不含 modelbest / deepseek；
       旧 `lane_order` 含 modelbest 时也被 `RETIRED_CARDS` 过滤。
 
