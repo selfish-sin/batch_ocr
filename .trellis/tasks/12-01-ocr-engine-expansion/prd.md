@@ -26,6 +26,14 @@
 - 限制：单请求 ≤300 页 / ≤200MB，QPS 4；免费 500 页/日、2000 页/月，付费 $0.015/页。
 - 初版用户决定：只做手动选卡；2026-12-01 晚追加要求：新加云卡必须能在自动分发池勾选，现已落地。
 
+### 云知声 U2-OCR（2026-12-01 晚追加）
+
+- U Plan Free 赠送 U2-OCR 文档解析权益；用户后期自建「云知声」卡希望进入自动分发。
+- 该卡只写了 `base_url=https://maas-api.unisound.com/v1`、`model_id=U2-OCR`、
+  `api_key_env=CARD_KEY_CUSTOM_1796122902`，没有 `extra.engine`。
+- `/v1/models` 实测本 Key 只有 `u2-flash/u2-med/u2-radimed`；U2-OCR 是权益名，
+  真正建任务的 model 必须是 `u2-flash`。
+
 ### 本地 PaddleOCR
 
 - 不是项目内模型目录：外挂 `D:\path\python.exe` + `core/paddleocr_worker.py`；
@@ -86,6 +94,13 @@
 
 - 在 `design.md` 写明本地不可行的依据；不实现本地替换，不删除小米模型。
 
+### R6 云知声后期自建卡可进自动分发（必须）
+
+- `card_engine_id()` 按 unisound 端点/`ocr_api` 推断引擎，不要求用户手写 `extra.engine`。
+- 自定义卡 id 必须能注册进 `engine_map`，`lane_order` 指到它时走 `unisound` 文档级分支。
+- `normalize_model()` 把 U2-OCR 归一为 `u2-flash`；`normalize_base_url()` 去尾段 `/v1`。
+- Key 从卡片 `api_key_env` 指向的 `.env` 变量读取，卡片 `api_key` 恒空。
+
 ## Non-goals
 
 - 不把新引擎加入自动分发：**初版约束，已于 2026-12-01 晚被用户追加要求覆盖**；新卡现可进池。
@@ -103,3 +118,4 @@
 - [ ] 现有 `tests/` 全绿。
 - [ ] `CONTEXT.md` 与相关 spec 回写新引擎与坑点。
 - [x] 自动分发池：GUI 勾选项含 MinerU / PaddleOCR-VL / SoMark / 讯飞；`lane_order` 为生效源，定向 `75 passed`、全量 `1129 passed`。
+- [x] 云知声后期自建卡：候选可见、可注册进 `engine_map`，U2-OCR/`.../v1` 归一；定向 `98 passed`、真实卡片离线装配通过；真实 OCR 解析未跑。

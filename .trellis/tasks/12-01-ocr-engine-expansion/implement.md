@@ -120,6 +120,36 @@ python scripts/jev_score.py --selftest
       验证：定向 `75 passed`；Tk 列表实测四卡（`mineru-ocr`、
       `paddleocr-vl-1.6`、`somark-ocr`、`xf-ocr`）；全量 `1129 passed`。
 
+## 阶段 9：云知声后期自建卡进自动分发池（2026-12-01 晚用户追加）
+
+- [x] 9.1 `core/engine_lanes.card_engine_id()` 按 unisound 端点/`ocr_api` 推断
+      `unisound`，`card_has_adapter()` / `auto_pool_candidates()` 与路由共用同一判定。
+- [x] 9.2 `core/unisound_async_adapter.py` 增加 `normalize_base_url()` /
+      `normalize_model()`：去尾段 `/v1`，U2-OCR/u2/u2_ocr 归一为 `u2-flash`。
+- [x] 9.3 `core/extra_engines.py` 读卡片 `api_key_env` / `qpm`；`main` 把自定义
+      卡 id 与 `u2-ocr` 别名注册进 `engine_map`，`auto_dispatch` 识别 `u2-ocr`。
+- [x] 9.4 GUI 连接探针复用同一归一化函数，避免界面测通、实际跑不通。
+      验证：定向 `98 passed`；真实 `model_cards.json` 离线装配候选含自建卡，
+      `lane_order` 指到该卡时 `auto → unisound`、`model=u2-flash`、
+      `base_url=https://maas-api.unisound.com`、`key_env=CARD_KEY_CUSTOM_1796122902`。
+      ★真实 OCR 解析未跑（会消耗免费额度，需用户确认）。
+- [x] 9.5 独立复审（只读 agent）后补修 1 CRITICAL + 3 WARNING + NIT：
+      ① GUI 探针 URL 少 `/v1`（探针 `.../files/upload` vs 适配器
+      `.../v1/files/upload`，正确卡必得 100301）→ 适配器新增
+      `endpoint_urls()`，探针只调它；
+      ② 云知声未登记为文档级 → `AUTO_DOCUMENT_CARDS` 补 `u2-ocr`/`unisound`，
+      `auto_lane_page_cap`/`auto_is_document_level` 支持 `card=`/`engine=`，
+      `run_auto_lanes`、`_print_auto_dynamic_plan` 传入；
+      ③ 端点绑定卡缺 Key 时 `primary_card_problem` 误报 `no_adapter` 硬失败 →
+      增加 `card=` 参数，`main` 传入已解析卡片，正确落 `not_built`；
+      ④ 多张云知声卡共用一个引擎实例（第二张按第一张账号计费）→
+      池按引擎 id 去重 + 构建时告警；
+      ⑤ 端点判定改主机名匹配 `is_unisound_endpoint()`，GUI 复用；
+      卡片变量为空回落 `U2OCR_API_KEY`，卡片级 `request_timeout/task_timeout/
+      poll_interval/chunk_pages` 生效。
+      验证：定向 `102 passed`、扩面 `163 passed`；全量 `1131 passed`（补修前基线）
+      → 补修后全量 `1135 passed, 7 warnings, 63 subtests passed`、Quick VERIFY OK。
+
 ## 阶段 6：收尾
 
 - [x] 6.1 `trellis-update-spec`：把「Jev 只能块级」「飞桨随机 500 要分块重试」
@@ -129,8 +159,8 @@ python scripts/jev_score.py --selftest
 
 ## 验证结果（2026-12-01）
 
-- 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）；自动分发修复后 `75 passed`（`test_engine_lanes` / `test_gui_auto_dispatch` / `test_auto_dispatch` / `test_somark_fallback`）。
-- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）→ `1121 passed`（独立「决策」页签）→ `1122 passed, 3 skipped, 63 subtests passed`（SoMark 前置替代后；3 skipped 为既有 Tk 环境跳过）→ `1129 passed, 7 warnings, 63 subtests passed`（自动分发池修复后；Quick VERIFY OK）。
+- 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）；自动分发修复后 `75 passed`（`test_engine_lanes` / `test_gui_auto_dispatch` / `test_auto_dispatch` / `test_somark_fallback`）；云知声自建卡修复后 `98 passed`（再含 `test_extra_engines` / `test_unisound_async` / `test_gui_unisound_probe`）。
+- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）→ `1121 passed`（独立「决策」页签）→ `1122 passed, 3 skipped, 63 subtests passed`（SoMark 前置替代后；3 skipped 为既有 Tk 环境跳过）→ `1129 passed, 7 warnings, 63 subtests passed`（自动分发池修复后；Quick VERIFY OK）→ `1135 passed, 7 warnings, 63 subtests passed`（云知声自建卡 + 复审补修后；Quick VERIFY OK）。
 - Tk 冒烟：真实窗口截图确认「决策」页签首屏可见 Jev 卡片、启用、阈值、编辑、测试；模型页「打开决策页」入口存在。
-- 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05。
+- 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05；云知声只做 `/v1/models` 只读探查（u2-flash/u2-med/u2-radimed），未跑真实解析（需用户确认消耗免费额度）。
 - 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。

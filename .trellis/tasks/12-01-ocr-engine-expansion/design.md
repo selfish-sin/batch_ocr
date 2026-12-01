@@ -61,6 +61,10 @@ SoMark 先只回文本。
   卡片 `extra.engine` 覆盖 model/base_url。
 - `main._create_ocr_router`：把 `paddleocr-vl-1.6` / `somark-ocr` 映射到对应引擎，
   并注册进 `engine_map`；`available=False` 时启动日志明确提示。
+- 云知声后期自建卡（2026-12-01 晚）：`card_engine_id()` 按 unisound 端点/`ocr_api`
+  推断 `unisound`；`extra_engines` 读卡片 `api_key_env`/`qpm`；适配器
+  `normalize_model`/`normalize_base_url` 单点归一；`main` 把自定义卡 id 与
+  `u2-ocr` 别名注册进 `engine_map`。
 - `config.yaml`：新增两个 `enabled: true` 的段，`document_level: true` 注释；
   `lane_order` 更新为 `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`，
   `document_order` 仅作旧配置兼容。
