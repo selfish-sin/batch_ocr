@@ -111,7 +111,7 @@ python scripts/jev_score.py --selftest
 ## 验证结果（2026-12-01）
 
 - 定向：`110 passed, 14 subtests passed`（新适配器/路由/卡片/Key 映射/旧链）。
-- 全量：`1120 passed, 63 subtests passed`（2026-12-01，含决策模型 UI；Quick VERIFY OK）。
-- Tk 冒烟：`judge_section True / cards 1`。
+- 全量：`1120 passed, 63 subtests passed`（决策模型 UI 首次）；独立「决策」页签后 `1121 passed, 63 subtests passed`（2026-12-01 全量；Quick VERIFY OK）。
+- Tk 冒烟：真实窗口截图确认「决策」页签首屏可见 Jev 卡片、启用、阈值、编辑、测试；模型页「打开决策页」入口存在。
 - 真实：PaddleOCR-VL 3 页 22s（500 重试 1 次）、第 10 页 727 字；SoMark 3 页 53.5s（`.cn`）；Jev 正确 0.9975 / 错误 2.26e-05。
 - 破坏性：`.paddlex` 缓存未删除（安全策略拦截）。
