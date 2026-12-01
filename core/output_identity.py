@@ -94,7 +94,9 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 # 6: 公式全链路（解析层产 $..$、清洗层不再销毁公式、EPUB 转 MathML，坑点 86）
 #    + R12 单遍转义落单尖括号（幂等，坑点 87 同批）——旧成品公式是残骸，
 #    不 +1 已有书重输出仍报「已跳过」（2026-11-30）
-OUTPUT_RULES_VERSION = 6
+# 7: MathML 合法化——`\mathop{…}\limits` 曾产出空 <munderover/> 与 <mo><mrow>，
+#    epubcheck 报 RSC-005（坑点 86 补）——存量 EPUB 需重出，不 +1 会一直「已跳过」（2026-12-01）
+OUTPUT_RULES_VERSION = 7
 
 
 def _open_lock_handle(path: Path):
