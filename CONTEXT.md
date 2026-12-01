@@ -1,4 +1,5 @@
 # batch_ocr CONTEXT
+> 当前状态（2026-12-01 深夜·OCR 吞吐止损 + 文档级引擎扩展）：**P0 止损已落地**（提交 `859bb51`/`ff038a2`/`5fd5a02`）。① DeepSeek 的 `finish_reason=length/stop` 先判复读：`}}}` 刷屏归 `degenerate_output`，不计 `fail_count`；同书连续 3 页退化后 `book_demoted`，本书剩余页直接走兜底，书边界清位。② `run_workflow.do` 增加 **0 页硬门禁**：识别后没有 done 页立即标 error 并跳过 output，不再让 ModelBest 的 0 页整本拖到 `assemble_blocks` 才报错。③ ModelBest 卡片/配置/自动池/退役名单四层断开；DeepSeek 退出自动池、卡片保留手动可选；自动池只剩 `mineru-ocr → xf-ocr`。④ 未显式给 `--ocr-workers` 时云端逐页默认 2，本地/文档级/编排层仍 1；GUI 自动分发预设与初始值同步为 2。⑤ **新文档级手动卡**：`paddleocr-vl-1.6`（25 页切块、500/503/504 重试、JSONL 按页映射）与 `somark-ocr`（同步优先/超时异步、0 基页号映射、1108/1123 报 quota_error），都只进手动下拉、不进自动池；Token 只读 `.env`。⑥ **Jev 判分**：`scripts/jev_score.py` + `core/ocr_judge.py`，只接受 bbox 块，整页图/超长文本直接拒绝；真实自测正确 0.9975、错误 2.26e-05。⑦ 本地 PaddleOCR 代码层下线（卡片删除、`removed_builtins`、`fallback_order`/默认链 xiaomi→rapid、`engines.paddleocr.enabled:false`）；`.paddlex` 357MB 缓存因安全策略拦截 `Add-Type` 未删除，仍可手动移回收站。验证：任务 1 全量 `1094 passed`；任务 2 定向 `110 passed`，最终全量待复跑。未验证：真实 4 本批次（需额度）、PaddleOCR-VL/SoMark 真实样本（缺 `PADDLE_AISTUDIO_TOKEN`/`SOMARK_API_KEY`）、第 10/30 页真实块 Jev。详见坑点 88/89 与 `.trellis/tasks/12-01-ocr-*/`。
 > 当前状态（2026-11-29 深夜·云知声 u2 异步解析接入，卡在欠费）：**u2-ocr 从「无适配器」变成真适配器**（提交 `e508b2f`/`21b1bca`；前序 `d3d1858`/`b41df15`/`8ba8bc2`/`325a83d`）。① **适配器**：新增 `core/unisound_async_adapter.py`——`POST /v1/files/upload`（`purpose=ocr_async_input`）→ `POST /v1/files/parser/tasks` → 轮询 → 取 `json_file_url`；JSON 是块列表（`page_number` 从 1 起、只覆盖本次上传文件），按「块内 1 基 → 原书页号」映射回填，按 `chunk_pages`（默认 100）导出子集 PDF 分块提交；`model_permission`/`auth_error`/`cancelled` 立即停掉剩余块，`quota_error` 冷却 1800s。② **接线**：`extra_engines` 用 `.env` 的 `U2OCR_API_KEY` 构建 unisound（卡片 `extra.engine` 覆盖 model/base_url）；`engine_lanes` 的 `ADAPTER_CARDS` 增 `u2-ocr`，新增 `ADAPTER_ENGINES`/`card_engine_id`，`card_has_adapter(card_id, card)` 让自建卡靠 `extra.engine` 绑定；`main._create_ocr_router` 把声明 `extra.engine` 的卡注册进 `engine_map`。卡片 `custom_1795848732` 改 `model_id=u2-flash` + `extra.engine=unisound`，槽位仍是 `auto-ocr`。③ **模型 id 事实**：本账号可用 `u2-flash`（建任务 200、轮询即刻 Success），`u2-ocr`/`u2` 返回 `100105 no model … permission`；真实识别仍未成功——建任务现返回 `100104 您的账户已欠费`（HTTP 403，**欠费时上传仍 200**），故页级回填到成品**尚无一次成功样本**，充值后用 `UnisoundAsyncEngine.ocr_document('<真实PDF>', [1,2,3])` 验收。④ **卡片判定与 Key 仍是前置**：`card_has_adapter()`/`primary_card_problem()` 区分 `no_adapter`（硬失败）与 `not_built`（告警后降级）；界面保存的 Key 只进 `.env`（`_scrub_card_keys`/`_card_key_env_name`），`model_cards.json` 的 `sk-` 计数 0。⑤ **处理页**：三块改两栏（处理流程+产出格式 / 并发），并发区共用一套 grid，分发池摘要同列宽，「本次生效」横到两栏下方，两栏卡片底边齐平。验证：定向 80 passed；全量 pytest **1045 passed / 1 例既有 flaky**（`test_output_identity` 跨进程文件锁 PermissionError，机器空闲时单跑通过，满载时复现）；`verify.ps1 -Quick` VERIFY OK（F821 0、venv 依赖 OK）。详见坑点 82 与 `.trellis/tasks/11-29-u2-ocr-integration/`。
 >
 > 当前状态（2026-11-29 上一版·DeepSeek-OCR 接入完成且参数/分发池前端可管理）：**已接入生产并提交**（`b8cf0a5`/`b9e5656`）。① `deepseek-ocr` 视觉卡 = 可选主引擎 + 自动分发池第 4 家，复用 `OpenAICompatOCREngine`（engine_id=`deepseek`），prompt `<image>\nFree OCR.`，Key 走 `.env` 的 `SILICONFLOW_EVAL_KEY`（尾号 zvps）；`model_cards.json` 4 处明文 Key（u2-ocr + 3 个 struct 层）已改 `api_key_env` 引用、`sk-` 计数 0，提交阻塞解除。② **前端可管理**：`gui.py` 模型页新增「自动分发（云端主导）」区——显示当前 `lane_order`，弹窗勾选/上下移/改 `max_lanes` 并写回 `config.yaml`（行式改写保注释、写盘前 yaml 自检、无效项标黄且保存前确认移除）；候选池只列 `AUTO_POOL_ORDER` 里有适配器的卡（自建卡写进 lane_order 会静默退回本地 PaddleOCR，故不可勾选）；卡片对话框新增「识别提示词」（真换行 ↔ 字面 `\n`），`build_extra_engines(cards=…)` 让卡片的 model/base_url/prompt/限速覆盖 config 缺省（★界面字段名 `qpm`、适配器参数 `rpm`，`_card_override` 两种键名都认）。③ 改模型/地址/提示词/池时若有批次在跑，明确提示「从下一批生效」（`_ROUTER_CACHE` 在批次启动时构建）。验证：全量 pytest **1023 passed**、`verify.ps1 -Quick` VERIFY OK、真实 Tk 冒烟（按真实 config 渲染 4 家、无异常）；未做真实付费多批并发走查。详见坑点 81 与 `.trellis/tasks/11-28-deepseek-ocr-integration/`。
@@ -60,7 +61,7 @@
 
 ```text
 输入 -> scanner -> Database
-              -> OCREngineRouter（主引擎 → 本地逐页链 xiaomi→paddle→rapid → 云端文档级 mineru）
+              -> OCREngineRouter（主引擎 → 本地逐页链 xiaomi→rapid → 云端文档级 mineru）
               -> run_output -> core/generation/pipeline（六阶段）
               -> output/{markdown,epub,txt}/{name}.{md,epub,txt}
 ```
@@ -74,18 +75,18 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 | **编排层（默认）** | **自动分发（auto-ocr 卡）** | **是** | 不绑定具体引擎：按书在云端文档级之间分派（**2026-11-26 起只剩 MinerU**），**只有 0 产出才换下一家**（部分成功换人 = 整本双倍计费）；逐页兜底仍走本地链。选它就不用逐本选模型；单本要指定引擎时在行级下拉覆盖 |
 | 文档级兜底（唯一） | **MinerU 云（mineru-ocr 卡）** | 是（可当主引擎） | mineru.net v4 API，整 PDF 上传按页回填 md；**免费 5000 份文件/天（★按文件计费，不是按页）**；单文件 ≤200MB、≤200 页。pending 时会把整条流水线钉在同步阻塞上（实测两批 pending 12+ 分钟、进程消失），故有 300s 硬放弃。作主引擎时仍不自我兜底（`document_fallback=None`），失败页走本地链。**PaddleOCR 云（paddle-cloud）已于 2026-11-26 下线**：AI Studio 当日 43 个作业仅 4 成功、服务端随机 500，客户端一次失败丢整块 100 页 |
 | 高·本地 | Xiaomi-OCR-0（xiaomi-ocr 卡） | 兜底首选 | llama.cpp Q8_0，**资产在项目内 `vendor/`**（`vendor/llamacpp/` + `vendor/models/xiaomi-ocr-0/`），免 Key；服务端 `--image-min-tokens 1024`；llama-server 跟随宿主进程退出（零孤儿），批次开始预热（`ocr.engines.xiaomi.preheat` 可关）；GUI 卡片显示服务真实状态 + 「拉起服务」按钮（**数据驱动：`_is_local_server_card` 按 `extra.local_server` 判定**）。实测冷 4.4s / 热 2.7s 每页、显存 +1.43GB、输出全角标点+原生圈码；**Real5 抗干扰榜 95.24 第 1**（TeleOCR 该项无数据）、OmniDocBench 96.83、Wild 87.94。**MinerU 额度打满后的第一道接住者** |
-| **中** | **PaddleOCR 经典** | 是 | 常驻 worker；非 VL；输出 MD。**2026-10-08 改懒启动**：worker 冷启动实测 8~82s，而它全历史仅处理 366 页；`_warmup_local_engines` 现**只预热当主引擎的 paddle**，兜底位不再白付启动开销（真兜到时由 `ensure_ready()` 按需冷启动） |
+| 文档级手动 | PaddleOCR-VL 1.6 / SoMark | 否 | 2026-12-01 新增，只在手动下拉出现，**不进自动分发池**。PaddleOCR-VL 25 页/块、随机 500 重试；SoMark ≤300 页/块、0 基页号映射、免费 500 页/日。Key 分别读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY` |
 | 低 | RapidOCR | 兜底 | 进程内 ONNX，快 |
-| 退役 | 本地 MinerU / PaddleOCR-VL / VLM-OCR / **HunyuanOCR-1.5** / **GLM-OCR** | — | **GLM-OCR 于 2026-10-08 因额度耗尽彻底卸载**：适配器 + 卡片 + 全链接线已删（git 可回溯），router 的 `glm_engine` 参数与 `glm_error` 别名保留供历史记账行解读。**HunyuanOCR-1.5 于 2026-10-08 连权重一并删除**（`vendor/models/hunyuan-ocr-1.5/`，**实占 3.7GB**——含 GGUF 与完整 HF 原始权重/dflash 子模型，比先前记录的 1.25GB 大得多）；它 09-30 即被 Xiaomi-OCR-0 取代、全历史仅处理 1 页、Real5 90.32 显著低于小米 95.24，回滚价值已尽。适配器文件 `core/hunyuan_ocr_adapter.py` 与其测试保留 |
+| 退役 | 本地 PaddleOCR 经典 / 本地 MinerU / VLM-OCR / **HunyuanOCR-1.5** / **GLM-OCR** | — | **PaddleOCR 经典于 2026-12-01 下线**：卡片删除、`removed_builtins`、`fallback_order`/默认链 xiaomi→rapid、`engines.paddleocr.enabled:false`；源码保留（C 级禁删）。**GLM-OCR 于 2026-10-08 因额度耗尽彻底卸载**：适配器 + 卡片 + 全链接线已删（git 可回溯），router 的 `glm_engine` 参数与 `glm_error` 别名保留供历史记账行解读。**HunyuanOCR-1.5 于 2026-10-08 连权重一并删除**（`vendor/models/hunyuan-ocr-1.5/`，**实占 3.7GB**——含 GGUF 与完整 HF 原始权重/dflash 子模型，比先前记录的 1.25GB 大得多）；它 09-30 即被 Xiaomi-OCR-0 取代、全历史仅处理 1 页、Real5 90.32 显著低于小米 95.24，回滚价值已尽。适配器文件 `core/hunyuan_ocr_adapter.py` 与其测试保留 |
 
 **兜底链 v3（2026-11-25 重构，用户要求 MinerU 后排）**：`主引擎 → 本地逐页链 → 云端文档级链 → error`。
 
-① **本地逐页链** `xiaomi-ocr → paddleocr → rapid-ocr`（`ocr.engines.fallback_order` 可配，短键名自动归一化见坑点 27；文档级引擎不进此链）。**主引擎任何单页失败都先走这条链**——包括熔断打开时：熔断只跳过主引擎，不再像旧逻辑那样直接 defer 给云端（旧行为让 7 页小缺口白等 20 分钟云端队列）。
+① **本地逐页链** `xiaomi-ocr → rapid-ocr`（`ocr.engines.fallback_order` 可配，短键名自动归一化见坑点 27；文档级引擎不进此链；PaddleOCR 经典已于 2026-12-01 下线）。**主引擎任何单页失败都先走这条链**——包括熔断打开时：熔断只跳过主引擎，不再像旧逻辑那样直接 defer 给云端（旧行为让 7 页小缺口白等 20 分钟云端队列）。
 ② **本地链全败** → router 返回 `document_fallback_needed` + `local_chain_failed=True`（main 据此不再逐页重试同一串引擎；瞬时错误例外，保留重试预算）→ `run_recognize` 收尾按 `ocr.document_fallbacks` **有序列表**（2026-11-26 起只剩 mineru）整批救援；每档独立 try，救回的页立即从集合剔除，不重复上传。
 ③ **云端仍救不回** → 再走一次 `ocr_fallback_only` 本地链（最后保险）→ 仍失败标 error（诚实口径，不静默）。
 **主引擎本身是文档级**（MinerU 作主）时不挂文档级兜底（避免整本重传第二家、双倍计费），失败页走本地逐页链。
 
-**选 auto-ocr（自动分发）时**：主引擎是编排层（`document_level=True`），它自己按顺序调云端文档级引擎、**只有 0 产出才换下一家**；因此 `document_fallbacks` 恒为空（再挂一条链等于重复提交第二家）。云端没返回的页照旧走本地 `xiaomi→paddleocr→rapid`，落库引擎名取 `res["engine"]`（真实引擎，不是 `auto`）。
+**选 auto-ocr（自动分发）时**：主引擎是编排层（`document_level=True`），它自己按顺序调云端文档级引擎、**只有 0 产出才换下一家**；因此 `document_fallbacks` 恒为空（再挂一条链等于重复提交第二家）。云端没返回的页照旧走本地 `xiaomi→rapid`，落库引擎名取 `res["engine"]`（真实引擎，不是 `auto`）。
 
 **错误语义统一（三层，别混）**：
 - **页面属性**：`sensitive_content`（内容审核拦截，含讯飞 400 的 code 10040/10014）、`low_quality`（复读/乱码）、`empty_result` → **不计引擎熔断、不重试**，直接换下一个引擎。
@@ -100,9 +101,9 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 
 **止损铁律（2026-11-25 事故后固化，已进代码不再只写文档）**：
 - **pending 硬放弃**：`mineru.pending_abort_seconds` 默认 300s。连续拿不到 running/首页进度就直接抛 `timeout` 交下一档——排队不会因多等而变快。旧行为是干等满 `task_timeout`（1200s），实测两批 pending 12+ 分钟后进程直接消失。
-- **只接本地链的漏**：文档级引擎不再接"主引擎一失败"的页，只有本地 `xiaomi→paddle→rapid` 全败才轮到云端。
+- **只接本地链的漏**：文档级引擎不再接"主引擎一失败"的页，只有本地 `xiaomi→rapid` 全败才轮到云端。
 - **账号级串行（2026-11-26）**：`core/account_gate.py` 按「引擎+账号」建进程级信号量，容量 = 界面「同时上传」（`--cloud-inflight`，默认 2；1 = 严格一收一出）。一个任务「上传→等结果→下载落盘」全程占位；所有书/所有块/所有线程共用同一把闸。MinerU 与两家逐页云（xf / modelbest）都已接入——这才是「会不会同时传多个文件」的唯一决定项（详见坑点 77）。
-- **3 家云书级并行（2026-11-26）**：`ocr.engines.auto_dispatch.lane_order` 默认 `mineru-ocr → xf-ocr → modelbest-ocr`（硅基流动已下线，见坑点 80）；选 auto-ocr 且池内 ≥2 家时走 `main.run_auto_lanes`，每条 lane 一次一本、跑完一本领下一本（`AutoBookQueue`），>300 页的书**优先**给文档级云、只剩大书时逐页 lane 兜底领。界面「同时跑几本书」= lane 条数（`--auto-lanes`），「同时上传」= 每家云在飞任务数。
+- **2 家云书级并行（2026-12-01）**：`ocr.engines.auto_dispatch.lane_order` = `mineru-ocr → xf-ocr`（ModelBest 0 页、DeepSeek 复读，均已退出自动池）；选 auto-ocr 且池内 ≥2 家时走 `main.run_auto_lanes`，每条 lane 一次一本、跑完一本领下一本（`AutoBookQueue`），>300 页的书**优先**给文档级云、只剩大书时逐页 lane 兜底领。界面「同时跑几本书」= lane 条数（`--auto-lanes`），「同时上传」= 每家云在飞任务数。
 - **MinerU 补漏只吃漏页额度**：fitz `doc.select` 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度。
 
 ```text
@@ -110,7 +111,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
      → 按 190 页/份切块（API 单文件 ≤200 页上限，留余量）
      → 每块 = 1 次任务提交 = 扣 1 份额度（★按文件计费，与该块页数无关）
      → MinerU 返回每页 md，成功页直接落库
-     → 失败页留在 pnums → 走逐页链 xiaomi-ocr → paddleocr → rapid-ocr
+     → 失败页留在 pnums → 走逐页链 xiaomi-ocr → rapid-ocr
 ```
 
 - **官方限流策略（2026-11-24 记录自 mineru.net 接口页）**：
@@ -217,6 +218,9 @@ db 页记录
 | `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
 | `core/mineru_api.py` | MinerU 云客户端：ZIP→`_parse_zip_with_images`（图块落 `![](images/<sha>)`、只取被引用的图）、`_store_images`（按内容哈希落 `<out>/assets/images/`，共享库、认魔数拒坏图）；file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块）；多块**并行**上传/轮询（`MinerUClient(max_concurrent)`，adapter 接线默认 2，2026-09-05——大书整本文档级不再串行叠加等待）。**公式取值口径**（2026-11-29，坑点 86）：`_NON_TEXT_KEYS` 剔除 `text_format`/`path`/`latex`/`equation` 等结构字段，`_walk_text` 遇 `latex` 字段输出 `$..$`、块级 equation 去 `$` 后再套 `$$`（防 `$$$`）；改 MinerU 解析/排查「公式没定界符或粘着 latex 字样」时读 |
 | `core/mineru_cloud_adapter.py` | MinerUCloudEngine：文档级引擎（document_level），usage 按文档一条（extra.batch_pages） |
+| `core/paddleocr_vl_cloud.py` | **PaddleOCR-VL AI Studio 文档级手动卡**（2026-12-01）：25 页切块、500/503/504 重试（2/4/8/16/32s）、JSONL `layoutParsingResults` 按页映射、图片落 `assets/images/<sha>`；Token 只读 `PADDLE_AISTUDIO_TOKEN`。改飞桨云端解析/排查随机 500/页映射时读，配套 `tests/test_paddleocr_vl_cloud.py` |
+| `core/somark_cloud.py` | **SoMark 文档级手动卡**（2026-12-01）：同步优先、超时/大文件转异步、≤300 页/块、`pages[].page_num` **0 基**映射、1108/1123 `quota_error`；Token 只读 `SOMARK_API_KEY`。改 SoMark 解析/排查错页时读，配套 `tests/test_somark_cloud.py` |
+| `core/ocr_judge.py` + `scripts/jev_score.py` | **MiniCPM-OCR-Jev 块级判分**（2026-12-01）：`score`/`score_best`，只接受 bbox 块；整页图（长边>2000/像素>2M）或文本>6000 字直接拒绝。`--selftest` 真实验证正确 0.9975/错误 2.26e-05；不接热路径 |
 | `core/desktop_notify.py` | 托盘气泡通知（Shell_NotifyIconW NIF_INFO）+ Notifier 限流策略（改通知口径/样式时读） |
 | `core/tray_icon.py` | pystray 托盘图标封装：菜单（显示/退出）、气泡 hwnd·uid、图标用项目 QQ_...ico（改托盘行为时读） |
 | `core/ui_icons.py` | UI 图标渲染：取系统图标字体（Segoe Fluent Icons → MDL2 兜底）按主题色光栅化成 PhotoImage + 缓存，emoji→图标字形映射（`NAMES`/`EMOJI_TO_ICON`/`tk_icon`/`glyph`/`split_emoji`）；字体缺失 `available()` 为 False 时所有调用方退回纯文字（加图标/换图标/排查图标不显示时读，见坑点 28） |
@@ -308,7 +312,7 @@ python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归�
 
 ## 数据库约定
 
-SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`/`mineru`（非卡片 id）。
+SQLite WAL + `threading.Lock()`，所有写操作走 `Database._exec`；改 schema 必须加 `_migrate_tables`。db 引擎字符串存 `glm`/`paddleocr`/`rapid`/`mineru`/`paddleocr-vl`/`somark`（非卡片 id）。
 
 **云端提交账本 `ocr_submissions`**（2026-11-26）：一行 = 一次「向云端提交解析任务」，字段 `submission_id / file_id / engine / pages_json / status(submitted|unknown|resolved|cancelled|lost) / last_polled_at / poll_attempts / billing_units / idempotency_key UNIQUE / owner / lease_until`；读写方法 `record_submission`（UPSERT 幂等）/ `heartbeat_submission` / `get_recoverable_submissions` / `claim_submission` / `finish_submission[_by_key]` / `list_submissions`。**写入在发请求之前**（sink 回调），故进程被强杀也留得下「远端可能有任务」；重跑先按 ID 取结果（`main._recover_cloud_submissions`，识别前 2.4 步），取不到才重传。改云端提交/恢复/租约时读，配套 `tests/test_submission_ledger.py`（坑点 76）。
 

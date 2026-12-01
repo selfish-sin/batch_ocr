@@ -144,3 +144,82 @@ cache_key = compute_cache_key(file_path, blocks, struct_signature(layers))
 _emit(cb, {"stage": "llm", "structure_source": "llm",
            "active_models": ["我的模型(model-a)"]})
 ```
+
+## 9. Scenario: OCR 吞吐止损与文档级引擎扩展（2026-12-01）
+
+### 1. Scope / Trigger
+
+- 修改 DeepSeek/ModelBest 自动分发、逐页并发默认值、识别 0 页门禁、文档级适配器（PaddleOCR-VL / SoMark）或 Jev 判分时读本节。
+- 目标：避免「整本 0 页却进生成阶段」「DeepSeek 复读拖成最慢 lane」，并让新文档级引擎只做手动卡。
+
+### 2. Signatures
+
+- `core.openai_compat_ocr.is_degenerate_output(text: str) -> bool`
+- `OCREngineRouter.demote_primary_for_book() -> None` / `clear_book_demotion() -> None`
+- `OCREngineRouter._CircuitState`：新增 `degenerate_in_book: int`、`book_demoted: bool`
+- `main.default_ocr_workers_for_primary(primary_engine_id, primary_engine=None) -> int`
+- `PaddleVLEngine.ocr_document(filepath, page_nums, assets_dir=None) -> dict`
+- `SoMarkEngine.ocr_document(filepath, page_nums, assets_dir=None) -> dict`
+- `JevJudgeClient.score(image, text, category="text", threshold=0.5) -> dict`
+- `JevJudgeClient.score_best(image, candidates, category="text") -> dict`
+
+### 3. Contracts
+
+- **DeepSeek 退化**：`finish_reason` 为 `length` 或 `stop` 时都先调 `is_degenerate_output`；命中返回 `error_type="degenerate_output"`，不再报 `output_truncated`。`degenerate_output` 计入 `quality_fails`，**不增加** `fail_count`。
+- **整本降级**：router 在本书内累计 3 页 `degenerate_output` 后置 `book_demoted=True`；后续页跳过主引擎，返回 `primary_error_type="book_demoted"`。`run_recognize` 在书开始、正常结束、异常结束都调 `clear_book_demotion()`；成功页会清零连续退化计数。
+- **0 页门禁**：`run_workflow.do` 在 `run_recognize` 返回且无 `fatal_error` 后查 `db.get_done_pages(fid)`；为空则标 `error`、写日志、跳过 output（同步与 `output_pool` 分支都适用）。
+- **自动分发池**：`AUTO_POOL_ORDER` / `lane_order` 只允许 `mineru-ocr`、`xf-ocr`；`modelbest-ocr`、`deepseek-ocr` 在 `RETIRED_CARDS` 中，旧配置也无法拉回。DeepSeek 卡片保留供手动选择；ModelBest 卡片删除。
+- **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` 只在 `ADAPTER_CARDS` / `ADAPTER_ENGINES`，**绝不进** `AUTO_POOL_ORDER` / `lane_order`。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
+- **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
+- **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
+- **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
+- **页级并发**：未显式给 `--ocr-workers` 且 config 为 0 时，云端逐页引擎默认 2；本地、文档级、编排层默认 1。显式 CLI/Config 仍优先。
+- **本地 PaddleOCR**：`paddleocr` 从 `model_cards.json` 删除并加入 `removed_builtins`；`engines.paddleocr.enabled: false`；`fallback_order` 与 `_DEFAULT_FALLBACK_ORDER` 只剩 `xiaomi-ocr → rapid-ocr`。源码保留（C 级禁删）。
+
+### 4. Validation & Error Matrix
+
+| 条件 | 必须发生 |
+|---|---|
+| DeepSeek 返回 16k 字 `}}}`，finish=length | `degenerate_output`；走兜底；不报「max_tokens 截断」 |
+| 同书连续 3 页退化 | 第 4 页起 `primary_error_type=book_demoted`，主引擎调用次数不再增长 |
+| 下一本书开始 | `clear_book_demotion` 清位，主引擎重新获得机会 |
+| 识别 0 done 页 | 文件标 error，消息含「识别阶段 0 页产出」，不调 `run_output` |
+| 旧 lane_order 含 modelbest/deepseek | `auto_pool_cards` / `ready_auto_pool` 过滤掉 |
+| 手动选 `paddleocr-vl-1.6` / `somark-ocr` | 走文档级分支；不进入自动池 |
+| SoMark 返回 page_num=0 | 映射到块内第一页 |
+| SoMark 返回 1108/1123 | `quota_error`，不静默降级 |
+| Jev 收到 2200×3000 整页图 | 客户端拒绝，不发请求 |
+| 未显式 `--ocr-workers`，主引擎 xf | 页级并发 2；主引擎 xiaomi/mineru → 1 |
+
+### 5. Good / Base / Bad Cases
+
+- Good：DeepSeek 第 30 页复读 → 该页兜底；第 4 页起整本降级；书结束清位，下一本正常。
+- Base：正常 DeepSeek 页 finish=stop、文本非退化 → 正常返回；`ocr_workers` 显式 1 仍为 1。
+- Bad：ModelBest 领走 215 页、识别 0 页仍进 output → 只在生成阶段报 `page_blocks 为空`（已由 0 页门禁阻断）。
+- Bad：SoMark `page_num=0` 直接当原书第 0 页 → 整本错一页（适配器必须先 `+1` 映射）。
+- Bad：把整页图喂 Jev 做 `score_best` → `}}}` 被选中（实测 0.006 vs 0.00028）。
+
+### 6. Tests Required
+
+- `tests/test_openai_compat_degenerate.py`：正常页/表格 False；真实复读夹具 True；引擎返回 `degenerate_output`。
+- `tests/test_ocr_router_demote.py`：3 次退化后跳过主引擎；清位恢复；`fail_count` 不增长；镜像共享 `book_demoted`。
+- `tests/test_recognize_zero_pages.py`：0 done 页不调用 `run_output` / `output_pool`；有 done 页放行。
+- `tests/test_engine_lanes.py`：自动池不含 modelbest/deepseek；新卡在 `ADAPTER_CARDS` 但不在池。
+- `tests/test_paddleocr_vl_cloud.py`：25 页切块、失败重试、页映射、无 Token。
+- `tests/test_somark_cloud.py`：0 基映射、blocks 拼接、1108/1123、超时转异步、300 页切块。
+- `tests/test_ocr_judge.py`：评分解析、整页/超长文本拒绝、`score_best` 选最高分。
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: 识别后不看 done 页，直接进 output；SoMark 把 0 基页码当原书页号。
+if not stats.get("fatal_error"):
+    run_output(db, fp, output_dir)
+orig = page["page_num"]
+
+# Correct: 0 页硬门禁；0 基页码先映射到块内页。
+if not db.get_done_pages(fid):
+    db.update_file_status(fid, "error", error_msg="识别阶段 0 页产出")
+    break
+orig = chunk_pages[page["page_num"]]
+```
