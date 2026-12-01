@@ -96,7 +96,7 @@ python scripts/jev_score.py --selftest
 - [x] 6.1 `trellis-update-spec`：把「Jev 只能块级」「飞桨随机 500 要分块重试」
       「SoMark 页号 0 基」写进 `runtime-regression-contracts.md`。
 - [x] 6.2 回写 `CONTEXT.md`：新引擎、卡片、Key 位置、坑点编号（坑点 88/89）。
-- [ ] 6.3 按工作流 3.4 批量确认后提交，不 push。
+- [x] 6.3 按工作流 3.4 批量确认后提交，不 push（`8fa701d` / `0dd4c49`）。
 
 ## 验证结果（2026-12-01）
 

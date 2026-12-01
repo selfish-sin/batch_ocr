@@ -3,7 +3,7 @@
   "name": "ocr-throughput-rescue",
   "title": "OCR 吞吐止损与提速：lane 止损、页级并发与文档级优先",
   "description": "",
-  "status": "in_progress",
+  "status": "verifying",
   "dev_type": null,
   "scope": null,
   "package": null,

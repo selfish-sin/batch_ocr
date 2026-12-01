@@ -3,7 +3,7 @@
   "name": "ocr-engine-expansion",
   "title": "OCR 引擎扩展：飞桨/SoMark 手动卡、本地 Paddle 下线、Jev 块级判分",
   "description": "PaddleOCR-VL 与 SoMark 手动卡、删除本地 PaddleOCR、MiniCPM-OCR-Jev 块级判分试验",
-  "status": "in_progress",
+  "status": "verifying",
   "dev_type": null,
   "scope": null,
   "package": null,
