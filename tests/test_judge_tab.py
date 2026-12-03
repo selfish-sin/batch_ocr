@@ -94,3 +94,14 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         assert any("打开决策页" in t for t in model_texts)
     finally:
         root.destroy()
+
+
+def test_judge_summary_text_and_snapshot_copy():
+    stats = {"books": 1, "judge": {"scored": 12, "low": 3, "errors": 1}}
+    assert gui.judge_summary_text(stats) == (
+        "Jev 抽查 12 块，低分 3 块（建议复核），判分失败 1 块")
+    assert gui.judge_summary_text({}) == ""
+
+    snap = gui.settlement_snapshot([], [], stats, [])
+    stats["judge"]["scored"] = 99
+    assert snap["stats"]["judge"]["scored"] == 12

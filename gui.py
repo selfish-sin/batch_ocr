@@ -763,11 +763,15 @@ def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=Non
     冲掉，必须浅拷贝定格。task_statuses 为 [(文件名, 状态)]（按清单顺序）。
 
     reasons: {文件名: [原因…]}，按时间序（最早的＝根因）。可空——旧调用方
-    不传时快照结构不变。
+    不传时快照结构不变。judge 子字典单独拷一份，避免重开完成记录时
+    被下一批 live 统计改写。
     """
+    stats_copy = dict(stats) if stats else None
+    if stats_copy and isinstance(stats_copy.get("judge"), dict):
+        stats_copy["judge"] = dict(stats_copy["judge"])
     return {
         "time": when or time.strftime("%Y-%m-%d %H:%M:%S"),
-        "stats": dict(stats) if stats else None,
+        "stats": stats_copy,
         "review_books": [dict(rb) for rb in (review_books or [])],
         "failed": [(name, status) for name, status in task_statuses
                    if status in ("error", "skipped")],
@@ -784,6 +788,22 @@ def tier_summary_parts(stats):
     tiers = (stats or {}).get("tiers") or {}
     return [f"{name} {tiers[name]}" for name in ("良好", "一般", "建议复核")
             if tiers.get(name)]
+
+
+def judge_summary_text(stats):
+    """Jev 抽查摘要；无样本返回空串。低分只提示复核，不改交付判定。"""
+    judge = (stats or {}).get("judge") or {}
+    scored = int(judge.get("scored") or 0)
+    if not scored:
+        return ""
+    parts = [f"Jev 抽查 {scored} 块"]
+    low = int(judge.get("low") or 0)
+    if low:
+        parts.append(f"低分 {low} 块（建议复核）")
+    errors = int(judge.get("errors") or 0)
+    if errors:
+        parts.append(f"判分失败 {errors} 块")
+    return "，".join(parts)
 
 
 def task_breakdown(statuses):
@@ -2432,6 +2452,12 @@ class BatchOCRGUI:
             fg=T.INK_SOFT, font=self._font(8), justify="left",
             anchor="nw", wraplength=340, compound="left")
         self.result_delivery_label.pack(anchor="w", fill="x", pady=(3, 0))
+        self.result_judge_var = tk.StringVar(value="")
+        self.result_judge_label = tk.Label(
+            right, textvariable=self.result_judge_var, bg=T.SURFACE,
+            fg=T.WARN, font=self._font(8), justify="left",
+            anchor="w", wraplength=340, compound="left")
+        self.result_judge_label.pack(anchor="w", fill="x", pady=(2, 0))
         self.result_quota_var = tk.StringVar(value="")
         self.result_quota_label = tk.Label(
             right, textvariable=self.result_quota_var, bg=T.SURFACE,
@@ -2452,6 +2478,7 @@ class BatchOCRGUI:
 
         # 多行文本换行宽度跟随栏宽（窄窗口不截断）
         def _sync_wraplength(event, labels=(self.result_delivery_label,
+                                            self.result_judge_label,
                                             self.result_review_label,
                                             self.result_failed_label)):
             for lb in labels:
@@ -5221,6 +5248,14 @@ class BatchOCRGUI:
                     f"守恒 {ratio_s} · {ev.get('structure_mode')}"
                 self._notify("book_review", f"{base} 需人工复核",
                              reason[:120])
+        elif name == "jev_summary":
+            judge = st.setdefault("judge", {"scored": 0, "low": 0, "errors": 0})
+            for key in ("scored", "low", "errors"):
+                judge[key] = int(judge.get(key) or 0) + int(ev.get(key) or 0)
+            text = judge_summary_text(st)
+            if text:
+                self._append_log(f"  · {text}\n",
+                                 "warning" if judge.get("low") else None)
         elif name == "llm_degraded":
             st["degraded"] += 1
             etype = ev.get("error_type")
@@ -5547,6 +5582,11 @@ class BatchOCRGUI:
                 tk.Label(body, text="  内容质量：" + " · ".join(tier_parts),
                          bg=T.SURFACE, fg=T.INK_SOFT, font=self._font(9),
                          anchor="w").pack(anchor="w", padx=pad)
+            judge_text = judge_summary_text(st)
+            if judge_text:
+                tk.Label(body, text="  " + judge_text, bg=T.SURFACE,
+                         fg=T.WARN if (st.get("judge") or {}).get("low") else T.INK_SOFT,
+                         font=self._font(9), anchor="w").pack(anchor="w", padx=pad)
             if st["review"]:
                 review_head = tk.Label(
                     body, text=f" 需人工复核 {st['review']} 本，原因与处理建议如下：",
@@ -5712,6 +5752,12 @@ class BatchOCRGUI:
         else:
             self.result_delivery_var.set("")
             self._inline_icon(self.result_delivery_label, None)
+        judge_text = judge_summary_text(st)
+        judge_low = bool(((st or {}).get("judge") or {}).get("low"))
+        self.result_judge_var.set(("  " + judge_text) if judge_text else "")
+        self.result_judge_label.configure(fg=T.WARN if judge_low else T.INK_SOFT)
+        self._inline_icon(self.result_judge_label,
+                          "warning" if judge_low else None, T.WARN)
         review = getattr(self, "_review_books", None) or []
         self.result_review_var.set(
             (" " + "\n".join(format_review_lines(review))) if review else "")
