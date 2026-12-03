@@ -76,22 +76,6 @@
       }
     },
     {
-      "id": "custom_1795848732",
-      "name": "u2-ocr",
-      "provider": "U",
-      "type": "visual",
-      "model_id": "u2-flash",
-      "base_url": "https://maas-api.unisound.com/v1",
-      "api_key": "",
-      "builtin": false,
-      "extra": {
-        "engine": "unisound",
-        "qpm": 60,
-        "max_concurrent": 2
-      },
-      "api_key_env": "U2OCR_API_KEY"
-    },
-    {
       "id": "paddleocr-vl-1.6",
       "name": "PaddleOCR-VL 1.6（飞桨 AI Studio / 文档级）",
       "provider": "飞桨 AI Studio",
@@ -126,6 +110,21 @@
         "max_concurrent": 2
       },
       "base_url": "https://somark.cn/api/v1"
+    },
+    {
+      "id": "custom_1796122902",
+      "name": "云知声",
+      "provider": "云知声",
+      "type": "visual",
+      "model_id": "U2-OCR",
+      "base_url": "https://maas-api.unisound.com/v1",
+      "api_key": "",
+      "builtin": false,
+      "extra": {
+        "qpm": 60,
+        "max_concurrent": 2
+      },
+      "api_key_env": "CARD_KEY_CUSTOM_1796122902"
     }
   ],
   "text_cards": [],
@@ -163,19 +162,19 @@
         "api_key_env": "STRUCT_LLM_KEY_MODELBEST"
       },
       {
-        "base_url": "https://api.stepfun.com/v1",
-        "api_key": "",
-        "model": "step-5-preview",
-        "enabled": true,
-        "name": "阶跃星辰",
-        "api_key_env": "STRUCT_LLM_KEY_STEP"
-      },
-      {
         "base_url": "https://api.modelverse.cn/v1/chat/completions",
         "api_key_env": "MODELVERSE_API_KEY",
         "model": "hy4-flash",
         "enabled": true,
         "name": "ModelVerse 混元4-Flash（免费 / 文本）"
+      },
+      {
+        "base_url": "https://api.stepfun.com/v1",
+        "api_key": "",
+        "model": "step-5",
+        "enabled": true,
+        "name": "阶跃星辰",
+        "api_key_env": "STRUCT_LLM_KEY_STEP"
       },
       {
         "base_url": "https://developer.amd.com.cn/radeon/api/v1",
