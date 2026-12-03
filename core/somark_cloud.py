@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 import requests
 
 from core.mineru_api import _build_chunk_pdf, _safe_remove
+from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
@@ -302,7 +303,15 @@ class SoMarkEngine:
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
         elif error_type == "quota_error":
-            self._cooldown_until = time.time() + 1800.0
+            # SoMark 免费额度按自然日重置：额度耗尽当日不再调用（自动分发/
+            # 救援链按 available=False 自然跳过），次日零点后自动恢复。
+            # 复用 MinerU 的同款「到次日零点」函数，口径一致；不能用永久
+            # fatal（次日会一直停摆），也不能只冷却 30 分钟（当日反复白试）。
+            self._cooldown_until = max(
+                self._cooldown_until,
+                time.time() + _seconds_until_next_local_midnight())
+            logger.warning(
+                "SoMark 今日额度已耗尽，今日不再调用 SoMark，明日自动恢复")
         elif error_type in ("rate_limited", "server_error", "network_error", "timeout"):
             self._cooldown_until = time.time() + 60.0
 

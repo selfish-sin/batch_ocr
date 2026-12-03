@@ -122,3 +122,56 @@ def test_chunks_300_pages(monkeypatch):
     res = engine.ocr_document("book.pdf", list(range(1, 302)))
     assert [len(c) for c in seen] == [300, 1]
     assert res["pages"][301] == "t301"
+
+
+class _FakeClock:
+    """可控时钟：只替换 somark_cloud 模块里的 time，不动全局 time。"""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+
+def _with_fake_clock(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr("core.somark_cloud.time", clock)
+    return clock
+
+
+def test_quota_error_blocks_rest_of_day_and_recovers_next_day(monkeypatch, caplog):
+    """今日额度耗尽 → 当日不再调用；次日零点后自动恢复（坑点 94）。"""
+    clock = _with_fake_clock(monkeypatch)
+    engine = SoMarkEngine(api_key="k")
+    assert engine.available is True
+
+    with caplog.at_level("WARNING", logger="core.somark_cloud"):
+        engine._mark_failure("quota_error")
+    assert engine.available is False
+    assert "今日不再调用 SoMark" in caplog.text
+    assert "明日自动恢复" in caplog.text
+
+    # 模拟跨到次日零点之后：无需重建对象，available 自然恢复
+    clock.now += 24 * 3600 + 60
+    assert engine.available is True
+
+
+def test_non_quota_errors_keep_short_cooldown(monkeypatch):
+    """网络/服务端错误仍是 60s 冷却，次日零点口径不影响它们。"""
+    clock = _with_fake_clock(monkeypatch)
+    engine = SoMarkEngine(api_key="k")
+    engine._mark_failure("server_error")
+    assert engine.available is False
+    clock.now += 61
+    assert engine.available is True
+
+
+def test_auth_is_still_permanent_fatal(monkeypatch):
+    """auth 仍是永久 fatal，不随跨天恢复。"""
+    clock = _with_fake_clock(monkeypatch)
+    engine = SoMarkEngine(api_key="k")
+    engine._mark_failure("auth_error")
+    assert engine.available is False
+    clock.now += 48 * 3600
+    assert engine.available is False
