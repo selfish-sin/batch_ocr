@@ -767,8 +767,10 @@ def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=Non
     被下一批 live 统计改写。
     """
     stats_copy = dict(stats) if stats else None
-    if stats_copy and isinstance(stats_copy.get("judge"), dict):
-        stats_copy["judge"] = dict(stats_copy["judge"])
+    if stats_copy:
+        for key in ("judge", "page_review"):
+            if isinstance(stats_copy.get(key), dict):
+                stats_copy[key] = dict(stats_copy[key])
     return {
         "time": when or time.strftime("%Y-%m-%d %H:%M:%S"),
         "stats": stats_copy,
@@ -803,6 +805,25 @@ def judge_summary_text(stats):
     errors = int(judge.get("errors") or 0)
     if errors:
         parts.append(f"判分失败 {errors} 块")
+    return "，".join(parts)
+
+
+def page_review_text(stats):
+    """完结复核摘要（结算页一行）；无样本返回空串。只提示，不改交付判定。"""
+    pr = (stats or {}).get("page_review") or {}
+    sampled = int(pr.get("sampled") or 0)
+    if not sampled:
+        return ""
+    parts = [f"完结复核 {int(pr.get('books') or 0)} 本 / 抽 {sampled} 页"]
+    flagged = int(pr.get("flagged") or 0)
+    if flagged:
+        parts.append(f"疑似 {flagged} 页（{int(pr.get('errors') or 0)} 处，建议翻看）")
+    failed = int(pr.get("failed") or 0)
+    if failed:
+        parts.append(f"调用失败 {failed} 页")
+    cost = float(pr.get("cost") or 0)
+    if cost:
+        parts.append(f"¥{cost:.3f}")
     return "，".join(parts)
 
 
@@ -5256,6 +5277,31 @@ class BatchOCRGUI:
             if text:
                 self._append_log(f"  · {text}\n",
                                  "warning" if judge.get("low") else None)
+        elif name == "page_review":
+            # 完结复核（旁路）：只提示，不改交付判定、不改页
+            pr = st.setdefault("page_review", {"books": 0, "sampled": 0,
+                                               "flagged": 0, "failed": 0,
+                                               "errors": 0, "cost": 0.0})
+            pr["books"] = int(pr.get("books") or 0) + 1
+            for key in ("sampled", "flagged", "failed", "errors"):
+                pr[key] = int(pr.get(key) or 0) + int(ev.get(key) or 0)
+            pr["cost"] = round(float(pr.get("cost") or 0)
+                               + float(ev.get("cost") or 0), 4)
+            sampled = int(ev.get("sampled") or 0)
+            flagged = int(ev.get("flagged") or 0)
+            base = os.path.basename(str(ev.get("file", "")))
+            if sampled:
+                line = f"  🔍 完结复核：{base} 抽 {sampled} 页 · 疑似 {flagged} 页"
+                if int(ev.get("errors") or 0):
+                    line += f"（{int(ev.get('errors'))} 处）"
+                report = str(ev.get("report") or "")
+                if report:
+                    line += f" → {report}"
+                self._append_log(line + "\n", "warning" if flagged else None)
+            if ev.get("threshold_exceeded"):
+                self._notify(
+                    "book_review", f"{os.path.splitext(base)[0]} 完结复核未过",
+                    f"{flagged}/{sampled} 页疑似有问题，详见 books/review/")
         elif name == "llm_degraded":
             st["degraded"] += 1
             etype = ev.get("error_type")
@@ -5586,6 +5632,12 @@ class BatchOCRGUI:
             if judge_text:
                 tk.Label(body, text="  " + judge_text, bg=T.SURFACE,
                          fg=T.WARN if (st.get("judge") or {}).get("low") else T.INK_SOFT,
+                         font=self._font(9), anchor="w").pack(anchor="w", padx=pad)
+            review_text = page_review_text(st)
+            if review_text:
+                tk.Label(body, text="  " + review_text, bg=T.SURFACE,
+                         fg=T.WARN if (st.get("page_review") or {}).get("flagged")
+                         else T.INK_SOFT,
                          font=self._font(9), anchor="w").pack(anchor="w", padx=pad)
             if st["review"]:
                 review_head = tk.Label(

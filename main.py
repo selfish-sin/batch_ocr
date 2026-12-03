@@ -198,6 +198,13 @@ from core.single_instance import batch_mutex_name, is_first_instance
 from core.page_integrity import check_page_integrity, compress_page_nums
 from core.jev_sampling import judge_and_store, judge_config
 from core.ocr_judge import build_judge_client
+from core.page_review import (
+    PageReviewClient,
+    report_path as page_review_report_path,
+    review_book as review_pages,
+    review_settings as page_review_settings,
+    write_report as write_page_review_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +213,14 @@ _JEV_CONFIG = judge_config({})
 _JEV_CARDS: dict = {}
 _JEV_CLIENT = None
 _JEV_CLIENT_TRIED = False
+
+# 完结后页级复核：默认开启，只出报告，不改页/不改状态。
+# 模块导入时先关着——只有 main() 里的 _init_page_review(cfg) 才按 config 打开，
+# 避免测试/脚本直接调 run_output 时误打真实 API（要花钱）。
+_PAGE_REVIEW_CFG: dict = {"enabled": False}
+_PAGE_REVIEW_CLIENT = None
+_PAGE_REVIEW_POOL = None
+_PAGE_REVIEW_FUTURES: list = []
 
 # ─── 状态输出 ──────────────────────────────────────────────
 def _status(**kw):
@@ -637,6 +652,92 @@ def _emit_jev_summary(filename, stat) -> None:
                 scored=int(stat.get("scored") or 0),
                 low=int(stat.get("low") or 0),
                 errors=int(stat.get("errors") or 0))
+
+
+def _init_page_review(config) -> None:
+    """每批只读一次配置。默认开；缺 Key 时本次静默跳过（不影响交付）。"""
+    global _PAGE_REVIEW_CFG, _PAGE_REVIEW_CLIENT
+    _PAGE_REVIEW_CFG = page_review_settings(config)
+    _PAGE_REVIEW_CLIENT = None
+
+
+def _page_review_client():
+    global _PAGE_REVIEW_CLIENT
+    if _PAGE_REVIEW_CLIENT is not None:
+        return _PAGE_REVIEW_CLIENT
+    if not _PAGE_REVIEW_CFG.get("enabled"):
+        return None
+    env_name = _PAGE_REVIEW_CFG.get("api_key_env") or ""
+    key = os.getenv(env_name, "") if env_name else ""
+    if not key:
+        logger.warning("页级复核已开启但缺少 %s；本次跳过（不影响交付）", env_name)
+        return None
+    _PAGE_REVIEW_CLIENT = PageReviewClient(
+        key,
+        base_url=_PAGE_REVIEW_CFG.get("base_url") or "",
+        model=_PAGE_REVIEW_CFG.get("model") or "",
+        timeout=float(_PAGE_REVIEW_CFG.get("timeout") or 90),
+    )
+    return _PAGE_REVIEW_CLIENT
+
+
+def _run_page_review(filename, filepath, pages, stem, output_dir) -> None:
+    """后台复核一本；异常只记 WARNING，绝不冒泡到交付链。"""
+    try:
+        client = _page_review_client()
+        if client is None:
+            return
+        result = review_pages(filepath, pages, _PAGE_REVIEW_CFG, client)
+        if not result.get("sampled") and not result.get("failed"):
+            return
+        path = write_page_review_report(
+            page_review_report_path(output_dir, stem), filename, result)
+        _emit_event(event="page_review", file=filename,
+                    sampled=int(result.get("sampled") or 0),
+                    flagged=int(result.get("flagged") or 0),
+                    failed=int(result.get("failed") or 0),
+                    errors=int(result.get("error_count") or 0),
+                    cost=float(result.get("cost") or 0),
+                    report=str(path),
+                    threshold_exceeded=bool(result.get("threshold_exceeded")))
+    except Exception as exc:  # noqa: BLE001 — 复核是旁路，绝不连坐交付
+        logger.warning("页级复核异常 %s: %s", filename, exc)
+
+
+def _submit_page_review(filename, filepath, pages, stem, output_dir,
+                        force=False) -> None:
+    """登记到复核线程池；已有报告且非 force 时跳过（避免重复花钱）。"""
+    global _PAGE_REVIEW_POOL
+    if not _PAGE_REVIEW_CFG.get("enabled"):
+        return
+    try:
+        if page_review_report_path(output_dir, stem).exists() and not force:
+            return
+    except OSError:
+        pass
+    if _PAGE_REVIEW_POOL is None:
+        _PAGE_REVIEW_POOL = ThreadPoolExecutor(max_workers=2,
+                                               thread_name_prefix="page-review")
+    rows = [dict(p) for p in (pages or [])]
+    _PAGE_REVIEW_FUTURES.append(
+        _PAGE_REVIEW_POOL.submit(_run_page_review, filename, filepath,
+                                 rows, stem, output_dir))
+
+
+def _drain_page_reviews(timeout: float = 180.0) -> None:
+    """批量收尾：等复核线程结束（有上限），避免进程先退、事件丢失。"""
+    global _PAGE_REVIEW_POOL
+    pool = _PAGE_REVIEW_POOL
+    if pool is None:
+        return
+    try:
+        wait(list(_PAGE_REVIEW_FUTURES), timeout=timeout)
+    except Exception:
+        pass
+    finally:
+        _PAGE_REVIEW_POOL = None
+        _PAGE_REVIEW_FUTURES.clear()
+        pool.shutdown(wait=False)
 
 
 def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
@@ -2136,6 +2237,9 @@ def _run_output_target(db, filepath, force, formats, target):
 
     db.mark_stage(fid, "output", "done")
     db.add_log(fid, "INFO", f"文档生成完成: {', '.join(Path(g).name for g in generated)}")
+    # 完结复核：只读页文本 + 原 PDF，写一份报告；不改页、不阻断返回。
+    _submit_page_review(filename, filepath, dps, target.stem, target.root,
+                        force=force)
     return fid, {"md": md_result, "epub": epub_result, "txt": txt_result,
                  "generated": generated}
 
@@ -2843,6 +2947,11 @@ def _load_config():
             # Jev 块级抽查：默认关；显式开才调用，缺键走这里的内置默认。
             "judge": {"enabled": False, "sample_rate": 0.05,
                       "max_blocks_per_book": 20},
+            # 完结后页级复核：默认开（只出报告不改页）；缺 Key 时静默跳过。
+            "page_review": {"enabled": True, "pages": 10, "threshold": 0.3,
+                            "model": "mimo-v2.6-flash",
+                            "base_url": "https://tokenrhythm.studio/v1/chat/completions",
+                            "api_key_env": "TOKENRHYTHM_API_KEY"},
             "preprocess": {"denoise": True},
         },
         "batch": {
@@ -3829,6 +3938,7 @@ def main():
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
     _init_jev_run(cfg, cards)
+    _init_page_review(cfg)
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
     # 文档级主引擎失败后「换下一家云端」的页数阈值（0 = 关闭短路，直接逐页）
     global _DOC_FALLBACK_MIN_PAGES
@@ -4236,6 +4346,7 @@ def main():
     if errs:
         print("[!] 失败文件:")
         for r in errs: print(f"   - {Path(r['file']).name}: {r['error']}")
+    _drain_page_reviews()
     db.close()
 
 
