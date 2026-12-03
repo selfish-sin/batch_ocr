@@ -196,8 +196,16 @@ from core.xiaomi_ocr_adapter import XiaomiOCREngine
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
 from core.single_instance import batch_mutex_name, is_first_instance
 from core.page_integrity import check_page_integrity, compress_page_nums
+from core.jev_sampling import judge_and_store, judge_config
+from core.ocr_judge import build_judge_client
 
 logger = logging.getLogger(__name__)
+
+# Jev 抽查是旁路：默认关闭，配置只读可选键 `ocr.judge`（缺键=不调用）。
+_JEV_CONFIG = judge_config({})
+_JEV_CARDS: dict = {}
+_JEV_CLIENT = None
+_JEV_CLIENT_TRIED = False
 
 # ─── 状态输出 ──────────────────────────────────────────────
 def _status(**kw):
@@ -590,6 +598,45 @@ def _emit_event(**payload) -> None:
         print(f"[EVENT] {_json.dumps(payload, ensure_ascii=False)}", flush=True)
     except Exception:
         pass
+
+
+def _init_jev_run(config, cards) -> None:
+    """每批只读一次配置；开关默认关，本机 config.yaml 的其它改动不动。"""
+    global _JEV_CONFIG, _JEV_CARDS, _JEV_CLIENT, _JEV_CLIENT_TRIED
+    _JEV_CONFIG = judge_config(config)
+    _JEV_CARDS = cards or {}
+    _JEV_CLIENT = None
+    _JEV_CLIENT_TRIED = False
+
+
+def _jev_client():
+    """惰性构建；缺 Key/构建失败只跳过抽查，绝不让 OCR 失败。"""
+    global _JEV_CLIENT, _JEV_CLIENT_TRIED
+    if _JEV_CLIENT_TRIED:
+        return _JEV_CLIENT
+    _JEV_CLIENT_TRIED = True
+    if not _JEV_CONFIG.get("enabled"):
+        return None
+    try:
+        client = build_judge_client(_JEV_CARDS)
+        if not getattr(client, "available", False):
+            logger.warning("Jev 抽查已开启但缺少 API Key；本次跳过抽查（不影响识别）")
+            return None
+        _JEV_CLIENT = client
+        return client
+    except Exception as exc:  # noqa: BLE001 — 旁路初始化失败不连坐识别
+        logger.warning("Jev 客户端初始化失败，本次跳过抽查: %s", exc)
+        return None
+
+
+def _emit_jev_summary(filename, stat) -> None:
+    """抽查摘要单独发事件；没有样本/错误就不打扰 GUI。"""
+    if not stat or not (stat.get("scored") or stat.get("errors")):
+        return
+    _emit_event(event="jev_summary", file=filename,
+                scored=int(stat.get("scored") or 0),
+                low=int(stat.get("low") or 0),
+                errors=int(stat.get("errors") or 0))
 
 
 def _doc_degrade_reason(res: dict, errors: dict, written: set, requested: int):
@@ -1313,6 +1360,12 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     results_by_page = {}
     failed_images: dict[int, Any] = {}  # 失败页原图缓存（文档级补漏后 paddle/rapid 最后救援用）
     skip_flag = {"skip": False}
+    # Jev 质量抽查：只在有 bbox 的逐页 OCR 成功结果上跑，失败不连坐页状态。
+    judge_client = _jev_client()
+    judge_budget = ({"left": int(_JEV_CONFIG.get("max_blocks_per_book") or 0)}
+                    if judge_client else None)
+    judge_stat = {"scored": 0, "low": 0, "errors": 0}
+    judge_lock = threading.Lock()
 
     try:
         if file_type == "pdf":
@@ -1598,6 +1651,29 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 eng = res.get("engine", "rapid")
                                 fb = _fb(fid, pn, res, eng, db,
                                          fb_pages, sfb_pages, nfb_pages, page_errs)
+                                # 旁路抽查：用送 OCR 的同一张图按 bbox 裁块；
+                                # 只记统计，不碰 le/重试/页状态。
+                                judge_cap = 0
+                                with judge_lock:
+                                    if judge_budget and judge_budget["left"] > 0:
+                                        judge_cap = judge_budget["left"]
+                                if judge_cap and res.get("words"):
+                                    try:
+                                        jstat = judge_and_store(
+                                            judge_client, db, fid, pn,
+                                            res.get("words") or [], im,
+                                            rate=float(_JEV_CONFIG.get("sample_rate") or 0),
+                                            cap=judge_cap, category="text")
+                                        with judge_lock:
+                                            judge_budget["left"] = max(
+                                                0, judge_budget["left"]
+                                                - int(jstat.get("sampled") or 0))
+                                            for key in ("scored", "low", "errors"):
+                                                judge_stat[key] += int(jstat.get(key) or 0)
+                                    except Exception as exc:  # noqa: BLE001 — 抽查绝不连坐识别
+                                        logger.warning(
+                                            "Jev 抽查未影响识别: file=%s page=%s: %s",
+                                            filename, pn, exc)
                                 return {
                                     "page_num": pn, "text": res["text"],
                                     "md_raw": res.get("md_raw", ""),
@@ -1908,7 +1984,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                 db.update_run_pages(_CURRENT_RUN_ID, total_pages)
             except Exception:
                 pass
-        return fid, all_text, {"pages": total_pages, "errors": error_pages, "engine": used_engine,
+        _emit_jev_summary(filename, judge_stat)
+        return fid, all_text, {"pages": total_pages, "errors": error_pages,
+                                "engine": used_engine, "judge": dict(judge_stat),
                                 "fatal_error": str(e)}
 
     _flush_ocr_usage(db, ocr, fid=fid)
@@ -1927,8 +2005,10 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     if hasattr(ocr, "clear_book_demotion"):
         ocr.clear_book_demotion()
 
+    _emit_jev_summary(filename, judge_stat)
     return fid, all_text, {"pages": total_pages, "errors": error_pages,
-                            "engine": used_engine, "integrity": integ}
+                            "engine": used_engine, "integrity": integ,
+                            "judge": dict(judge_stat)}
 
 
 def _fb(fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe):
@@ -2760,6 +2840,9 @@ def _load_config():
                                 "max_cooldown_seconds": 300},
             "document_fallback_wait_seconds": 120,
             "quality_gate": {"enabled": True},  # 乱码文本视同识别失败走兜底
+            # Jev 块级抽查：默认关；显式开才调用，缺键走这里的内置默认。
+            "judge": {"enabled": False, "sample_rate": 0.05,
+                      "max_blocks_per_book": 20},
             "preprocess": {"denoise": True},
         },
         "batch": {
@@ -3745,6 +3828,7 @@ def main():
     db = Database(os.path.join(args.output, "batch_ocr.db"))
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
+    _init_jev_run(cfg, cards)
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
     # 文档级主引擎失败后「换下一家云端」的页数阈值（0 = 关闭短路，直接逐页）
     global _DOC_FALLBACK_MIN_PAGES

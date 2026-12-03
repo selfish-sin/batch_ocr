@@ -89,3 +89,11 @@ def test_judge_and_store_persists_and_isolates_errors(tmp_path):
         assert db.judge_summary(999)["scored"] == 0
     finally:
         db.close()
+
+
+def test_main_jev_defaults_off_no_client():
+    import main
+
+    main._init_jev_run({}, {})
+    assert main._JEV_CONFIG["enabled"] is False
+    assert main._jev_client() is None
