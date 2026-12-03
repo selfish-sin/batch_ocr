@@ -974,8 +974,15 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     written = _write_document_pages(db, fid, pages, pnums, results_by_page, _used_tag)
 
     if errors:
-        logger.warning("%s 部分页失败: %s", _used_tag,
-                       {k: str(v)[:80] for k, v in errors.items()})
+        # 页号压缩 + 按原因归并：444 页 empty 曾把一整本页号全打出来（4000+ 字符），
+        # 界面看起来像「一堆报错」且掩盖了真正的失败原因。
+        _reason_pages: dict = {}
+        for _pn, _msg in errors.items():
+            _reason_pages.setdefault(str(_msg)[:80], []).append(_pn)
+        _summary = "; ".join(
+            f"{compress_page_nums(_pns)}: {_reason}"
+            for _reason, _pns in _reason_pages.items())
+        logger.warning("%s 部分页失败 %d 页: %s", _used_tag, len(errors), _summary)
     # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
     # 文档级引擎作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
     degrade = _doc_degrade_reason(res, errors, written, len(pnums))

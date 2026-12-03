@@ -24,7 +24,7 @@ import mimetypes
 import os
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import requests
 
@@ -260,49 +260,49 @@ class UnisoundAsyncClient:
 def pages_from_json(payload) -> Dict[int, str]:
     """把解析结果按页聚合成 markdown。
 
-    JSON 是**块列表**，每块 ``{page_number, content:[{type,content,...}]}``；
-    表格块的 ``content`` 可能是 HTML（``<table>``），交给清洗层处理即可，
-    这里只做拼接，不猜版面。
+    真实 JSON（2026-12-03 抓包）是**版面元素树**，不是「每页一个块」：
+    顶层只有少量章节块（如 100 页仅 7 个），绝大多数正文页的
+    ``page_number`` 挂在 ``content[i]`` 等**内层节点**上（86 个页号藏在这里）。
+    只遍历顶层会把整页正文静默丢掉——实测 526 页只捞回 82 页。
+
+    因此这里递归遍历所有节点：每个带合法 ``page_number`` 的节点把它的文本
+    归到该页；没带页码的节点继承祖先最近一次的页码。表格块的 ``content``
+    可能是 HTML（``<table>``），交给清洗层处理即可，这里只做拼接。
     """
     pages: Dict[int, List[str]] = {}
 
-    def _texts(node) -> Iterable[str]:
-        if isinstance(node, str):
-            text = node.strip()
-            if text:
-                yield text
-            return
+    def _page_of(node) -> int:
+        try:
+            return int(node.get("page_number") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _walk(node, inherited_pn: int, seen_in_branch: FrozenSet[str]) -> None:
         if isinstance(node, list):
             for item in node:
-                yield from _texts(item)
+                _walk(item, inherited_pn, seen_in_branch)
             return
         if not isinstance(node, dict):
             return
-        content = node.get("content")
-        if isinstance(content, str):
-            yield from _texts(content)
-        elif isinstance(content, (list, dict)):
-            yield from _texts(content)
-        # sentenceList 是同一段落的句子切分，拼进去会重复
-        children = node.get("children")
-        if children:
-            yield from _texts(children)
+        pn = _page_of(node) or inherited_pn
+        node_id = str(node.get("id") or "").strip()
+        branch = seen_in_branch
+        if isinstance(node.get("content"), str) and pn > 0:
+            text = node["content"].strip()
+            # sentenceList 是同一段落的句子切分；id 相同视为同一段，避免重复
+            if text and (not node_id or node_id not in branch):
+                pages.setdefault(pn, []).append(text)
+                if node_id:
+                    branch = branch | {node_id}
+        for key in ("content", "children", "sentenceList"):
+            child = node.get(key)
+            if child is not None:
+                _walk(child, pn, branch)
 
     blocks = payload if isinstance(payload, list) else (
         (payload or {}).get("pages") or (payload or {}).get("blocks") or [])
     for block in blocks:
-        if not isinstance(block, dict):
-            continue
-        try:
-            pn = int(block.get("page_number") or 0)
-        except (TypeError, ValueError):
-            pn = 0
-        if pn <= 0:
-            continue
-        parts = [t for t in _texts(block.get("content")) if t]
-        if not parts:
-            continue
-        pages.setdefault(pn, []).extend(parts)
+        _walk(block, 0, frozenset())
     return {pn: "\n\n".join(dict.fromkeys(parts)).strip()
             for pn, parts in pages.items()}
 

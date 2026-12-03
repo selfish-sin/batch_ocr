@@ -72,6 +72,29 @@ def test_pages_from_json_groups_by_page_without_dup_sentences():
     assert "<table>" in pages[2]
 
 
+def test_pages_from_json_reads_page_numbers_nested_in_content():
+    """真实云端 JSON：顶层只有章节块，正文页号藏在 content[i]。
+
+    2026-12-03 实测 100 页只有 7 个顶层块、86 个内层页码；旧实现只遍历
+    顶层，526 页只捞回 82 页。这里锁死内层页码必须被收集。
+    """
+    payload = [
+        {"page_number": 1, "chapterTitle": "第一章", "content": [
+            {"type": "paragraph", "content": "顶层块正文", "page_number": 1},
+            {"type": "paragraph", "content": "第二页正文", "page_number": 2,
+             "id": "p2", "sentenceList": [{"content": "第二页正文"}]},
+            {"type": "paragraph", "content": "第三页正文", "page_number": 3},
+        ]},
+        {"page_number": 4, "content": [
+            {"type": "paragraph", "content": "第四页正文"},
+        ]},
+    ]
+    pages = ua.pages_from_json(payload)
+    assert set(pages) == {1, 2, 3, 4}
+    assert pages[2] == "第二页正文"          # sentenceList 不重复拼接
+    assert pages[4] == "第四页正文"          # 无页码内层节点继承祖先页码
+
+
 def test_ocr_document_maps_chunk_pages_back_to_book_pages():
     # 4 页、每块 2 页：云端每块都从 page_number=1 开始
     client = FakeClient([[_block(1, "A"), _block(2, "B")],
