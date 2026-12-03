@@ -78,6 +78,27 @@ def test_invalid_api_key_code_is_auth_error():
     assert _classify(1107, 200, "Invalid API key.") == "auth_error"
 
 
+def test_quota_code_1131_and_message_are_quota_error():
+    from core.somark_cloud import _classify
+    assert _classify(1131, 200, "解析失败：今日免费额度不足解析这篇文档") == "quota_error"
+    assert _classify(9999, 200, "今日免费额度不足解析这篇文档") == "quota_error"
+
+
+def test_code_1131_takes_engine_out_for_day(monkeypatch):
+    from core.somark_cloud import _classify
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    msg = "解析失败：今日免费额度不足"
+    engine.client = FakeClient(
+        sync_error=SoMarkError(_classify(1131, 200, msg), msg, code=1131))
+    monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
+                        lambda path, pages: "tmp")
+    monkeypatch.setattr("core.somark_cloud._safe_remove", lambda path: None)
+    res = engine.ocr_document("book.pdf", [1])
+    assert res["ok"] is False
+    assert engine.available is False
+
+
 def test_quota_error_is_explicit_and_not_swallowed(monkeypatch):
     engine = SoMarkEngine(api_key="k")
     engine.async_over_bytes = 0

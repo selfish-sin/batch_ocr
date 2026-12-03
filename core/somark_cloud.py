@@ -58,7 +58,7 @@ class SoMarkError(Exception):
 def _classify(code: int | None, status: int, message: str) -> str:
     if code == 1107:
         return "auth_error"          # 官方错误码：无效的 API Key
-    if code in (1108, 1123):
+    if code in (1108, 1123, 1131) or "今日免费额度不足" in str(message or ""):
         return "quota_error"
     if code in (1101, 1124):
         return "rate_limited"
