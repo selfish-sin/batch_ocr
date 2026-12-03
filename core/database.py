@@ -154,6 +154,21 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_ocr_submissions_file_status
                 ON ocr_submissions(file_id, status);
+
+            -- Jev 块级质量抽查（不接识别热路径的判据，只作复核提示）
+            CREATE TABLE IF NOT EXISTS ocr_judge_scores (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER REFERENCES files(id),
+                page_num INTEGER NOT NULL,
+                block_text TEXT,
+                prob_yes REAL,
+                verdict TEXT,
+                category TEXT,
+                model TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_judge_scores_file
+                ON ocr_judge_scores(file_id);
         """)
         # 迁移在 __init__ 里统一跑（_create_tables 内不重复调用）：
         # 必须在锁外——_migrate_tables 内部走 _exec 会再取同一把锁
@@ -1025,6 +1040,33 @@ class Database:
         except Exception as e:
             logger.warning("查询提交账本失败: %s", e)
             return []
+
+    # ===== Jev 块级质量抽查 =====
+
+    def add_judge_score(self, file_id, page_num, block_text, prob_yes,
+                        verdict="", category="text", model=""):
+        """记录一次 Jev 块级判分（旁路，不影响识别）。"""
+        self._exec(
+            "INSERT INTO ocr_judge_scores "
+            "(file_id, page_num, block_text, prob_yes, verdict, category, model) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (file_id, page_num, str(block_text or "")[:6000], float(prob_yes),
+             str(verdict or ""), str(category or "text"), str(model or "")))
+
+    def judge_summary(self, file_id=None) -> dict:
+        """Jev 抽查汇总：{scored, low, mean_prob}；low = prob_yes < 阈值由调用方定，
+        这里以 0.5 为统一口径（与默认 threshold 一致）。"""
+        where = " WHERE file_id=?" if file_id is not None else ""
+        params = (int(file_id),) if file_id is not None else ()
+        row = self._exec(
+            "SELECT COUNT(*) AS n, "
+            "SUM(CASE WHEN prob_yes < 0.5 THEN 1 ELSE 0 END) AS low, "
+            "AVG(prob_yes) AS avg_p FROM ocr_judge_scores" + where, params
+        ).fetchone()
+        if not row:
+            return {"scored": 0, "low": 0, "mean_prob": None}
+        return {"scored": int(row[0] or 0), "low": int(row[1] or 0),
+                "mean_prob": float(row[2]) if row[2] is not None else None}
 
     # ===== 日志 =====
 
