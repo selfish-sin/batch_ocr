@@ -238,3 +238,26 @@ if not db.get_done_pages(fid):
     break
 orig = chunk_pages[page["page_num"]]
 ```
+
+## 9. Jev 块级质量抽查（2026-12-03）
+
+### 9.1 Scope / Trigger
+- 修改 `ocr.judge` 开关、逐页 OCR 成功路径、Jev 判分落库或 GUI 抽查摘要时读取。
+
+### 9.2 Signatures
+- `core.jev_sampling.judge_config(config) -> {enabled, sample_rate, max_blocks_per_book}`：缺键默认关/0.05/20；代码只读，不写 config.yaml。
+- `sample_blocks(words, rate, cap, rng=None) -> list[{text, bbox}]`；`crop_block(img, bbox) -> PNG bytes`（PIL/numpy/bytes/路径）；`judge_and_store(client, db, fid, pn, words, img, rate, cap, category, rng) -> {scored, low, errors, sampled}`。
+- `Database.add_judge_score(...)` / `judge_summary(file_id=None)`；新表 `ocr_judge_scores`，不进 pages 表。
+- `main._emit_jev_summary(filename, stat)` 发 `[EVENT] jev_summary {file, scored, low, errors}`。
+
+### 9.3 Contracts
+- 只对**逐页 OCR 成功且有 bbox** 的块抽查；文档级云端 `words=[]` 天然跳过。
+- 默认 `enabled=false`，零 Jev 调用；每本预算 `max_blocks_per_book` 按 `sampled` 扣（含判分失败块），并发下加锁。
+- 低分阈值 `prob_yes<0.5` 仅提示「建议复核」；不改页状态、不触发兜底重跑、不改 `OUTPUT_RULES_VERSION`。
+- 缺 Key/网络/限流/裁块失败只 WARN，OCR 照常 done；Jev 绝不成为质量门。
+- 不修改用户本地 `config.yaml` / `model_cards.json`；卡片仍只从 `judge_cards` 读，Key 只进 `.env`。
+
+### 9.4 Tests Required
+- `tests/test_jev_sampling.py`：默认关、抽样过滤/每本上限、裁块夹紧、落库汇总、失败隔离。
+- `tests/test_judge_tab.py`：摘要文案与结算快照深拷，避免下一批 live 统计覆盖历史。
+- 真实路径至少 1 次：用已入库 `words[].bbox` + 源 PDF 渲染裁块，确认 `ocr_judge_scores` 可读。
