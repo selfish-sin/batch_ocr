@@ -2444,7 +2444,7 @@ class BatchOCRGUI:
         # 可滚动文件列表
         tl_wrap = tk.Frame(left, bg=T.SURFACE, highlightthickness=1,
                            highlightbackground=T.LINE, bd=0)
-        tl_wrap.pack(fill="both", expand=True)
+        tl_wrap.pack(fill="x", expand=False)
         self.task_canvas = tk.Canvas(tl_wrap, bg=T.SURFACE, highlightthickness=0)
         self.task_scrollbar = ttk.Scrollbar(tl_wrap, orient="vertical",
                                             command=self.task_canvas.yview)
@@ -2613,6 +2613,29 @@ class BatchOCRGUI:
             selectbackground=T.ACCENT, selectforeground=T.PRIMARY_FG,
         )
         self.log.pack(fill="both", expand=True)
+        # 日志区高度跟随窗口剩余空间（8~22 行）：写死 9 行在大窗口里会留出
+        # 大片白边，expand 又会一打开吃掉整页（2026-12-04 两次反馈）。
+        self._log_rows = 0
+
+        def _fit_log_rows(event=None):
+            log_widget = getattr(self, "log", None)
+            if log_widget is None:
+                return
+            try:
+                from tkinter import font as tkfont
+
+                line_h = tkfont.Font(font=log_widget.cget("font")).metrics("linespace") or 15
+                others = sum(w.winfo_height() for w in m.pack_slaves()
+                             if w is not log_wrap)
+                avail = (m.winfo_height() or 0) - others - 12
+                rows = max(8, min(22, int(avail / max(1, line_h))))
+            except (tk.TclError, ValueError, TypeError):
+                return
+            if rows != self._log_rows:
+                self._log_rows = rows
+                log_widget.configure(height=rows)
+
+        m.bind("<Configure>", _fit_log_rows, add="+")
         self.log.tag_configure("error", foreground="#C98989")
         self.log.tag_configure("success", foreground="#8AADA0")
         self.log.tag_configure("info", foreground="#9BB0C4")
@@ -3511,7 +3534,7 @@ class BatchOCRGUI:
 
         body = self._section(tab, "批次日志（每行带批次前缀）", icon="doc", pady=(0, 0))
         log_wrap = tk.Frame(body, bg=T.LOG_BG, highlightthickness=0, bd=0)
-        log_wrap.pack(fill="x", expand=False)
+        log_wrap.pack(fill="both", expand=True)
         self.batch_log = scrolledtext.ScrolledText(
             log_wrap, height=9, wrap="word", font=self._font(8, mono=True),
             bg=T.LOG_BG, fg=T.LOG_FG, insertbackground=T.ACCENT_SOFT,
@@ -4575,6 +4598,22 @@ class BatchOCRGUI:
         except Exception:
             pass  # 读不了库就保持原状，不阻断主流程
 
+    def _fit_task_canvas(self):
+        """清单画布高度跟随行数：Canvas 默认 265px，只有一两行时留一大片空白
+        （2026-12-04 截图反馈）。上限 240px，超出走滚动。"""
+        canvas = getattr(self, "task_canvas", None)
+        inner = getattr(self, "_task_list_inner", None)
+        if canvas is None or inner is None:
+            return
+        try:
+            inner.update_idletasks()
+            need = inner.winfo_reqheight()
+            rows = len(getattr(self, "_task_order", []) or [])
+            height = min(240, max(44, need + 4)) if rows else 44
+            canvas.configure(height=height)
+        except tk.TclError:
+            pass
+
     def _recount_task_header(self):
         """按行状态重算头部计数：已完成 · 失败 · 跳过 · 剩余。"""
         done, err, skip, remain = task_breakdown(
@@ -4584,6 +4623,7 @@ class BatchOCRGUI:
             f"已完成 {done} · 失败 {err} · 跳过 {skip} · 剩余 {remain}")
         self.task_progress_bar["maximum"] = max(total, 1)
         self.task_progress_bar["value"] = done + err + skip
+        self._fit_task_canvas()
         self._refresh_result_panel()
 
     def _start_spinner(self):
