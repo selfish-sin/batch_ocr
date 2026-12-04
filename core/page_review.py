@@ -192,13 +192,27 @@ def parse_verdict(content: str) -> Optional[dict]:
     return data
 
 
+def chat_completions_url(base_url: str) -> str:
+    """卡片/配置里的 base_url 归一成完整 chat 端点。
+
+    模型下拉会把卡片的 `https://api.modelbest.cn/v1` 原样带进复核配置，
+    而这里以前直接 POST base_url → 网关回「404 page not found」，整本
+    复核逐页失败（2026-12-04 实测）。与 `core/generation/providers.py`
+    同一口径：只给到根或 /v1 时补 `/chat/completions`。
+    """
+    url = str(base_url or "").strip().rstrip("/") or DEFAULT_BASE_URL
+    if url.endswith("/chat/completions"):
+        return url
+    return url + "/chat/completions"
+
+
 class PageReviewClient:
     """OpenAI 兼容 VLM 客户端；只管「一页图 + 一页文字」。"""
 
     def __init__(self, api_key: str = "", base_url: str = DEFAULT_BASE_URL,
                  model: str = DEFAULT_MODEL, timeout: float = 90.0):
         self.api_key = (api_key or "").strip()
-        self.base_url = (base_url or DEFAULT_BASE_URL).strip()
+        self.base_url = chat_completions_url(base_url)
         self.model = model or DEFAULT_MODEL
         self.timeout = max(10.0, float(timeout or 90.0))
         self._lock = threading.Lock()

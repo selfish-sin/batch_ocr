@@ -169,6 +169,18 @@ def list_models(base_url: str, api_key_env: str = "MODELBEST_API_KEY",
     return sorted({i for i in ids if i})
 
 
+def chat_completions_url(base_url: str) -> str:
+    """卡片/配置里的 base_url 归一成完整 chat 端点。
+
+    判分卡的下拉会把 `https://api.modelbest.cn/v1` 原样带进来，直接 POST
+    根路径会被网关回「404 page not found」（2026-12-04 复核同因）。
+    """
+    url = str(base_url or "").strip().rstrip("/") or DEFAULT_BASE_URL
+    if url.endswith("/chat/completions"):
+        return url
+    return url + "/chat/completions"
+
+
 class JevJudgeClient:
     """OpenAI 兼容 Jev 客户端（score / score_best）。"""
 
@@ -178,7 +190,7 @@ class JevJudgeClient:
                  mode: str = "jev"):
         self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
         self.api_key_env = api_key_env
-        self.base_url = (base_url or DEFAULT_BASE_URL).strip()
+        self.base_url = chat_completions_url(base_url)
         self.model = model or DEFAULT_MODEL
         self.request_timeout = max(10.0, float(request_timeout or 60.0))
         self.threshold = min(1.0, max(0.0, float(threshold or 0.5)))

@@ -10,6 +10,7 @@ from core.ocr_judge import (
     JevInputError,
     JevJudgeClient,
     build_judge_client,
+    chat_completions_url,
     judge_settings,
 )
 
@@ -97,3 +98,11 @@ def test_missing_key_is_explicit(monkeypatch):
     monkeypatch.delenv("NO_SUCH_JEV_KEY", raising=False)
     client = JevJudgeClient(api_key="", api_key_env="NO_SUCH_JEV_KEY")
     assert client.available is False
+
+
+def test_chat_endpoint_normalized():
+    """判分卡 base_url 只给到 /v1 时同样要补全，否则 POST 根路径 404。"""
+    assert chat_completions_url("https://api.modelbest.cn/v1") == (
+        "https://api.modelbest.cn/v1/chat/completions")
+    client = JevJudgeClient(api_key="k", base_url="https://api.modelbest.cn/v1")
+    assert client.base_url == "https://api.modelbest.cn/v1/chat/completions"

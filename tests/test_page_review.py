@@ -102,3 +102,14 @@ def test_write_report_contains_pages_and_errors(tmp_path):
     assert "第 5 页" in text and "不太令人满意" in text
     assert "第 9 页" in text
     assert "¥0.0020" in text
+
+
+def test_chat_endpoint_normalized():
+    """卡片只写到 /v1 时必须补 /chat/completions（2026-12-04 全页 404）。"""
+    assert pr.chat_completions_url("https://api.modelbest.cn/v1") == (
+        "https://api.modelbest.cn/v1/chat/completions")
+    assert pr.chat_completions_url(
+        "https://tokenrhythm.studio/v1/chat/completions") == (
+        "https://tokenrhythm.studio/v1/chat/completions")
+    client = pr.PageReviewClient("k", base_url="https://api.modelbest.cn/v1")
+    assert client.base_url.endswith("/v1/chat/completions")
