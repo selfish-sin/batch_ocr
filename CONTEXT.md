@@ -200,6 +200,10 @@ db 页记录
 | `scripts/verify.ps1` | 一条命令验收：F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器；`-Quick` 跳过 pytest（改完代码跑它） |
 | `.gitattributes` + `.env.example` | 行尾口径（坑点 28）与现行 API Key 键名模板（换机器/重装时照着填，值只进 `.env`） |
 | `main.estimate_batch_plan` / `main.format_batch_preview` | 批次前预览的纯估算与**单一文案出口**（改份数口径、切块书目展示时读；配套 `tests/test_batch_preflight.py`） |
+| `core/task_errors.py` | **云端异步任务失败分类单一出口**（12-04）：`classify_task_failure(message)` 把轮询期 `failed` 的服务端文本归成 `quota_error` / `auth_error` / `sensitive_content` / `task_failed`，四家文档级引擎共用。改分类关键词、排查「额度耗尽为什么没冷却」时读，配套 `tests/test_task_errors.py` |
+| `scripts/submission_recovery_report.py` | **云端提交账本只读盘点**（12-04）：列出 `ocr_submissions` 未收口提交，按引擎可恢复性/卡片是否还在/租约/尝试次数给 `recover`/`wait`/`lost` 建议。零网络、只读库；排查「29 条悬挂提交能不能捞」时读 |
+| `scripts/data_anomaly_report.py` | **存量数据异常只读盘点**（12-04）：孤儿页（`file_id NULL/0`）、`done` 但正文为空、长期 `pending` 及对应书。注意空正文页大量是 `blank_skip`/`blank_inferred`（空白页正常标记，非缺陷）；清理前必读 |
+| `docs/CONTEXT_STATUS_HISTORY.md` | **逐轮「当前状态」快照归档**（12-04 从 CONTEXT.md 顶部迁出，保持主文档 ≤300 行）。查「某功能是哪一轮加的、当时怎么验证的」时读；新状态写 CONTEXT.md 顶部，满 3 条再把最旧的追加到这里 |
 
 ## 配置
 

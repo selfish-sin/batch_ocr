@@ -49,12 +49,14 @@ def test_pages_from_jsonl_ignores_extra_results():
 def test_engine_retries_retryable_server_failure():
     engine = PaddleVLEngine(token="t", chunk_pages=25)
     engine.client = FakeClient(fail_times=2)
+    ids: list[str] = []
     with patch("core.paddleocr_vl_cloud.time.sleep") as sleep:
-        got, attempts = engine._parse_one("book.pdf", [1, 2], None)
+        got, attempts = engine._parse_one("book.pdf", [1, 2], None, ids, [])
     assert got == {1: "第一页正文", 2: "第二页正文"}
     assert attempts == 3
     assert sleep.call_count == 2
-    assert len(engine.submission_ids_this_call) == 3
+    # 每次重提都是一个新云端任务：per-call 局部列表里应有 3 条
+    assert len(ids) == 3
 
 
 def test_engine_gives_up_after_max_retries():
@@ -73,7 +75,7 @@ def test_ocr_document_chunks_25_pages_and_maps_original_numbers(monkeypatch):
     engine = PaddleVLEngine(token="t", chunk_pages=25)
     seen = []
 
-    def fake_parse(path, chunk_pages, assets_dir):
+    def fake_parse(path, chunk_pages, assets_dir, submission_ids=None, records=None):
         seen.append(list(chunk_pages))
         return ({pn: f"text-{pn}" for pn in chunk_pages}, 1)
 

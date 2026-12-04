@@ -1989,9 +1989,14 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             db.increment_processed(fid)
 
             # ── 2.7) 文档级救援：SoMark（小米前）→ 小米/rapid → MinerU（后置）──
+            # 本书已向云端提交过（哪怕只回来一部分）就不再换第二家：远端可能仍在
+            # 跑并计费，缺口页只交本地逐页链。2.5 的 _stop_doc_chain 只拦住了
+            # 「换下一家文档云」那条路，2.7 的救援链此前完全不看这个边界。
+            _doc_submitted_this_book = _document_submission_made(_doc_outcome)
             _early_doc_chain = list(getattr(ocr, "early_document_fallbacks", None) or [])
             _post_doc_chain = list(getattr(ocr, "document_fallbacks", None) or [])
             if (not skip_flag["skip"] and error_pages
+                    and not _doc_submitted_this_book
                     and (_early_doc_chain or _post_doc_chain)):
                 # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省云端额度）
                 if _wait_for_primary_recovery(ocr):

@@ -132,9 +132,9 @@ def test_chunks_300_pages(monkeypatch):
     engine = SoMarkEngine(api_key="k")
     seen = []
 
-    def fake_parse(path, chunk_pages):
+    def fake_parse(path, chunk_pages, submission_ids=None, records=None):
         seen.append(list(chunk_pages))
-        return ({pn: f"t{pn}" for pn in chunk_pages}, {})
+        return ({pn: f"t{pn}" for pn in chunk_pages}, {}, True)
 
     monkeypatch.setattr(engine, "_parse_one", fake_parse)
     monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
