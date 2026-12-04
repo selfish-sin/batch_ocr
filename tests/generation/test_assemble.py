@@ -329,6 +329,16 @@ class TestDeliveryVerdict(unittest.TestCase):
         self.assertEqual(delivery_verdict(self._report(structure_mode="no_chapters")),
                          "pass")
 
+    def test_no_chapters_large_review(self):
+        """大书判空（no_chapters_large）结构可疑：整本塌成一章不能算绿。
+
+        小册子判空仍是 pass——只有 >=30 页还判无章节才要求人工看目录
+        （2026-12-04 审查：旧行为下这本书判 pass 且永久缓存）。
+        """
+        self.assertEqual(delivery_verdict(self._report(
+            structure_mode="no_chapters", degradation="no_chapters_large")),
+            "review")
+
     def test_recognition_pending_review(self):
         """识别有 pending 页 → 不成品，标 review（假成品防线④）。"""
         r = self._report(recognition={"pending_pages": 2, "error_pages": 0})

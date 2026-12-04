@@ -35,7 +35,11 @@ _MIN_HIT_RATE = 0.6
 _MAX_CHAPTERS = 120
 _MAX_ENTRIES = 300
 # 兜底：产出 Markdown 标题的云端引擎（db 里的 engine 字符串，不是卡片 id）
-_HEADING_ENGINES = ("glm", "vlm")
+# 哪些引擎的页文本带可用的 Markdown 标题（GLM 标题切章降级级）。
+# 2026-12-04：原先只有 glm/vlm，GLM 退役后这一级对主力引擎全失效——
+# MinerU 页本来就是带 `#` 的 Markdown、Xiaomi 也输出标题，漏掉它们会让
+# LLM 结构恢复一失败就直接掉到「整本一章」。rapid/pdf_text 是纯文本，不纳入。
+_HEADING_ENGINES = ("glm", "vlm", "mineru", "xiaomi")
 
 
 def _norm_hit(ln: str, norm: str) -> bool:

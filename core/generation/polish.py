@@ -20,6 +20,27 @@ from pathlib import Path
 # 超时（服务多半已恢复）当 miss 重新尝试结构恢复。正常结果不过期。
 DEGRADED_CACHE_TTL_SEC = 6 * 3600
 
+# outline 规则指纹版本：**改提示词 / 证据模板 / 质检阈值后必须 +1**。
+# 2026-12-04 审查发现：旧 key 只含「页内容 + 结构层连接指纹」，改
+# prompts/structure_system.md 或 _MIN_HIT_RATE 之类规则后，页文本没变就命中
+# 旧大纲，等于规则改了不生效（用户以为改了，出的还是旧书）。
+OUTLINE_RULES_VERSION = 2
+
+
+def _outline_rules_signature() -> str:
+    """提示词内容 + 规则版本 → outline 缓存 key 的规则分量。
+
+    提示词资产读不到时用固定串兜底（不能让缓存 key 计算阻断出书）。
+    """
+    h = hashlib.sha256()
+    h.update(f"outline-rules-v{OUTLINE_RULES_VERSION}".encode("utf-8"))
+    try:
+        from core.prompts import get as _get_prompt
+        h.update(_get_prompt("structure_system").encode("utf-8"))
+    except Exception:
+        h.update(b"prompt-unavailable")
+    return h.hexdigest()
+
 
 def polish_page_blocks(page_blocks: list[dict]) -> list[dict]:
     """逐页选优 + 补 char_count（守恒基数）。
@@ -65,6 +86,8 @@ def compute_cache_key(file_path: str, page_blocks: list[dict],
         page_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         h.update(f"{pb.get('page_num')}:{page_hash}\n".encode("utf-8"))
     h.update(structure_signature.encode("utf-8"))
+    # 规则分量：提示词/质检规则变化时让旧 outline 失效（见 OUTLINE_RULES_VERSION）
+    h.update(_outline_rules_signature().encode("utf-8"))
     return h.hexdigest()
 
 

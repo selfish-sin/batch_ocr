@@ -35,6 +35,10 @@ from core.output_manager import _collect_page_blocks
 
 logger = logging.getLogger(__name__)
 
+# 大书阈值：页数达到这个量级还判「无章节」，大概率是 OCR 丢了章头而不是真没章节。
+# 小册子/单篇/讲义（<30 页）判空仍按合法 no_chapters 处理，不打扰用户。
+_LARGE_BOOK_PAGES = 30
+
 
 class GenerateOptions:
     """管线选项（向后兼容：缺省全用 v2 默认）。
@@ -319,8 +323,14 @@ def generate(output_dir: str, filename: str, pages: list,
             mode, degradation = "glm_headings", "glm_headings"
         else:
             mode, degradation = "single_chapter", "single_chapter"
-    elif mode == "no_chapters" and structure.get("gate_forced"):
-        degradation = "gate_forced_no_chapters"
+    elif mode == "no_chapters":
+        if structure.get("gate_forced"):
+            degradation = "gate_forced_no_chapters"
+        elif len(blocks) >= _LARGE_BOOK_PAGES:
+            # 大书判空极可能是 OCR 丢了章头、目录也没识别出来——LLM 看不到证据
+            # 不等于这本书没有章节。记为降级：交付判定转 review，缓存走 6h TTL
+            # 重试（旧行为是判 pass + 永久缓存，整本塌成一章且用户无感）。
+            degradation = "no_chapters_large"
     # 缓存还原的降级口径（glm_headings/single_chapter）保持原判，不因命中而丢失
     if degradation is None and structure.get("_restored_degradation"):
         degradation = structure["_restored_degradation"]
@@ -432,6 +442,10 @@ def generate(output_dir: str, filename: str, pages: list,
         reasons.append("LLM 结构恢复失败，整本一章兜底")
     if report.get("degradation") == "gate_forced_no_chapters":
         reasons.append("质检门放行：LLM 坚持无章节但与证据矛盾")
+    if report.get("degradation") == "no_chapters_large":
+        reasons.append(
+            f"{len(blocks)} 页的书判为无章节（疑似 OCR 丢了章头，结构可能全平）"
+            "，需人工核对目录")
     if not report["conservation"].get("ok"):
         if report["conservation"].get("over"):
             reasons.append(

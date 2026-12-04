@@ -343,7 +343,12 @@ def delivery_verdict(report: dict) -> str:
     ④ 识别完整（无 pending/error 页——正文里以「⚠️ 识别失败」呈现的页不算成品）。
     缺 recognition 键按 0 处理（不落库的裸报告不误伤）。
     """
-    structure_ok = report.get("structure_mode") in ("llm", "no_chapters", "glm_headings")
+    structure_ok = (
+        report.get("structure_mode") in ("llm", "no_chapters", "glm_headings")
+        # 大书判空（no_chapters_large）结构可疑：整本塌成一章且用户无感，
+        # 不能算绿——进 review 让人看一眼目录（小册子判空不受影响）。
+        and report.get("degradation") != "no_chapters_large"
+    )
     epub_ok = bool((report.get("epubcheck") or {}).get("pass"))
     conserv_ok = bool((report.get("conservation") or {}).get("ok"))
     rec = report.get("recognition") or {}

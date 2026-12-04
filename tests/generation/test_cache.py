@@ -57,6 +57,28 @@ class TestCache(unittest.TestCase):
                             [{"page_num": 1, "content": "第一章 绪论", "is_error": False},
                              {"page_num": 2, "content": "正文……", "is_error": False}]))
 
+    def test_rules_version_participates_in_key(self):
+        """改提示词/质检规则后旧 outline 必须失效（2026-12-04 审查修复）。
+
+        旧 key 只含页内容 + 结构层连接指纹，改了 structure_system 提示词或
+        质检阈值后页文本没变就命中旧大纲，规则改了不生效。
+        """
+        from core.generation import polish
+        blocks = [{"page_num": 1, "content": "abc", "is_error": False}]
+        before = compute_cache_key("/x.pdf", blocks, "sig")
+        old = polish.OUTLINE_RULES_VERSION
+        try:
+            polish.OUTLINE_RULES_VERSION = old + 1
+            after = compute_cache_key("/x.pdf", blocks, "sig")
+        finally:
+            polish.OUTLINE_RULES_VERSION = old
+        self.assertNotEqual(before, after)
+
+    def test_key_stable_across_calls(self):
+        blocks = [{"page_num": 1, "content": "abc", "is_error": False}]
+        self.assertEqual(compute_cache_key("/x.pdf", blocks, "sig"),
+                         compute_cache_key("/x.pdf", blocks, "sig"))
+
 
 class TestPolish(unittest.TestCase):
     def test_char_count_added(self):
