@@ -1,7 +1,8 @@
-"""决策页签的前台入口回归（2026-12-01 用户反馈「前台其实没见」）。
+"""决策配置的前台入口回归（2026-12-04 起并入「模型」页第一屏）。
 
-Jev 管理区曾经埋在模型页结构层下方，整窗滚动很靠后，代码有但用户找不到。
-这里锁住：独立「决策」页签存在，Jev 控件确实挂在该页签下，模型页留有入口。
+历史：12-01 因 Jev 管理区埋在模型页结构层下方、用户找不到，做成独立页签；
+12-04 用户要求合并回模型页，因此本测试改为锁住：不再有独立页签，
+Jev 判分与整页复核控件都挂在模型页、且在结构层之前（第一屏可见）。
 """
 
 import json
@@ -88,11 +89,10 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         root.update_idletasks()
         tab_names = [app.notebook.tab(t, "text").strip()
                      for t in app.notebook.tabs()]
-        assert "决策" in tab_names
-        assert app.notebook.tab(app.tab_decision, "text").strip() == "决策"
+        assert "决策" not in tab_names, "决策配置已并回模型页，不应再有独立页签"
 
-        decision_widgets = _descendants(app.tab_decision)
-        assert app._judge_body in decision_widgets, "Jev 区必须挂在决策页下"
+        decision_widgets = _descendants(app.tab_model)
+        assert app._judge_body in decision_widgets, "Jev 区必须挂在模型页下"
         decision_texts = _texts(decision_widgets)
         assert any("MiniCPM-OCR-Jev" in t for t in decision_texts)
         assert any("通过阈值" in t for t in decision_texts)
@@ -100,8 +100,14 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         # 2026-12-04：多卡切换 + 整页复核也必须在同一页签可见
         assert any("当前生效" in t for t in decision_texts)
         assert any(t.strip() == "设为当前" for t in decision_texts)
-        assert app._review_body in decision_widgets, "整页复核区必须挂在决策页下"
+        assert app._review_body in decision_widgets, "整页复核区必须挂在模型页下"
         assert any("mimo-v2.6-flash" in t for t in decision_texts)
+
+        # 第一屏可见：判分区必须在结构层之前 pack（否则重蹈 12-01「找不到」）
+        children = app.tab_model.winfo_children()
+        judge_idx = next(i for i, w in enumerate(children) if w is app._judge_frame)
+        struct_idx = next(i for i, w in enumerate(children) if w is app._struct_frame)
+        assert judge_idx < struct_idx, "决策区必须排在结构层之前"
 
         # 切换当前卡：core 仍取第一张启用的判分卡
         app._set_current_judge(app.cards["judge_cards"][1])
@@ -109,7 +115,7 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         assert app.cards["judge_cards"][0]["id"] == "jev-judge-2"
 
         model_texts = _texts(_descendants(app.tab_model))
-        assert any("打开决策页" in t for t in model_texts)
+        assert not any("打开决策页" in t for t in model_texts), "跨页跳转提示应已移除"
     finally:
         root.destroy()
 
