@@ -127,6 +127,10 @@ PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".pause_signal")
 
 MODEL_CARDS_FILE = os.path.join(os.path.dirname(__file__), "model_cards.json")
 
+# .env 路径提成常量：_sync_env_file 原先写死 dirname(__file__)，导致任何构造
+# GUI 的测试都会去改写真实 .env（内容虽只重写已有键，但不该让单测碰用户 Key 文件）
+ENV_FILE = os.path.join(os.path.dirname(__file__), ".env")
+
 # 主窗口/任务栏图标（与托盘、桌面快捷方式同款品牌图标）
 WINDOW_ICON_FILE = os.path.join(os.path.dirname(__file__),
                                 "QQ_1783700246356_256x256.ico")
@@ -7481,7 +7485,7 @@ class BatchOCRGUI:
             messagebox.showerror("错误", f"保存失败：{e}")
 
     def _sync_env_file(self):
-        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        env_path = ENV_FILE
         env_lines = []
         if os.path.exists(env_path):
             env_lines = open(env_path, "r", encoding="utf-8").read().splitlines()
@@ -8481,24 +8485,37 @@ class BatchOCRGUI:
                     self._toggle_judge(c, v), self._render_judge_section()),
                 font=self._font(8), bg=T.SURFACE).pack(side="left")
             key_src, env_name = self._judge_key_source(self._resolve_card(card))
-            key_text = f"Key 来自 .env({env_name})" if key_src == "env" else (
-                "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
+            # 短标记：完整的环境变量名在「编辑」里看。卡片行加了模型下拉后，
+            # 再写「Key 来自 .env(XXXX)」会把右侧按钮挤出 860px 窗口。
+            key_text = "Key✓" if key_src == "env" else (
+                "卡内Key" if key_src == "card" else "⚠️无Key")
             mark = "【当前生效】" if card is current else ""
             shown = self._resolve_card(card)
-            info = (f"{mark}{card.get('name') or card.get('id')} · "
-                    f"{shown.get('model_id') or shown.get('model') or ''} @ "
-                    f"{shown.get('base_url') or ''} · {key_text}")
-            tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
-                     bg=T.SURFACE, anchor="w", justify="left").pack(
-                side="left", padx=6, fill="x", expand=True)
+            # 模型下拉直接放卡片行（与整页复核一致）：换模型不用进「编辑」。
+            model_var = tk.StringVar(
+                value=str(shown.get("model_id") or card.get("model_id") or ""))
+            combo = ttk.Combobox(
+                row, textvariable=model_var, state="readonly", width=20,
+                values=self._llm_model_options(model_var.get()))
+            combo.pack(side="left", padx=(6, 4))
+            combo.bind("<<ComboboxSelected>>",
+                       lambda _e, c=card, v=model_var: self._set_card_model(
+                           c, v.get(), self._render_judge_section))
+            # URL 只显示主机名：完整地址太长，加下拉后会把「设为当前/编辑/删除」
+            # 挤出窗口（860px 第一屏实测截断）。完整值仍可在「编辑」里看。
+            info = (f"{mark}{card.get('name') or card.get('id')} · {key_text}")
+            # 按钮先占右侧：长文本 + expand 的 Label 会把 side="left" 的按钮挤出窗口
+            self._btn(row, "删除", lambda c=card: self._delete_judge_card(c),
+                      "ghost").pack(side="right", padx=2)
+            self._btn(row, "编辑", lambda c=card: self._edit_judge_card(c),
+                      "ghost", icon="edit").pack(side="right", padx=2)
             if card is not current and card.get("enabled", True):
                 self._btn(row, "设为当前",
                           lambda c=card: self._set_current_judge(c),
-                          "ghost").pack(side="left", padx=2)
-            self._btn(row, "编辑", lambda c=card: self._edit_judge_card(c),
-                      "ghost", icon="edit").pack(side="left", padx=2)
-            self._btn(row, "删除", lambda c=card: self._delete_judge_card(c),
-                      "ghost").pack(side="left", padx=2)
+                          "ghost").pack(side="right", padx=2)
+            tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
+                     bg=T.SURFACE, anchor="w", justify="left").pack(
+                side="left", padx=6, fill="x", expand=True)
             if card is current:
                 row2 = tk.Frame(body, bg=T.SURFACE)
                 row2.pack(fill="x", padx=8, pady=(0, 4))
@@ -8518,6 +8535,23 @@ class BatchOCRGUI:
 
         self._btn(body, "添加判分卡", self._add_judge_card, "ghost",
                   icon="add").pack(anchor="w", padx=8, pady=(2, 6))
+
+    def _set_card_model(self, card, model_id, rerender):
+        """主界面直接切判分/复核模型：写卡 + 自动带出结构层连接配置。
+
+        只改 model_id / base_url / api_key_env 三要素，不替用户做模态判断
+        （判分卡选文本模型是用户自己的事）；保存后重绘该区块。
+        """
+        mid = str(model_id or "").strip()
+        if not mid or mid == str(card.get("model_id") or ""):
+            return
+        card["model_id"] = mid
+        layer = self._struct_model_by_id(mid)
+        if layer is not None:
+            card["base_url"] = str(layer.get("base_url") or "").strip()
+            card["api_key_env"] = str(layer.get("api_key_env") or "").strip()
+        self._save_cards_quiet()
+        rerender()
 
     def _toggle_judge(self, card, enabled):
         card["enabled"] = bool(enabled.get())
@@ -8826,15 +8860,33 @@ class BatchOCRGUI:
             font=self._font(8), bg=T.SURFACE).pack(side="left")
         extra = card.get("extra") or {}
         shown = self._resolve_card(card)
-        info = (f"{shown.get('model_id') or shown.get('model') or ''} "
-                f"@ {shown.get('base_url') or ''}"
+        # 模型下拉直接放卡片行：换模型不必再点「编辑」进对话框（用户 2026-12-04
+        # 反馈「整页复核不能选择现成 LLM」——功能其实在编辑框里，是入口太深）。
+        tk.Label(row, text="模型", font=self._font(8), fg=T.MUTED,
+                 bg=T.SURFACE).pack(side="left", padx=(8, 2))
+        model_var = tk.StringVar(
+            value=str(shown.get("model_id") or card.get("model_id") or ""))
+        combo = ttk.Combobox(
+            row, textvariable=model_var, state="readonly", width=22,
+            values=self._llm_model_options(model_var.get()))
+        combo.pack(side="left", padx=(0, 6))
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e, c=card, v=model_var: self._set_card_model(
+                       c, v.get(), self._render_review_section))
+        self._btn(row, "编辑", lambda: self._edit_review_card(card),
+                  "ghost", icon="edit").pack(side="right", padx=2)
+        # 详细配置单独一行：与下拉同行会被挤出窗口（860px 第一屏实测截断）
+        detail = tk.Frame(body, bg=T.SURFACE)
+        detail.pack(fill="x", padx=8, pady=(0, 3))
+        from urllib.parse import urlparse
+        _base = str(shown.get("base_url") or "")
+        _host = urlparse(_base).netloc or _base
+        info = (f"@ {_host}"
                 f" · 抽 {extra.get('pages', 10)} 页 · 阈值 {extra.get('threshold', 0.3)}"
                 f" · Key 环境变量 {shown.get('api_key_env') or ''}")
-        tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
+        tk.Label(detail, text=info, font=self._font(8), fg=T.INK_SOFT,
                  bg=T.SURFACE, anchor="w", justify="left").pack(
-            side="left", padx=6, fill="x", expand=True)
-        self._btn(row, "编辑", lambda: self._edit_review_card(card),
-                  "ghost", icon="edit").pack(side="left", padx=2)
+            side="left", padx=(26, 0))
 
     def _add_review_card(self):
         self._judge_cards().append({

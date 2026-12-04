@@ -40,6 +40,18 @@ def _texts(widgets):
     return texts
 
 
+def _combo_values(widgets):
+    """收集所有下拉框的可选值（2026-12-04 起模型选择挪到卡片行）。"""
+    values = []
+    for widget in widgets:
+        if isinstance(widget, ttk.Combobox):
+            try:
+                values.extend(str(v) for v in widget.cget("values"))
+            except Exception:
+                continue
+    return values
+
+
 def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
     try:
         root = tk.Tk()
@@ -73,6 +85,7 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
     config_path.write_text(SAMPLE_CONFIG, encoding="utf-8")
 
     monkeypatch.setattr(gui, "MODEL_CARDS_FILE", str(cards_path))
+    monkeypatch.setattr(gui, "ENV_FILE", str(tmp_path / ".env"))
     monkeypatch.setattr(gui, "_GUI_CONFIG_FILE", str(config_path))
     monkeypatch.setattr(gui, "HISTORY_FILE", str(tmp_path / "history.json"))
     monkeypatch.setattr(gui, "SKIP_SIGNAL_FILE", str(tmp_path / "skip_signal"))
@@ -95,14 +108,16 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         decision_widgets = _descendants(app.tab_model)
         assert app._judge_body in decision_widgets, "Jev 区必须挂在模型页下"
         decision_texts = _texts(decision_widgets)
-        assert any("MiniCPM-OCR-Jev" in t for t in decision_texts)
+        combo_values = _combo_values(decision_widgets)
+        # 模型选择在卡片行的下拉里（值不在 Label 文本上）
+        assert any("MiniCPM-OCR-Jev" in v for v in combo_values)
         assert any("通过阈值" in t for t in decision_texts)
         assert any(t.strip() == "测试" for t in decision_texts)
         # 2026-12-04：多卡切换 + 整页复核也必须在同一页签可见
         assert any("当前生效" in t for t in decision_texts)
         assert any(t.strip() == "设为当前" for t in decision_texts)
         assert app._review_body in decision_widgets, "整页复核区必须挂在模型页下"
-        assert any("mimo-v2.6-flash" in t for t in decision_texts)
+        assert any("mimo-v2.6-flash" in v for v in combo_values)
 
         # 第一屏可见：判分区必须在结构层之前 pack（否则重蹈 12-01「找不到」）
         children = app.tab_model.winfo_children()
@@ -147,6 +162,17 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
             assert "POOL_KEY" in values, values
         finally:
             dlg.destroy()
+
+        # 主界面卡片行的下拉直接切模型（用户反馈「不能选择现成 LLM」= 入口太深）
+        review_card = app._review_card()
+        app._set_card_model(review_card, "pool-vlm", lambda: None)
+        assert review_card["model_id"] == "pool-vlm"
+        assert review_card["base_url"] == "https://pool.example/v1/chat/completions"
+        assert review_card["api_key_env"] == "POOL_KEY"
+        saved = json.loads(cards_path.read_text(encoding="utf-8"))
+        saved_review = next(c for c in saved["judge_cards"]
+                            if c.get("id") == "page-review")
+        assert saved_review["model_id"] == "pool-vlm"
     finally:
         root.destroy()
 
