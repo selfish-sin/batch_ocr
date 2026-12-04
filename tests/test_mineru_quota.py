@@ -285,6 +285,18 @@ class CloudQuotaTextTests(unittest.TestCase):
         _text, level = cloud_quota_text({"mineru": {"chunks": 4000}})
         self.assertEqual(level, "warn")
 
+    def test_document_clouds_shown_only_when_used(self):
+        """文档级云有当日调用才出现（页数优先，只有失败块时退化成次数）。"""
+        from gui import cloud_quota_text
+        text, _level = cloud_quota_text({
+            "unisound": {"calls": 2, "pages": 277},
+            "paddleocr-vl": {"calls": 3, "pages": 0},
+            "somark": {"calls": 0, "pages": 0},
+        })
+        self.assertIn("云知声 U2OCR 今日 277 页", text)
+        self.assertIn("PaddleOCR-VL 今日 3 次", text)
+        self.assertNotIn("SoMark", text)
+
 
 if __name__ == "__main__":
     unittest.main()

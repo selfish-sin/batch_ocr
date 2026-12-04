@@ -1284,17 +1284,32 @@ def mineru_quota_text(files_today, daily_cap=MINERU_DAILY_FILE_CAP, remaining=Fa
 
 
 def cloud_quota_text(usage, mineru_cap=MINERU_DAILY_FILE_CAP):
-    """MinerU 与讯飞的当日额度，一行展示（仅这两家有可展示口径）。
+    """当日各云引擎用量，一行展示。
 
-    单位不同（MinerU 份 / 讯飞 页），逐段带名字写，绝不做总和。
+    单位不同（MinerU 份 / 其余按页或次），逐段带名字写，绝不做总和。
+    文档级云（云知声 / PaddleOCR-VL / SoMark）只有当日真调用过才出现，
+    否则一行会被没配 Key 的引擎堆满、反而看不出谁在干活。
     返回 (text, level)，level∈{ok, warn, full}，与 mineru_quota_text 同口径。
     """
+    usage = usage or {}
     m = int((usage.get("mineru") or {}).get("chunks") or 0)
     x = int((usage.get("xf-ocr") or {}).get("calls") or 0)
     parts = [
         f"MinerU 剩余 {max(0, mineru_cap - m):,}/{mineru_cap:,} 份",
         f"讯飞 今日 {x:,} 页（限免至 12-31）",
     ]
+    # 文档级云一次调用 = 一块（extra.batch_pages 累加页数）；失败块没有页数时才
+    # 退化成「次」，避免把 0 页写成「今日 0 页」看起来像没调用。
+    for engine, label in (("unisound", "云知声 U2OCR"),
+                          ("paddleocr-vl", "PaddleOCR-VL"),
+                          ("somark", "SoMark")):
+        rec = usage.get(engine) or {}
+        calls = int(rec.get("calls") or 0)
+        if not calls:
+            continue
+        pages = int(rec.get("pages") or 0)
+        parts.append(f"{label} 今日 {pages:,} 页" if pages
+                     else f"{label} 今日 {calls:,} 次")
     if m >= mineru_cap:
         level = "full"
     elif m >= mineru_cap * 0.8:
@@ -2485,8 +2500,9 @@ class BatchOCRGUI:
         self.result_quota_var = tk.StringVar(value="")
         self.result_quota_label = tk.Label(
             right, textvariable=self.result_quota_var, bg=T.SURFACE,
-            fg=T.MUTED, font=self._font(8), anchor="w")
-        self.result_quota_label.pack(anchor="w", pady=(2, 0))
+            fg=T.MUTED, font=self._font(8), justify="left",
+            anchor="nw", wraplength=340)
+        self.result_quota_label.pack(anchor="w", fill="x", pady=(2, 0))
         self.result_review_var = tk.StringVar(value="")
         self.result_review_label = tk.Label(
             right, textvariable=self.result_review_var, bg=T.SURFACE,
@@ -2503,6 +2519,7 @@ class BatchOCRGUI:
         # 多行文本换行宽度跟随栏宽（窄窗口不截断）
         def _sync_wraplength(event, labels=(self.result_delivery_label,
                                             self.result_judge_label,
+                                            self.result_quota_label,
                                             self.result_review_label,
                                             self.result_failed_label)):
             for lb in labels:
@@ -2587,7 +2604,7 @@ class BatchOCRGUI:
             m, bg=T.LOG_BG, highlightthickness=1,
             highlightbackground=T.INK, bd=0, padx=2, pady=2,
         )
-        log_wrap.pack(fill="both", expand=True, pady=(4, 0))
+        log_wrap.pack(fill="x", expand=False, pady=(4, 0))
         self.log = scrolledtext.ScrolledText(
             log_wrap, width=90, height=9, wrap="word",
             font=self._font(8, mono=True),
@@ -3494,7 +3511,7 @@ class BatchOCRGUI:
 
         body = self._section(tab, "批次日志（每行带批次前缀）", icon="doc", pady=(0, 0))
         log_wrap = tk.Frame(body, bg=T.LOG_BG, highlightthickness=0, bd=0)
-        log_wrap.pack(fill="both", expand=True)
+        log_wrap.pack(fill="x", expand=False)
         self.batch_log = scrolledtext.ScrolledText(
             log_wrap, height=9, wrap="word", font=self._font(8, mono=True),
             bg=T.LOG_BG, fg=T.LOG_FG, insertbackground=T.ACCENT_SOFT,
