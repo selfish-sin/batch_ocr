@@ -4682,7 +4682,9 @@ class BatchOCRGUI:
             # 环节开着但一种格式都没勾：保 Markdown，避免零产出
             if not formats:
                 formats = ["md"]
-                self.out_md_var.set(True)
+                # 本函数跑在工作线程，不能直接写 Tk 变量（可能触发重绘/崩溃）；
+                # 异步回主线程补勾。formats 已按 md 继续，不影响本次命令行。
+                self.root.after(0, lambda: self.out_md_var.set(True))
 
         # 只把「提交窗口」内的书交给子进程；其余留在清单里可继续选模型
         submit_paths = getattr(self, "_submit_paths", None) or [
