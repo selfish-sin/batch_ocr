@@ -116,6 +116,25 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
 
         model_texts = _texts(_descendants(app.tab_model))
         assert not any("打开决策页" in t for t in model_texts), "跨页跳转提示应已移除"
+
+        # 引用下拉：选项来自结构层卡；保存 ref 后显示来源（2026-12-04）
+        app.cards["struct_cards"]["layers"].append({
+            "id": "llm-test1", "name": "池卡", "model": "pool-vlm",
+            "base_url": "https://pool.example/v1/chat/completions",
+            "api_key_env": "POOL_KEY", "enabled": True,
+        })
+        choices = app._struct_layer_choices()
+        assert ("llm-test1", "池卡 (pool-vlm)") in choices
+        judge = app.cards["judge_cards"][0]
+        judge["ref"] = "llm-test1"
+        # 编辑器在引用态会清空本地三要素；这里模拟保存后的形态
+        for k in ("base_url", "model_id", "model", "api_key_env"):
+            judge.pop(k, None)
+        shown = app._resolve_card(judge)
+        assert shown["base_url"] == "https://pool.example/v1/chat/completions"
+        assert shown["model_id"] == "pool-vlm"
+        app._render_judge_section()
+        assert any("来自模型池" in t for t in _texts(_descendants(app._judge_body)))
     finally:
         root.destroy()
 

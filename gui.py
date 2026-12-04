@@ -1,6 +1,6 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
-import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io, queue
+import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io, queue, uuid
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
@@ -7471,6 +7471,7 @@ class BatchOCRGUI:
         }
         try:
             self._scrub_card_keys()
+            self._ensure_struct_ids()
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
             self._sync_env_file()
@@ -8434,6 +8435,11 @@ class BatchOCRGUI:
                 return card
         return None
 
+    def _resolve_card(self, card):
+        """把 judge_cards 的 ref 解析成显示用合并视图（core 同款口径）。"""
+        from core.ocr_judge import resolve_card_ref
+        return resolve_card_ref(card, self.cards)
+
     def _judge_key_source(self, card):
         """返回 (card|env|None, env 变量名)。Key 只允许进 .env。"""
         if (card.get("api_key") or "").strip():
@@ -8473,13 +8479,15 @@ class BatchOCRGUI:
                 command=lambda v=enabled, c=card: (
                     self._toggle_judge(c, v), self._render_judge_section()),
                 font=self._font(8), bg=T.SURFACE).pack(side="left")
-            key_src, env_name = self._judge_key_source(card)
+            key_src, env_name = self._judge_key_source(self._resolve_card(card))
             key_text = f"Key 来自 .env({env_name})" if key_src == "env" else (
                 "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
             mark = "【当前生效】" if card is current else ""
-            info = (f"{mark}{card.get('name') or card.get('id')} · "
-                    f"{card.get('model_id') or card.get('model') or ''} @ "
-                    f"{card.get('base_url') or ''} · {key_text}")
+            shown = self._resolve_card(card)
+            ref_tag = f"【来自模型池：{card.get('ref')}】" if card.get("ref") else ""
+            info = (f"{mark}{ref_tag}{card.get('name') or card.get('id')} · "
+                    f"{shown.get('model_id') or shown.get('model') or ''} @ "
+                    f"{shown.get('base_url') or ''} · {key_text}")
             tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
                      bg=T.SURFACE, anchor="w", justify="left").pack(
                 side="left", padx=6, fill="x", expand=True)
@@ -8570,10 +8578,46 @@ class BatchOCRGUI:
         self._save_cards_quiet()
         self._render_judge_section()
 
+    def _build_card_ref_row(self, w, card, row, fields, model_var):
+        """判分/复核编辑器共用的「引用模型池卡」行。
+
+        选中引用后清空本地三要素输入框（保存时不写回卡，避免两份真相）；
+        选「（不引用…）」恢复手填。返回 ref_var，保存时写 card["ref"]。
+        """
+        choices = self._struct_layer_choices()
+        id2label = dict(choices)
+        label2id = {lab: sid for sid, lab in choices}
+        current = str(card.get("ref") or "").strip()
+        none_label = "（不引用，手动填写）"
+        ref_var = tk.StringVar(value=current)
+        label_var = tk.StringVar(value=id2label.get(current, none_label))
+        labels = [none_label] + [lab for _, lab in choices]
+
+        tk.Label(w, text="引用模型池卡", font=self._font(9), anchor="e").grid(
+            row=row, column=0, sticky="e", padx=8, pady=5)
+        ttk.Combobox(w, textvariable=label_var, values=labels,
+                     state="readonly", width=42).grid(
+            row=row, column=1, sticky="we", padx=8, pady=5)
+
+        def _apply_ref(*_a):
+            sid = label2id.get(label_var.get(), "")
+            ref_var.set(sid)
+            if sid:
+                # 引用态：清空本地三要素，保存时不写回，单一来源交给模型池
+                for key in ("base_url", "api_key_env", "model_id"):
+                    fields[key].set("")
+
+        ref_combo = w.grid_slaves(row=row, column=1)[0]
+        ref_combo.bind("<<ComboboxSelected>>", _apply_ref)
+        tk.Label(w, text="引用后连接三要素取自模型池；所选模型须支持视觉输入，否则判分/复核会失败。",
+                 font=self._font(8), fg=T.MUTED, bg=T.SURFACE).grid(
+            row=row, column=2, sticky="w")
+        return ref_var
+
     def _edit_judge_card(self, card):
         w = tk.Toplevel(self.root)
         w.title("编辑判分模型")
-        w.geometry("640x460")
+        w.geometry("640x500")
         w.transient(self.root)
         w.grab_set()
         fields = {}
@@ -8648,6 +8692,7 @@ class BatchOCRGUI:
         enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
         tk.Checkbutton(w, text="启用", variable=enabled).grid(
             row=8, column=1, sticky="w", padx=8, pady=5)
+        ref_var = self._build_card_ref_row(w, card, 9, fields, model_var)
         w.columnconfigure(1, weight=1)
 
         def _save():
@@ -8658,11 +8703,20 @@ class BatchOCRGUI:
                 return
             card.update({
                 "name": fields["name"].get().strip() or card.get("name"),
-                "base_url": fields["base_url"].get().strip(),
-                "model_id": fields["model_id"].get().strip(),
-                "api_key_env": fields["api_key_env"].get().strip(),
                 "enabled": bool(enabled.get()),
             })
+            if ref_var.get():
+                # 引用态：三要素交给模型池，本卡不留本地值
+                card["ref"] = ref_var.get()
+                for k in ("base_url", "model_id", "model", "api_key_env"):
+                    card.pop(k, None)
+            else:
+                card.pop("ref", None)
+                card.update({
+                    "base_url": fields["base_url"].get().strip(),
+                    "model_id": fields["model_id"].get().strip(),
+                    "api_key_env": fields["api_key_env"].get().strip(),
+                })
             card.setdefault("extra", {}).update({
                 "threshold": round(val, 2),
                 "category": category.get() or "text",
@@ -8677,7 +8731,7 @@ class BatchOCRGUI:
             w.destroy()
 
         btns = tk.Frame(w)
-        btns.grid(row=9, column=0, columnspan=3, pady=12)
+        btns.grid(row=10, column=0, columnspan=3, pady=12)
         self._btn(btns, "保存", _save, "primary", icon="save").pack(side="left", padx=5)
         self._btn(btns, "取消", w.destroy, "ghost").pack(side="left", padx=5)
 
@@ -8781,9 +8835,12 @@ class BatchOCRGUI:
                 self._toggle_judge(card, v), self._render_review_section()),
             font=self._font(8), bg=T.SURFACE).pack(side="left")
         extra = card.get("extra") or {}
-        info = (f"{card.get('model_id') or ''} @ {card.get('base_url') or ''}"
+        shown = self._resolve_card(card)
+        ref_tag = f"【来自模型池：{card.get('ref')}】" if card.get("ref") else ""
+        info = (f"{ref_tag}{shown.get('model_id') or shown.get('model') or ''} "
+                f"@ {shown.get('base_url') or ''}"
                 f" · 抽 {extra.get('pages', 10)} 页 · 阈值 {extra.get('threshold', 0.3)}"
-                f" · Key 环境变量 {card.get('api_key_env') or ''}")
+                f" · Key 环境变量 {shown.get('api_key_env') or ''}")
         tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
                  bg=T.SURFACE, anchor="w", justify="left").pack(
             side="left", padx=6, fill="x", expand=True)
@@ -8847,6 +8904,7 @@ class BatchOCRGUI:
         enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
         tk.Checkbutton(w, text="启用", variable=enabled).grid(
             row=7, column=1, sticky="w", padx=8, pady=5)
+        ref_var = self._build_card_ref_row(w, card, 8, fields, model_var)
         w.columnconfigure(1, weight=1)
 
         def _save():
@@ -8858,11 +8916,19 @@ class BatchOCRGUI:
                 return
             card.update({
                 "name": fields["name"].get().strip() or card.get("name"),
-                "model_id": model_var.get().strip(),
-                "base_url": fields["base_url"].get().strip(),
-                "api_key_env": fields["api_key_env"].get().strip(),
                 "enabled": bool(enabled.get()),
             })
+            if ref_var.get():
+                card["ref"] = ref_var.get()
+                for k in ("base_url", "model_id", "model", "api_key_env"):
+                    card.pop(k, None)
+            else:
+                card.pop("ref", None)
+                card.update({
+                    "model_id": model_var.get().strip(),
+                    "base_url": fields["base_url"].get().strip(),
+                    "api_key_env": fields["api_key_env"].get().strip(),
+                })
             card.setdefault("extra", {}).update({
                 "pages": n, "threshold": round(val, 2),
                 "dpi": extra.get("dpi", 150), "max_side": extra.get("max_side", 1600),
@@ -8876,7 +8942,7 @@ class BatchOCRGUI:
             w.destroy()
 
         btns = tk.Frame(w)
-        btns.grid(row=8, column=0, columnspan=3, pady=12)
+        btns.grid(row=9, column=0, columnspan=3, pady=12)
         self._btn(btns, "保存", _save, "primary", icon="save").pack(side="left", padx=5)
         self._btn(btns, "取消", w.destroy, "ghost").pack(side="left", padx=5)
 
@@ -8887,6 +8953,30 @@ class BatchOCRGUI:
         if not isinstance(sc.get("layers"), list):
             sc["layers"] = []
         return sc["layers"]
+
+    def _ensure_struct_ids(self):
+        """给没有 id 的结构层卡补稳定 id（引用解析的锚点），不清空 Key。"""
+        for layer in self._struct_layers():
+            if isinstance(layer, dict) and not str(layer.get("id") or "").strip():
+                layer["id"] = "llm-" + uuid.uuid4().hex[:8]
+
+    def _struct_layer_choices(self):
+        """返回 [(id, 显示名)]，供判分/复核编辑器选引用池卡。"""
+        self._ensure_struct_ids()
+        out = []
+        for layer in self._struct_layers():
+            if not isinstance(layer, dict) or layer.get("enabled", False) is False:
+                continue
+            sid = str(layer.get("id") or "").strip()
+            if not sid:
+                continue
+            label = (str(layer.get("name") or "").strip()
+                     or str(layer.get("model") or "未命名").strip())
+            model = str(layer.get("model") or "").strip()
+            if model and model not in label:
+                label = f"{label} ({model})"
+            out.append((sid, label))
+        return out
 
     def _struct_env_value(self, name):
         """结构层用的 .env 取值：os.environ 优先，缺失时回落文件直读（_env_value）。
@@ -8999,6 +9089,7 @@ class BatchOCRGUI:
 
     def _save_cards_quiet(self):
         self._scrub_card_keys()
+        self._ensure_struct_ids()
         with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
             json.dump(self.cards, f, ensure_ascii=False, indent=2)
         self._sync_env_file()
