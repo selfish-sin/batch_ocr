@@ -1418,7 +1418,18 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
     file_type = get_file_type(filepath)
     filename = Path(filepath).stem
     fr = db.add_file(filepath)
-    fid = fr["id"]
+    fid = fr.get("id")
+    if not isinstance(fid, int) or isinstance(fid, bool) or fid <= 0:
+        # 绝不带着空 id 往下走：add_page/update_page_ocr 的 WHERE 会全部落空，
+        # 最后只在 0 页门禁报「引擎没产出」，把归档 bug 伪装成 OCR 故障。
+        row = db.get_file_by_path(filepath) or {}
+        resolved = row.get("id")
+        if isinstance(resolved, int) and not isinstance(resolved, bool) and resolved > 0:
+            fid = resolved
+        else:
+            raise RuntimeError(
+                f"run_recognize 拿不到有效 file_id: path={filepath!r} "
+                f"add_file 返回={fr!r} 复查行={row!r}")
     # 整本降级是按书生效的：这里清位，避免上一本的 DeepSeek 复读拖累下一本。
     if hasattr(ocr, "clear_book_demotion"):
         ocr.clear_book_demotion()
@@ -2580,6 +2591,17 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                 done_pages = db.get_done_pages(fid)
                 if not done_pages:
                     msg = "识别阶段 0 页产出（检查引擎是否真的写回），已跳过生成"
+                    # 2026-12-04：先排除「页记录存在但归属丢失」这一类假 0 页，
+                    # 否则日志永远只说引擎没产出，真正的归档 bug 被藏起来。
+                    try:
+                        orphans = db.orphan_page_count() if hasattr(
+                            db, "orphan_page_count") else 0
+                    except Exception as e:  # noqa: BLE001 — 诊断失败不阻断门禁
+                        orphans = -1
+                        logger.warning("孤儿页诊断失败（不影响 0 页门禁）: %s", e)
+                    if orphans:
+                        msg += (f"；库中有 {orphans} 条 file_id 为空的孤儿页，"
+                                "优先排查归档归属而非 OCR 引擎")
                     logger.error("%s: %s", Path(fp).name, msg)
                     db.update_file_status(fid, "error", error_msg=msg)
                     db.add_log(fid, "ERROR", msg)

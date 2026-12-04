@@ -319,11 +319,19 @@ class Database:
                 continue
             row = self.get_file_by_path(path)
             if row is not None:
-                return row
+                fid = row.get("id")
+                # 2026-12-04：实测有整本书的页被写成 file_id=NULL，根因链上
+                # add_file 曾交出过 id 不可用的行。这里把「取回即算成功」收紧成
+                # 「取回且 id 是正整数才算成功」；坏行重试取回，仍坏就带诊断上抛，
+                # 由 _safe_do 隔离成单本 error，绝不让空 id 流进 pages。
+                if isinstance(fid, int) and not isinstance(fid, bool) and fid > 0:
+                    return row
+                logger.error("add_file 取回的行 id 无效（重试中）: path=%r row=%r",
+                             path, row)
             last_exc = None
             time.sleep(0.2 * attempt)
         raise RuntimeError(
-            f"add_file 插入后取不回记录: path={path!r} db={self.db_path!r}"
+            f"add_file 插入后取不回有效记录: path={path!r} db={self.db_path!r}"
             + (f" 最后异常: {last_exc}" if last_exc else "")
         )
 
@@ -553,14 +561,31 @@ class Database:
     # ===== 页面操作 =====
 
     def add_page(self, file_id, page_num):
-        """添加页面记录"""
+        """添加页面记录。
+
+        2026-12-04 硬门禁：旧实现静默吞掉 sqlite3.Error，且允许 None 落进
+        pages.file_id（库里已积累 2353 条孤儿页，导致整本 397 页被 0 页门禁
+        误判为「引擎没产出」、白跑一轮再手工重跑）。归属不明时宁可当场抛错，
+        也不能写一条永远查不到的页记录。
+        """
+        if (not isinstance(file_id, int) or isinstance(file_id, bool)
+                or file_id <= 0):
+            raise ValueError(
+                f"add_page 拒绝无效 file_id={file_id!r}（page_num={page_num!r}）")
         try:
             self._exec(
                 "INSERT OR IGNORE INTO pages (file_id, page_num) VALUES (?, ?)",
                 (file_id, page_num)
             )
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            logger.error("add_page 写库失败 file_id=%s page_num=%s: %s",
+                         file_id, page_num, e)
+            raise
+
+    def orphan_page_count(self):
+        """pages 表里 file_id 为空的孤儿页数量（只读，0 页门禁诊断用）。"""
+        row = self._exec("SELECT COUNT(*) FROM pages WHERE file_id IS NULL").fetchone()
+        return int(row[0]) if row else 0
 
     def get_pending_pages(self, file_id):
         """获取某文件的待处理页面"""
