@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "后端开发前置检查清单与规范索引；改动 core/ocr_judge.py、core/page_review.py 前必读"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误处理口径：引用失效/缺字段必须静默回落、不裸抛，禁止静默吞真错误"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "公共函数类型标注、禁止硬编码 Key、跨层边界规范"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "GUI/Tkinter 入口与 CLI 回归契约；界面合并需保持已有调用链不回退"}

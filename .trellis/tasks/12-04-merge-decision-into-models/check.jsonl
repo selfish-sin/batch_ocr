@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "质量检查入口：spec compliance、测试全绿、无明文 Key 的验收基线"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核查 ref 失效、缺 Key、缺字段路径是否正确回落且不抛异常"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "核查 GUI 页签合并后 CLI 与 Tkinter 入口回归、判分脚本调用链未断"}
