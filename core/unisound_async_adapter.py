@@ -349,6 +349,7 @@ class UnisoundAsyncEngine:
         with self._usage_lock:
             self._usage_log.append(meta)
 
+    @property
     def available(self) -> bool:
         if not self.api_key:
             return False
@@ -407,7 +408,7 @@ class UnisoundAsyncEngine:
         submission = {"submitted": False, "submission_ids": [],
                       "submission_records": []}
         self.submission_ids_this_call = []
-        if not self.available():
+        if not self.available:
             self._push_usage({"engine": "unisound", "model": self.model,
                               "stage": "recognize", "elapsed_sec": 0.0,
                               "prompt_tokens": None, "completion_tokens": None,

@@ -123,7 +123,7 @@ def test_model_permission_stops_remaining_chunks():
     assert res["ok"] is False
     assert set(res["errors"]) == {1, 2, 3, 4, 5}
     assert all("model_permission" in v for v in res["errors"].values())
-    assert eng.available() is False          # 永久错误：直接判死，不反复重试
+    assert eng.available is False          # 永久错误：直接判死，不反复重试
     assert len(client.uploads) == 1          # 只上传了第一块
 
 
@@ -145,7 +145,7 @@ def test_ocr_image_fails_fast():
 def test_missing_key_is_unavailable():
     # 显式指定一个不存在的环境变量名：测试进程可能已经 load_env() 过 .env
     eng = ua.UnisoundAsyncEngine(api_key="", api_key_env="__NO_SUCH_UNISOUND_KEY__")
-    assert eng.available() is False
+    assert eng.available is False
     res = eng.ocr_document("book.pdf", [1])
     assert res["ok"] is False
     assert eng.take_usage()[0]["error_type"] == "missing_api_key"
@@ -171,9 +171,9 @@ def test_arrears_403_maps_to_quota_error():
 
 def test_quota_error_cools_down_engine():
     eng = _engine(FakeClient([]))
-    assert eng.available() is True
+    assert eng.available is True
     eng._mark_failure("quota_error")
-    assert eng.available() is False
+    assert eng.available is False
 
 
 def test_endpoint_urls_keep_v1_prefix():
