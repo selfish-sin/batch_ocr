@@ -180,7 +180,7 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
 - **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
 - **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
-- **Jev 管理**：GUI 独立「决策」页签（模型页有「打开决策页」入口）读写 `model_cards.json -> judge_cards[0]`；启停、阈值（0~1）、Base URL/模型/Key 环境变量可编辑，Key 只写 `.env`。测试按钮走真实 `score`；脚本 `scripts/jev_score.py` 复用同一卡片配置。
+- **Jev 管理**：GUI 独立「决策」页签（模型页有「打开决策页」入口）读写 `model_cards.json -> judge_cards`；启停、阈值（0~1）、Base URL/模型/Key 环境变量可编辑，Key 只写 `.env`。测试按钮走真实 `score`；脚本 `scripts/jev_score.py` 复用同一卡片配置。**2026-12-04 起**：① `judge_card()` 取第一张启用的**非 page-review** 卡，GUI「设为当前」= 移到列表首位，不改 core 取值契约；② 模型 ID 可下拉可手输，`list_models()` 走 OpenAI 兼容 `GET /v1/models` + `data[].id`，失败带 `error_type` 且不改已有卡；③ `extra.mode=jev|generic`（默认 jev 保持 ModelBest 行为；generic 用标准 messages + 严格 JSON `prob_yes`，缺字段抛 `invalid_response`，禁止静默 0 分）；④ 同页签管理 `page-review` 卡，`core.page_review.review_settings(config, cards)` 优先读卡、缺键回落 `ocr.page_review`，GUI 永不写 config.yaml。
 - **SoMark 域名**：本机 Key 在 `https://somark.cn/api/v1` 返回 code 0，在 `somark.ai` 返回 1107；默认/卡片使用 `.cn`，换账号时以 `/usage` 实测为准。
 - **页级并发**：未显式给 `--ocr-workers` 且 config 为 0 时，云端逐页引擎默认 2；本地、文档级、编排层默认 1。显式 CLI/Config 仍优先。
 - **本地 PaddleOCR**：`paddleocr` 从 `model_cards.json` 删除并加入 `removed_builtins`；`engines.paddleocr.enabled: false`。源码保留（C 级禁删）。`fallback_order` / `_DEFAULT_FALLBACK_ORDER` 现为 `somark-ocr → xiaomi-ocr → rapid-ocr`；其中 SoMark 是文档级前置替代，真正的逐页链仍是 `xiaomi-ocr → rapid-ocr`。

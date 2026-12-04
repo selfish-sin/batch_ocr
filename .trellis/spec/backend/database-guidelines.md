@@ -27,6 +27,8 @@ class Database:
 
 **Rule**: ALL write operations must go through `_exec()`. No direct `self._conn.execute()` outside `_exec()`.
 
+**Rule (2026-12-04)**: 页记录归属必须有效。`add_file()` 取回的行 id 必须是正整数，否则重试并上抛带诊断的 `RuntimeError`；`add_page(file_id, page_num)` 必须拒绝 `None`/`0`/非整数 `file_id`，且 `sqlite3.Error` 必须记录并上抛，不得静默吞掉。历史上静默吞错 + 空 id 让 2353 条孤儿页落进 `pages`（`file_id IS NULL`），整本 397 页在 0 页门禁被误判「引擎没产出」，白跑一轮。判 0 页前可用 `orphan_page_count()` 做只读诊断。
+
 ---
 
 ## Schema Design
