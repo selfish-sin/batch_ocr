@@ -104,8 +104,12 @@ def review_settings(config: Any, cards: Any = None) -> Dict[str, Any]:
         return default if value is None or value == "" else value
 
     return {
-        "enabled": _as_bool(_value(
-            card.get("enabled") if card else None, "enabled", True), True),
+        # 兼容旧用户：config.yaml 里显式写过的 enabled 优先，避免新卡默认
+        # enabled=True 把用户本来关掉的复核偷偷打开；没有该键才由卡片决定。
+        "enabled": _as_bool(
+            raw.get("enabled") if "enabled" in raw else (
+                card.get("enabled") if card and "enabled" in card else True),
+            True),
         "pages": _as_int(_value(extra.get("pages"), "pages", DEFAULT_PAGES),
                          DEFAULT_PAGES, 1, 30),
         "dpi": _as_int(_value(extra.get("dpi"), "dpi", DEFAULT_DPI),

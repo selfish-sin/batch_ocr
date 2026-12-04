@@ -113,6 +113,12 @@ def test_review_settings_card_overrides_config():
     assert out["enabled"] is False
 
 
+def test_review_enabled_config_wins_for_old_users():
+    cfg = {"ocr": {"page_review": {"enabled": False}}}
+    cards = {"judge_cards": [{"id": "page-review", "enabled": True}]}
+    assert review_settings(cfg, cards)["enabled"] is False
+
+
 def test_review_settings_falls_back_without_cards():
     cfg = {"ocr": {"page_review": {"model": "old", "pages": 3}}}
     out = review_settings(cfg)
