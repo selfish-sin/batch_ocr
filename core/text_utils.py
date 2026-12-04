@@ -612,11 +612,28 @@ _SOURCE_META_JSON_RE = re.compile(
     r"\{[^{}]*\"(?:filename|md5|sha1|sha256|zip_password|crc32)\"[^{}]*\}",
     re.S,
 )
-# 元数据块前的英文说明行（attachments. Some stats ... 这类）
+# 元数据块前的英文说明行（attachments. Some stats ... 这类）。
+# 只删「整行都是英文元数据」的行：旧口径 `[^\n]*\bkeyword\b[^\n]*\n` 会命中
+# 任何含关键字的整行，2026-12-04 实测把 `## Metadata 管理` 这类中文正文标题
+# 连行删掉（只剩下一行正文，标题消失且审核指标全绿）。
 _SOURCE_META_LEAD_RE = re.compile(
-    r"[^\n]*\b(?:attachments?|stats|metadata|file info)\b[^\n]*\n",
-    re.I,
+    r"^[^\n]*\b(?:attachments?|stats|metadata|file info)\b[^\n]*$",
+    re.I | re.M,
 )
+
+
+def _drop_source_meta_lines(text: str) -> str:
+    """删掉纯英文的源元数据说明行；含中文的行一律保留（可能是正文标题）。"""
+    if not text:
+        return text
+    kept: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if (_SOURCE_META_LEAD_RE.fullmatch(body)
+                and not _CJK_RE.search(body)):
+            continue
+        kept.append(line)
+    return "".join(kept)
 # R2 来源链接行（annas.blog.org / duxu-exclusive 等）
 _SOURCE_LINK_RE = re.compile(
     r"^[^\n]*\b(?:annas\.blog\.org|duxu-exclusive\.html|z-lib\.sk|1lib\.sk|z-lib\.org|libgen)[^\n]*$",
@@ -740,6 +757,13 @@ CLOUD_TABLE_MARK_RE = re.compile(r"(?:complex_table|simple_table)", re.IGNORECAS
 # sub/sup/u/s 等内联标签 09-18 补入：OCR 输出的 <sub> 常无闭合（如
 # 「K<sub>n}$elimination」），漏洗会让 markdown 透传未闭合标签 →
 # _chapter_to_xhtml 的 ET 校验失败 → 整章降级为纯文本（中药药理学实测）
+# 标签名后只允许「合法属性列表」或直接闭合。旧口径 `\b[^>]*>` 把标签名到
+# `>` 之间的一切都当属性吞掉——2026-12-04 实测 `设 a<b 且 c>d 时成立` 只剩
+# `设 ad 时成立`（`<b 且 c>` 被当 `<b>` 标签删除），且质量门/交付判定全绿。
+_HTML_TAG_ATTR = (
+    r"(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*"
+    r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'>]+))?)*"
+)
 _HTML_BLOCK_TAG_RE = re.compile(
     r"</?(?:div|span|p|center|font|b|i|strong|em|a"
     r"|sub|sup|u|s|small|big|mark|del|ins"
@@ -747,7 +771,8 @@ _HTML_BLOCK_TAG_RE = re.compile(
     # 云端表格常整段包一层文档壳 `<html><body><table>…</table></body></html>`
     # （云端文档级引擎实测）。不清掉会被 R12 转义成
     # `&lt;html&gt;&lt;body&gt;` 实体印进成品正文——这里必须**先于 R12** 去掉。
-    r"|html|body|head|meta|link)\b[^>]*>")
+    r"|html|body|head|meta|link)"
+    + _HTML_TAG_ATTR + r"\s*/?>")
 # R5 目录点引线 + 页码：行内 「··· 28」 / 「... 28」 / 「. . . 28」
 # 保留标题，只删点引线和页码尾巴
 _TOC_DOTS_TAIL_RE = re.compile(
@@ -857,7 +882,11 @@ def _md_link_target_ok(url: str) -> bool:
 # R10 LaTeX 残片：\mathrm{Z} → Z、\dot{x} → x、$...$（数学式）→ 内容。
 # 学术书 OCR 常带 LaTeX，渲染后 \mathrm 会变成非法 XHTML 属性（epubcheck RSC-005 实测）
 _LATEX_CMD_BRACE_RE = re.compile(r"\\[a-zA-Z]+\{([^{}]*)\}")
-_LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+")
+# 裸命令只在「像 LaTeX 上下文」时删：命令后必须紧跟空白/花括号/上下标/括号/
+# 行尾，且前面不能是路径字符（字母、数字、盘符冒号）。旧口径 `\\[a-zA-Z]+`
+# 无条件删，2026-12-04 实测把 `C:\Users\name` 删成 `C:`、把 Python 代码里的
+# `"\n"`/`\d` 转义一起吃掉。真公式在 R0 已被隔离，这里的漏删只影响观感。
+_LATEX_CMD_RE = re.compile(r"(?<![A-Za-z0-9:])\\[a-zA-Z]+(?=[\s{_\[\]()}]|$)")
 _MATH_DOLLAR_RE = re.compile(r"\$([^$\n]{1,120})\$")
 
 # ── 公式区间保护（2026-11-29）──────────────────────────────────────────
@@ -1128,8 +1157,8 @@ def clean_publish_markdown(md: str) -> str:
     if not md or not md.strip():
         return md or ""
 
-    # R1 元数据：先删前导英文说明，再删 JSON 块（JSON 内含转义引号也覆盖）
-    s = _SOURCE_META_LEAD_RE.sub("", md)
+    # R1 元数据：先删纯英文前导说明行，再删 JSON 块（JSON 内含转义引号也覆盖）
+    s = _drop_source_meta_lines(md)
     s = _SOURCE_META_JSON_RE.sub("", s)
     # markdown 库会把 ```json 块渲染成 <pre><code>，元数据若已在代码块里，
     # 上面两条已清掉内容，残留空代码块清掉
