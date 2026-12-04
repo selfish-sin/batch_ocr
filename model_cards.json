@@ -143,7 +143,27 @@
       "note": "只对 bbox 裁剪块评分；整页图会误判，不接逐页热路径",
       "extra": {
         "threshold": 0.5,
-        "category": "text"
+        "category": "text",
+        "mode": "jev"
+      }
+    },
+    {
+      "id": "page-review",
+      "name": "整页复核（VLM）",
+      "provider": "TokenRhythm",
+      "type": "page_review",
+      "model_id": "mimo-v2.6-flash",
+      "base_url": "https://tokenrhythm.studio/v1/chat/completions",
+      "api_key": "",
+      "api_key_env": "TOKENRHYTHM_API_KEY",
+      "builtin": true,
+      "enabled": true,
+      "note": "完结后整页复核，只出报告不改页；Key 只进 .env",
+      "extra": {
+        "pages": 10,
+        "threshold": 0.3,
+        "dpi": 150,
+        "max_side": 1600
       }
     }
   ],

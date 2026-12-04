@@ -7162,7 +7162,20 @@ class BatchOCRGUI:
                 "api_key_env": "MODELBEST_API_KEY",
                 "builtin": True,
                 "enabled": True,
-                "extra": {"threshold": 0.5, "category": "text"},
+                "extra": {"threshold": 0.5, "category": "text", "mode": "jev"},
+            }, {
+                "id": "page-review",
+                "name": "整页复核（VLM）",
+                "provider": "TokenRhythm",
+                "type": "page_review",
+                "model_id": "mimo-v2.6-flash",
+                "base_url": "https://tokenrhythm.studio/v1/chat/completions",
+                "api_key": "",
+                "api_key_env": "TOKENRHYTHM_API_KEY",
+                "builtin": True,
+                "enabled": True,
+                "note": "完结后整页复核，只出报告不改页；Key 只进 .env",
+                "extra": {"pages": 10, "threshold": 0.3, "dpi": 150, "max_side": 1600},
             }],
         }
 
@@ -7236,6 +7249,25 @@ class BatchOCRGUI:
             "xf-ocr": ("讯飞 MaaS OCR（逐页 / xoppaddleocrv16）",
                        "讯飞 MaaS OCR（逐页 / xoppaddleocrv16）· 限免至 12-31"),
         }
+        # 决策卡同样按「首次安装模板」补齐：新卡（页级复核）能在旧配置上出现，
+        # 用户主动删掉的卡靠 removed_builtins 保持删除（与视觉卡同一口径）。
+        existing_judge = {c.get("id"): c for c in cards["judge_cards"]
+                          if isinstance(c, dict)}
+        for default_card in defaults.get("judge_cards", []):
+            if default_card["id"] in removed:
+                continue
+            current = existing_judge.get(default_card["id"])
+            if current is None:
+                cards["judge_cards"].append(default_card)
+                continue
+            for key, value in default_card.items():
+                if key == "extra":
+                    current_extra = current.setdefault("extra", {})
+                    for extra_key, extra_value in value.items():
+                        current_extra.setdefault(extra_key, extra_value)
+                else:
+                    current.setdefault(key, value)
+
         for _card in cards["visual_cards"]:
             _hit = legacy_names.get(_card.get("id"))
             if _hit and (_card.get("name") or "").strip() == _hit[0]:
