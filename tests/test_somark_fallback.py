@@ -24,6 +24,18 @@ class _FailingPrimary:
         return {"text": "", "error": "boom", "error_type": "server_error"}
 
 
+class _DocPrimary:
+    """文档级主引擎：只有 ocr_document，逐页路径必须直接交给 main 整批救援。"""
+
+    engine_id = "mineru"
+    available = True
+    per_page_supported = False
+    document_level = True
+
+    def ocr_image(self, image):
+        raise AssertionError("文档级主引擎没有逐页接口")
+
+
 class _PageFallback:
     def __init__(self, engine_id):
         self.engine_id = engine_id
@@ -52,7 +64,31 @@ def test_default_and_config_put_somark_before_xiaomi():
     assert order == ["somark-ocr", "xiaomi-ocr", "rapid-ocr"]
 
 
-def test_router_defers_local_fallback_when_early_doc_chain_exists():
+def test_document_primary_defers_local_fallback_when_early_doc_chain_exists():
+    xiaomi = _PageFallback("xiaomi")
+    rapid = _PageFallback("rapid")
+    router = OCREngineRouter(
+        rapid_engine=rapid,
+        primary_engine=_DocPrimary(),
+        primary_engine_id="mineru",
+        fallback_engines=[("xiaomi", xiaomi)],
+        early_document_fallback=[_DocFallback()],
+    )
+
+    result = router.ocr_image(object())
+
+    assert xiaomi.calls == 0, "文档级主引擎的缺口页由 main 整批交 SoMark"
+    assert rapid.calls == 0
+    assert result["error_type"] == "document_fallback_needed"
+    assert result["early_document_fallback_needed"] is True
+    assert result["local_chain_failed"] is False, "本地链还没跑，后续救援不能跳过"
+
+
+def test_per_page_primary_keeps_local_chain_with_early_doc_chain():
+    """逐页主引擎没有整批救援阶段，质量门失败页必须由本地链接住。
+
+    2026-12-04 财政学：xf-ocr 质量门拦下 3 页后没人接，页标 error、engine 空。
+    """
     xiaomi = _PageFallback("xiaomi")
     rapid = _PageFallback("rapid")
     router = OCREngineRouter(
@@ -65,11 +101,33 @@ def test_router_defers_local_fallback_when_early_doc_chain_exists():
 
     result = router.ocr_image(object())
 
-    assert xiaomi.calls == 0, "SoMark 前置时应暂缓 Xiaomi"
-    assert rapid.calls == 0
+    assert xiaomi.calls == 1, "逐页主引擎失败页应直接走本地 xiaomi"
+    assert result.get("text") == "ok"
+    assert result.get("engine") == "xiaomi"
+
+
+def test_per_page_primary_reports_local_chain_failed_after_fallbacks():
+    """本地链真的跑过且全败 → main 不再重跑同一条链，直接断出交文档补漏。"""
+
+    class _FailPage:
+        engine_id = "xiaomi"
+        available = True
+
+        def ocr_image(self, image):
+            return {"text": "", "error": "bad", "error_type": "low_quality"}
+
+    router = OCREngineRouter(
+        primary_engine=_FailingPrimary(),
+        primary_engine_id="primary",
+        fallback_engines=[("xiaomi", _FailPage())],
+        early_document_fallback=[_DocFallback()],
+    )
+
+    result = router.ocr_image(object())
+
     assert result["error_type"] == "document_fallback_needed"
-    assert result["early_document_fallback_needed"] is True
-    assert result["local_chain_failed"] is False, "本地链还没跑，后续救援不能跳过"
+    assert result["local_chain_failed"] is True
+    assert "early_document_fallback_needed" not in result
 
 
 def test_rescue_accepts_explicit_early_chain():

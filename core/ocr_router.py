@@ -849,13 +849,20 @@ class OCREngineRouter:
         # 结构跳过不是降级：来源留空 → main._fb 不记「降级」账，
         # 否则每页多一条 db WARNING 和一条失败页记录，几百页全是并不存在的故障。
         failed_engine = None if primary_structural_skip else primary_id
-        # 有「小米前文档替代」时，本地逐页链在这里暂缓：main 会先把失败页
-        # 整批交 SoMark，剩余页再调用 ocr_fallback_only 走 xiaomi/rapid。
-        fallback_pairs = [] if self.early_document_fallbacks else self._fallbacks
-        if self.early_document_fallbacks:
+        # 有「小米前文档替代」时，本地逐页链在**文档级主引擎**路径里暂缓：
+        # main 会先把失败页整批交 SoMark，剩余页再调用 ocr_fallback_only 走
+        # xiaomi/rapid。逐页主引擎（xf-ocr/deepseek 等）走逐页循环，main 没有
+        # 那段整批救援，延后本地链会把质量门拦下的页直接标死
+        # （2026-12-04 财政学 page 23/51/63 low_quality_ocr，engine 空）。
+        _delay_local_chain = (bool(self.early_document_fallbacks)
+                              and not self._primary_has_per_page)
+        fallback_pairs = [] if _delay_local_chain else self._fallbacks
+        if _delay_local_chain:
             logger.debug("前置文档替代启用，逐页本地链延后：%s", [
                 getattr(e, "engine_id", "document")
                 for e in self.early_document_fallbacks])
+        # 本地链是否真的跑过（不是「配置里有没有」）：main 用它决定重试还是断出。
+        _local_chain_ran = False
         for fallback_id, fallback_engine in fallback_pairs:
             if not self._engine_routable(fallback_engine):
                 continue
@@ -879,6 +886,7 @@ class OCREngineRouter:
                     (error[:120] if isinstance(error, str) else error),
                 )
             fallback_started = time.monotonic()
+            _local_chain_ran = True
             fallback_result = self._call_engine(fallback_engine, fallback_id, image)
             elapsed = float(
                 fallback_result.get("elapsed_sec")
@@ -934,17 +942,18 @@ class OCREngineRouter:
 
         # ── 交给文档级云端链（run_recognize 的救援）──
         # 默认顺序（2026-11-25）：主引擎 → 本地逐页链 → MinerU。
-        # 2026-12-01 用户要求 SoMark 替代 Xiaomi 并排在其前：有前置文档替代链时
-        # 本地链在 router 内暂缓，main 先整批救援，剩余页再走 xiaomi/rapid。
+        # 2026-12-01 用户要求 SoMark 替代 Xiaomi 并排在其前：文档级主引擎的
+        # 本地链在 router 内暂缓，main 先整批救援，剩余页再走 xiaomi/rapid；
+        # 逐页主引擎保留本地链（没有整批救援阶段），跑完仍失败才交给 main。
         if self.early_document_fallbacks or self.document_fallbacks:
             last_result = dict(last_result or {})
             last_result["error_type"] = "document_fallback_needed"
             # 原始失败类型透传：main 据此区分「永久错误」与「页面难页」
             last_result.setdefault("primary_error_type", primary_error_type)
-            # 只有真的跑完 router 内联本地链才置 True；前置文档替代场景下
+            # 只有真的跑完 router 内联本地链才置 True；文档级主引擎场景下
             # 本地链还没跑，main 后续 _fallback_rescue_pages 必须保留。
-            last_result["local_chain_failed"] = not bool(self.early_document_fallbacks)
-            if self.early_document_fallbacks:
+            last_result["local_chain_failed"] = _local_chain_ran
+            if self.early_document_fallbacks and not _local_chain_ran:
                 last_result["early_document_fallback_needed"] = True
         if isinstance(last_result, dict):
             last_result.setdefault("primary_error_type", primary_error_type)
