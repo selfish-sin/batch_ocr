@@ -8484,8 +8484,7 @@ class BatchOCRGUI:
                 "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
             mark = "【当前生效】" if card is current else ""
             shown = self._resolve_card(card)
-            ref_tag = f"【来自模型池：{card.get('ref')}】" if card.get("ref") else ""
-            info = (f"{mark}{ref_tag}{card.get('name') or card.get('id')} · "
+            info = (f"{mark}{card.get('name') or card.get('id')} · "
                     f"{shown.get('model_id') or shown.get('model') or ''} @ "
                     f"{shown.get('base_url') or ''} · {key_text}")
             tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
@@ -8578,41 +8577,25 @@ class BatchOCRGUI:
         self._save_cards_quiet()
         self._render_judge_section()
 
-    def _build_card_ref_row(self, w, card, row, fields, model_var):
-        """判分/复核编辑器共用的「引用模型池卡」行。
+    def _llm_model_options(self, current=""):
+        """结构层已配模型 + 当前卡模型，供判分/复核编辑下拉直接选用。"""
+        ids = []
+        for layer in self._struct_layers():
+            if not isinstance(layer, dict) or layer.get("enabled", False) is False:
+                continue
+            m = str(layer.get("model") or "").strip()
+            if m and m not in ids:
+                ids.append(m)
+        if current and current not in ids:
+            ids.insert(0, current)
+        return ids
 
-        选中引用后清空本地三要素输入框（保存时不写回卡，避免两份真相）；
-        选「（不引用…）」恢复手填。返回 ref_var，保存时写 card["ref"]。
-        """
-        choices = self._struct_layer_choices()
-        id2label = dict(choices)
-        label2id = {lab: sid for sid, lab in choices}
-        current = str(card.get("ref") or "").strip()
-        none_label = "（不引用，手动填写）"
-        ref_var = tk.StringVar(value=current)
-        label_var = tk.StringVar(value=id2label.get(current, none_label))
-        labels = [none_label] + [lab for _, lab in choices]
-
-        tk.Label(w, text="引用模型池卡", font=self._font(9), anchor="e").grid(
-            row=row, column=0, sticky="e", padx=8, pady=5)
-        ttk.Combobox(w, textvariable=label_var, values=labels,
-                     state="readonly", width=42).grid(
-            row=row, column=1, sticky="we", padx=8, pady=5)
-
-        def _apply_ref(*_a):
-            sid = label2id.get(label_var.get(), "")
-            ref_var.set(sid)
-            if sid:
-                # 引用态：清空本地三要素，保存时不写回，单一来源交给模型池
-                for key in ("base_url", "api_key_env", "model_id"):
-                    fields[key].set("")
-
-        ref_combo = w.grid_slaves(row=row, column=1)[0]
-        ref_combo.bind("<<ComboboxSelected>>", _apply_ref)
-        tk.Label(w, text="引用后连接三要素取自模型池；所选模型须支持视觉输入，否则判分/复核会失败。",
-                 font=self._font(8), fg=T.MUTED, bg=T.SURFACE).grid(
-            row=row, column=2, sticky="w")
-        return ref_var
+    def _struct_model_by_id(self, model_id):
+        """按模型 ID 找第一张结构层卡，用来自动带出 Base URL 与 Key 环境变量。"""
+        for layer in self._struct_layers():
+            if isinstance(layer, dict) and str(layer.get("model") or "").strip() == model_id:
+                return layer
+        return None
 
     def _edit_judge_card(self, card):
         w = tk.Toplevel(self.root)
@@ -8640,10 +8623,22 @@ class BatchOCRGUI:
         model_var = tk.StringVar(value=str(card.get("model_id") or ""))
         model = ttk.Combobox(
             w, textvariable=model_var,
-            values=[str(card.get("model_id") or "")] if card.get("model_id") else [],
+            values=self._llm_model_options(str(card.get("model_id") or "")),
             state="normal", width=42)
         model.grid(row=4, column=1, sticky="we", padx=8, pady=5)
         fields["model_id"] = model_var
+
+        def _on_model_picked(*_a):
+            # 选结构层已配的模型 → 自动带出它的 Base URL 与 Key 环境变量，
+            # 不用重新填；手输的模型不触发（保持原有手填能力）。
+            mid = model_var.get().strip()
+            layer = self._struct_model_by_id(mid)
+            if layer is None:
+                return
+            fields["base_url"].set(str(layer.get("base_url") or "").strip())
+            fields["api_key_env"].set(str(layer.get("api_key_env") or "").strip())
+
+        model.bind("<<ComboboxSelected>>", _on_model_picked)
 
         def _fetch_models():
             base = fields["base_url"].get().strip()
@@ -8694,7 +8689,6 @@ class BatchOCRGUI:
         enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
         tk.Checkbutton(w, text="启用", variable=enabled).grid(
             row=8, column=1, sticky="w", padx=8, pady=5)
-        ref_var = self._build_card_ref_row(w, card, 9, fields, model_var)
         w.columnconfigure(1, weight=1)
 
         def _save():
@@ -8705,20 +8699,11 @@ class BatchOCRGUI:
                 return
             card.update({
                 "name": fields["name"].get().strip() or card.get("name"),
+                "base_url": fields["base_url"].get().strip(),
+                "model_id": fields["model_id"].get().strip(),
+                "api_key_env": fields["api_key_env"].get().strip(),
                 "enabled": bool(enabled.get()),
             })
-            if ref_var.get():
-                # 引用态：三要素交给模型池，本卡不留本地值
-                card["ref"] = ref_var.get()
-                for k in ("base_url", "model_id", "model", "api_key_env"):
-                    card.pop(k, None)
-            else:
-                card.pop("ref", None)
-                card.update({
-                    "base_url": fields["base_url"].get().strip(),
-                    "model_id": fields["model_id"].get().strip(),
-                    "api_key_env": fields["api_key_env"].get().strip(),
-                })
             card.setdefault("extra", {}).update({
                 "threshold": round(val, 2),
                 "category": category.get() or "text",
@@ -8840,8 +8825,7 @@ class BatchOCRGUI:
             font=self._font(8), bg=T.SURFACE).pack(side="left")
         extra = card.get("extra") or {}
         shown = self._resolve_card(card)
-        ref_tag = f"【来自模型池：{card.get('ref')}】" if card.get("ref") else ""
-        info = (f"{ref_tag}{shown.get('model_id') or shown.get('model') or ''} "
+        info = (f"{shown.get('model_id') or shown.get('model') or ''} "
                 f"@ {shown.get('base_url') or ''}"
                 f" · 抽 {extra.get('pages', 10)} 页 · 阈值 {extra.get('threshold', 0.3)}"
                 f" · Key 环境变量 {shown.get('api_key_env') or ''}")
@@ -8886,9 +8870,19 @@ class BatchOCRGUI:
         tk.Label(w, text="模型 ID", font=self._font(9), anchor="e").grid(
             row=4, column=0, sticky="e", padx=8, pady=5)
         model_var = tk.StringVar(value=str(card.get("model_id") or ""))
-        combo = ttk.Combobox(w, textvariable=model_var, state="normal", width=42)
-        combo["values"] = [model_var.get()] if model_var.get() else []
+        combo = ttk.Combobox(w, textvariable=model_var, state="normal", width=42,
+                             values=self._llm_model_options(str(card.get("model_id") or "")))
         combo.grid(row=4, column=1, sticky="we", padx=8, pady=5)
+
+        def _on_model_picked(*_a):
+            mid = model_var.get().strip()
+            layer = self._struct_model_by_id(mid)
+            if layer is None:
+                return
+            fields["base_url"].set(str(layer.get("base_url") or "").strip())
+            fields["api_key_env"].set(str(layer.get("api_key_env") or "").strip())
+
+        combo.bind("<<ComboboxSelected>>", _on_model_picked)
         self._btn(w, "拉取模型",
                   lambda: self._fetch_models_into(
                       w, combo, lambda: fields["base_url"].get().strip(),
@@ -8908,7 +8902,6 @@ class BatchOCRGUI:
         enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
         tk.Checkbutton(w, text="启用", variable=enabled).grid(
             row=7, column=1, sticky="w", padx=8, pady=5)
-        ref_var = self._build_card_ref_row(w, card, 8, fields, model_var)
         w.columnconfigure(1, weight=1)
 
         def _save():
@@ -8920,19 +8913,11 @@ class BatchOCRGUI:
                 return
             card.update({
                 "name": fields["name"].get().strip() or card.get("name"),
+                "model_id": model_var.get().strip(),
+                "base_url": fields["base_url"].get().strip(),
+                "api_key_env": fields["api_key_env"].get().strip(),
                 "enabled": bool(enabled.get()),
             })
-            if ref_var.get():
-                card["ref"] = ref_var.get()
-                for k in ("base_url", "model_id", "model", "api_key_env"):
-                    card.pop(k, None)
-            else:
-                card.pop("ref", None)
-                card.update({
-                    "model_id": model_var.get().strip(),
-                    "base_url": fields["base_url"].get().strip(),
-                    "api_key_env": fields["api_key_env"].get().strip(),
-                })
             card.setdefault("extra", {}).update({
                 "pages": n, "threshold": round(val, 2),
                 "dpi": extra.get("dpi", 150), "max_side": extra.get("max_side", 1600),
@@ -8963,24 +8948,6 @@ class BatchOCRGUI:
         for layer in self._struct_layers():
             if isinstance(layer, dict) and not str(layer.get("id") or "").strip():
                 layer["id"] = "llm-" + uuid.uuid4().hex[:8]
-
-    def _struct_layer_choices(self):
-        """返回 [(id, 显示名)]，供判分/复核编辑器选引用池卡。"""
-        self._ensure_struct_ids()
-        out = []
-        for layer in self._struct_layers():
-            if not isinstance(layer, dict) or layer.get("enabled", False) is False:
-                continue
-            sid = str(layer.get("id") or "").strip()
-            if not sid:
-                continue
-            label = (str(layer.get("name") or "").strip()
-                     or str(layer.get("model") or "未命名").strip())
-            model = str(layer.get("model") or "").strip()
-            if model and model not in label:
-                label = f"{label} ({model})"
-            out.append((sid, label))
-        return out
 
     def _struct_env_value(self, name):
         """结构层用的 .env 取值：os.environ 优先，缺失时回落文件直读（_env_value）。

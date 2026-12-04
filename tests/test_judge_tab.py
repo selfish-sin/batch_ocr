@@ -8,6 +8,7 @@ Jev 判分与整页复核控件都挂在模型页、且在结构层之前（第�
 import json
 
 import tkinter as tk
+from tkinter import ttk
 
 import gui
 
@@ -117,24 +118,35 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         model_texts = _texts(_descendants(app.tab_model))
         assert not any("打开决策页" in t for t in model_texts), "跨页跳转提示应已移除"
 
-        # 引用下拉：选项来自结构层卡；保存 ref 后显示来源（2026-12-04）
+        # 判分卡模型下拉直接列出结构层已配模型（2026-12-04 用户诉求）
         app.cards["struct_cards"]["layers"].append({
             "id": "llm-test1", "name": "池卡", "model": "pool-vlm",
             "base_url": "https://pool.example/v1/chat/completions",
             "api_key_env": "POOL_KEY", "enabled": True,
         })
-        choices = app._struct_layer_choices()
-        assert ("llm-test1", "池卡 (pool-vlm)") in choices
-        judge = app.cards["judge_cards"][0]
-        judge["ref"] = "llm-test1"
-        # 编辑器在引用态会清空本地三要素；这里模拟保存后的形态
-        for k in ("base_url", "model_id", "model", "api_key_env"):
-            judge.pop(k, None)
-        shown = app._resolve_card(judge)
-        assert shown["base_url"] == "https://pool.example/v1/chat/completions"
-        assert shown["model_id"] == "pool-vlm"
-        app._render_judge_section()
-        assert any("来自模型池" in t for t in _texts(_descendants(app._judge_body)))
+        assert "pool-vlm" in app._llm_model_options()
+        layer = app._struct_model_by_id("pool-vlm")
+        assert layer["api_key_env"] == "POOL_KEY"
+        # 打开判分卡编辑器：模型下拉必须含结构层模型，无「引用模型池卡」那一行
+        app._edit_judge_card(app.cards["judge_cards"][0])
+        dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        dlg = dialogs[-1]
+        try:
+            texts = _texts(_descendants(dlg))
+            assert not any("引用模型池卡" in t for t in texts)
+            assert not any("须支持视觉输入" in t for t in texts)
+            combos = [w for w in _descendants(dlg) if isinstance(w, ttk.Combobox)]
+            pool_combo = next(c for c in combos if "pool-vlm" in c["values"])
+            # 主动选中结构层模型 → Base URL 与 Key 环境变量自动带出
+            pool_combo.set("pool-vlm")
+            pool_combo.event_generate("<<ComboboxSelected>>")
+            dlg.update_idletasks()
+            entries = [w for w in _descendants(dlg) if isinstance(w, tk.Entry)]
+            values = [w.get() for w in entries]
+            assert "https://pool.example/v1/chat/completions" in values, values
+            assert "POOL_KEY" in values, values
+        finally:
+            dlg.destroy()
     finally:
         root.destroy()
 
