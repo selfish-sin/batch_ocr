@@ -165,3 +165,79 @@ def test_init_page_review_uses_cards(monkeypatch):
     main._init_page_review(cfg, cards)
     assert main._PAGE_REVIEW_CFG["model"] == "from-card"
     assert main._PAGE_REVIEW_CFG["pages"] == 4
+
+
+# ── 显式引用结构层卡（2026-12-04 决策模型并入模型页）──────────────
+def _cards_with_ref(ref="llm-a1b2", layer_extra=None):
+    layer = {
+        "id": "llm-a1b2", "name": "池模型", "enabled": True,
+        "base_url": "https://pool.example/v1/chat/completions",
+        "model": "pool-vlm", "api_key_env": "POOL_KEY",
+        # Key 红线：引用解析绝不能把明文 Key 带进判分卡
+        "api_key": "sk-SHOULD-NEVER-LEAK",
+    }
+    if layer_extra:
+        layer.update(layer_extra)
+    return {
+        "struct_cards": {"layers": [layer]},
+        "judge_cards": [{
+            "id": "jev-judge", "enabled": True, "ref": ref,
+            "extra": {"mode": "generic", "threshold": 0.7},
+        }],
+    }
+
+
+def test_ref_uses_pool_connection_and_own_usage_params():
+    cards = _cards_with_ref()
+    settings = judge_settings(cards)
+    assert settings["base_url"] == "https://pool.example/v1/chat/completions"
+    assert settings["model"] == "pool-vlm"
+    assert settings["api_key_env"] == "POOL_KEY"
+    # 用途参数仍来自判分卡本身
+    assert settings["mode"] == "generic"
+    assert settings["threshold"] == 0.7
+    client = build_judge_client(cards)
+    assert client.base_url == settings["base_url"]
+    assert client.model == "pool-vlm"
+    # 明文 Key 不得从结构层流入判分卡
+    assert "api_key" not in cards["judge_cards"][0]
+
+
+def test_card_explicit_fields_override_ref():
+    cards = _cards_with_ref()
+    cards["judge_cards"][0].update({
+        "base_url": "https://manual.example/v1/chat/completions",
+        "model_id": "manual-vlm", "api_key_env": "MANUAL_KEY",
+    })
+    settings = judge_settings(cards)
+    assert settings["base_url"] == "https://manual.example/v1/chat/completions"
+    assert settings["model"] == "manual-vlm"
+    assert settings["api_key_env"] == "MANUAL_KEY"
+
+
+def test_ref_failure_falls_back_to_card_fields():
+    for bad_ref, layer_extra in (("missing-id", None),
+                                 ("llm-a1b2", {"enabled": False})):
+        cards = _cards_with_ref(ref=bad_ref, layer_extra=layer_extra)
+        cards["judge_cards"][0].update({
+            "base_url": "https://fallback.example/v1/chat/completions",
+            "model_id": "fallback-vlm", "api_key_env": "FALLBACK_KEY",
+        })
+        settings = judge_settings(cards)
+        assert settings["base_url"] == "https://fallback.example/v1/chat/completions"
+        assert settings["model"] == "fallback-vlm"
+        assert settings["api_key_env"] == "FALLBACK_KEY"
+
+
+def test_review_settings_follows_ref():
+    cfg = {"ocr": {"page_review": {}}}
+    cards = _cards_with_ref()
+    cards["judge_cards"] = [{
+        "id": "page-review", "enabled": True, "ref": "llm-a1b2",
+        "extra": {"pages": 6},
+    }]
+    out = review_settings(cfg, cards)
+    assert out["model"] == "pool-vlm"
+    assert out["base_url"] == "https://pool.example/v1/chat/completions"
+    assert out["api_key_env"] == "POOL_KEY"
+    assert out["pages"] == 6

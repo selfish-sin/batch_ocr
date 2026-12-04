@@ -326,6 +326,54 @@ class JevJudgeClient:
                 "raw": parsed}
 
 
+def resolve_card_ref(card: Optional[Dict[str, Any]],
+                     cards: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把判分/复核卡上的 ``ref`` 解析成连接三要素的合并视图。
+
+    2026-12-04 决策模型并入模型页：结构层卡 ``struct_cards.layers[]`` 是端点/
+    模型/Key 环境变量的单一来源，``judge_cards[]`` 只留用途参数与可选 ref。
+
+    - 卡上已有的非空字段优先；缺的才从被引用的结构层卡补。
+    - 只复制 base_url / model / api_key_env，**绝不复制 api_key**（Key 只进 .env）。
+    - 引用失效（id 不存在、层 disabled、类型不对）静默回落，不抛异常。
+    - 不修改传入的 card / cards。
+    """
+    original = dict(card) if isinstance(card, dict) else {}
+    out = dict(original)
+    ref = str(out.get("ref") or "").strip()
+    if not ref or not isinstance(cards, dict):
+        return out
+    try:
+        struct = cards.get("struct_cards") or {}
+        layers = struct.get("layers") if isinstance(struct, dict) else None
+        if not isinstance(layers, list):
+            return out
+        enabled = [l for l in layers if isinstance(l, dict) and l.get("enabled", True)]
+        matched = next((l for l in enabled
+                        if str(l.get("id") or "").strip() == ref), None)
+        # 旧结构层卡没有 id：name 兜底，但必须唯一，避免含糊引用
+        if matched is None:
+            by_name = [l for l in enabled
+                       if str(l.get("name") or "").strip() == ref]
+            if len(by_name) == 1:
+                matched = by_name[0]
+        if matched is None:
+            return out
+        for key in ("base_url", "api_key_env"):
+            if not str(out.get(key) or "").strip() and matched.get(key) is not None:
+                out[key] = matched[key]
+        model_id = str(out.get("model_id") or "").strip()
+        if not model_id:
+            model_id = str(matched.get("model") or matched.get("model_id") or "").strip()
+        if model_id:
+            # judge_settings 读 model_id 优先；review_settings 两者都读
+            out["model_id"] = model_id
+            out["model"] = model_id
+    except Exception:  # noqa: BLE001 — 引用解析是旁路，配置损坏不能连坐判分/复核
+        return original
+    return out
+
+
 def judge_card(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """取第一张启用的 Jev 判分卡；没有则空 dict。
 
@@ -342,7 +390,7 @@ def judge_card(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 
 def judge_settings(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    card = judge_card(cards)
+    card = resolve_card_ref(judge_card(cards), cards)
     extra = card.get("extra") or {}
     try:
         threshold = float(extra.get("threshold", card.get("threshold", 0.5)))

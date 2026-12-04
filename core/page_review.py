@@ -91,10 +91,12 @@ def review_settings(config: Any, cards: Any = None) -> Dict[str, Any]:
     2026-12-04：前台「决策」页签管理这张卡，GUI 永不写 config.yaml，
     这样用户本地 lane 改动不会被覆盖。CLI 不传 cards 时行为与旧版一致。
     """
+    from core.ocr_judge import resolve_card_ref
+
     ocr_cfg = config.get("ocr") if isinstance(config, dict) else None
     raw = ocr_cfg.get("page_review") if isinstance(ocr_cfg, dict) else None
     raw = raw if isinstance(raw, dict) else {}
-    card = review_card(cards)
+    card = resolve_card_ref(review_card(cards), cards)
     extra = card.get("extra") or {} if card else {}
 
     def _value(card_value, raw_key, default):
