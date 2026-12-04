@@ -51,8 +51,16 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         "text_cards": [],
         "struct_cards": {"layers": []},
         "judge_cards": [{
-            "id": "jev-judge", "name": "Jev", "api_key": "",
-            "api_key_env": "MODELBEST_API_KEY", "extra": {"threshold": 0.5},
+            "id": "jev-judge", "name": "Jev", "api_key": "", "model_id": "MiniCPM-OCR-Jev",
+            "api_key_env": "MODELBEST_API_KEY", "extra": {"threshold": 0.5, "mode": "jev"},
+        }, {
+            "id": "jev-judge-2", "name": "备选判分卡", "api_key": "",
+            "model_id": "other-vlm", "api_key_env": "MODELBEST_API_KEY",
+            "extra": {"threshold": 0.5, "mode": "generic"},
+        }, {
+            "id": "page-review", "name": "整页复核（VLM）", "api_key": "",
+            "model_id": "mimo-v2.6-flash", "api_key_env": "TOKENRHYTHM_API_KEY",
+            "extra": {"pages": 10, "threshold": 0.3},
         }],
         "slots": {"ocr": "mineru-ocr"},
         "removed_builtins": [],
@@ -89,6 +97,16 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         assert any("MiniCPM-OCR-Jev" in t for t in decision_texts)
         assert any("通过阈值" in t for t in decision_texts)
         assert any(t.strip() == "测试" for t in decision_texts)
+        # 2026-12-04：多卡切换 + 整页复核也必须在同一页签可见
+        assert any("当前生效" in t for t in decision_texts)
+        assert any(t.strip() == "设为当前" for t in decision_texts)
+        assert app._review_body in decision_widgets, "整页复核区必须挂在决策页下"
+        assert any("mimo-v2.6-flash" in t for t in decision_texts)
+
+        # 切换当前卡：core 仍取第一张启用的判分卡
+        app._set_current_judge(app.cards["judge_cards"][1])
+        assert app._judge_card()["id"] == "jev-judge-2"
+        assert app.cards["judge_cards"][0]["id"] == "jev-judge-2"
 
         model_texts = _texts(_descendants(app.tab_model))
         assert any("打开决策页" in t for t in model_texts)

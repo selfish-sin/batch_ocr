@@ -8388,14 +8388,15 @@ class BatchOCRGUI:
         ).pack(anchor="w", pady=(0, 1))
         tk.Label(
             tab,
-            text="配置 Jev 块级质检：启停、阈值、端点、Key 环境变量和真实测试。",
+            text="自选 LLM：Jev 块级判分 + 整页复核。可拉模型列表、切卡、改端点与阈值。",
             bg=T.BG, fg=T.MUTED, font=self._font(8),
         ).pack(anchor="w", pady=(0, 6))
         self._build_judge_section(tab)
+        self._build_review_section(tab)
         tk.Label(
             tab,
             text=("配置落 model_cards.json → judge_cards；Key 只进 .env。"
-                  "脚本 scripts/jev_score.py 复用同一张卡。"),
+                  "脚本 scripts/jev_score.py 复用同一张判分卡。"),
             bg=T.BG, fg=T.MUTED, font=self._font(8),
             anchor="w", justify="left",
         ).pack(fill="x", pady=(4, 0))
@@ -8403,7 +8404,7 @@ class BatchOCRGUI:
     # ── 决策模型（Jev 块级质检）──────────────────────────────────
     def _build_judge_section(self, tab):
         frame = self._titled_box(
-            tab, "MiniCPM-OCR-Jev（块级判分）", "chip",
+            tab, "Jev 块级判分（模型可选）", "chip",
             bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
             padx=12, pady=8, bd=1, relief="solid", highlightbackground=T.LINE)
         frame.pack(fill="x", pady=(0, 8))
@@ -8419,8 +8420,20 @@ class BatchOCRGUI:
         return cards
 
     def _judge_card(self):
+        """当前生效的 Jev 卡 = 第一张启用的非页级复核卡（与 core 同口径）。"""
         for card in self._judge_cards():
-            if isinstance(card, dict):
+            if not isinstance(card, dict) or not card.get("enabled", True):
+                continue
+            if card.get("id") == "page-review" or card.get("type") == "page_review":
+                continue
+            return card
+        return None
+
+    def _review_card(self):
+        for card in self._judge_cards():
+            if isinstance(card, dict) and (
+                    card.get("id") == "page-review"
+                    or card.get("type") == "page_review"):
                 return card
         return None
 
@@ -8442,53 +8455,64 @@ class BatchOCRGUI:
             child.destroy()
         tk.Label(
             body,
-            text="这里不是 OCR 引擎：Jev 只对「bbox 裁剪块 + 该块文本」评分，"
-                 "用于后续块级质检/候选选优；整页图会误判，因此不接逐页热路径。",
+            text="这里不是 OCR 引擎：只对「bbox 裁剪块 + 该块文本」评分，"
+                 "整页图会误判，因此不接逐页热路径。可新增多张卡并切换当前生效卡。",
             font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
             anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 5))
-        card = self._judge_card()
-        if card is None:
-            tk.Label(body, text="未配置决策模型卡片。", font=self._font(8),
+        cards = [c for c in self._judge_cards()
+                 if isinstance(c, dict) and c.get("id") != "page-review"
+                 and c.get("type") != "page_review"]
+        if not cards:
+            tk.Label(body, text="未配置判分卡。", font=self._font(8),
                      fg=T.MUTED, bg=T.SURFACE, anchor="w").pack(
                 fill="x", padx=8, pady=4)
-            self._btn(body, "添加决策模型", self._add_judge_card, "ghost",
-                      icon="add").pack(anchor="w", padx=8, pady=(0, 6))
-            return
+        current = self._judge_card()
+        for card in cards:
+            row = tk.Frame(body, bg=T.SURFACE)
+            row.pack(fill="x", padx=8, pady=2)
+            enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+            tk.Checkbutton(
+                row, text="启用", variable=enabled,
+                command=lambda v=enabled, c=card: (
+                    self._toggle_judge(c, v), self._render_judge_section()),
+                font=self._font(8), bg=T.SURFACE).pack(side="left")
+            key_src, env_name = self._judge_key_source(card)
+            key_text = f"Key 来自 .env({env_name})" if key_src == "env" else (
+                "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
+            mark = "【当前生效】" if card is current else ""
+            info = (f"{mark}{card.get('name') or card.get('id')} · "
+                    f"{card.get('model_id') or card.get('model') or ''} @ "
+                    f"{card.get('base_url') or ''} · {key_text}")
+            tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
+                     bg=T.SURFACE, anchor="w", justify="left").pack(
+                side="left", padx=6, fill="x", expand=True)
+            if card is not current and card.get("enabled", True):
+                self._btn(row, "设为当前",
+                          lambda c=card: self._set_current_judge(c),
+                          "ghost").pack(side="left", padx=2)
+            self._btn(row, "编辑", lambda c=card: self._edit_judge_card(c),
+                      "ghost", icon="edit").pack(side="left", padx=2)
+            self._btn(row, "删除", lambda c=card: self._delete_judge_card(c),
+                      "ghost").pack(side="left", padx=2)
+            if card is current:
+                row2 = tk.Frame(body, bg=T.SURFACE)
+                row2.pack(fill="x", padx=8, pady=(0, 4))
+                tk.Label(row2, text="通过阈值", font=self._font(8), fg=T.MUTED,
+                         bg=T.SURFACE).pack(side="left")
+                threshold = tk.DoubleVar(value=float(
+                    (card.get("extra") or {}).get("threshold", 0.5)))
+                tk.Spinbox(
+                    row2, from_=0.0, to=1.0, increment=0.05, width=5,
+                    textvariable=threshold, font=self._font(8),
+                    command=lambda c=card, v=threshold: self._set_judge_threshold(c, v)
+                ).pack(side="left", padx=5)
+                tk.Label(row2, text="(prob_yes ≥ 阈值判通过)", font=self._font(8),
+                         fg=T.MUTED, bg=T.SURFACE).pack(side="left", padx=(0, 10))
+                self._btn(row2, "测试", self._test_judge_card, "accent",
+                          icon="globe").pack(side="left", padx=2)
 
-        row = tk.Frame(body, bg=T.SURFACE)
-        row.pack(fill="x", padx=8, pady=2)
-        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
-        tk.Checkbutton(
-            row, text="启用", variable=enabled,
-            command=lambda v=enabled, c=card: self._toggle_judge(c, v),
-            font=self._font(8), bg=T.SURFACE).pack(side="left")
-        key_src, env_name = self._judge_key_source(card)
-        key_text = f"Key 来自 .env({env_name})" if key_src == "env" else (
-            "Key 已在卡片" if key_src == "card" else f"⚠️无 Key({env_name or '未配置'})")
-        info = (f"{card.get('name') or card.get('id')} · "
-                f"{card.get('model_id') or card.get('model') or ''} @ "
-                f"{card.get('base_url') or ''} · {key_text}")
-        tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
-                 bg=T.SURFACE, anchor="w", justify="left").pack(
-            side="left", padx=6, fill="x", expand=True)
-
-        row2 = tk.Frame(body, bg=T.SURFACE)
-        row2.pack(fill="x", padx=8, pady=(2, 6))
-        tk.Label(row2, text="通过阈值", font=self._font(8), fg=T.MUTED,
-                 bg=T.SURFACE).pack(side="left")
-        threshold = tk.DoubleVar(value=float(
-            (card.get("extra") or {}).get("threshold", 0.5)))
-        spin = tk.Spinbox(
-            row2, from_=0.0, to=1.0, increment=0.05, width=5,
-            textvariable=threshold, font=self._font(8),
-            command=lambda c=card, v=threshold: self._set_judge_threshold(c, v))
-        spin.pack(side="left", padx=5)
-        tk.Label(row2, text="(prob_yes ≥ 阈值判通过)", font=self._font(8),
-                 fg=T.MUTED, bg=T.SURFACE).pack(side="left", padx=(0, 10))
-        self._btn(row2, "编辑", lambda c=card: self._edit_judge_card(c),
-                  "ghost", icon="edit").pack(side="left", padx=2)
-        self._btn(row2, "测试", self._test_judge_card, "accent",
-                  icon="globe").pack(side="left", padx=2)
+        self._btn(body, "添加判分卡", self._add_judge_card, "ghost",
+                  icon="add").pack(anchor="w", padx=8, pady=(2, 6))
 
     def _toggle_judge(self, card, enabled):
         card["enabled"] = bool(enabled.get())
@@ -8504,33 +8528,61 @@ class BatchOCRGUI:
         self._save_cards_quiet()
 
     def _add_judge_card(self):
+        used = {str(c.get("id")) for c in self._judge_cards() if isinstance(c, dict)}
+        idx = 2
+        while f"jev-judge-{idx}" in used:
+            idx += 1
         self._judge_cards().append({
-            "id": "jev-judge",
-            "name": "MiniCPM-OCR-Jev（块级判分）",
-            "provider": "ModelBest",
+            "id": f"jev-judge-{idx}",
+            "name": f"判分卡 {idx}（OpenAI 兼容）",
+            "provider": "自定义",
             "type": "judge",
-            "model_id": "MiniCPM-OCR-Jev",
+            "model_id": "",
             "base_url": "https://api.modelbest.cn/v1/chat/completions",
             "api_key": "",
             "api_key_env": "MODELBEST_API_KEY",
-            "builtin": True,
+            "builtin": False,
             "enabled": True,
-            "extra": {"threshold": 0.5, "category": "text"},
+            "extra": {"threshold": 0.5, "category": "text", "mode": "generic"},
         })
+        self._save_cards_quiet()
+        self._render_judge_section()
+
+    def _set_current_judge(self, card):
+        """设为当前 = 移到首位并启用；core 仍取第一张启用的判分卡。"""
+        cards = self._judge_cards()
+        if card in cards:
+            cards.remove(card)
+            cards.insert(0, card)
+        card["enabled"] = True
+        self._save_cards_quiet()
+        self._render_judge_section()
+
+    def _delete_judge_card(self, card):
+        cards = self._judge_cards()
+        if card not in cards:
+            return
+        if not messagebox.askyesno("删除判分卡",
+                                   f"确定删除「{card.get('name') or card.get('id')}」？",
+                                   parent=self.root):
+            return
+        cards.remove(card)
+        removed = self.cards.setdefault("removed_builtins", [])
+        if card.get("builtin") and card.get("id") and card["id"] not in removed:
+            removed.append(card["id"])
         self._save_cards_quiet()
         self._render_judge_section()
 
     def _edit_judge_card(self, card):
         w = tk.Toplevel(self.root)
-        w.title("编辑决策模型")
-        w.geometry("560x360")
+        w.title("编辑判分模型")
+        w.geometry("640x460")
         w.transient(self.root)
         w.grab_set()
         fields = {}
         specs = (
             ("显示名称", "name", None),
             ("Base URL", "base_url", None),
-            ("模型 ID", "model_id", None),
             ("Key 环境变量", "api_key_env", None),
             ("API Key（留空保持 .env 现有）", "api_key", "*"),
         )
@@ -8538,23 +8590,67 @@ class BatchOCRGUI:
             tk.Label(w, text=label, font=self._font(9),
                      anchor="e").grid(row=r, column=0, sticky="e", padx=8, pady=5)
             var = tk.StringVar(value=("" if key == "api_key" else card.get(key, "")))
-            ent = tk.Entry(w, textvariable=var, font=self._font(9), show=show)
-            ent.grid(row=r, column=1, sticky="we", padx=8, pady=5)
+            tk.Entry(w, textvariable=var, font=self._font(9), show=show).grid(
+                row=r, column=1, columnspan=2, sticky="we", padx=8, pady=5)
             fields[key] = var
-        tk.Label(w, text="通过阈值", font=self._font(9), anchor="e").grid(
+
+        tk.Label(w, text="模型 ID", font=self._font(9), anchor="e").grid(
+            row=4, column=0, sticky="e", padx=8, pady=5)
+        model_var = tk.StringVar(value=str(card.get("model_id") or ""))
+        model = ttk.Combobox(
+            w, textvariable=model_var,
+            values=[str(card.get("model_id") or "")] if card.get("model_id") else [],
+            state="normal", width=42)
+        model.grid(row=4, column=1, sticky="we", padx=8, pady=5)
+        fields["model_id"] = model_var
+
+        def _fetch_models():
+            base = fields["base_url"].get().strip()
+            env = fields["api_key_env"].get().strip()
+            from core.ocr_judge import JevError, list_models
+
+            def _run():
+                try:
+                    ids = list_models(base, api_key_env=env)
+                except JevError as exc:
+                    w.after(0, lambda: messagebox.showerror(
+                        "拉取模型失败", f"{exc.error_type}: {exc}", parent=w))
+                except Exception as exc:  # noqa: BLE001 — UI 线程外必须兜住
+                    w.after(0, lambda: messagebox.showerror(
+                        "拉取模型失败", str(exc), parent=w))
+                else:
+                    def _fill():
+                        model["values"] = ids
+                        messagebox.showinfo(
+                            "拉取模型", f"可用模型 {len(ids)} 个，已填入下拉", parent=w)
+                    w.after(0, _fill)
+
+            threading.Thread(target=_run, daemon=True, name="fetch-models").start()
+
+        self._btn(w, "拉取模型", _fetch_models, "ghost").grid(
+            row=4, column=2, padx=4, pady=5)
+        tk.Label(w, text="判分协议", font=self._font(9), anchor="e").grid(
             row=5, column=0, sticky="e", padx=8, pady=5)
+        mode = tk.StringVar(value=(card.get("extra") or {}).get("mode", "jev"))
+        ttk.Combobox(w, textvariable=mode, values=["jev", "generic"],
+                     state="readonly").grid(row=5, column=1, sticky="we", padx=8, pady=5)
+        tk.Label(w, text="jev=ModelBest 专用扩展；generic=标准 VLM + JSON 判分",
+                 font=self._font(8), fg=T.MUTED, bg=T.SURFACE).grid(
+            row=5, column=2, sticky="w")
+        tk.Label(w, text="通过阈值", font=self._font(9), anchor="e").grid(
+            row=6, column=0, sticky="e", padx=8, pady=5)
         threshold = tk.StringVar(value=str(
             (card.get("extra") or {}).get("threshold", 0.5)))
         tk.Entry(w, textvariable=threshold, font=self._font(9)).grid(
-            row=5, column=1, sticky="we", padx=8, pady=5)
+            row=6, column=1, sticky="we", padx=8, pady=5)
         tk.Label(w, text="类别", font=self._font(9), anchor="e").grid(
-            row=6, column=0, sticky="e", padx=8, pady=5)
+            row=7, column=0, sticky="e", padx=8, pady=5)
         category = tk.StringVar(value=(card.get("extra") or {}).get("category", "text"))
         ttk.Combobox(w, textvariable=category, values=["text", "formula", "table"],
-                     state="readonly").grid(row=6, column=1, sticky="we", padx=8, pady=5)
+                     state="readonly").grid(row=7, column=1, sticky="we", padx=8, pady=5)
         enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
         tk.Checkbutton(w, text="启用", variable=enabled).grid(
-            row=7, column=1, sticky="w", padx=8, pady=5)
+            row=8, column=1, sticky="w", padx=8, pady=5)
         w.columnconfigure(1, weight=1)
 
         def _save():
@@ -8570,8 +8666,11 @@ class BatchOCRGUI:
                 "api_key_env": fields["api_key_env"].get().strip(),
                 "enabled": bool(enabled.get()),
             })
-            card.setdefault("extra", {})["threshold"] = round(val, 2)
-            card["extra"]["category"] = category.get() or "text"
+            card.setdefault("extra", {}).update({
+                "threshold": round(val, 2),
+                "category": category.get() or "text",
+                "mode": mode.get() if mode.get() in ("jev", "generic") else "jev",
+            })
             key = fields["api_key"].get().strip()
             if key:
                 card["api_key"] = key
@@ -8581,7 +8680,7 @@ class BatchOCRGUI:
             w.destroy()
 
         btns = tk.Frame(w)
-        btns.grid(row=8, column=0, columnspan=2, pady=12)
+        btns.grid(row=9, column=0, columnspan=3, pady=12)
         self._btn(btns, "保存", _save, "primary", icon="save").pack(side="left", padx=5)
         self._btn(btns, "取消", w.destroy, "ghost").pack(side="left", padx=5)
 
@@ -8623,6 +8722,166 @@ class BatchOCRGUI:
             messagebox.showerror("决策模型测试失败", f"{exc.error_type}: {exc}")
         except Exception as exc:
             messagebox.showerror("决策模型测试失败", str(exc))
+
+    def _fetch_models_into(self, parent, combo, base_get, env_get):
+        """后台拉取 OpenAI 兼容 /v1/models，成功回填下拉，失败只提示不改卡片。"""
+        from core.ocr_judge import JevError, list_models
+
+        def _run():
+            try:
+                ids = list_models(base_get(), api_key_env=env_get())
+            except JevError as exc:
+                parent.after(0, lambda: messagebox.showerror(
+                    "拉取模型失败", f"{exc.error_type}: {exc}", parent=parent))
+            except Exception as exc:  # noqa: BLE001 — 后台线程必须兜住
+                parent.after(0, lambda: messagebox.showerror(
+                    "拉取模型失败", str(exc), parent=parent))
+            else:
+                def _fill():
+                    combo["values"] = ids
+                    messagebox.showinfo(
+                        "拉取模型", f"可用模型 {len(ids)} 个，已填入下拉", parent=parent)
+                parent.after(0, _fill)
+
+        threading.Thread(target=_run, daemon=True, name="fetch-models").start()
+
+    def _build_review_section(self, tab):
+        frame = self._titled_box(
+            tab, "整页复核（完结后 VLM，只出报告）", "chip",
+            bg=T.SURFACE, fg=T.INK, font=self._font(9, bold=True),
+            padx=12, pady=8, bd=1, relief="solid", highlightbackground=T.LINE)
+        frame.pack(fill="x", pady=(0, 8))
+        self._review_body = tk.Frame(frame, bg=T.SURFACE)
+        self._review_body.pack(fill="x")
+        self._render_review_section()
+
+    def _render_review_section(self):
+        body = getattr(self, "_review_body", None)
+        if body is None:
+            return
+        for child in body.winfo_children():
+            child.destroy()
+        card = self._review_card()
+        tk.Label(
+            body,
+            text="每本书完结后抽正文页，把整页图与存库文字交给 VLM 对照；"
+                 "不写库、不改交付结论。配置落 model_cards.json，不写 config.yaml。",
+            font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
+            anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 5))
+        if card is None:
+            tk.Label(body, text="未配置整页复核卡。", font=self._font(8),
+                     fg=T.MUTED, bg=T.SURFACE, anchor="w").pack(
+                fill="x", padx=8, pady=4)
+            self._btn(body, "添加整页复核卡", self._add_review_card,
+                      "ghost", icon="add").pack(anchor="w", padx=8, pady=(0, 6))
+            return
+        row = tk.Frame(body, bg=T.SURFACE)
+        row.pack(fill="x", padx=8, pady=2)
+        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+        tk.Checkbutton(
+            row, text="启用", variable=enabled,
+            command=lambda v=enabled: (
+                self._toggle_judge(card, v), self._render_review_section()),
+            font=self._font(8), bg=T.SURFACE).pack(side="left")
+        extra = card.get("extra") or {}
+        info = (f"{card.get('model_id') or ''} @ {card.get('base_url') or ''}"
+                f" · 抽 {extra.get('pages', 10)} 页 · 阈值 {extra.get('threshold', 0.3)}"
+                f" · Key 环境变量 {card.get('api_key_env') or ''}")
+        tk.Label(row, text=info, font=self._font(8), fg=T.INK_SOFT,
+                 bg=T.SURFACE, anchor="w", justify="left").pack(
+            side="left", padx=6, fill="x", expand=True)
+        self._btn(row, "编辑", lambda: self._edit_review_card(card),
+                  "ghost", icon="edit").pack(side="left", padx=2)
+
+    def _add_review_card(self):
+        self._judge_cards().append({
+            "id": "page-review", "name": "整页复核（VLM）", "type": "page_review",
+            "model_id": "mimo-v2.6-flash",
+            "base_url": "https://tokenrhythm.studio/v1/chat/completions",
+            "api_key": "", "api_key_env": "TOKENRHYTHM_API_KEY",
+            "builtin": True, "enabled": True,
+            "extra": {"pages": 10, "threshold": 0.3, "dpi": 150, "max_side": 1600},
+        })
+        self._save_cards_quiet()
+        self._render_review_section()
+
+    def _edit_review_card(self, card):
+        w = tk.Toplevel(self.root)
+        w.title("编辑整页复核模型")
+        w.geometry("640x400")
+        w.transient(self.root)
+        w.grab_set()
+        fields = {}
+        specs = (
+            ("显示名称", "name"), ("Base URL", "base_url"),
+            ("Key 环境变量", "api_key_env"),
+            ("API Key（留空保持 .env 现有）", "api_key"),
+        )
+        for r, (label, key) in enumerate(specs):
+            tk.Label(w, text=label, font=self._font(9), anchor="e").grid(
+                row=r, column=0, sticky="e", padx=8, pady=5)
+            var = tk.StringVar(value=("" if key == "api_key" else str(card.get(key) or "")))
+            tk.Entry(w, textvariable=var, font=self._font(9),
+                     show="*" if key == "api_key" else None).grid(
+                row=r, column=1, columnspan=2, sticky="we", padx=8, pady=5)
+            fields[key] = var
+        tk.Label(w, text="模型 ID", font=self._font(9), anchor="e").grid(
+            row=4, column=0, sticky="e", padx=8, pady=5)
+        model_var = tk.StringVar(value=str(card.get("model_id") or ""))
+        combo = ttk.Combobox(w, textvariable=model_var, state="normal", width=42)
+        combo["values"] = [model_var.get()] if model_var.get() else []
+        combo.grid(row=4, column=1, sticky="we", padx=8, pady=5)
+        self._btn(w, "拉取模型",
+                  lambda: self._fetch_models_into(
+                      w, combo, lambda: fields["base_url"].get().strip(),
+                      lambda: fields["api_key_env"].get().strip()),
+                  "ghost").grid(row=4, column=2, padx=4, pady=5)
+        extra = card.get("extra") or {}
+        tk.Label(w, text="抽页数 (1~30)", font=self._font(9), anchor="e").grid(
+            row=5, column=0, sticky="e", padx=8, pady=5)
+        pages = tk.StringVar(value=str(extra.get("pages", 10)))
+        tk.Entry(w, textvariable=pages, font=self._font(9)).grid(
+            row=5, column=1, sticky="we", padx=8, pady=5)
+        tk.Label(w, text="疑似阈值 (0~1)", font=self._font(9), anchor="e").grid(
+            row=6, column=0, sticky="e", padx=8, pady=5)
+        threshold = tk.StringVar(value=str(extra.get("threshold", 0.3)))
+        tk.Entry(w, textvariable=threshold, font=self._font(9)).grid(
+            row=6, column=1, sticky="we", padx=8, pady=5)
+        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+        tk.Checkbutton(w, text="启用", variable=enabled).grid(
+            row=7, column=1, sticky="w", padx=8, pady=5)
+        w.columnconfigure(1, weight=1)
+
+        def _save():
+            try:
+                n = min(30, max(1, int(pages.get())))
+                val = min(1.0, max(0.0, float(threshold.get())))
+            except ValueError:
+                messagebox.showerror("参数错误", "抽页数需整数、阈值需 0~1 数字", parent=w)
+                return
+            card.update({
+                "name": fields["name"].get().strip() or card.get("name"),
+                "model_id": model_var.get().strip(),
+                "base_url": fields["base_url"].get().strip(),
+                "api_key_env": fields["api_key_env"].get().strip(),
+                "enabled": bool(enabled.get()),
+            })
+            card.setdefault("extra", {}).update({
+                "pages": n, "threshold": round(val, 2),
+                "dpi": extra.get("dpi", 150), "max_side": extra.get("max_side", 1600),
+            })
+            key = fields["api_key"].get().strip()
+            if key:
+                card["api_key"] = key
+            self._scrub_card_keys()
+            self._save_cards()
+            self._render_review_section()
+            w.destroy()
+
+        btns = tk.Frame(w)
+        btns.grid(row=8, column=0, columnspan=3, pady=12)
+        self._btn(btns, "保存", _save, "primary", icon="save").pack(side="left", padx=5)
+        self._btn(btns, "取消", w.destroy, "ghost").pack(side="left", padx=5)
 
     def _struct_layers(self):
         sc = self.cards.get("struct_cards")
