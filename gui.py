@@ -1,6 +1,6 @@
 """批量 OCR 处理系统 GUI — 识别 · 生成 · 用量
 """
-import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io, queue, uuid
+import os, sys, json, subprocess, threading, time, re, sqlite3, csv, io, queue
 import logging
 from pathlib import Path
 from core.mineru_api import DAILY_FILE_CAP
@@ -7471,7 +7471,6 @@ class BatchOCRGUI:
         }
         try:
             self._scrub_card_keys()
-            self._ensure_struct_ids()
             with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
                 json.dump(self.cards, f, ensure_ascii=False, indent=2)
             self._sync_env_file()
@@ -8943,12 +8942,6 @@ class BatchOCRGUI:
             sc["layers"] = []
         return sc["layers"]
 
-    def _ensure_struct_ids(self):
-        """给没有 id 的结构层卡补稳定 id（引用解析的锚点），不清空 Key。"""
-        for layer in self._struct_layers():
-            if isinstance(layer, dict) and not str(layer.get("id") or "").strip():
-                layer["id"] = "llm-" + uuid.uuid4().hex[:8]
-
     def _struct_env_value(self, name):
         """结构层用的 .env 取值：os.environ 优先，缺失时回落文件直读（_env_value）。
 
@@ -9060,7 +9053,6 @@ class BatchOCRGUI:
 
     def _save_cards_quiet(self):
         self._scrub_card_keys()
-        self._ensure_struct_ids()
         with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
             json.dump(self.cards, f, ensure_ascii=False, indent=2)
         self._sync_env_file()
