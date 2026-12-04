@@ -1720,6 +1720,11 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                     return inst
 
                 def _ocr_worker(pn, img):
+                    # 引擎的 cancel_check 是无参回调，靠 thread-local 回答「本线程
+                    # 当前哪本书」。页级线程池的线程不是 do() 那条书线程，不在这里
+                    # 设置的话读到空书名 → 精确名单取消永远不命中（只有旧式空信号
+                    # 会被某个 worker 读走并删除，导致只有一页被取消）。
+                    _TLS.file = norm_file_key(filepath)
                     if _is_blank_page(img):
                         # 渲染全白不一定没字：混合 PDF 里「整页只有一个章标题」的页
                         # （z-library 常见不可见文字层）get_text 有字但渲染白——按空白吞掉
@@ -2571,7 +2576,8 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         worker_ocr = _thread_local_ocr_router(ocr) if workers > 1 else ocr
         # 书边界暂停：当前书全部块已落库后才会走到下一本，这里停住不打断在飞块
         if pause is not None:
-            pause.wait_if_paused(file=Path(fp).name)
+            pause.wait_if_paused(file=Path(fp).name,
+                                 stop_probe=lambda: _skip_requested(fp))
         if _skip_requested(fp):
             _consume_cancel(fp)
             # 落库 skipped：否则 GUI 清单里这本永远停在「剩余」，看不出已取消

@@ -247,13 +247,30 @@ class Database:
         标记某个环节已完成/跳过/失败。
         stage ∈ {recognize, output}
         status ∈ {done, skipped, error}
+
+        读-改-写必须在**同一把锁**内完成：先 get_stage（锁已释放）再 UPDATE 的
+        旧写法，两个线程同时标 recognize 与 output 时会各读到同一份旧 JSON，
+        后写者覆盖先写者，某个环节状态永久丢失（is_stage_done 误判 → 重跑时
+        重复处理或跳过）。
         """
-        current = self.get_stage(file_id)
-        current[stage] = status
-        self._exec(
-            "UPDATE files SET stage_status=?, updated_at=? WHERE id=?",
-            (json.dumps(current, ensure_ascii=False), datetime.now().isoformat(), file_id)
-        )
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT stage_status FROM files WHERE id=?", (file_id,)).fetchone()
+            current = {}
+            if row and row[0]:
+                try:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict):
+                        current = parsed
+                except (json.JSONDecodeError, TypeError):
+                    current = {}
+            current[stage] = status
+            self.conn.execute(
+                "UPDATE files SET stage_status=?, updated_at=? WHERE id=?",
+                (json.dumps(current, ensure_ascii=False),
+                 datetime.now().isoformat(), file_id)
+            )
+        return current
 
     def get_stage(self, file_id):
         """获取文件所有环节状态，返回 dict"""

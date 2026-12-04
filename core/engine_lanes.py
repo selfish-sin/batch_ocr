@@ -261,10 +261,14 @@ class PauseController:
     """
 
     def __init__(self, signal_path: str, poll_interval: float = 0.5,
-                 status_cb: Optional[Callable[..., None]] = None):
+                 status_cb: Optional[Callable[..., None]] = None,
+                 stop_probe: Optional[Callable[[], bool]] = None):
         self.signal_path = signal_path
         self.poll_interval = max(0.05, float(poll_interval or 0.5))
         self.status_cb = status_cb
+        # 停止探针：暂停期间也要能响应「停止/取消」，否则用户先暂停再点停止，
+        # 线程会一直睡在暂停循环里（GUI 的停止只能靠杀进程）。
+        self.stop_probe = stop_probe
         self._lock = threading.Lock()
 
     def requested(self) -> bool:
@@ -306,13 +310,27 @@ class PauseController:
         except Exception:  # noqa: BLE001 — 状态输出失败不影响暂停语义
             pass
 
-    def wait_if_paused(self, *, file: Optional[str] = None) -> bool:
-        """到书边界时调用：暂停中则阻塞，直到信号被删除。返回是否真的停过。"""
+    def wait_if_paused(self, *, file: Optional[str] = None,
+                       stop_probe: Optional[Callable[[], bool]] = None) -> bool:
+        """到书边界时调用：暂停中则阻塞，直到信号被删除。返回是否真的停过。
+
+        暂停期间同时检查停止探针：用户先暂停再点停止时，这里必须让出控制权
+        （返回后由调用方的 _skip_requested 处理跳过），不能永久睡在循环里。
+        ``stop_probe`` 可按书传入（判断「当前这本是否被取消」）。
+        """
         if not self.requested():
             return False
+        probe = stop_probe or self.stop_probe
         self._status("暂停中", file=file)
         announced = False
         while self.requested():
+            if probe is not None:
+                try:
+                    if probe():
+                        self._status("继续（收到停止信号）", file=file)
+                        return announced
+                except Exception:  # noqa: BLE001 — 探针异常不阻断暂停语义
+                    pass
             if not announced:
                 self._status("暂停", file=file)
                 announced = True
