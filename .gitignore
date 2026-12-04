@@ -47,6 +47,19 @@ tools/epubcheck/*.jar
 # 诊断脚本产物（生成的 epub/md，不入库）
 .zcode/tmp/
 
+# ── Agent 脚手架（2026-12-04 收敛：只保留 .trellis + .codebuddy）──
+# 多套平台目录并存会让 hooks（4 份 844 行副本）改一处要同步四处，且每次会话
+# 重复消耗上下文。已整体移出并 git rm；备份在
+# D:\projects\_batch_ocr_agent_scaffolds_2026-12-04（含 .zcode/plans 历史计划文档）。
+# 需要恢复某个平台时从备份目录移回，并删除下面对应的忽略行。
+.agent/
+.agents/
+.claude/
+.codex/
+.codeartsdoer/
+.zcode/
+.clawhub/
+
 # 注意：.zcode/tmp/ 下已有 3 个脚本入库（k3_run.py / link_diag.py / wenbing_diag.py），
 # 已跟踪文件不受本规则影响，仍会正常入库与更新。
 # 清理口径见 .trellis/spec/backend/cleanup-policy.md
