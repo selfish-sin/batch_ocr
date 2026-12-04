@@ -654,10 +654,14 @@ def _emit_jev_summary(filename, stat) -> None:
                 errors=int(stat.get("errors") or 0))
 
 
-def _init_page_review(config) -> None:
-    """每批只读一次配置。默认开；缺 Key 时本次静默跳过（不影响交付）。"""
+def _init_page_review(config, cards=None) -> None:
+    """每批只读一次配置。默认开；缺 Key 时本次静默跳过（不影响交付）。
+
+    cards 为 model_cards.json 内容；页级复核模型在前台「决策」页签管理，
+    不传 cards 时完全回落 config.yaml（CLI 旧行为不变）。
+    """
     global _PAGE_REVIEW_CFG, _PAGE_REVIEW_CLIENT
-    _PAGE_REVIEW_CFG = page_review_settings(config)
+    _PAGE_REVIEW_CFG = page_review_settings(config, cards)
     _PAGE_REVIEW_CLIENT = None
 
 
@@ -3960,7 +3964,7 @@ def main():
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
     _init_jev_run(cfg, cards)
-    _init_page_review(cfg)
+    _init_page_review(cfg, cards)
     ocr_eng_cfg = ocr_cfg.get("engines", {}) or {}
     # 文档级主引擎失败后「换下一家云端」的页数阈值（0 = 关闭短路，直接逐页）
     global _DOC_FALLBACK_MIN_PAGES

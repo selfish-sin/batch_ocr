@@ -25,6 +25,34 @@ DEFAULT_BASE_URL = "https://api.modelbest.cn/v1/chat/completions"
 DEFAULT_MODEL = "MiniCPM-OCR-Jev"
 DEFAULT_MAX_ITEMS = 64
 CATEGORIES = frozenset({"text", "formula", "table"})
+MODES = frozenset({"jev", "generic"})
+
+# generic 模式要求的返回格式；Jev 专用扩展字段对别家端点会被直接忽略，
+# 不给明确指令就会拿到自由文本 → prob_yes 恒 0（2026-12-04 事故面）。
+GENERIC_SCORE_PROMPT = (
+    "判断下面的 OCR 文本与原图是否一致。"
+    "只输出严格 JSON：{\"prob_yes\": 0~1 的浮点数}，不要任何解释。"
+    "\nOCR 文本：\n"
+)
+GENERIC_BEST_PROMPT = (
+    "下面是同一块原图的多个 OCR 候选文本。逐条判断与原图是否一致。"
+    "只输出严格 JSON：{\"scores\": [每个候选 0~1 的浮点数]}，顺序与候选一致。"
+    "\n候选文本：\n"
+)
+
+
+def models_url(base_url: str) -> str:
+    """OpenAI 兼容 chat 端点 → models 端点。
+
+    已核对官方契约：GET {base}/v1/models，Bearer 鉴权，响应
+    {"object":"list","data":[{"id":"..."}]}（2026-12-04）。
+    """
+    url = str(base_url or "").strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url[:-len("/chat/completions")] + "/models"
+    if url.endswith("/v1"):
+        return url + "/models"
+    return url + "/v1/models"
 
 # 块级硬边界（不是质量判据，只防「整页被误当块」）
 MAX_BLOCK_LONG_SIDE = 2000
@@ -93,18 +121,68 @@ def _parse_content(payload: dict) -> dict:
     return parsed if isinstance(parsed, dict) else {"results": parsed}
 
 
+def _raise_http_error(resp) -> None:
+    """OpenAI 兼容端点的 HTTP 错误分类（判分与拉模型共用同一口径）。"""
+    if resp.status_code in (401, 403):
+        raise JevError("auth_error", f"鉴权失败 HTTP {resp.status_code}",
+                       resp.status_code)
+    if resp.status_code == 429:
+        raise JevError("rate_limited", "触发限流 HTTP 429", resp.status_code)
+    if resp.status_code >= 500:
+        raise JevError("server_error", f"服务端错误 HTTP {resp.status_code}",
+                       resp.status_code)
+    if resp.status_code >= 300:
+        raise JevError("bad_request",
+                       f"请求被拒 HTTP {resp.status_code}: {(resp.text or '')[:200]}",
+                       resp.status_code)
+
+
+def list_models(base_url: str, api_key_env: str = "MODELBEST_API_KEY",
+                api_key: str = "", timeout: float = 15.0) -> List[str]:
+    """列出 OpenAI 兼容端点的可选模型 ID（供前台下拉选择）。
+
+    失败一律抛带 error_type 的 JevError；调用方据此提示用户，且不得改动
+    已有卡片配置。空列表是合法结果（返回 []）。
+    """
+    key = (api_key or os.getenv(api_key_env) or "").strip()
+    if not key:
+        raise JevError("missing_api_key", f"缺少 {api_key_env}，无法拉取模型列表")
+    url = models_url(base_url)
+    try:
+        resp = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            timeout=max(5.0, float(timeout or 15.0)),
+            proxies={"http": None, "https": None})
+    except requests.RequestException as exc:
+        raise JevError("network_error", f"拉取模型列表失败：{exc}") from exc
+    _raise_http_error(resp)
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise JevError("invalid_response", "模型列表响应不是 JSON") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise JevError("invalid_response", "模型列表响应缺少 data 数组")
+    ids = [str(item.get("id")).strip() for item in data
+           if isinstance(item, dict) and item.get("id")]
+    return sorted({i for i in ids if i})
+
+
 class JevJudgeClient:
     """OpenAI 兼容 Jev 客户端（score / score_best）。"""
 
     def __init__(self, api_key: str = "", api_key_env: str = "MODELBEST_API_KEY",
                  base_url: str = DEFAULT_BASE_URL, model: str = DEFAULT_MODEL,
-                 request_timeout: float = 60.0, threshold: float = 0.5):
+                 request_timeout: float = 60.0, threshold: float = 0.5,
+                 mode: str = "jev"):
         self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
         self.api_key_env = api_key_env
         self.base_url = (base_url or DEFAULT_BASE_URL).strip()
         self.model = model or DEFAULT_MODEL
         self.request_timeout = max(10.0, float(request_timeout or 60.0))
         self.threshold = min(1.0, max(0.0, float(threshold or 0.5)))
+        self.mode = mode if mode in MODES else "jev"
         self._lock = threading.Lock()
         self._usage_log: list[dict] = []
 
@@ -167,6 +245,7 @@ class JevJudgeClient:
         threshold = self.threshold if threshold is None else min(
             1.0, max(0.0, float(threshold)))
         blob, fmt = _validate_block(image, text)
+        payload_text = text
         body = {
             "model": self.model,
             "messages": [{"role": "user", "content": [
@@ -174,19 +253,30 @@ class JevJudgeClient:
                  "image_url": {"url": _data_uri(blob, fmt)}},
                 {"type": "text", "text": text},
             ]}],
-            "minicpm_ocr_jev": {
-                "mode": "score", "category": category,
-                "threshold": float(threshold),
-            },
             "stream": False,
         }
+        if self.mode == "generic":
+            payload_text = GENERIC_SCORE_PROMPT + text
+            body["messages"][0]["content"][1]["text"] = payload_text
+        else:
+            body["minicpm_ocr_jev"] = {
+                "mode": "score", "category": category,
+                "threshold": float(threshold),
+            }
         parsed = self._post(body)
         results = parsed.get("results") or []
         first = results[0] if results and isinstance(results[0], dict) else {}
-        prob = float(first.get("prob_yes") or 0.0)
+        raw_prob = parsed.get("prob_yes") if self.mode == "generic" else None
+        if raw_prob is None:
+            raw_prob = first.get("prob_yes")
+        if raw_prob is None:
+            raise JevError("invalid_response",
+                           "判分响应缺少 prob_yes（换用 generic 协议或在端点返回该字段）")
+        prob = float(raw_prob)
         return {
             "prob_yes": prob,
-            "verdict": first.get("verdict") or ("pass" if prob >= threshold else "reject"),
+            "verdict": first.get("verdict") or parsed.get("verdict") or (
+                "pass" if prob >= threshold else "reject"),
             "raw": parsed,
         }
 
@@ -200,33 +290,54 @@ class JevJudgeClient:
         if len(items) > DEFAULT_MAX_ITEMS:
             raise JevInputError(f"候选最多 {DEFAULT_MAX_ITEMS} 个")
         blob, fmt = _validate_block(image, max(items, key=len))
+        payload_text = "\n\n---\n\n".join(items)
         body = {
             "model": self.model,
             "messages": [{"role": "user", "content": [
                 {"type": "image_url",
                  "image_url": {"url": _data_uri(blob, fmt)}},
-                {"type": "text", "text": "\n\n---\n\n".join(items)},
+                {"type": "text", "text": payload_text},
             ]}],
-            "minicpm_ocr_jev": {
-                "mode": "score_best", "category": category,
-                "candidates": items,
-            },
             "stream": False,
         }
+        if self.mode == "generic":
+            payload_text = GENERIC_BEST_PROMPT + payload_text
+            body["messages"][0]["content"][1]["text"] = payload_text
+        else:
+            body["minicpm_ocr_jev"] = {
+                "mode": "score_best", "category": category,
+                "candidates": items,
+            }
         parsed = self._post(body)
         results = parsed.get("results") or []
-        scores = [float((r or {}).get("prob_yes") or 0.0) for r in results]
-        verdicts = parsed.get("verdicts") or [r.get("verdict") for r in results]
+        raw_scores = parsed.get("scores") if self.mode == "generic" else None
+        if raw_scores is None:
+            raw_scores = [r.get("prob_yes") for r in results
+                          if isinstance(r, dict)]
+        if (not isinstance(raw_scores, list) or len(raw_scores) != len(items)
+                or any(s is None for s in raw_scores)):
+            raise JevError("invalid_response",
+                           f"候选判分需返回 {len(items)} 个 scores，实际格式不符")
+        scores = [float(s) for s in raw_scores]
+        verdicts = parsed.get("verdicts") or [
+            r.get("verdict") for r in results if isinstance(r, dict)]
         best = max(range(len(scores)), key=scores.__getitem__) if scores else -1
         return {"best_index": best, "scores": scores, "verdicts": verdicts,
                 "raw": parsed}
 
 
 def judge_card(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """取第一张启用的决策卡；没有则空 dict。"""
+    """取第一张启用的 Jev 判分卡；没有则空 dict。
+
+    2026-12-04：judge_cards 里同时放页级复核卡（id=page-review），它只供
+    core.page_review 读取，不能在这里被当成 Jev 块级判分卡生效。
+    """
     for card in ((cards or {}).get("judge_cards") or []):
-        if isinstance(card, dict) and card.get("enabled", True):
-            return card
+        if not isinstance(card, dict) or not card.get("enabled", True):
+            continue
+        if card.get("id") == "page-review" or card.get("type") == "page_review":
+            continue
+        return card
     return {}
 
 
@@ -246,6 +357,7 @@ def judge_settings(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                         or extra.get("api_key_env") or "MODELBEST_API_KEY"),
         "threshold": min(1.0, max(0.0, threshold)),
         "category": extra.get("category") or "text",
+        "mode": extra.get("mode") if extra.get("mode") in MODES else "jev",
     }
 
 
@@ -258,4 +370,5 @@ def build_judge_client(cards: Optional[Dict[str, Any]] = None,
         base_url=settings["base_url"],
         model=settings["model"],
         threshold=settings["threshold"],
+        mode=settings.get("mode") or "jev",
     )

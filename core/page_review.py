@@ -75,20 +75,51 @@ def _as_float(value: Any, default: float, low: float, high: float) -> float:
     return min(high, max(low, parsed))
 
 
-def review_settings(config: Any) -> Dict[str, Any]:
-    """读 `ocr.page_review`；缺键=默认开（PRD 要求默认开）。"""
+def review_card(cards: Any) -> Dict[str, Any]:
+    """从 judge_cards 里找页级复核卡；没有则空 dict。"""
+    for card in ((cards or {}).get("judge_cards") or []):
+        if not isinstance(card, dict):
+            continue
+        if card.get("id") == "page-review" or card.get("type") == "page_review":
+            return card
+    return {}
+
+
+def review_settings(config: Any, cards: Any = None) -> Dict[str, Any]:
+    """读配置；优先 `judge_cards[id=page-review]`，缺键回落 `ocr.page_review`。
+
+    2026-12-04：前台「决策」页签管理这张卡，GUI 永不写 config.yaml，
+    这样用户本地 lane 改动不会被覆盖。CLI 不传 cards 时行为与旧版一致。
+    """
     ocr_cfg = config.get("ocr") if isinstance(config, dict) else None
     raw = ocr_cfg.get("page_review") if isinstance(ocr_cfg, dict) else None
     raw = raw if isinstance(raw, dict) else {}
+    card = review_card(cards)
+    extra = card.get("extra") or {} if card else {}
+
+    def _value(card_value, raw_key, default):
+        if card_value is not None and card_value != "":
+            return card_value
+        value = raw.get(raw_key)
+        return default if value is None or value == "" else value
+
     return {
-        "enabled": _as_bool(raw.get("enabled"), True),
-        "pages": _as_int(raw.get("pages"), DEFAULT_PAGES, 1, 30),
-        "dpi": _as_int(raw.get("dpi"), DEFAULT_DPI, 100, 300),
-        "max_side": _as_int(raw.get("max_side"), DEFAULT_MAX_SIDE, 800, 2400),
-        "threshold": _as_float(raw.get("threshold"), DEFAULT_THRESHOLD, 0.0, 1.0),
-        "model": str(raw.get("model") or DEFAULT_MODEL),
-        "base_url": str(raw.get("base_url") or DEFAULT_BASE_URL),
-        "api_key_env": str(raw.get("api_key_env") or DEFAULT_KEY_ENV),
+        "enabled": _as_bool(_value(
+            card.get("enabled") if card else None, "enabled", True), True),
+        "pages": _as_int(_value(extra.get("pages"), "pages", DEFAULT_PAGES),
+                         DEFAULT_PAGES, 1, 30),
+        "dpi": _as_int(_value(extra.get("dpi"), "dpi", DEFAULT_DPI),
+                       DEFAULT_DPI, 100, 300),
+        "max_side": _as_int(_value(extra.get("max_side"), "max_side", DEFAULT_MAX_SIDE),
+                            DEFAULT_MAX_SIDE, 800, 2400),
+        "threshold": _as_float(_value(extra.get("threshold"), "threshold",
+                                      DEFAULT_THRESHOLD), DEFAULT_THRESHOLD, 0.0, 1.0),
+        "model": str(_value(card.get("model_id") or card.get("model") if card else None,
+                            "model", DEFAULT_MODEL)),
+        "base_url": str(_value(card.get("base_url") if card else None,
+                               "base_url", DEFAULT_BASE_URL)),
+        "api_key_env": str(_value(card.get("api_key_env") if card else None,
+                                  "api_key_env", DEFAULT_KEY_ENV)),
         "timeout": _as_float(raw.get("timeout"), 90.0, 10.0, 300.0),
     }
 
