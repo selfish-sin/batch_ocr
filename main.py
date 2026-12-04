@@ -1008,12 +1008,18 @@ def _recover_cloud_submissions(db, ocr, fid, pnums, results_by_page, total_pages
         db.add_log(fid, "INFO",
                    f"恢复已提交的云端任务 {sid}（{engine_id}）：先取结果，不重新上传")
         try:
+            # 恢复必须传「当初提交的完整块页序」：云端 ZIP/JSON 按块内 0 基顺序
+            # 排列，只传 missing 子集会让 expected_pages 与实际不符，直接抛
+            # out_of_range → 恢复失败 → 标 lost → 原链路重传（双倍计费）。
+            fetch_pages = pages or missing
             got = engine.recover_document_submission(
-                sid, missing, assets_dir=assets_dir) or {}
+                sid, fetch_pages, assets_dir=assets_dir) or {}
         except Exception as e:  # noqa: BLE001 — 恢复失败不连坐识别
             logger.warning("恢复云端提交 %s 异常: %s", sid, e)
             got = {"ok": False, "error_type": "internal_error", "error": str(e)}
-        got_pages = got.get("pages") or {}
+        # 取回后只保留本书还缺的页（其余页已被本地链补齐）
+        got_pages = {p: t for p, t in (got.get("pages") or {}).items()
+                     if p in missing}
         written = _write_document_pages(db, fid, got_pages, missing,
                                         results_by_page, engine_id)
         returned = all(p in got_pages for p in missing)
@@ -1102,7 +1108,17 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
             _set_sink(_sink)
         except Exception as e:  # noqa: BLE001 — 旁路记账
             logger.warning("注入提交账本失败（不影响识别）: %s", e)
-    res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+    res = None
+    try:
+        res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+    except Exception as exc:  # noqa: BLE001 — 适配器异常降级为整本失败
+        # 此前这里没有 try：SoMark/Paddle/Unisound 里未包装的异常（如图片下载
+        # OSError）会一路穿到 run_recognize 的 except，整本 fatal、不再走文档兜底
+        # 与逐页救援。这里把它降级成「本家整本失败」，后续链照常接管。
+        logger.exception("%s 文档级解析未捕获异常，降级为整本失败", _eng_tag)
+        res = {"ok": False, "pages": {}, "engine": _eng_tag,
+               "errors": {pn: f"internal_error: {exc}" for pn in pnums},
+               "error_type": "internal_error", "error": str(exc)}
     # 返回后按真实结果收口（取回→resolved；有 ID 无结果→留给下次先取结果）
     try:
         _finalize_submission_records(db, res)
@@ -1616,9 +1632,11 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         or _document_submission_made(_doc_outcome)
                         or _is_cancelled(_doc_outcome))
                     if _stop_doc_chain:
-                        _tried_doc.extend(
-                            getattr(engine, "engine_id", "document")
-                            for engine in getattr(ocr, "document_fallbacks", []))
+                        # 只把**实际提交过**的那家记入已试名单：整条链全塞进去会
+                        # 让 2.7 的 early 链（如 SoMark）连没试过的机会都没有。
+                        _used_engine_id = str(_doc_outcome.get("engine") or "")
+                        if _used_engine_id and _used_engine_id not in _tried_doc:
+                            _tried_doc.append(_used_engine_id)
                     if _is_cancelled(_doc_outcome):
                         skip_flag["skip"] = True
                         pnums.clear()

@@ -30,6 +30,7 @@ import requests
 
 from core.mineru_api import _build_chunk_pdf, _safe_remove
 from core.rate_limiter import RateLimiter
+from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
 
@@ -237,8 +238,9 @@ class UnisoundAsyncClient:
             if status in _SUCCESS_STATES:
                 return last
             if status in _FAILED_STATES:
-                raise UnisoundApiError("task_failed",
-                                       f"任务失败 status={status}：{json.dumps(last, ensure_ascii=False)[:300]}")
+                _raw = json.dumps(last, ensure_ascii=False)[:300]
+                raise UnisoundApiError(classify_task_failure(last),
+                                       f"任务失败 status={status}：{_raw}")
             time.sleep(self.poll_interval)
         raise UnisoundApiError("timeout",
                                f"轮询超时（{int(self.task_timeout)}s，task={task_id}）")
@@ -335,7 +337,7 @@ class UnisoundAsyncEngine:
         self._fatal_error = None
         self._cooldown_until = 0.0
         self.submission_sink = None
-        self.submission_ids_this_call: list[str] = []
+        # 注意：不保留 submission_ids_this_call 实例属性——并发书会互相清空。
 
     # ---------- 记账 / 状态 ----------
 
@@ -368,6 +370,23 @@ class UnisoundAsyncEngine:
     def set_submission_sink(self, sink) -> None:
         self.submission_sink = sink
 
+    def _unavailable_error_type(self) -> str:
+        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
+
+        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
+        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
+        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
+        错误处理（等一会儿重试），这才是冷却的语义。
+        """
+        if self._fatal_error:
+            return self._fatal_error
+        if not self._api_key_present():
+            return "missing_api_key"
+        return "cooldown"
+
+    def _api_key_present(self) -> bool:
+        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
+
     def _mark_failure(self, error_type: str):
         # 只对「永久/账号级」错误做长期冷却；模型未开通、Key 无效重试没意义
         if error_type in ("model_permission", "auth_error", "missing_api_key"):
@@ -385,16 +404,64 @@ class UnisoundAsyncEngine:
         for i in range(0, len(page_nums), self.chunk_pages):
             yield page_nums[i:i + self.chunk_pages]
 
-    def _parse_one(self, path: str) -> Tuple[Dict[int, str], dict]:
+    @staticmethod
+    def _map_pages(chunk_pages: List[int], chunk_texts: Dict[int, str]) -> Dict[int, str]:
+        """云端局部页号 → 原书页号（页号从 1 开始；>块大小视为已是原书页号）。"""
+        out: Dict[int, str] = {}
+        for local_pn, text in chunk_texts.items():
+            orig = local_pn if local_pn > len(chunk_pages) else chunk_pages[local_pn - 1]
+            if text:
+                out[orig] = text
+        return out
+
+    def recover_document_submission(self, submission_id: str, page_nums: list[int],
+                                    assets_dir: str | None = None) -> Dict:
+        """按 task id 取回结果（重启恢复：不上传、不新增计费）。
+
+        失败不改引擎健康状态（与 MinerU 同口径：恢复是旁路补偿）。此前本引擎
+        只有 sink 没有 recover，续跑时账本里的 submitted 会被直接标 lost →
+        原链路重传，白花一份额度。
+        """
+        if not submission_id:
+            return {"ok": False, "pages": {}, "errors": {}, "engine": "unisound",
+                    "error_type": "bad_request"}
+        try:
+            final = self.client.wait(submission_id)
+            url = (final.get("json_file_url")
+                   or (final.get("task") or {}).get("json_file_url"))
+            if not url:
+                raise UnisoundApiError("invalid_response",
+                                       "任务成功但没有 json_file_url")
+            payload = self.client.fetch_json(url)
+            pages = self._map_pages(list(page_nums), pages_from_json(payload))
+            return {"ok": bool(pages), "pages": pages, "errors": {},
+                    "engine": "unisound", "submission_ids": [submission_id],
+                    "submitted": True, "submission_records": []}
+        except Exception as exc:  # noqa: BLE001 — 恢复失败只回报，不熔断
+            logger.warning("Unisound 恢复任务 %s 失败：%s", submission_id, exc)
+            return {"ok": False, "pages": {}, "errors": {}, "engine": "unisound",
+                    "error": str(exc),
+                    "error_type": getattr(exc, "error_type", "unknown")}
+
+    def _parse_one(self, path: str, chunk_pages: List[int],
+                   submission_ids: List[str] | None = None,
+                   records: List[dict] | None = None) -> Tuple[Dict[int, str], dict]:
         file_id = self.client.upload_file(path)
         task_id = self.client.create_task(file_id)
-        self.submission_ids_this_call.append(task_id)
+        # per-call 局部列表：旧写法用实例属性，并发书会互相清空
+        if submission_ids is not None:
+            submission_ids.append(task_id)
+        rec = {"submission_id": task_id, "engine": "unisound",
+               "file_id": file_id, "model": self.model,
+               # pages 必须落账：恢复时按它把云端页序映射回原书页号
+               "pages": list(chunk_pages)}
         if self.submission_sink is not None:
             try:
-                self.submission_sink({"submission_id": task_id, "engine": "unisound",
-                                      "file_id": file_id, "model": self.model})
+                self.submission_sink(rec)
             except Exception:  # noqa: BLE001 — 账本失败不影响识别
                 logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+        if records is not None:
+            records.append(rec)
         final = self.client.wait(task_id)
         url = final.get("json_file_url") or (final.get("task") or {}).get("json_file_url")
         if not url:
@@ -407,13 +474,15 @@ class UnisoundAsyncEngine:
         """返回 {"ok", "pages": {原书页号: md}, "errors", "engine": "unisound", ...}。"""
         submission = {"submitted": False, "submission_ids": [],
                       "submission_records": []}
-        self.submission_ids_this_call = []
+        # per-call 局部状态：不再用实例属性（并发书会互相清空）
+        submission_ids: list[str] = []
+        records: list[dict] = []
         if not self.available:
             self._push_usage({"engine": "unisound", "model": self.model,
                               "stage": "recognize", "elapsed_sec": 0.0,
                               "prompt_tokens": None, "completion_tokens": None,
                               "total_tokens": None, "status": "error",
-                              "error_type": self._fatal_error or "missing_api_key",
+                              "error_type": self._unavailable_error_type(),
                               "page_num": None,
                               "extra": {"reason": "engine_unavailable", "chunks": 0}})
             return {"ok": False, "pages": {}, "errors": {}, "engine": "unisound",
@@ -434,18 +503,11 @@ class UnisoundAsyncEngine:
                 if not is_image:
                     path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
                 try:
-                    chunk_texts, final = self._parse_one(path)
-                    got = 0
-                    for local_pn, text in chunk_texts.items():
-                        # 云端页码从 1 开始，且只覆盖本次上传的文件；
-                        # 万一它回的是原书页码（>块大小），直接用
-                        if local_pn > len(chunk_pages):
-                            orig = local_pn
-                        else:
-                            orig = chunk_pages[local_pn - 1]
-                        if text:
-                            pages[orig] = text
-                            got += 1
+                    chunk_texts, final = self._parse_one(
+                        path, chunk_pages, submission_ids, records)
+                    mapped = self._map_pages(chunk_pages, chunk_texts)
+                    pages.update(mapped)
+                    got = len(mapped)
                     for pn in chunk_pages:
                         if pn not in pages:
                             errors.setdefault(pn, "empty: 云端未返回该页内容")
@@ -484,8 +546,9 @@ class UnisoundAsyncEngine:
                 finally:
                     if is_temp:
                         _safe_remove(path)
-            submission["submission_ids"] = list(self.submission_ids_this_call)
-            submission["submitted"] = bool(self.submission_ids_this_call)
+            submission["submission_ids"] = list(submission_ids)
+            submission["submission_records"] = records
+            submission["submitted"] = bool(submission_ids)
             return {"ok": bool(pages), "pages": pages, "errors": errors,
                     "engine": "unisound", **submission}
         finally:

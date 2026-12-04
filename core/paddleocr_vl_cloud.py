@@ -27,6 +27,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import requests
 
 from core.mineru_api import _build_chunk_pdf, _looks_like_image, _safe_remove
+from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +237,7 @@ class PaddleVLClient:
                 msg = str(data.get("errorMsg") or data.get("message") or state)
                 retryable = any(code in msg for code in ("500", "503", "504"))
                 raise PaddleVLError(
-                    "task_failed", f"任务失败 state={state}: {msg[:300]}",
+                    classify_task_failure(msg), f"任务失败 state={state}: {msg[:300]}",
                     retryable=retryable)
             time.sleep(self.poll_interval)
         raise PaddleVLError("timeout", f"任务轮询超时（{int(self.task_timeout)}s）")
@@ -283,7 +284,9 @@ class PaddleVLEngine:
         self._usage_lock = threading.Lock()
         self._fatal_error = None
         self._cooldown_until = 0.0
-        self.submission_ids_this_call: list[str] = []
+        # 提交账本回调（主流程注入，发请求前落库）。本类用 per-call 局部列表
+        # 记 submission_ids，不依赖实例属性区分并发书。
+        self.submission_sink = None
 
     # ---------- 状态 / 记账 ----------
 
@@ -305,6 +308,23 @@ class PaddleVLEngine:
             return False
         return time.time() >= self._cooldown_until
 
+    def _unavailable_error_type(self) -> str:
+        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
+
+        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
+        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
+        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
+        错误处理（等一会儿重试），这才是冷却的语义。
+        """
+        if self._fatal_error:
+            return self._fatal_error
+        if not self._api_key_present():
+            return "missing_api_key"
+        return "cooldown"
+
+    def _api_key_present(self) -> bool:
+        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
+
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
@@ -313,18 +333,64 @@ class PaddleVLEngine:
 
     # ---------- 文档级 ----------
 
+    def set_submission_sink(self, sink) -> None:
+        """注入提交账本回调（主流程用：发请求前落库，进程被杀也不丢记录）。"""
+        self.submission_sink = sink
+
+    def recover_document_submission(self, submission_id: str, page_nums: list[int],
+                                    assets_dir: str | None = None) -> Dict:
+        """按 job id 取回结果（重启恢复：不上传、不新增计费）。
+
+        失败不改引擎健康状态（与 MinerU 同口径：恢复是旁路补偿）。
+        """
+        if not submission_id:
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error_type": "bad_request"}
+        try:
+            final = self.client.wait(submission_id)
+            url = ((final.get("resultUrl") or {}).get("jsonUrl")
+                   or final.get("jsonUrl") or final.get("result_url"))
+            if not url:
+                raise PaddleVLError("invalid_response",
+                                    "任务成功但没有 resultUrl.jsonUrl")
+            text = self.client.download_jsonl(url)
+            pages = pages_from_jsonl(
+                text, list(page_nums), assets_dir=assets_dir,
+                timeout=self.client.request_timeout)
+            return {"ok": bool(pages), "pages": pages, "errors": {},
+                    "engine": self.engine_id, "submission_ids": [submission_id],
+                    "submitted": True, "submission_records": []}
+        except Exception as exc:  # noqa: BLE001 — 恢复失败只回报，不熔断
+            logger.warning("PaddleOCR-VL 恢复任务 %s 失败：%s", submission_id, exc)
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error": str(exc),
+                    "error_type": getattr(exc, "error_type", "unknown")}
+
     def _chunks(self, page_nums: List[int]) -> Iterable[List[int]]:
         for i in range(0, len(page_nums), self.chunk_pages):
             yield page_nums[i:i + self.chunk_pages]
 
     def _parse_one(self, path: str, chunk_pages: List[int],
-                   assets_dir: str | None) -> Tuple[Dict[int, str], int]:
+                   assets_dir: str | None,
+                   submission_ids: List[str] | None = None,
+                   records: List[dict] | None = None) -> Tuple[Dict[int, str], int]:
         attempts = 0
         while True:
             attempts += 1
             try:
                 job_id = self.client.submit(path)
-                self.submission_ids_this_call.append(job_id)
+                # per-call 局部列表：旧写法用实例属性，并发书会互相清空
+                if submission_ids is not None:
+                    submission_ids.append(job_id)
+                rec = {"submission_id": job_id, "engine": self.engine_id,
+                       "pages": list(chunk_pages)}
+                if self.submission_sink is not None:
+                    try:
+                        self.submission_sink(rec)
+                    except Exception:  # noqa: BLE001 — 账本失败不影响识别
+                        logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+                if records is not None:
+                    records.append(rec)
                 final = self.client.wait(job_id)
                 url = ((final.get("resultUrl") or {}).get("jsonUrl")
                        or final.get("jsonUrl") or final.get("result_url"))
@@ -351,14 +417,16 @@ class PaddleVLEngine:
                      assets_dir: str | None = None) -> Dict:
         submission = {"submitted": False, "submission_ids": [],
                       "submission_records": []}
-        self.submission_ids_this_call = []
+        # per-call 局部状态：不再用实例属性（并发书会互相清空）
+        submission_ids: list[str] = []
+        records: list[dict] = []
         if not self.available:
             self._push_usage({
                 "engine": self.engine_id, "model": self.model,
                 "stage": "recognize", "elapsed_sec": 0.0,
                 "prompt_tokens": None, "completion_tokens": None,
                 "total_tokens": None, "status": "error",
-                "error_type": self._fatal_error or "missing_api_key",
+                "error_type": self._unavailable_error_type(),
                 "page_num": None, "extra": {"reason": "engine_unavailable", "chunks": 0}})
             return {"ok": False, "pages": {}, "errors": {},
                     "engine": self.engine_id, **submission}
@@ -376,7 +444,8 @@ class PaddleVLEngine:
             if not is_image:
                 path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
             try:
-                got, attempts = self._parse_one(path, chunk_pages, assets_dir)
+                got, attempts = self._parse_one(
+                    path, chunk_pages, assets_dir, submission_ids, records)
                 for pn, text in got.items():
                     if text:
                         pages[pn] = text
@@ -414,7 +483,8 @@ class PaddleVLEngine:
             finally:
                 if is_temp:
                     _safe_remove(path)
-        submission["submission_ids"] = list(self.submission_ids_this_call)
-        submission["submitted"] = bool(self.submission_ids_this_call)
+        submission["submission_ids"] = list(submission_ids)
+        submission["submission_records"] = records
+        submission["submitted"] = bool(submission_ids)
         return {"ok": bool(pages), "pages": pages, "errors": errors,
                 "engine": self.engine_id, **submission}

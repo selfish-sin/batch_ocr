@@ -190,7 +190,7 @@ class MinerUCloudEngine:
                               "stage": "recognize", "elapsed_sec": 0.0,
                               "prompt_tokens": None, "completion_tokens": None,
                               "total_tokens": None, "status": "error",
-                              "error_type": self._fatal_error or "missing_api_key",
+                              "error_type": self._unavailable_error_type(),
                               "page_num": None,
                               # 一次 API 都没发（引擎不可用/额度冷却中），
                               # 不该算进「已提交份数」，否则额度显示虚高。
@@ -345,6 +345,23 @@ class MinerUCloudEngine:
             if etype in _STOP_TYPES and etype not in seen:
                 seen.append(etype)
                 yield etype
+
+    def _unavailable_error_type(self) -> str:
+        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
+
+        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
+        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
+        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
+        错误处理（等一会儿重试），这才是冷却的语义。
+        """
+        if self._fatal_error:
+            return self._fatal_error
+        if not self._api_key_present():
+            return "missing_api_key"
+        return "cooldown"
+
+    def _api_key_present(self) -> bool:
+        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
 
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):

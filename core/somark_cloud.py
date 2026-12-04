@@ -20,6 +20,7 @@ import requests
 from core.mineru_api import _build_chunk_pdf, _safe_remove
 from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.rate_limiter import RateLimiter
+from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
 
@@ -242,8 +243,9 @@ class SoMarkClient:
             if status == "success":
                 return data
             if status == "failed":
-                raise SoMarkError("task_failed",
-                                  f"异步任务失败：{data.get('error') or data}")
+                _raw = data.get("error") or data
+                raise SoMarkError(classify_task_failure(_raw),
+                                  f"异步任务失败：{_raw}")
             time.sleep(self.poll_interval)
         raise SoMarkError("timeout", f"异步任务轮询超时（{int(self.task_timeout)}s）")
 
@@ -279,7 +281,9 @@ class SoMarkEngine:
         self._usage_lock = threading.Lock()
         self._fatal_error = None
         self._cooldown_until = 0.0
-        self.submission_ids_this_call: list[str] = []
+        # 提交账本回调（主流程注入，发请求前落库）。**实例级单槽**，不要在并发
+        # 调用里依赖它区分书——本类用 per-call 局部列表记 submission_ids。
+        self.submission_sink = None
 
     def take_usage(self):
         with self._usage_lock:
@@ -298,6 +302,23 @@ class SoMarkEngine:
         if self._fatal_error:
             return False
         return time.time() >= self._cooldown_until
+
+    def _unavailable_error_type(self) -> str:
+        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
+
+        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
+        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
+        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
+        错误处理（等一会儿重试），这才是冷却的语义。
+        """
+        if self._fatal_error:
+            return self._fatal_error
+        if not self._api_key_present():
+            return "missing_api_key"
+        return "cooldown"
+
+    def _api_key_present(self) -> bool:
+        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
 
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):
@@ -319,37 +340,90 @@ class SoMarkEngine:
         for i in range(0, len(page_nums), self.chunk_pages):
             yield page_nums[i:i + self.chunk_pages]
 
-    def _parse_one(self, path: str, chunk_pages: List[int]) -> Tuple[Dict[int, str], Dict[int, str]]:
+    def set_submission_sink(self, sink) -> None:
+        """注入提交账本回调（主流程用：发请求前落库，进程被杀也不丢记录）。"""
+        self.submission_sink = sink
+
+    def recover_document_submission(self, submission_id: str, page_nums: list[int],
+                                    assets_dir: str | None = None) -> Dict:
+        """按任务 ID 取回异步结果（重启恢复：不上传、不新增计费）。
+
+        失败不改引擎健康状态：恢复是旁路补偿，一条早就死掉的任务不该把引擎
+        打进冷却，害得本书后面的页也走不了云端（与 MinerU 同口径）。
+        """
+        if not submission_id:
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error_type": "bad_request"}
+        try:
+            final = self.client.wait_async(submission_id)
+            result = final.get("result") or {}
+            pages, errors = pages_from_result(result, list(page_nums))
+            return {"ok": bool(pages), "pages": pages, "errors": errors,
+                    "engine": self.engine_id, "submission_ids": [submission_id],
+                    "submitted": True, "submission_records": []}
+        except Exception as exc:  # noqa: BLE001 — 恢复失败只回报，不熔断
+            logger.warning("SoMark 恢复任务 %s 失败：%s", submission_id, exc)
+            return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "error": str(exc),
+                    "error_type": getattr(exc, "error_type", "unknown")}
+
+    def _parse_one(self, path: str, chunk_pages: List[int],
+                   submission_ids: List[str] | None = None,
+                   records: List[dict] | None = None) -> Tuple[Dict[int, str], Dict[int, str], bool]:
+        """解析一个块。返回 (页文本, 页错误, 是否已向云端发出计费请求)。
+
+        submission_ids / records 由调用方以 per-call 局部变量传入——旧写法用
+        实例属性，两本书并发时会被互相清空/覆盖，导致「提交了但上层以为没提交」
+        从而换第二家云端（双倍计费）。
+        """
         result = None
+        charged = False
         use_async = bool(self.async_over_bytes
                          and os.path.getsize(path) > self.async_over_bytes)
         if not use_async:
             try:
                 result = self.client.parse_sync(path)
+                # 同步解析已经消耗一次按份计费；它没有 task_id 可恢复，但必须让
+                # 上层知道「这本已经提交过」，否则缺口页会被再传给第二家云端。
+                charged = True
             except SoMarkError as exc:
                 if exc.error_type not in ("timeout", "network_error"):
                     raise
                 use_async = True
         if use_async:
             task_id = self.client.submit_async(path)
-            self.submission_ids_this_call.append(task_id)
+            charged = True
+            if submission_ids is not None:
+                submission_ids.append(task_id)
+            rec = {"submission_id": task_id, "engine": self.engine_id,
+                   "pages": list(chunk_pages)}
+            if self.submission_sink is not None:
+                try:
+                    self.submission_sink(rec)
+                except Exception:  # noqa: BLE001 — 账本失败不影响识别
+                    logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+            if records is not None:
+                records.append(rec)
             final = self.client.wait_async(task_id)
             result = final.get("result") or {}
         pages, errors = pages_from_result(result or {}, chunk_pages)
-        return pages, errors
+        return pages, errors, charged
 
     def ocr_document(self, filepath: str, page_nums: List[int],
                      assets_dir: str | None = None) -> Dict:
         submission = {"submitted": False, "submission_ids": [],
                       "submission_records": []}
-        self.submission_ids_this_call = []
+        # per-call 局部状态：不再用实例属性（并发书会互相清空）
+        submission_ids: list[str] = []
+        records: list[dict] = []
+        charged_any = False
         if not self.available:
             self._push_usage({
                 "engine": self.engine_id, "model": "document-parse",
                 "stage": "recognize", "elapsed_sec": 0.0,
                 "prompt_tokens": None, "completion_tokens": None,
                 "total_tokens": None, "status": "error",
-                "error_type": self._fatal_error or "missing_api_key",
+                "error_type": self._unavailable_error_type(),
                 "page_num": None, "extra": {"reason": "engine_unavailable", "chunks": 0}})
             return {"ok": False, "pages": {}, "errors": {},
                     "engine": self.engine_id, **submission}
@@ -369,7 +443,9 @@ class SoMarkEngine:
                 if not is_image:
                     path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
                 try:
-                    got, chunk_errors = self._parse_one(path, chunk_pages)
+                    got, chunk_errors, charged = self._parse_one(
+                        path, chunk_pages, submission_ids, records)
+                    charged_any = charged_any or charged
                     pages.update(got)
                     errors.update(chunk_errors)
                     for pn in chunk_pages:
@@ -405,8 +481,9 @@ class SoMarkEngine:
                 finally:
                     if is_temp:
                         _safe_remove(path)
-            submission["submission_ids"] = list(self.submission_ids_this_call)
-            submission["submitted"] = bool(self.submission_ids_this_call)
+            submission["submission_ids"] = list(submission_ids)
+            submission["submission_records"] = records
+            submission["submitted"] = bool(submission_ids) or charged_any
             return {"ok": bool(pages), "pages": pages, "errors": errors,
                     "engine": self.engine_id, **submission}
         finally:

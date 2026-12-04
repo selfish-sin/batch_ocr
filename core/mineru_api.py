@@ -36,6 +36,7 @@ from typing import Dict, List, Optional, Tuple
 from core.account_gate import hold_account
 from core.generation.providers import build_retry_session, classify_llm_error
 from core.text_utils import MD_IMG_REF_RE, strip_cloud_marks
+from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
 
@@ -1317,8 +1318,11 @@ class MinerUClient:
                     raise MinerUApiError("任务完成但缺少 full_zip_url", "invalid_response")
                 return {"full_zip_url": full_url}
             if state == "failed":
-                raise MinerUApiError(f"MinerU 任务失败: {r.get('err_msg') or 'unknown'}",
-                                     "task_failed")
+                _raw = r.get("err_msg") or "unknown"
+                # 轮询期额度耗尽/鉴权失效不能塌缩成 task_failed：上层据此
+                # 不冷却、不换 Key，会一直拿同一个坏账号打下一本。
+                raise MinerUApiError(f"MinerU 任务失败: {_raw}",
+                                     classify_task_failure(_raw))
             time.sleep(interval)
             interval = min(interval * 1.5, self.poll_max_interval)
         raise MinerUApiError(
