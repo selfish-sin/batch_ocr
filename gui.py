@@ -8654,11 +8654,13 @@ class BatchOCRGUI:
                 try:
                     ids = list_models(base, api_key_env=env)
                 except JevError as exc:
-                    w.after(0, lambda: messagebox.showerror(
-                        "拉取模型失败", f"{exc.error_type}: {exc}", parent=w))
+                    # 默认参数绑定：exc 在 except 块结束后被 CPython 删除，
+                    # w.after 延迟执行的 lambda 若闭包引用会 F821/NameError。
+                    w.after(0, lambda e=exc: messagebox.showerror(
+                        "拉取模型失败", f"{e.error_type}: {e}", parent=w))
                 except Exception as exc:  # noqa: BLE001 — UI 线程外必须兜住
-                    w.after(0, lambda: messagebox.showerror(
-                        "拉取模型失败", str(exc), parent=w))
+                    w.after(0, lambda e=exc: messagebox.showerror(
+                        "拉取模型失败", str(e), parent=w))
                 else:
                     def _fill():
                         model["values"] = ids
@@ -8782,11 +8784,13 @@ class BatchOCRGUI:
             try:
                 ids = list_models(base_get(), api_key_env=env_get())
             except JevError as exc:
-                parent.after(0, lambda: messagebox.showerror(
-                    "拉取模型失败", f"{exc.error_type}: {exc}", parent=parent))
+                # 默认参数绑定：exc 在 except 块结束后被删除，after 延迟执行
+                # 的 lambda 闭包会 F821（verify.ps1 抓到，2026-12-04）。
+                parent.after(0, lambda e=exc: messagebox.showerror(
+                    "拉取模型失败", f"{e.error_type}: {e}", parent=parent))
             except Exception as exc:  # noqa: BLE001 — 后台线程必须兜住
-                parent.after(0, lambda: messagebox.showerror(
-                    "拉取模型失败", str(exc), parent=parent))
+                parent.after(0, lambda e=exc: messagebox.showerror(
+                    "拉取模型失败", str(e), parent=parent))
             else:
                 def _fill():
                     combo["values"] = ids
