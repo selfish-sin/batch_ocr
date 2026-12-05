@@ -1,0 +1,75 @@
+# Implement — Windows 打包与 GitHub 发布
+
+## 0. Start 前检查
+
+- [x] 用户确认目标为当前 `origin`，需要源码 push + GitHub Release 资产，L 级。
+- [x] 已确认 `master` 领先 `origin/master` 46 个提交。
+- [x] 已确认 `build.spec` 存在但被 `.gitignore` 忽略且内容过期。
+- [x] 已确认两个解释器均未安装 PyInstaller。
+- [x] 已确认 `gh auth status` token 无效，发布前需重新认证。
+- [x] 已确认目标目录 `D:\projects\安装包构建` 在工作区外，需用户关闭沙箱后写入。
+- [x] 用户硬约束：原来的信息不能丢、不想重新全重输；`.env`/配置/模型卡/历史/DB 只迁移路径，不重置内容。
+
+## 0.5 原始信息备份（先做，未备份不动手）
+
+- [ ] 在 `D:\projects\安装包构建\迁移前备份_<时间戳>\` 备份 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/batch_ocr.db*`；备份不进 Git、不进 Release。
+- [ ] 记录每个备份文件 SHA-256；构建/路径改造结束后再核对一次。
+
+## 1. 运行时路径适配
+
+- [ ] 新增 `core/runtime_paths.py`：`is_frozen()` / `resource_root()` / `writable_root()` / `ensure_runtime_files()`；后者只在目标不存在时复制默认模板，已存在文件绝不覆盖。
+- [ ] 改 `main._load_config()` 读 `writable_root()/config.yaml`。
+- [ ] 改 `core/env_loader.load_env()` 缺省读 `writable_root()/.env`。
+- [ ] 改 `gui.py` 全部 `.env` 路径（含 `ENV_FILE`、`_env_value()`、`_write_env()`、打开 .env 入口）。
+- [ ] 改 `core.generation.providers` 的 `PROJECT_ROOT`/`load_struct_layers()` 使用 `writable_root()/model_cards.json`。
+- [ ] 改 `core.epub_validator` 从 `resource_root()` 找 jar。
+- [ ] 覆盖测试：源码态路径不变；模拟 frozen 时 writable/resource 分叉。
+
+提交：`fix(packaging): 冻结态配置与 Key 路径改为可执行文件目录`
+
+## 2. 构建配置
+
+- [ ] `.gitignore` 增加 `!build.spec` 例外。
+- [ ] 重写 `build.spec`：GUI/CLI 双入口、更新 hiddenimports/datas/icon、移除已删除引用。
+- [ ] 改 `build.bat`：使用 `venv\Scripts\python.exe -m PyInstaller`，明确 `--distpath D:\projects\安装包构建\dist` 与 `--workpath D:\projects\安装包构建\build`。
+- [ ] 安装 PyInstaller 到 venv（需网络/权限）。
+- [ ] 若目标目录写不进，先在工作区验证并记录沙箱阻塞，不绕过限制。
+
+提交：`feat(packaging): 重建 PyInstaller 配置与构建脚本`
+
+## 3. 构建与冒烟
+
+- [ ] 构建 `BatchOCR.exe` 和 `BatchOCR_CLI.exe`。
+- [ ] 运行 `BatchOCR_CLI.exe --help`。
+- [ ] 运行 `BatchOCR.exe` 启动冒烟；若无人值守环境无法验证 GUI，写明人工项。
+- [ ] 检查产物 zip 内容无密钥、无 `.env`、无 `vendor/`、无数据库。
+- [ ] 核对 `.env`/`config.yaml`/`model_cards.json`/`.gui_history.json`/DB 的 SHA-256 与备份一致；确认用户无需重输 Key。
+- [ ] 写 `README-运行说明.txt`。
+
+提交：`test(packaging): 验证 Windows EXE 产物与发布包内容`
+
+## 4. GitHub 发布
+
+- [ ] 用户完成 `gh auth refresh -h github.com`（或确认替代认证通道）。
+- [ ] `git push origin master`（普通 push）。
+- [ ] 创建 Release `v2026.12.05`（冲突则 `-1`）并上传 zip。
+- [ ] `git ls-remote origin refs/heads/master` 校验远端 HEAD。
+- [ ] 记录 Release URL 与资产名。
+
+提交：`chore(release): 推送源码并发布 Windows 程序包`
+
+## 5. 验证命令
+
+```bash
+python -m pytest tests/generation tests/test_engine_lanes.py tests/test_output_readability.py -q
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
+git status --short
+git diff --stat
+git diff | python -c "import sys,re; s=sys.stdin.read(); print('SECRET!' if re.search(r'sk-[A-Za-z0-9_-]{10,}', s) else 'no plaintext key')"
+```
+
+## 6. 失败处理
+
+- 任一阶段失败留痕；如果必须中断，写 `[WIP-FAIL]` 记录已做/未做边界。
+- 沙箱/认证属于用户侧阻塞，不尝试绕过；停在该点并给出明确操作指令。
+- push 后不得 force push；Release 错误只能新建修正版或经用户确认删除。
