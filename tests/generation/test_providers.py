@@ -94,8 +94,9 @@ class TestCascade(unittest.TestCase):
 
     def test_shared_limiter_uses_conservative_limits(self):
         """同键配置漂移时取更保守的 QPM/并发，避免并发开大后放大限流。"""
-        LLMCascade([layer(1, qpm=10, max_concurrent=5)])
-        LLMCascade([layer(1, qpm=60, max_concurrent=1)])
+        first = LLMCascade([layer(1, qpm=10, max_concurrent=5)])._limiters[0]
+        second = LLMCascade([layer(1, qpm=60, max_concurrent=1)])._limiters[0]
+        self.assertIs(second, first, "收紧限额不得替换对象，否则旧 cascade 会脱闸")
         entry = _SHARED_LIMITERS[_limiter_key(layer(1))]
         self.assertEqual((entry["qpm"], entry["max_concurrent"]), (10, 1))
 

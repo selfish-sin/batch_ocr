@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from core.rate_limiter import RateLimiter
 
 if TYPE_CHECKING:
     import requests  # 函数内延迟导入；此处仅让字符串注解可被静态检查解析
@@ -41,6 +40,50 @@ _MIN_TIMEOUT_SEC = 5.0
 _BUDGET_ERROR = "generation_budget_exceeded"
 BUDGET_ERROR_TYPE = _BUDGET_ERROR  # 供 pipeline/报告共用同一错误口径
 
+class _SharedLimiter:
+    """稳定对象的共享限流器：限额只能收紧，不能换对象。
+
+    换了对象会让已持有旧引用的 cascade 继续按旧 QPM 放行；这里用同一对象
+    内调整 interval / max_concurrent，确保进程内所有同键调用共用一把闸。
+    """
+
+    def __init__(self, qpm: int, max_concurrent: int):
+        self.qpm = max(1, int(qpm))
+        self.max_concurrent = max(1, int(max_concurrent))
+        self._interval = 60.0 / self.qpm
+        self._active = 0
+        self._last_call = 0.0
+        self._cond = threading.Condition()
+
+    def tighten_to(self, qpm: int, max_concurrent: int) -> None:
+        with self._cond:
+            new_qpm = min(self.qpm, max(1, int(qpm)))
+            if new_qpm != self.qpm:
+                self.qpm = new_qpm
+                self._interval = max(self._interval, 60.0 / new_qpm)
+            self.max_concurrent = min(self.max_concurrent,
+                                      max(1, int(max_concurrent)))
+            self._cond.notify_all()
+
+    def acquire(self) -> None:
+        while True:
+            with self._cond:
+                while self._active >= self.max_concurrent:
+                    self._cond.wait()
+                now = time.monotonic()
+                wait = self._interval - (now - self._last_call)
+                if wait <= 0:
+                    self._last_call = now
+                    self._active += 1
+                    return
+            time.sleep(wait)
+
+    def release(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._cond.notify_all()
+
+
 # 结构层限流注册表（进程级）：出书并发提高后，同一 base_url+model 必须
 # 共用 QPM/并发槽位，否则每本书新建 cascade 会把端点限流按书本数放大。
 # 只存端点与模型，不存 api_key/name，避免配置或日志泄露 Key。
@@ -53,23 +96,22 @@ def _limiter_key(layer: LLMLayer) -> tuple[str, str]:
             str(getattr(layer, "model", "") or ""))
 
 
-def _shared_limiter(layer: LLMLayer) -> RateLimiter:
-    """取共享限流器；同键不同配置取更保守的 qpm/max_concurrent。"""
+def _shared_limiter(layer: LLMLayer) -> _SharedLimiter:
+    """取共享限流器；同键不同配置只收紧旧对象，绝不替换对象。"""
     key = _limiter_key(layer)
     qpm = max(1, int(getattr(layer, "qpm", 30) or 30))
     max_concurrent = max(1, int(getattr(layer, "max_concurrent", 2) or 2))
     with _SHARED_LIMITERS_LOCK:
         entry = _SHARED_LIMITERS.get(key)
         if entry is None:
-            entry = {"limiter": RateLimiter(qpm=qpm, max_concurrent=max_concurrent),
-                     "qpm": qpm, "max_concurrent": max_concurrent}
+            limiter = _SharedLimiter(qpm, max_concurrent)
+            entry = {"limiter": limiter, "qpm": limiter.qpm,
+                     "max_concurrent": limiter.max_concurrent}
             _SHARED_LIMITERS[key] = entry
-            return entry["limiter"]
-        new_qpm = min(entry["qpm"], qpm)
-        new_concurrent = min(entry["max_concurrent"], max_concurrent)
-        if new_qpm != entry["qpm"] or new_concurrent != entry["max_concurrent"]:
-            entry["qpm"], entry["max_concurrent"] = new_qpm, new_concurrent
-            entry["limiter"] = RateLimiter(qpm=new_qpm, max_concurrent=new_concurrent)
+            return limiter
+        entry["limiter"].tighten_to(qpm, max_concurrent)
+        entry["qpm"] = entry["limiter"].qpm
+        entry["max_concurrent"] = entry["limiter"].max_concurrent
         return entry["limiter"]
 
 
