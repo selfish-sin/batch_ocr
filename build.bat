@@ -11,7 +11,7 @@ echo ============================================
 echo   批量OCR处理系统 - 打包工具
 echo ============================================
 echo   解释器: %PY%
-echo   输出:   %OUT%\dist\BatchOCR
+echo   项目目录: %OUT%
 echo.
 
 "%PY%" -m PyInstaller --version >nul 2>&1
@@ -21,12 +21,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "%OUT%" mkdir "%OUT%"
-
-echo [*] 开始打包...
-"%PY%" -m PyInstaller "%ROOT%build.spec" --clean --noconfirm ^
-    --distpath "%OUT%\dist" --workpath "%OUT%\build"
-
+REM 只从源码副本构建，绝不在开发版目录里生成 build/dist
+"%PY%" "%ROOT%scripts\package_release.py" %*
 if errorlevel 1 (
     echo.
     echo [X] 打包失败！请检查上方错误信息。
@@ -38,6 +34,7 @@ echo ============================================
 echo   打包完成
 echo   GUI: %OUT%\dist\BatchOCR\BatchOCR.exe
 echo   CLI: %OUT%\dist\BatchOCR\BatchOCR_CLI.exe
+echo   ZIP: %OUT%\BatchOCR-v2026.12.05.zip
 echo ============================================
 echo.
 echo 运行说明：
