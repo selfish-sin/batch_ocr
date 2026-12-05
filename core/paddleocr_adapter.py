@@ -25,11 +25,13 @@ from typing import Any, Optional
 
 from PIL import Image
 
+from core.runtime_paths import writable_root
 from core.text_utils import fix_ocr_punctuation, fix_ocr_spacing, words_to_markdown
 
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# vendor/ 不入包：冻结态从 EXE 同目录找，源码态仍是项目根
+_PROJECT_ROOT = writable_root()
 # 项目内专用 worker 解释器（vendor/ 不入 git；重建脚本 vendor/scripts/setup_paddle_venv.ps1）
 VENDORED_CLIENT_PYTHON = (
     _PROJECT_ROOT / "vendor" / "runtime" / "paddle-venv" / "Scripts" / "python.exe"

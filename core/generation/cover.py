@@ -34,6 +34,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from core.env_loader import load_env
+from core.runtime_paths import resource_root, writable_root
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +42,9 @@ COVER_W, COVER_H = 1200, 1800
 # 版式变更时 +1：旧缓存按文件名版本号自然失效，不用手动清目录
 COVER_VERSION = 2
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-# 随项目分发的霞鹜文楷（OFL 可分发），机器本地资产：output/ 已 gitignore
+_PROJECT_ROOT = resource_root()
+# 随项目分发的霞鹜文楷（OFL 可分发），机器本地资产：output/ 已 gitignore；
+# 打包时作为只读资源带进包内
 _BUNDLED_FONT = _PROJECT_ROOT / "output" / "assets" / "fonts" / "LXGWWenKai-Regular.ttf"
 
 # 横排大标题（B/AI）：152px 起档，可用 900×700
@@ -633,7 +635,7 @@ def cover_ai_enabled(config_path=None) -> bool:
         return False
     if flag in {"1", "true", "on", "yes"}:
         return True
-    path = Path(config_path) if config_path is not None else _PROJECT_ROOT / "config.yaml"
+    path = Path(config_path) if config_path is not None else writable_root() / "config.yaml"
     try:
         import yaml  # 懒加载：无配置文件时零依赖
         with open(path, encoding="utf-8") as f:

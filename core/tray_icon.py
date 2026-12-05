@@ -20,11 +20,12 @@ except Exception:
     HAS_TRAY = False
 
 from core.desktop_notify import show_balloon
+from core.runtime_paths import resource_root
 
 _TRAY_UID_BASE = "batch_ocr"
 
-# 与桌面快捷方式同款的品牌图标（项目根目录，Pillow 直接读 ICO）
-_PROJECT_ICON_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+# 与桌面快捷方式同款的品牌图标（打包后位于只读资源根，Pillow 直接读 ICO）
+_PROJECT_ICON_FILE = os.path.join(str(resource_root()),
                                   "QQ_1783700246356_256x256.ico")
 
 

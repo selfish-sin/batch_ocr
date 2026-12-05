@@ -31,11 +31,13 @@ from typing import Any, Optional
 import requests
 from PIL import Image
 
+from core.runtime_paths import writable_root
 from core.text_utils import clean_publish_markdown as _clean_ocr_markdown
 
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# vendor/ 不入包：冻结态从 EXE 同目录找，源码态仍是项目根
+_PROJECT_ROOT = writable_root()
 
 DEFAULT_SERVER_EXE = _PROJECT_ROOT / "vendor" / "llamacpp" / "llama-server.exe"
 DEFAULT_MODEL_PATH = (

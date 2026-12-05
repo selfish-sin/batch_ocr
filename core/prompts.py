@@ -29,7 +29,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 
-ROOT = Path(__file__).resolve().parent.parent
+from core.runtime_paths import resource_root
+
+ROOT = resource_root()
 PROMPTS_DIR = ROOT / "prompts"
 
 _HEADER = re.compile(r"^<!--\s*version:\s*(\d+)\s*\|\s*([^|]*?)\s*\|\s*(.*?)\s*-->\s*$")

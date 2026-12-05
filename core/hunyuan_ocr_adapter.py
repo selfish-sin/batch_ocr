@@ -24,11 +24,13 @@ from typing import Any, Optional
 import requests
 from PIL import Image
 
+from core.runtime_paths import writable_root
 from core.text_utils import clean_publish_markdown as _clean_ocr_markdown
 
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# vendor/ 不入包：冻结态从 EXE 同目录找，源码态仍是项目根
+_PROJECT_ROOT = writable_root()
 
 # 已退役（2026-09-30，被 Xiaomi-OCR-0 取代）：链路里不再构建本引擎，
 # 权重与二进制备份在项目 vendor/ 内，需要时把卡片加回 model_cards.json 即可复活。

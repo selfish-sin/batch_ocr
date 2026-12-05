@@ -1,16 +1,21 @@
 """
 环境变量加载工具
-负责：读取项目根目录 .env 文件，但不会把密钥写进代码。
+负责：读取可写根目录 .env 文件，但不会把密钥写进代码。
 """
 
 import os
 from pathlib import Path
 
+from core.runtime_paths import writable_root
+
 
 def load_env(env_path=None):
-    """加载 .env 到 os.environ，已存在的环境变量不覆盖。"""
+    """加载 .env 到 os.environ，已存在的环境变量不覆盖。
+
+    冻结态读 EXE 同目录的 ``.env``（用户数据），源码态仍是项目根。
+    """
     if env_path is None:
-        env_path = Path(__file__).resolve().parent.parent / ".env"
+        env_path = writable_root() / ".env"
     else:
         env_path = Path(env_path)
 

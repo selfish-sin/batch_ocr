@@ -25,8 +25,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import requests  # 函数内延迟导入；此处仅让字符串注解可被静态检查解析
 
-# 项目根（core/generation/providers.py 上两级）
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from core.runtime_paths import writable_root
+
+# 模型卡属于用户配置：冻结态读 EXE 同目录，源码态仍是项目根
+PROJECT_ROOT = writable_root()
 
 # 可重试的错误类型：网络/限流/服务端抖动，重试有意义。
 # timeout 不在其中：单次调用到点必须硬切下一层，不能在本层再等一轮

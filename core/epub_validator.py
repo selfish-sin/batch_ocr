@@ -19,9 +19,11 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+from core.runtime_paths import resource_root
+
 # jar 可能在 tools/epubcheck/epubcheck-5.3.0/ 或 tools/epubcheck/ 下
-# 项目根 = 本文件上两级（core/epub_validator.py → 项目根）
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 冻结态从包内资源根找，不要求用户把 jar 放到 EXE 旁边
+_PROJECT_ROOT = resource_root()
 _JAR_CANDIDATES = [
     _PROJECT_ROOT / "tools" / "epubcheck" / "epubcheck-5.3.0" / "epubcheck.jar",
     _PROJECT_ROOT / "tools" / "epubcheck" / "epubcheck.jar",

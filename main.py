@@ -10,10 +10,14 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-# 跳过当前文件的信号文件路径（与 gui.py 保持一致）
-SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".skip_signal")
+from core.runtime_paths import (
+    default_output_dir, ensure_runtime_files, writable_root,
+)
+
+# 跳过当前文件的信号文件路径（与 gui.py 保持一致；冻结态在 EXE 同目录）
+SKIP_SIGNAL_FILE = os.path.join(str(writable_root()), ".skip_signal")
 # 书级暂停信号（与 gui.py 保持一致）：存在即暂停，只在书边界生效
-PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pause_signal")
+PAUSE_SIGNAL_FILE = os.path.join(str(writable_root()), ".pause_signal")
 
 
 class _SkipBatchPreview(Exception):
@@ -171,7 +175,7 @@ def _early_batch_guard():
 _early_batch_guard()
 
 from tqdm import tqdm
-from core.env_loader import load_env; load_env()
+from core.env_loader import load_env; ensure_runtime_files(); load_env()
 from core.database import Database
 from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
                                auto_lane_page_cap, card_engine_id,
@@ -2969,7 +2973,7 @@ def _print_auto_dynamic_plan(files, counts, pool, cards=None):
 def _load_model_cards():
     """加载 model_cards.json，不存在返回 None"""
     import json as _json
-    cards_path = os.path.join(os.path.dirname(__file__), "model_cards.json")
+    cards_path = os.path.join(str(writable_root()), "model_cards.json")
     if os.path.exists(cards_path):
         try:
             with open(cards_path, "r", encoding="utf-8") as f:
@@ -2999,7 +3003,7 @@ def _mineru_daily_cap():
 
 def _load_config():
     """加载 config.yaml —— 系统行为参数。"""
-    cfg_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+    cfg_path = os.path.join(str(writable_root()), "config.yaml")
     defaults = {
         "ocr": {
             "engines": {
@@ -3484,7 +3488,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
                 "extra": {
                     # 项目内专用 worker 解释器（重建：vendor/scripts/setup_paddle_venv.ps1）
                     "client_python": str(
-                        Path(__file__).resolve().parent
+                        writable_root()
                         / "vendor" / "runtime" / "paddle-venv" / "Scripts" / "python.exe"
                     ),
                     "det_model": "PP-OCRv5_mobile_det",
@@ -3880,7 +3884,7 @@ def _safe_batch_slug(batch_id: str, limit: int = 60) -> str:
 def main():
     p = argparse.ArgumentParser(description="批量OCR处理系统 v4.0")
     p.add_argument("--input", "-i", default=None, help="输入文件夹或文件")
-    p.add_argument("--output", "-o", default="./output", help="输出目录")
+    p.add_argument("--output", "-o", default=str(default_output_dir()), help="输出目录")
     p.add_argument("--workers", "-w", type=int, default=None, help="并发文件数（默认读 config.yaml batch.max_workers）")
     p.add_argument("--ocr-workers", type=int, default=None, help="页面级OCR并发（默认读 config.yaml batch.ocr_workers；0=自动：云端逐页→2，本地/文档级→1）")
     p.add_argument("--max-inflight", type=int, default=None, help="预渲染图片上限（0=自动=ocr_workers×2；调低省内存，调高减少等待）")

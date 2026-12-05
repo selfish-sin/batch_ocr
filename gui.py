@@ -34,7 +34,13 @@ from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 # 都直接读 os.environ。批处理是另一条子进程（main.py 导入时各自 load_env），
 # 此处不加载的话，Key 只存 .env 时界面会误报「无Key」且测试必然失败。
 from core.env_loader import load_env
+from core.runtime_paths import (
+    default_output_dir, ensure_runtime_files, is_frozen, resource_root,
+    writable_root,
+)
 
+# 冻结态首次运行先把包内默认模板落到 EXE 同目录；已存在文件绝不覆盖
+ensure_runtime_files()
 load_env()
 
 # 输出能力（用于"从缓存重输出"功能）——只引入输出相关模块，不拉 OCR/openai
@@ -95,12 +101,16 @@ except Exception:
     try_lock = lambda *a, **k: True
     unlock = lambda *a, **k: None
 
-HISTORY_FILE = os.path.join(os.path.dirname(__file__), ".gui_history.json")
+# 用户数据统一落在可写根：源码态=项目根，冻结态=EXE 同目录
+_RUNTIME_ROOT = str(writable_root())
+_RESOURCE_ROOT = str(resource_root())
+
+HISTORY_FILE = os.path.join(_RUNTIME_ROOT, ".gui_history.json")
 
 # 跳过当前文件的信号文件路径（main.py 监听这个文件存在就跳过当前文件）
 # 内容两种格式：空/时间戳 = 跳过「当前这本」（旧语义）；
 # JSON {"files": [绝对路径...]} = 精确取消名单（单独取消某一本，其他书照跑）。
-SKIP_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".skip_signal")
+SKIP_SIGNAL_FILE = os.path.join(_RUNTIME_ROOT, ".skip_signal")
 
 
 def _read_cancel_targets():
@@ -122,21 +132,21 @@ def _read_cancel_targets():
     return {os.path.normcase(os.path.abspath(p)) for p in files
             if isinstance(p, str) and p.strip()}
 # 书级暂停信号（main.py 只在书边界检查：不打断已提交的云端块）
-PAUSE_SIGNAL_FILE = os.path.join(os.path.dirname(__file__), ".pause_signal")
+PAUSE_SIGNAL_FILE = os.path.join(_RUNTIME_ROOT, ".pause_signal")
 
 
-MODEL_CARDS_FILE = os.path.join(os.path.dirname(__file__), "model_cards.json")
+MODEL_CARDS_FILE = os.path.join(_RUNTIME_ROOT, "model_cards.json")
 
 # .env 路径提成常量：_sync_env_file 原先写死 dirname(__file__)，导致任何构造
 # GUI 的测试都会去改写真实 .env（内容虽只重写已有键，但不该让单测碰用户 Key 文件）
-ENV_FILE = os.path.join(os.path.dirname(__file__), ".env")
+ENV_FILE = os.path.join(_RUNTIME_ROOT, ".env")
 
 # 主窗口/任务栏图标（与托盘、桌面快捷方式同款品牌图标）
-WINDOW_ICON_FILE = os.path.join(os.path.dirname(__file__),
+WINDOW_ICON_FILE = os.path.join(_RESOURCE_ROOT,
                                 "QQ_1783700246356_256x256.ico")
 
 # ── GUI 行为配置（config.yaml 的 gui: 段，缺字段用内置默认，不崩）────────
-_GUI_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.yaml")
+_GUI_CONFIG_FILE = os.path.join(_RUNTIME_ROOT, "config.yaml")
 
 # 多批次并行（「批次」页签）总开关。
 #   False = 界面与旧版完全一致：不注册页签、主批次不加 --batch-id、
@@ -1466,7 +1476,7 @@ class BatchOCRGUI:
 
         # 变量
         self.input_var = tk.StringVar()
-        self.output_var = tk.StringVar(value=os.path.abspath("output"))
+        self.output_var = tk.StringVar(value=str(default_output_dir()))
         self.recognize_var = tk.BooleanVar(value=True)
         self.output_var_stage = tk.BooleanVar(value=True)
         self.force_var = tk.BooleanVar(value=False)
@@ -4700,8 +4710,7 @@ class BatchOCRGUI:
             slot = ""
             try:
                 import yaml
-                cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        "config.yaml")
+                cfg_path = _GUI_CONFIG_FILE
                 with open(cfg_path, encoding="utf-8") as fh:
                     slot = str(((yaml.safe_load(fh) or {}).get("slots") or {})
                                .get("ocr") or "")
@@ -5043,14 +5052,21 @@ class BatchOCRGUI:
         # GUI 以 pythonw.exe（无控制台）启动时，子进程改用同目录 python.exe。
         # main.py 有大量 print，其 stdout 已被 PIPE 重定向（不为 None，print 仍安全），
         # 但显式用 python.exe + CREATE_NO_WINDOW 更稳健，避免无控制台边界问题。
-        interpreter = sys.executable
-        if sys.platform == "win32" and interpreter.lower().endswith("pythonw.exe"):
-            python_exe = os.path.join(os.path.dirname(interpreter), "python.exe")
-            if os.path.isfile(python_exe):
-                interpreter = python_exe
+        # 冻结态没有可执行的 main.py：改为启动随包分发的 CLI 子程序。
+        if is_frozen():
+            cli_exe = os.path.join(_RUNTIME_ROOT, "BatchOCR_CLI.exe")
+            if not os.path.isfile(cli_exe):
+                raise ValueError("打包缺少 BatchOCR_CLI.exe，无法启动识别子进程")
+            launcher = [cli_exe]
+        else:
+            interpreter = sys.executable
+            if sys.platform == "win32" and interpreter.lower().endswith("pythonw.exe"):
+                python_exe = os.path.join(os.path.dirname(interpreter), "python.exe")
+                if os.path.isfile(python_exe):
+                    interpreter = python_exe
+            launcher = [interpreter, main_py]
 
-        cmd = [
-            interpreter, main_py,
+        cmd = launcher + [
             "--input", input_str,
             "--output", output_str,
             "--workers", str(self.workers_var.get()),
@@ -6582,6 +6598,10 @@ class BatchOCRGUI:
     # ── 工具：项目体检 / 全书检索（只读，后台线程不阻塞界面）──
     def _run_health_check(self):
         """跑只读体检（scripts/health_report.py），完成后给结论并可打开报告。"""
+        if is_frozen():
+            messagebox.showinfo(
+                "项目体检", "打包版不含源码体检脚本；请在源码目录运行 scripts/health_report.py")
+            return
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "scripts", "health_report.py")
         if not os.path.exists(script):
@@ -7730,7 +7750,7 @@ class BatchOCRGUI:
     def _env_value(self, name):
         """从 .env 读取单个变量的值；文件缺失/读取失败返回空串。"""
         try:
-            env_path = os.path.join(os.path.dirname(__file__), ".env")
+            env_path = ENV_FILE
             if not os.path.exists(env_path):
                 return ""
             with open(env_path, "r", encoding="utf-8") as f:
@@ -7848,7 +7868,7 @@ class BatchOCRGUI:
         Key 只存 .env：.env 不入 Git，model_cards.json 是 git 跟踪文件，
         把 Key 写进卡片等于把它提交了（2026-11-25 之前的明文 Key 事故）。
         """
-        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        env_path = ENV_FILE
         lines = []
         if os.path.exists(env_path):
             with open(env_path, "r", encoding="utf-8") as f:
@@ -10934,7 +10954,7 @@ class BatchOCRGUI:
             messagebox.showinfo("测试结果", msg)
 
     def _reload_from_env(self):
-        env_path = os.path.join(os.path.dirname(__file__), ".env")
+        env_path = ENV_FILE
         if not os.path.exists(env_path):
             messagebox.showinfo("提示", "未找到 .env 文件")
             return
@@ -10963,7 +10983,7 @@ if __name__ == "__main__":
     #   sys/threading.excepthook → 非主线程未捕获异常（默认也只进 stderr）
     #   root.report_callback_exception → Tk 回调异常（Tkinter 默认只打 stderr）
     try:
-        _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+        _log_dir = os.path.join(str(writable_root()),
                                 "output", "logs")
         os.makedirs(_log_dir, exist_ok=True)
         import faulthandler
