@@ -66,17 +66,18 @@
 
 ## Acceptance Criteria
 
-- [ ] `build.spec` 被 Git 跟踪（`.gitignore` 有例外），静态引用全部存在。
-- [ ] PyInstaller 构建成功，产物位于 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 独立项目文件夹内。
-- [ ] 安装包 zip 顶层为 `BatchOCR-v2026.12.05\` 文件夹；开发版目录未被移动、删除或减少内容。
-- [ ] CLI `--help` 冒烟通过；GUI 启动或明确记录无法自动验证项。
-- [ ] 冻结态 `.env`/配置路径不指向 `_MEIPASS`；首次运行不覆盖已有配置。
-- [ ] Release zip/EXE 无明文 Key、无 `.env`、无 `vendor/` 大模型。
-- [ ] `origin/master` 收到本地 46 个提交，无 force push。
-- [ ] GitHub Release 创建成功且资产可下载（或明确记录认证/网络失败）。
-- [ ] 迁移前备份存在且完成哈希核对；`.env`/`config.yaml`/`model_cards.json`/`.gui_history.json`/DB 未被覆盖或删除。
-- [ ] 冻结态 EXE 读取的是同目录已有 `.env`，用户无需重新输入 Key/模型配置。
-- [ ] `scripts/verify.ps1` 通过；工作树干净；不提交无关用户状态。
+- [x] `build.spec` 被 Git 跟踪（`.gitignore` 有例外），静态引用全部存在。
+- [x] PyInstaller 构建成功，产物位于 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 独立项目文件夹内。
+- [x] 安装包 zip 顶层为 `BatchOCR-v2026.12.05\` 文件夹；开发版目录未被移动、删除或减少内容。
+- [x] CLI `--help` 冒烟通过；GUI 启动成功且崩溃日志为空。
+- [x] 冻结态 `.env`/配置路径不指向 `_MEIPASS`；首次运行不覆盖已有配置。
+- [x] Release zip/EXE 无明文 Key、无 `.env`、无 `vendor/` 大模型。
+- [x] `origin/master` 收到本地 52 个提交，无 force push。
+- [x] GitHub Release 创建成功且资产可下载：`v2026.12.05`（`BatchOCR-v2026.12.05.zip`）。
+- [x] 迁移前备份存在且完成哈希核对；`.env`/`config.yaml`/`model_cards.json`/`.gui_history.json`/DB 未被覆盖或删除。
+- [x] 冻结态 EXE 读取的是同目录已有 `.env`，用户无需重新输入 Key/模型配置。
+- [x] `scripts/verify.ps1` 全量通过（快速门禁 VERIFY OK；全量 pytest `1253 passed, 75 subtests passed`）。
+- [x] 工作树干净；不提交无关用户状态。
 
 ## Out of Scope
 
