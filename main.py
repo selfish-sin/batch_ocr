@@ -2663,7 +2663,12 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     fr["_output_future"] = output_pool.submit(
                         run_output, db, fp, output_dir, force=force,
                         formats=formats)
-                    fr["output"] = {"status": "queued"}
+                    pending = output_pool.pending
+                    fr["output"] = {"status": "queued", "pending": pending}
+                    _status(file=Path(fp).name, stage="文档生成", step="排队",
+                            pending=pending)
+                    _emit_event(event="output_queue", phase="submit",
+                                file=Path(fp).name, pending=pending)
                     break
                 _, res = run_output(db, fp, output_dir, force=force,
                                     formats=formats)

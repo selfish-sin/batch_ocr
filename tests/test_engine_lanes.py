@@ -594,6 +594,34 @@ class OutputPoolTests(unittest.TestCase):
         pool.shutdown(wait=True)
         self.assertEqual(fut.result(), "done")
 
+    def test_pending_drains_after_success_and_failure(self):
+        pool = OutputPool(max_workers=2)
+        started = threading.Event()
+        release = threading.Event()
+
+        def job():
+            started.set()
+            release.wait(timeout=2)
+            return "done"
+
+        f1 = pool.submit(job)
+        self.assertTrue(started.wait(timeout=1))
+        f2 = pool.submit(lambda: (release.wait(timeout=2), 1 / 0)[1])
+        self.assertEqual(pool.pending, 2, "排队 + 在跑都计入 pending")
+        release.set()
+        pool.shutdown(wait=True)
+        self.assertEqual(f1.result(), "done")
+        with self.assertRaises(ZeroDivisionError):
+            f2.result()
+        self.assertEqual(pool.pending, 0, "成功/异常都要归还 pending 计数")
+
+    def test_pending_rolls_back_when_pool_closed(self):
+        pool = OutputPool(max_workers=1)
+        pool.shutdown(wait=True)
+        with self.assertRaises(RuntimeError):
+            pool.submit(lambda: 1)
+        self.assertEqual(pool.pending, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

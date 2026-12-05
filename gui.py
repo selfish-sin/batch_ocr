@@ -5405,6 +5405,13 @@ class BatchOCRGUI:
                 self._notify(
                     "book_review", f"{os.path.splitext(base)[0]} 完结复核未过",
                     f"{flagged}/{sampled} 页疑似有问题，详见 books/review/")
+        elif name == "output_queue":
+            # 出书队列只做展示：排队数不参与状态机/交付判定。
+            pending = ev.get("pending")
+            pending_s = f"{int(pending)}" if isinstance(pending, (int, float)) else "?"
+            base = os.path.basename(str(ev.get("file", "")))
+            self._append_log(
+                f"  📚 已排队生成：{base} · 当前 {pending_s} 本待出书\n", "dim")
         elif name == "llm_layer":
             # 结构分析逐层决策：开始 / 成功 / 超时 / 失败 / 跳过。
             # 用户要能在日志里看到「现在在等哪个模型、为什么切下一层」。

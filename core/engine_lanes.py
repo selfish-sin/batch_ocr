@@ -350,15 +350,39 @@ class PauseController:
 
 
 class OutputPool:
-    """出书线程池：与识别 lane 解耦，不占云端上传窗口。"""
+    """出书线程池：与识别 lane 解耦，不占云端上传窗口。
+
+    pending = 已提交但尚未完成（排队 + 在跑）的本数；线程安全。
+    """
 
     def __init__(self, max_workers: int = 1):
         self._pool = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers or 1)),
             thread_name_prefix="output-pool")
+        # thread-safe: pending 的增减都在同一把锁内，Future 完成回调可能在工作线程触发
+        self._lock = threading.Lock()
+        self._pending = 0
+
+    @property
+    def pending(self) -> int:
+        with self._lock:
+            return self._pending
 
     def submit(self, fn, *args, **kwargs) -> Future:
-        return self._pool.submit(fn, *args, **kwargs)
+        with self._lock:
+            self._pending += 1
+        try:
+            future = self._pool.submit(fn, *args, **kwargs)
+        except Exception:
+            with self._lock:
+                self._pending -= 1
+            raise
+        future.add_done_callback(self._on_done)
+        return future
+
+    def _on_done(self, _future: Future) -> None:
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
 
     def shutdown(self, wait: bool = True):
         self._pool.shutdown(wait=wait)
