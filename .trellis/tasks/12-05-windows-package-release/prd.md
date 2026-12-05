@@ -36,10 +36,18 @@
 
 ### R3 — 构建与产物验收
 
-- 在安装 PyInstaller 后执行构建；输出先满足用户指定目录 `D:\projects\安装包构建`（需沙箱授权），若环境仍阻挡则在工作区内完成并明确记录阻塞。
+- 构建必须发生在 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 这个**独立项目文件夹**内，用源码副本构建；不得直接在开发版 `D:\projects\batch_ocr` 里产出 `build/`/`dist/`，也不得把产物散落在 `安装包构建` 根目录（现有 `MediaSense-v1.3.0` 就是标准示例）。
+- 安装包 zip 的顶层必须是 `BatchOCR-v2026.12.05\` 项目文件夹，解压后是一个完整目录，不散落文件。
 - EXE/zip 做冒烟：CLI `--help` 可运行；GUI 至少验证能启动到主窗口或直接记录无法在本环境验证的部分。
 - 产物中不得出现明文 Key；`model_cards.json` 的 `api_key` 必须为空，`api_key_env` 指向 `.env`。
 - 产物清单和构建命令写入任务工件。
+
+### R3.5 — 开发版隔离（硬约束）
+
+- 开发版 `D:\projects\batch_ocr` 是用户日常运行的那一份：**不移动、不删除、不减少任何内容**。
+- 打包只允许在独立项目文件夹里复制源码副本进行；构建、清理、zip 打包都不得以开发版目录作为工作目录。
+- 开发版里的 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/`、`vendor/`、`_jobs/` 一律只读；打包前后用 SHA-256 核对未变化。
+- 如打包支持代码必须进入开发版，只允许新增/修改源码文件，不允许删除或搬走任何既有文件；并在交付说明里列出改动文件。
 
 ### R4 — 原始信息保护（硬约束）
 
@@ -59,7 +67,8 @@
 ## Acceptance Criteria
 
 - [ ] `build.spec` 被 Git 跟踪（`.gitignore` 有例外），静态引用全部存在。
-- [ ] PyInstaller 构建成功，产物位于 `D:\projects\安装包构建` 或记录沙箱阻塞并在工作区验证。
+- [ ] PyInstaller 构建成功，产物位于 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 独立项目文件夹内。
+- [ ] 安装包 zip 顶层为 `BatchOCR-v2026.12.05\` 文件夹；开发版目录未被移动、删除或减少内容。
 - [ ] CLI `--help` 冒烟通过；GUI 启动或明确记录无法自动验证项。
 - [ ] 冻结态 `.env`/配置路径不指向 `_MEIPASS`；首次运行不覆盖已有配置。
 - [ ] Release zip/EXE 无明文 Key、无 `.env`、无 `vendor/` 大模型。
@@ -75,6 +84,7 @@
 - 不把 `vendor/` 本地模型与 CUDA 运行时打进 exe；本地 Xiaomi OCR 仍需按 `docs/CUDA_ENV.md` 单独准备。
 - 不修改 `.env` 中真实 Key，不把 Key 写入任何跟踪文件或 Release 资产。
 - 不删除 `.codebuddy/`、`.trellis/`、`output/`、`vendor/`。
+- 不移动、不删除、不减少开发版 `D:\projects\batch_ocr` 的任何既有内容；打包只用独立副本。
 - 不修改业务功能；本轮打包路径修复只允许必要的运行时路径适配。
 
 ## Technical Notes

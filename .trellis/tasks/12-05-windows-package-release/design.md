@@ -10,7 +10,24 @@
 
 只改打包相关路径与构建配置，不改 OCR/生成业务规则。用户数据（`.env`、配置、模型卡）与只读包内资源分离。
 
-**硬约束：原始信息不丢、不重输。** 任何构建/初始化前先把 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/batch_ocr.db*` 备份到 `D:\projects\安装包构建\迁移前备份_<时间戳>\`，备份不进 Git/Release，并记录 SHA-256。冻结态只读包内默认模板，绝不覆盖同目录已有用户文件；用户原 `.env` 中的 Key 继续生效，Release 包只带 `.env.example`。
+**开发版隔离（2026-12-05 用户明确要求）。** 开发版 `D:\projects\batch_ocr` 是日常运行版本，打包过程不得移动、删除、减少其中任何内容，也不得把它当作构建工作目录。打包按现有 `MediaSense-v1.3.0` 的标准，在 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 建独立项目文件夹：
+
+```text
+D:\projects\安装包构建\
+  MediaSense-v1.3.0\                 # 已有项目，保持原样
+  BatchOCR-v2026.12.05\              # 本项目独立文件夹
+    src\                             # 源码副本（不含 .env/output/vendor）
+    output\assets\fonts\             # 构建资源（封面字体）
+    tools\epubcheck\...              # 构建资源（jar）
+    build\                           # PyInstaller 工作目录
+    dist\BatchOCR\                   # 构建产物
+    迁移前备份_<时间戳>\              # 用户数据备份（不进 zip）
+    BatchOCR-v2026.12.05.zip         # 发布包（顶层即项目文件夹）
+```
+
+构建只读开发版源码/资源，产物全部落在独立项目文件夹；开发版 `.env`/配置/历史/DB 前后做 SHA-256 核对。
+
+**硬约束：原始信息不丢、不重输。** 任何构建/初始化前先把 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/batch_ocr.db*` 备份到 `D:\projects\安装包构建\BatchOCR-v2026.12.05\迁移前备份_<时间戳>\`，备份不进 Git/Release，并记录 SHA-256。冻结态只读包内默认模板，绝不覆盖同目录已有用户文件；用户原 `.env` 中的 Key 继续生效，Release 包只带 `.env.example`。
 
 ## 2. 运行时路径契约
 
@@ -48,8 +65,8 @@
 
 ## 4. 构建产物与发布包
 
-- 构建目录：`D:\projects\安装包构建`；工作子目录 `build/`、`dist/`。
-- 发布 zip：`BatchOCR-2026.12.05.zip`，包含：
+- 构建目录：`D:\projects\安装包构建\BatchOCR-v2026.12.05`；工作子目录 `build/`、`dist/`。
+- 发布 zip：`BatchOCR-v2026.12.05.zip`，**顶层为 `BatchOCR-v2026.12.05\` 文件夹**，包含：
   - `BatchOCR.exe`（GUI）
   - `BatchOCR_CLI.exe`（CLI）
   - `config.yaml`、`model_cards.json`、`.env.example`
@@ -77,6 +94,6 @@
 ## 7. 风险
 
 - PyInstaller 安装需要网络；沙箱可能阻断。
-- 目标构建目录在工作区外，需用户关闭沙箱。
+- 目标构建目录在工作区外；沙箱开启时无法写入，需用户关闭沙箱后再重整/重建。
 - onefile 打包 rapidocr/onnxruntime 体积大、首次启动慢；若超过合理时间，改用 onedir 目录版 zip。
 - 本地 Xiaomi OCR 依赖 `vendor/` 和模型，不随包发布，必须在运行说明中写清。

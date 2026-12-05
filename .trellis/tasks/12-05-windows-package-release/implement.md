@@ -12,8 +12,16 @@
 
 ## 0.5 原始信息备份（先做，未备份不动手）
 
-- [ ] 在 `D:\projects\安装包构建\迁移前备份_<时间戳>\` 备份 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/batch_ocr.db*`；备份不进 Git、不进 Release。
+- [ ] 在 `D:\projects\安装包构建\BatchOCR-v2026.12.05\迁移前备份_<时间戳>\` 备份 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、`output/batch_ocr.db*`；备份不进 Git、不进 Release。
 - [ ] 记录每个备份文件 SHA-256；构建/路径改造结束后再核对一次。
+
+## 0.6 开发版隔离与独立项目文件夹（用户硬约束）
+
+- [ ] 开发版 `D:\projects\batch_ocr` 只读：不移动、不删除、不减少任何内容，不在其中生成 `build/`/`dist/`。
+- [ ] 在 `D:\projects\安装包构建\BatchOCR-v2026.12.05\` 建独立项目文件夹；源码副本放 `src\`，构建资源（字体、epubcheck）单独复制。
+- [ ] 产物只落 `BatchOCR-v2026.12.05\build`、`dist`、zip；不得散落在 `安装包构建` 根目录。
+- [ ] 发布 zip 顶层为 `BatchOCR-v2026.12.05\` 文件夹，解压即一个完整项目目录。
+- [ ] 开工前/收工后对开发版 `.env`、`config.yaml`、`model_cards.json`、`.gui_history.json`、DB 做 SHA-256 对比。
 
 ## 1. 运行时路径适配
 
@@ -31,9 +39,9 @@
 
 - [ ] `.gitignore` 增加 `!build.spec` 例外。
 - [ ] 重写 `build.spec`：GUI/CLI 双入口、更新 hiddenimports/datas/icon、移除已删除引用。
-- [ ] 改 `build.bat`：使用 `venv\Scripts\python.exe -m PyInstaller`，明确 `--distpath D:\projects\安装包构建\dist` 与 `--workpath D:\projects\安装包构建\build`。
+- [ ] 改 `build.bat`：使用 `venv\Scripts\python.exe -m PyInstaller`，明确 `--distpath D:\projects\安装包构建\BatchOCR-v2026.12.05\dist` 与 `--workpath D:\projects\安装包构建\BatchOCR-v2026.12.05\build`。
 - [ ] 安装 PyInstaller 到 venv（需网络/权限）。
-- [ ] 若目标目录写不进，先在工作区验证并记录沙箱阻塞，不绕过限制。
+- [ ] 构建源使用 `BatchOCR-v2026.12.05\src` 副本，不在开发版目录内构建。
 
 提交：`feat(packaging): 重建 PyInstaller 配置与构建脚本`
 
@@ -42,8 +50,9 @@
 - [ ] 构建 `BatchOCR.exe` 和 `BatchOCR_CLI.exe`。
 - [ ] 运行 `BatchOCR_CLI.exe --help`。
 - [ ] 运行 `BatchOCR.exe` 启动冒烟；若无人值守环境无法验证 GUI，写明人工项。
-- [ ] 检查产物 zip 内容无密钥、无 `.env`、无 `vendor/`、无数据库。
+- [ ] 检查产物 zip 内容无密钥、无 `.env`、无 `vendor/`、无数据库；zip 顶层为项目文件夹。
 - [ ] 核对 `.env`/`config.yaml`/`model_cards.json`/`.gui_history.json`/DB 的 SHA-256 与备份一致；确认用户无需重输 Key。
+- [ ] 核对开发版目录未被移动/删除/减少：`git status` 只含预期源码改动，用户资产哈希一致。
 - [ ] 写 `README-运行说明.txt`。
 
 提交：`test(packaging): 验证 Windows EXE 产物与发布包内容`
