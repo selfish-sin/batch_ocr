@@ -57,15 +57,15 @@
 
 ## Acceptance Criteria
 
-- [ ] R1：默认 300s；`tests/generation/` 中有预算耗尽后零新增请求、仍成功出书/降级的断言。
-- [ ] R1：`[EVENT] llm_budget` 与 `report` 字段可在日志/报告中看到；`structure=none` 与缓存命中不误报。
-- [ ] R2：`batch.output_workers` 默认 2，两个 `OutputPool` 调用点都使用它；显式配置 1 时完全串行。
-- [ ] R2：两个 `LLMCascade` 同时打同一 `base_url+model` 时，共享限流生效，不会各自按满 QPM 放行；不同端点互不阻塞。
-- [ ] R3：三类错误命中后第二个 cascade 在冷却期跳过同层，不发请求，事件写明剩余秒数；冷却过期后恢复。
-- [ ] R3：`network_error` / `timeout` 不写层冷却。
-- [ ] R4：`OutputPool.pending` 在提交/完成/异常后计数正确；main 投递生成时日志含排队本数。
-- [ ] R5：`python -m pytest tests/generation tests/test_engine_lanes.py tests/test_output_readability.py -q` 通过；`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1` 通过或明确记录失败原因。
-- [ ] R5：git commit 按逻辑单元落地，未提交 `model_cards.json` 密钥明文；无 push。
+- [x] R1：默认 300s；`tests/generation/` 中有预算耗尽后零新增请求、仍成功出书/降级的断言。
+- [x] R1：`[EVENT] llm_budget` 与 `report` 字段可在日志/报告中看到；`structure=none` 与缓存命中不误报。
+- [x] R2：`batch.output_workers` 默认 2，两个 `OutputPool` 调用点都使用它；显式配置 1 时完全串行。
+- [x] R2：两个 `LLMCascade` 同时打同一 `base_url+model` 时，共享限流生效，不会各自按满 QPM 放行；不同端点互不阻塞。
+- [x] R3：三类错误命中后第二个 cascade 在冷却期跳过同层，不发请求，事件写明剩余秒数；冷却过期后恢复。
+- [x] R3：`network_error` / `timeout` 不写层冷却。
+- [x] R4：`OutputPool.pending` 在提交/完成/异常后计数正确；main 投递生成时日志含排队本数。
+- [x] R5：`python -m pytest tests/generation tests/test_engine_lanes.py tests/test_output_readability.py -q` 通过；`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1` 通过或明确记录失败原因。
+- [x] R5：git commit 按逻辑单元落地，未提交 `model_cards.json` 密钥明文；无 push。
 
 ## Out of Scope
 
@@ -77,6 +77,6 @@
 
 ## Technical Notes
 
-- 修改点：`main.py`（配置默认值与两个 `OutputPool` 调用点、投递事件）、`core/engine_lanes.py`（pending 计数）、`core/generation/pipeline.py`（预算开始与下传）、`core/generation/llm_structure.py`（预算透传与降级原因）、`core/generation/providers.py`（共享限流、层冷却、预算 deadline）、`gui.py`（新事件日志展示）、`config.yaml`（默认配置）。
+- 修改点：`main.py`（配置默认值与两个 `OutputPool` 调用点、投递事件）、`core/engine_lanes.py`（pending 计数）、`core/generation/pipeline.py`（预算开始与下传）、`core/generation/providers.py`（共享限流、层冷却、预算 deadline；`recover_structure` 接口未改）、`gui.py`（新事件日志展示）、`config.yaml`（默认配置）。
 - 事件协议沿用现有 `{"type":"event", "event": ...}` → `[EVENT]` 行协议与 `gui._handle_event`。
 - 回滚点：每个 P0/P1/P2/P3 独立 commit；出现回归优先把对应配置项设为旧值（预算 0 / output_workers 1 / cooldown 0）再排查。

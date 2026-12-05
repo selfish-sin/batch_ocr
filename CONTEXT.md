@@ -1,4 +1,5 @@
 # batch_ocr CONTEXT
+> 当前状态（2026-12-05·生成吞吐与结构预算）：出书并发默认 2（`batch.output_workers`，仍与识别 lane 解耦），`OutputPool.pending` + `[EVENT] output_queue` 可看排队本数；单本生成预算默认 300s（`generation.structure.budget_sec`，0 关闭），从 `pipeline.generate()` 入口计时，结构 LLM 到点零新增请求、按既有 `glm_headings|single_chapter` 降级，`llm_budget` 事件与 `report["generation_budget"]` 可见；结构层额度/鉴权/缺 Key 错误进程内冷却 30 分钟（`generation.structure.layer_cooldown_sec`），键为 base_url+model+是否配 Key，冷却期仍写 usage/发 skip 事件；LLM 限流按 base_url+model 进程级共享，限额收紧不换对象（换对象会让旧 cascade 脱闸）。验收：定向 287 passed + 全量 1247 passed，VERIFY OK。
 > 当前状态（2026-12-04·判分/复核模型下拉前台化）：**模型选择从「编辑」对话框移到卡片行**。起因：用户反馈「整页复核还不能选择现成 LLM」——下拉 12-04 已做在编辑框里，是**入口太深**（同类问题第三次：12-01 因 Jev 埋在结构层下方做独立页签、12-04 并回模型页、这次才发现模型还得进对话框选）。现在 Jev 判分卡与整页复核卡每行一个 `ttk.Combobox`（`values=self._llm_model_options()`，含 6 个结构层模型 + 当前卡模型），选中回调 `gui._set_card_model` 立即写 `model_id` 并自动带出该层 `base_url` / `api_key_env`，`_save_cards_quiet` 落盘 + 重绘。布局：复核行的 URL/抽页/阈值/Key 拆到第二行（同行会被 860px 窗口截断），URL 只显示主机名；Jev 行 Key 状态压成 `Key✓`，右侧按钮改 `side="right"` 固定占位（长文本 + expand Label 会把 left 按钮挤出窗口）。顺带修：`_sync_env_file` 写死 `dirname(__file__)/.env`，任何构造 GUI 的测试都会改写真实 `.env`，提成模块常量 `ENV_FILE` 供测试 monkeypatch。验证：全量 pytest **1225 passed**，真实 Tk 截图 `output/logs/review_model_combo.png`（控件 right ≤805 < 900 无溢出），定向 `tests/test_judge_tab.py` 新增「选中模型 → 写卡 + 带 URL/Key」断言。
 > 当前状态（2026-12-04·硬化审查修复）：完成全项目审查后的 A/B/C 三批修复。A 批：清洗规则不再吃正文（`a<b 且 c>d` / `## Metadata 管理` / Windows 路径）、`unisound.available` 改属性、大书判空转 review 且缓存走 TTL、`_HEADING_ENGINES` 纳入 mineru/xiaomi、outline 缓存 key 纳入提示词与规则版本。B 批：SoMark/Paddle/Unisound 补齐提交账本与 `recover_document_submission`、`submission_ids_this_call` 改 per-call 局部、恢复传完整块页序、`_tried_doc` 只记实际提交引擎、适配器异常不再整本 fatal、引擎不可用区分 cooldown/未配 Key、轮询失败按服务端文本分类（`core/task_errors.py`）。C 批：`mark_stage` 单锁读改写、暂停态响应停止、页级 worker 补 `_TLS.file`、GUI 工作线程不再直写 Tk 变量。新增 `scripts/submission_recovery_report.py`（29 条悬挂提交盘点）与 `scripts/data_anomaly_report.py`（孤儿页/空正文盘点，1181 个空正文全是 blank_skip/blank_inferred，属正常）。全量 pytest 通过。
 > 历史状态条目（2026-12-04 之前）见 [docs/CONTEXT_STATUS_HISTORY.md](docs/CONTEXT_STATUS_HISTORY.md)。
@@ -149,8 +150,8 @@ db 页记录
 
 | 文件 | 作用（何时读） |
 |---|---|
-| `core/generation/pipeline.py` | 六阶段编排 + GenerateOptions + 报告契约（改输出流程时读） |
-| `core/generation/providers.py` | LLMLayer/LLMCascade 多层 LLM 级联 + load_struct_layers（配结构层/层降级逻辑） |
+| `core/generation/pipeline.py` | 六阶段编排 + GenerateOptions + 报告契约（改输出流程、生成预算起算与 `report["generation_budget"]` 时读） |
+| `core/generation/providers.py` | LLMLayer/LLMCascade 多层 LLM 级联 + load_struct_layers（配结构层/层降级逻辑）；进程级共享限流（base_url+model，收紧不换对象）、额度/鉴权/缺 Key 层冷却、整本预算 deadline（改 LLM 调度/超时/冷却时读） |
 | `core/generation/llm_structure.py` | recover_structure + quality_gate + match_title_in_pages（结构恢复/质检门）；定位器带 `pb["_norm_lines"]` 行归一化懒缓存——质检门逐条目与切章逐锚点共用同一批页块，每行只归一化一次（2026-09-05） |
 | `core/generation/evidence.py` | 前40页证据收集 + is_toc_page_loose（导入自 text_utils） |
 | `core/generation/assemble.py` | 锚点切章 + 守恒 + delivery_verdict（硬交付线） |
@@ -162,7 +163,7 @@ db 页记录
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/page_integrity.py` | **页完整性校验单一出口**（2026-11-25）：`check_page_integrity` 只读检测漏页（缺行/越界/重复/乱序）、未归位（本次成功页没落成 done）、假成功（done 空正文）、残留失败标记（done 仍挂 ocr_failed）；main 识别收尾自动清标记并告警、输出前预检与 GUI 重输出护栏共用。改「漏页判定」「去标记」时读，配套 `tests/test_page_integrity.py` |
 | `core/account_gate.py` | **账号级上传闸门**（2026-11-26）：按「引擎+账号」的进程级 `BoundedSemaphore`，容量默认 1 = 同一账号任意时刻只有一个任务在飞（提交→轮询→下载全程占位，同线程可重入）。排查「为什么还在同时上传多个文件」「串行上传失效」时第一个读这里；配套 `tests/test_mineru_api.py::AccountGateTests/AccountSerializationTests`、坑点 77 |
-| `core/engine_lanes.py` | **文档级上传窗口 / 书级暂停 / lane 基元**（2026-11-26）：`DocumentWindow(account)` 提供 `book()` 书级独占与 `map()` 块级 barrier/sliding 并发（块并发被 `account_gate` 的在飞上限封顶、书原子）；`PauseController` 管 `.pause_signal` 书边界暂停；`OutputPool` 出书解耦；`read_engine_manifest/resolve_card_for/group_files_by_card` 支撑按书选模型。改上传并发、暂停语义、按书选模型时读，配套 `tests/test_engine_lanes.py` |
+| `core/engine_lanes.py` | **文档级上传窗口 / 书级暂停 / lane 基元**（2026-11-26）：`DocumentWindow(account)` 提供 `book()` 书级独占与 `map()` 块级 barrier/sliding 并发（块并发被 `account_gate` 的在飞上限封顶、书原子）；`PauseController` 管 `.pause_signal` 书边界暂停；`OutputPool` 出书解耦且暴露线程安全 `pending`（改出书并发/排队展示时读）；`read_engine_manifest/resolve_card_for/group_files_by_card` 支撑按书选模型。改上传并发、暂停语义、按书选模型时读，配套 `tests/test_engine_lanes.py` |
 | `core/auto_dispatch.py` + `main.py` | 自动云端分派、已提交任务状态和识别回退（改自动分发/云端重试时读；`auto_dispatch.lane_order` 为生效源、`document_order` 仅旧配置兼容；提交账本写入/收口/2.4 恢复：`_make_submission_sink` / `_finalize_submission_records` / `_recover_cloud_submissions`；坑点 75/76/90） |
 | `docs/CONTEXT_PITFALLS.md` | OCR 路由、云端提交、质量门和生成/交付的历史问题与回归约束（改这些路径前读） |
 | `core/output_identity.py` | OutputTarget/output_target：CLI/GUI 成品归属、命名、锁、暂存发布及指纹缓存（改同名输出、缓存/并发生成/重输出时读）。**改清洗/渲染规则必须 +1 `OUTPUT_RULES_VERSION`**（进指纹，否则规则修了已有书重输出仍报「已跳过」，见坑点 43）。★`_file_lock` 用 `_open_lock_handle` 打开锁文件，对 Windows 瞬时 EACCES 短重试（workers>1 并发出书必现，坑点 87） |
@@ -210,6 +211,7 @@ db 页记录
 
 ## 配置
 
+- **生成吞吐**（`config.yaml`，2026-12-05）：`batch.output_workers` 默认 2（1=严格串行，只影响出书池）；`generation.structure.budget_sec` 默认 300（<=0 关闭整本预算）；`generation.structure.layer_cooldown_sec` 默认 1800（0 关闭层冷却）。三项均缺字段兜底，无需迁移。
 - **结构层**（`model_cards.json → struct_cards.layers`，env 兜底 `STRUCT_LLM_*`）：有序多层 LLM，逐层降级。
   - **现状（11-25 定）**：L1 纪元律动 `hy4`（`https://tokenrhythm.studio/v1`，显式 `reasoning_effort:"none"`）+ L2 DeepSeek 官网 `deepseek-flash`（V4.1-Flash，`https://api.deepseek.com`，**effort 只认 low/high/max**，配 `low`；Key 走 `api_key_env=STRUCT_LLM_KEY_DEEPSEEK`）。L1 遇 content_filter 拒答（政治内容书常见）由 L2 接住，坑点 62⑥⑦。原 SenseNova 两层（共用同 Key、互抢 rpm/tpm）与 L3 deepseek-flash 已移出卡片。★**`reasoning_effort` 的接受度按模型而异、不按端点**（更正坑点 29②）：deepseek-flash 传 none → 400 `UNSUPPORTED_FIELD`；glm-5.3 传 none → 400 `REASONING_REQUIRED`；**hy4 传 none → 正常返回严格 JSON**。换模型后先探针实测。
   - **推理模型关思考**：接受 `none` 的模型必须显式 `reasoning_effort:"none"`，否则 token 全烧在 `reasoning_content`、正文恒空（坑点 7）；**探针判据＝content 非空且能解析成 JSON，HTTP 200 不算通过**（推理模型 200 也能把正文烧没，见坑点 62）。

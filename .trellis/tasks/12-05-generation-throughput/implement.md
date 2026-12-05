@@ -81,12 +81,12 @@ python -m pytest tests/test_engine_lanes.py tests/generation/test_output_visibil
 ## 5. 收尾大审查（用户要求“复查复核”）
 
 逐条对照 `prd.md` 验收标准：
-- [ ] 预算默认 300s、耗尽零新增请求、降级路径可见。
-- [ ] 并发默认 2、配置 1 可回退、共享限流不放大 QPM。
-- [ ] 三类错误冷却 30 分钟、跳过事件、过期恢复。
-- [ ] pending 计数与排队日志正确。
-- [ ] 无 Key 明文进入 commit。
-- [ ] 未 push。
+- [x] 预算默认 300s、耗尽零新增请求、降级路径可见。
+- [x] 并发默认 2、配置 1 可回退、共享限流不放大 QPM。
+- [x] 三类错误冷却 30 分钟、跳过事件、过期恢复。
+- [x] pending 计数与排队日志正确。
+- [x] 无 Key 明文进入 commit。
+- [x] 未 push。
 
 命令：
 ```bash

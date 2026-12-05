@@ -261,3 +261,36 @@ orig = chunk_pages[page["page_num"]]
 - `tests/test_jev_sampling.py`：默认关、抽样过滤/每本上限、裁块夹紧、落库汇总、失败隔离。
 - `tests/test_judge_tab.py`：摘要文案与结算快照深拷，避免下一批 live 统计覆盖历史。
 - 真实路径至少 1 次：用已入库 `words[].bbox` + 源 PDF 渲染裁块，确认 `ocr_judge_scores` 可读。
+
+## 10. Scenario: 生成吞吐、结构预算与队列可观测（2026-12-05）
+
+### 10.1 Scope / Trigger
+- 修改 `batch.output_workers`、`OutputPool`、`GenerateOptions` 预算、结构层共享限流或错误冷却时读取。
+
+### 10.2 Signatures
+- `GenerateOptions(generation_budget_sec=300.0, layer_cooldown_sec=1800.0)`；`<=0` 关闭对应能力。
+- `LLMCascade(..., deadline=None, cooldown_sec=1800.0)`；`BUDGET_ERROR_TYPE="generation_budget_exceeded"`。
+- `core.generation.providers._SharedLimiter` / `_shared_limiter(layer)` / `_reset_shared_state()`。
+- `core.engine_lanes.OutputPool.pending`；`main._output_workers(config)`。
+
+### 10.3 Contracts
+- 生成预算从 `pipeline.generate()` 入口计时，贯穿 ④ 的全部重试/层降级；到点后零新增请求、当前结果作废，按既有 `llm_degraded` 路径出书。`llm_budget(start|exhausted)` 与 `report["generation_budget"]` 必须可见；缓存命中 / `structure=none` / 无结构层不发预算事件。
+- 出书并发默认 2（`batch.output_workers`，显式 1 严格串行）；只影响 `OutputPool`，不改识别 lane 与账号闸门。`OutputPool.pending` 是排队+在跑本数，成功/异常/submit 失败都要归还；投递时发 `[EVENT] output_queue`，只展示不改状态。
+- 结构层共享限流按 `base_url.rstrip("/") + model` 进程级共用；同键不同 `qpm/max_concurrent` 取更保守值，**只收紧同一个对象、绝不替换对象**，否则已持有旧引用的 cascade 会脱闸。注册表不含 api_key/name，不进日志与缓存 key。
+- 结构层 `quota_error/auth_error/missing_api_key` 冷却默认 1800s；键为 `(base_url, model, bool(api_key))`，补 Key 后旧冷却自然失效。冷却期跳过 HTTP 请求但仍写 usage、发 `llm_layer(skip, reason=cooldown, cooldown_remaining_sec=...)`，上层照常降级；`network_error/timeout/json_parse_error` 不写冷却。
+
+### 10.4 Validation & Error Matrix
+| 条件 | 必须发生 |
+|---|---|
+| 预算已过再调 `chat_json` | 零 HTTP 请求，返回 `generation_budget_exceeded`，发一次 `llm_budget(exhausted)` |
+| 请求在途到预算 | 不重试、不切下一层，直接降级出书 |
+| 两个 cascade 同端点同模型 | 共用同一个 limiter 对象；后到的更保守限额只收紧旧对象 |
+| 同层 quota_error 后第二本书 | 冷却期零请求，skip 事件带剩余秒数；冷却过期恢复 |
+| `submit` 抛异常或任务抛异常 | `OutputPool.pending` 不泄漏 |
+| `batch.output_workers: 1` | `OutputPool` 严格串行；默认值 2 |
+
+### 10.5 Tests Required
+- `tests/generation/test_providers.py`：预算零请求/在途截断、共享对象收紧、冷却跳过与过期恢复、瞬态错误不冷却。
+- `tests/generation/test_structure_visibility.py`：预算报告与缓存命中不误报。
+- `tests/test_engine_lanes.py`：`OutputPool.pending` 成功/异常/submit 失败计数。
+- `tests/test_batch_parallel.py`：`output_workers` 默认值与串行覆盖。
