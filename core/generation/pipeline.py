@@ -28,7 +28,7 @@ from core.generation.polish import (
     save_outline_cache,
 )
 from core.generation.providers import (
-    LLMCascade, load_struct_layers, struct_signature,
+    BUDGET_ERROR_TYPE, LLMCascade, load_struct_layers, struct_signature,
 )
 from core.generation.render import pack_epub, render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
@@ -51,7 +51,8 @@ class GenerateOptions:
                  structure: str | None = None, epub: bool = True,
                  epub_options: "EpubOptions | None" = None,
                  cover_path: str | None = None,
-                 save_report_path: str | None = None):
+                 save_report_path: str | None = None,
+                 generation_budget_sec: float = 300.0):
         self.file_path = file_path
         self.cache_dir = cache_dir or "output/structure_cache"
         self.epub_options = epub_options or EpubOptions()
@@ -61,6 +62,8 @@ class GenerateOptions:
         self.epub_options = epub_options or EpubOptions()
         self.cover_path = cover_path
         self.save_report_path = save_report_path
+        # 整本生成预算（秒）：<=0 关闭。只约束 ④ 结构 LLM 的新增请求。
+        self.generation_budget_sec = max(0.0, float(generation_budget_sec or 0.0))
 
 
 def _resolve_cover(title: str, author: str, options: GenerateOptions,
@@ -139,6 +142,11 @@ def generate(output_dir: str, filename: str, pages: list,
     """
     t_all = time.time()
     options = options or GenerateOptions()
+    # 整本预算从 generate 入口开始计时，而不是从结构阶段开始：
+    # 前面页面规整/证据收集耗时也要计入，避免慢书靠前置阶段绕过预算。
+    gen_started_mono = time.monotonic()
+    budget_sec = max(0.0, float(getattr(options, "generation_budget_sec", 300.0) or 0.0))
+    deadline = gen_started_mono + budget_sec if budget_sec > 0 else None
     stages: dict = {}
     report: dict = {
         "file": options.file_path or filename,
@@ -248,10 +256,20 @@ def generate(output_dir: str, filename: str, pages: list,
             report["cache_hit"] = True
             report["structure_source"] = "cache"
         else:
+            # 只有真要走 LLM（非缓存、非 structure=none、且配了层）才计时上报预算
+            if deadline is not None and struct_layers:
+                report["generation_budget"] = {
+                    "limit_sec": budget_sec,
+                    "elapsed_sec": round(time.monotonic() - gen_started_mono, 1),
+                    "exhausted": False,
+                }
+                _emit(progress_cb, {"type": "event", "event": "llm_budget",
+                                    "phase": "start", "budget_sec": budget_sec})
             cascade = LLMCascade(
                 struct_layers,
                 # 层决策（开始/超时/失败/切换）走 [EVENT] 进前端日志
                 on_event=lambda ev: _emit(progress_cb, {"type": "event", **ev}),
+                deadline=deadline,
             )
             if not cascade.layers:
                 # 未配置结构层：降级，不假装成品
@@ -301,6 +319,12 @@ def generate(output_dir: str, filename: str, pages: list,
             seen_layers.add(label)
             actual_layers.append(label)
     report["active_models"] = actual_layers
+    if "generation_budget" in report:
+        report["generation_budget"]["elapsed_sec"] = round(
+            time.monotonic() - gen_started_mono, 1)
+        report["generation_budget"]["exhausted"] = any(
+            call.get("error_type") == BUDGET_ERROR_TYPE
+            for call in structure.get("llm_calls") or [])
     stages["llm"] = {"ms": int((time.time() - t0) * 1000),
                      "cache_hit": structure["cache_hit"],
                      "calls": len(structure["llm_calls"])}

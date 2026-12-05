@@ -77,9 +77,30 @@ class TestStructureVisibility(unittest.TestCase):
         self.assertEqual(report["active_models"], ["我的模型(model-a)·失败"])
 
     def test_cache_source(self):
-        _, ev = self._run([_layer()], cache=True)
+        report, ev = self._run([_layer()], cache=True)
         self.assertEqual(ev["structure_source"], "cache")
         self.assertTrue(ev["cache_hit"])
+        self.assertNotIn("generation_budget", report,
+                         "缓存命中不发预算事件、不写预算报告")
+
+    def test_generation_budget_reported(self):
+        events = []
+        calls = [{"layer": "我的模型", "model": "model-a", "ok": False,
+                  "error_type": "generation_budget_exceeded"}]
+        opts = pipeline.GenerateOptions(
+            file_path="books/a.pdf", cache_dir=self.cache_dir, structure="llm",
+            epub=False, generation_budget_sec=300)
+        with mock.patch.object(pipeline, "load_struct_layers", return_value=[_layer()]), \
+             mock.patch.object(pipeline, "recover_structure", return_value={
+                 "ok": False, "outline": [], "toc_pages": [], "llm_calls": calls,
+                 "error": "generation_budget_exceeded", "book_title": None}):
+            result = pipeline.generate(self.td.name, "a.pdf", _pages(), opts,
+                                       lambda d: events.append(dict(d)))
+        budget = result["report"]["generation_budget"]
+        self.assertEqual(budget["limit_sec"], 300)
+        self.assertTrue(budget["exhausted"])
+        self.assertTrue(any(e.get("event") == "llm_budget"
+                            and e.get("phase") == "start" for e in events))
 
     def test_no_layers_source(self):
         report, ev = self._run([])

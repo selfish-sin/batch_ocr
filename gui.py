@@ -5436,11 +5436,29 @@ class BatchOCRGUI:
                                                 ev.get("error_type")) or "不可用")
                 self._append_log(
                     f"  ⏭ 结构分析：{seq}{label} 跳过（{reason}）\n", "dim")
+            elif phase == "budget":
+                self._append_log(
+                    f"  ⏱ 结构分析：{seq}{label} 触发整本预算 → 不再切层，按降级路径出书\n",
+                    "warning")
             else:
                 reason = (_ERROR_TYPE_HUMAN.get(ev.get("error_type"),
                                                 ev.get("error_type")) or "未知原因")
                 self._append_log(
                     f"  ⚠ 结构分析：{seq}{label} 失败（{reason}{elapsed_s}）→ 下一层\n",
+                    "warning")
+        elif name == "llm_budget":
+            # 整本生成预算：开始报额度，到点明确告知走降级出书。
+            budget = ev.get("budget_sec")
+            budget_s = f"{float(budget):g}" if isinstance(budget, (int, float)) else "300"
+            if ev.get("phase") == "start":
+                self._append_log(
+                    f"  🧠 结构分析：本书生成预算 {budget_s}s（超时/失败都只降级，不无限重试）\n",
+                    "dim")
+            else:
+                elapsed = ev.get("elapsed_sec")
+                elapsed_s = f"{float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) else "预算上限"
+                self._append_log(
+                    f"  ⏱ 结构分析：整本预算 {budget_s}s 已用（{elapsed_s}）→ 降级出书\n",
                     "warning")
         elif name == "llm_gate":
             # 质检门裁决：过门/不过门都要让用户看到，否则只看到「在等」。

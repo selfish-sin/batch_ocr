@@ -1,6 +1,7 @@
 """T1 单测：LLMCascade 层间降级 / 网络退避 / 围栏剥离 / 反馈重问 / 全失败 / usage 记账。"""
 
 import json
+import time
 import unittest
 
 from core.generation.providers import (
@@ -135,6 +136,43 @@ class TestCascade(unittest.TestCase):
         self.assertEqual(result, {"fast": 1})
         self.assertEqual(len(s.calls), 2)
         self.assertEqual(c.take_usage()[0]["error_type"], "timeout")
+
+    def test_generation_budget_exhausted_before_request(self):
+        """整本预算已过：零请求、发 llm_budget 事件、交上层降级。"""
+        events = []
+        s = FakeSession([ok_resp('{"a": 1}')])
+        c = LLMCascade([layer(1)], session=s, sleep=lambda *_: None,
+                       on_event=events.append, deadline=time.monotonic() - 1)
+        result = c.chat_json(self.SYS, self.USR)
+        self.assertEqual(result["error_type"], "generation_budget_exceeded")
+        self.assertEqual(s.calls, [], "预算到点后不得再发请求")
+        self.assertEqual([e["event"] for e in events], ["llm_budget"])
+        self.assertEqual(events[0]["phase"], "exhausted")
+        self.assertEqual(c.take_usage()[0]["error_type"],
+                         "generation_budget_exceeded")
+
+    def test_generation_budget_cuts_inflight_without_next_layer(self):
+        """请求在途时预算到点：结果作废，不重试也不切下一层。"""
+        import core.generation.providers as providers
+
+        class SlowThenOk(FakeSession):
+            def post(self, url, json=None, headers=None, timeout=None, proxies=None):
+                self.calls.append({"url": url})
+                time.sleep(0.2)
+                return ok_resp('{"slow": 1}')
+
+        old = providers._MIN_TIMEOUT_SEC
+        providers._MIN_TIMEOUT_SEC = 0.05
+        try:
+            s = SlowThenOk([])
+            c = LLMCascade([layer(1, timeout_sec=1.0), layer(2, timeout_sec=1.0)],
+                           session=s, sleep=lambda *_: None,
+                           deadline=time.monotonic() + 0.12)
+            result = c.chat_json(self.SYS, self.USR, max_retries=3)
+        finally:
+            providers._MIN_TIMEOUT_SEC = old
+        self.assertEqual(result["error_type"], "generation_budget_exceeded")
+        self.assertEqual(len(s.calls), 1, "预算到点后不得切下一层")
 
     def test_layer_events_expose_decisions(self):
         """逐层决策事件：开始/超时/下一层开始/成功，供前端日志展示。"""

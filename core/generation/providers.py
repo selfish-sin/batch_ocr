@@ -37,6 +37,10 @@ _RETRYABLE_ERRORS = {"network_error", "rate_limited", "server_error"}
 # 单次调用硬超时的下限（秒）：配置写成 0/负数时不至于秒断
 _MIN_TIMEOUT_SEC = 5.0
 
+# 整本生成预算到点后的统一错误类型：走上层既有降级出书路径，不再发新请求
+_BUDGET_ERROR = "generation_budget_exceeded"
+BUDGET_ERROR_TYPE = _BUDGET_ERROR  # 供 pipeline/报告共用同一错误口径
+
 
 def build_retry_session() -> "requests.Session":
     """构建带自动重试的 requests Session（应对间歇性网络抖动）。
@@ -175,7 +179,8 @@ class LLMCascade:
     """多层 LLM 调用器：逐层尝试，层内有限重试，全败返回 error_type 不抛。"""
 
     def __init__(self, layers: list[LLMLayer | dict] | None, *,
-                 session=None, sleep=None, on_event=None):
+                 session=None, sleep=None, on_event=None,
+                 deadline: float | None = None):
         self.layers: list[LLMLayer] = []
         for l in layers or []:
             self.layers.append(l if isinstance(l, LLMLayer) else LLMLayer(**l))
@@ -185,6 +190,10 @@ class LLMCascade:
         # 层决策回调（可选）：把「正在调哪层/超时/失败/切换」报给前端日志。
         # 回调异常不能影响调用（进度展示是旁路）。
         self._on_event = on_event
+        # 整本生成预算（monotonic 截止时刻）；None = 不限制。
+        self._deadline = deadline
+        self._budget_started = time.monotonic()
+        self._budget_emitted = False
         self._limiters = [
             RateLimiter(qpm=l.qpm, max_concurrent=l.max_concurrent)
             for l in self.layers
@@ -200,6 +209,26 @@ class LLMCascade:
         except Exception:
             pass
 
+    def _budget_error(self, *, limit_sec: float) -> dict:
+        """预算到点：只发一次事件 + usage，返回统一错误让上层走降级。"""
+        elapsed = time.monotonic() - self._budget_started
+        if not self._budget_emitted:
+            self._budget_emitted = True
+            self._push_usage({
+                "layer": "generation_budget", "model": "", "attempt": 0,
+                "ok": False, "error_type": _BUDGET_ERROR,
+                "elapsed_sec": elapsed, "prompt_tokens": None,
+                "completion_tokens": None, "total_tokens": None,
+                "stage": "structure",
+            })
+            self._emit({"event": "llm_budget", "phase": "exhausted",
+                        "budget_sec": round(limit_sec, 1),
+                        "elapsed_sec": round(elapsed, 1),
+                        "reason": _BUDGET_ERROR})
+        return {"error_type": _BUDGET_ERROR,
+                "error": f"整本生成预算 {limit_sec:g}s 已用完，按降级路径出书",
+                "layer": "generation_budget"}
+
     # ---------- 对外主入口 ----------
 
     def chat_json(self, system: str, user: str, *,
@@ -214,15 +243,25 @@ class LLMCascade:
         否则强层在有限轮次内永远轮不到（2026-08-27）。层间仍逐层降级兜底。
         """
         last_err = {"error_type": "no_layer", "error": "未配置任何可用的 LLM 层", "layer": None}
+        budget_sec = (self._deadline - self._budget_started
+                      if self._deadline is not None else 0.0)
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            return self._budget_error(limit_sec=budget_sec)
         order = list(range(len(self.layers)))
         if order:
             shift = prefer_layer % len(order)
             order = order[shift:] + order[:shift]
         for idx in order:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                return self._budget_error(limit_sec=budget_sec)
             result = self._chat_layer(idx, self.layers[idx], system, user,
-                                      max_retries=max_retries, retry_feedback=retry_feedback)
+                                      max_retries=max_retries,
+                                      retry_feedback=retry_feedback,
+                                      deadline=self._deadline)
             if "error_type" not in result:
                 return result
+            if result.get("error_type") == _BUDGET_ERROR:
+                return dict(result)
             last_err = result
         return dict(last_err)
 
@@ -240,10 +279,17 @@ class LLMCascade:
             self._usage_log.append(dict(meta))
 
     def _chat_layer(self, idx: int, layer: LLMLayer, system: str, user: str,
-                    *, max_retries: int, retry_feedback: str | None) -> dict:
+                    *, max_retries: int, retry_feedback: str | None,
+                    deadline: float | None = None) -> dict:
         limiter = self._limiters[idx]
         label = layer.display_name
-        timeout_sec = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
+        configured_timeout = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
+        budget_sec = (deadline - self._budget_started if deadline is not None else 0.0)
+        # 预算只剩不足一个最小超时时直接收口，不再发起请求
+        if deadline is not None and deadline - time.monotonic() <= _MIN_TIMEOUT_SEC:
+            return self._budget_error(limit_sec=budget_sec)
+        timeout_sec = (min(configured_timeout, deadline - time.monotonic())
+                       if deadline is not None else configured_timeout)
         # 配置不全：直接跳到下一层（记账 missing_api_key）
         if not (layer.base_url and layer.api_key and layer.model):
             err = classify_llm_error(has_api_key=bool(layer.api_key), code_prefix="llm")
@@ -269,10 +315,18 @@ class LLMCascade:
         current_user = user
         while True:
             attempt += 1
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= _MIN_TIMEOUT_SEC:
+                    return self._budget_error(limit_sec=budget_sec)
+                timeout_sec = min(configured_timeout, remaining)
             limiter.acquire()
+            if deadline is not None and time.monotonic() >= deadline:
+                return self._budget_error(limit_sec=budget_sec)
             t0 = time.time()
             try:
-                outcome = self._post_chat(layer, system, current_user)
+                outcome = self._post_chat(layer, system, current_user,
+                                          timeout_sec=timeout_sec)
             except Exception as e:  # requests 未装/代理炸等，归类为网络错误
                 err = classify_llm_error(exception=e, code_prefix="llm")
                 etype = err["error_type"]
@@ -285,6 +339,15 @@ class LLMCascade:
             finally:
                 limiter.release()
             elapsed = time.time() - t0
+            if deadline is not None and time.monotonic() >= deadline:
+                # 请求刚返回但整本预算已到：不再用这条结果继续重试/切层，
+                # 直接按既有降级路径出书（用户要求「到点就切」）。
+                self._emit({"event": "llm_layer", "phase": "budget", "layer": label,
+                            "model": layer.model, "index": idx + 1,
+                            "total": len(self.layers), "timeout": timeout_sec,
+                            "elapsed": round(elapsed, 1), "attempt": attempt,
+                            "error_type": _BUDGET_ERROR})
+                return self._budget_error(limit_sec=budget_sec)
 
             if outcome["ok"]:
                 data = outcome.get("data")
@@ -344,7 +407,8 @@ class LLMCascade:
             return {"error_type": outcome["error_type"], "error": outcome.get("error", ""),
                     "layer": label}
 
-    def _post_chat(self, layer: LLMLayer, system: str, user: str) -> dict:
+    def _post_chat(self, layer: LLMLayer, system: str, user: str,
+                   timeout_sec: float | None = None) -> dict:
         """发一次 chat.completions 请求。返回:
         {"ok": True, "data": dict|None, "usage_tokens": {...}}  或
         {"ok": False, "error_type", "error", "retryable", "usage_tokens"}
@@ -352,6 +416,7 @@ class LLMCascade:
         单次调用有硬超时（layer.timeout_sec，默认 120s）：到点立即返回 timeout，
         由 cascade 切下一层。requests 自身的 read timeout 只约束「多久没数据」，
         慢速吐字的总耗时仍可能远超 120s，所以这里用看门狗线程卡总时长。
+        timeout_sec 可由整本预算收紧；不传时仍用层配置。
         """
         url = layer.base_url.rstrip("/")
         if not url.endswith("/chat/completions"):
@@ -372,7 +437,8 @@ class LLMCascade:
             "Authorization": f"Bearer {layer.api_key}",
             "Content-Type": "application/json",
         }
-        timeout_sec = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
+        timeout_sec = max(_MIN_TIMEOUT_SEC, float(
+            timeout_sec if timeout_sec is not None else (layer.timeout_sec or 120.0)))
         box: dict = {}
         done = threading.Event()
 
