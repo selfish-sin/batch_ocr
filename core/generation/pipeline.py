@@ -273,6 +273,8 @@ def generate(output_dir: str, filename: str, pages: list,
                 on_event=lambda ev: _emit(progress_cb, {"type": "event", **ev}),
                 deadline=deadline,
                 cooldown_sec=getattr(options, "layer_cooldown_sec", 1800.0),
+                budget_limit_sec=budget_sec,
+                budget_started=gen_started_mono,
             )
             if not cascade.layers:
                 # 未配置结构层：降级，不假装成品

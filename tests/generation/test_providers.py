@@ -200,13 +200,18 @@ class TestCascade(unittest.TestCase):
         """整本预算已过：零请求、发 llm_budget 事件、交上层降级。"""
         events = []
         s = FakeSession([ok_resp('{"a": 1}')])
+        started = time.monotonic() - 10
         c = LLMCascade([layer(1)], session=s, sleep=lambda *_: None,
-                       on_event=events.append, deadline=time.monotonic() - 1)
+                       on_event=events.append, deadline=time.monotonic() - 1,
+                       budget_limit_sec=300, budget_started=started)
         result = c.chat_json(self.SYS, self.USR)
         self.assertEqual(result["error_type"], "generation_budget_exceeded")
         self.assertEqual(s.calls, [], "预算到点后不得再发请求")
         self.assertEqual([e["event"] for e in events], ["llm_budget"])
         self.assertEqual(events[0]["phase"], "exhausted")
+        self.assertEqual(events[0]["budget_sec"], 300,
+                         "事件必须报整本预算，不是 cascade 创建后的剩余值")
+        self.assertGreaterEqual(events[0]["elapsed_sec"], 9.9)
         self.assertEqual(c.take_usage()[0]["error_type"],
                          "generation_budget_exceeded")
 

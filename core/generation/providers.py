@@ -296,7 +296,9 @@ class LLMCascade:
     def __init__(self, layers: list[LLMLayer | dict] | None, *,
                  session=None, sleep=None, on_event=None,
                  deadline: float | None = None,
-                 cooldown_sec: float = 1800.0):
+                 cooldown_sec: float = 1800.0,
+                 budget_limit_sec: float | None = None,
+                 budget_started: float | None = None):
         self.layers: list[LLMLayer] = []
         for l in layers or []:
             self.layers.append(l if isinstance(l, LLMLayer) else LLMLayer(**l))
@@ -307,8 +309,12 @@ class LLMCascade:
         # 回调异常不能影响调用（进度展示是旁路）。
         self._on_event = on_event
         # 整本生成预算（monotonic 截止时刻）；None = 不限制。
+        # budget_started/budget_limit_sec 由 pipeline 用 generate() 入口口径传入，
+        # 事件与错误消息必须报「整本 300s / 已用多少」，不能报 cascade 创建后的剩余值。
         self._deadline = deadline
-        self._budget_started = time.monotonic()
+        self._budget_started = (budget_started if budget_started is not None
+                                else time.monotonic())
+        self._budget_limit_sec = budget_limit_sec
         self._budget_emitted = False
         self._cooldown_sec = max(0.0, float(cooldown_sec or 0.0))
         self._limiters = [_shared_limiter(l) for l in self.layers]
@@ -323,8 +329,13 @@ class LLMCascade:
         except Exception:
             pass
 
-    def _budget_error(self, *, limit_sec: float) -> dict:
+    def _budget_error(self, *, limit_sec: float | None = None) -> dict:
         """预算到点：只发一次事件 + usage，返回统一错误让上层走降级。"""
+        limit = (self._budget_limit_sec if self._budget_limit_sec is not None
+                 else limit_sec)
+        if limit is None:
+            limit = 0.0
+        limit = max(0.0, float(limit))
         elapsed = time.monotonic() - self._budget_started
         if not self._budget_emitted:
             self._budget_emitted = True
@@ -336,11 +347,11 @@ class LLMCascade:
                 "stage": "structure",
             })
             self._emit({"event": "llm_budget", "phase": "exhausted",
-                        "budget_sec": round(limit_sec, 1),
+                        "budget_sec": round(limit, 1),
                         "elapsed_sec": round(elapsed, 1),
                         "reason": _BUDGET_ERROR})
         return {"error_type": _BUDGET_ERROR,
-                "error": f"整本生成预算 {limit_sec:g}s 已用完，按降级路径出书",
+                "error": f"整本生成预算 {limit:g}s 已用完，按降级路径出书",
                 "layer": "generation_budget"}
 
     # ---------- 对外主入口 ----------
@@ -357,17 +368,15 @@ class LLMCascade:
         否则强层在有限轮次内永远轮不到（2026-08-27）。层间仍逐层降级兜底。
         """
         last_err = {"error_type": "no_layer", "error": "未配置任何可用的 LLM 层", "layer": None}
-        budget_sec = (self._deadline - self._budget_started
-                      if self._deadline is not None else 0.0)
         if self._deadline is not None and time.monotonic() >= self._deadline:
-            return self._budget_error(limit_sec=budget_sec)
+            return self._budget_error()
         order = list(range(len(self.layers)))
         if order:
             shift = prefer_layer % len(order)
             order = order[shift:] + order[:shift]
         for idx in order:
             if self._deadline is not None and time.monotonic() >= self._deadline:
-                return self._budget_error(limit_sec=budget_sec)
+                return self._budget_error()
             result = self._chat_layer(idx, self.layers[idx], system, user,
                                       max_retries=max_retries,
                                       retry_feedback=retry_feedback,
@@ -398,10 +407,9 @@ class LLMCascade:
         limiter = self._limiters[idx]
         label = layer.display_name
         configured_timeout = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
-        budget_sec = (deadline - self._budget_started if deadline is not None else 0.0)
         # 预算只剩不足一个最小超时时直接收口，不再发起请求
         if deadline is not None and deadline - time.monotonic() <= _MIN_TIMEOUT_SEC:
-            return self._budget_error(limit_sec=budget_sec)
+            return self._budget_error()
         timeout_sec = (min(configured_timeout, deadline - time.monotonic())
                        if deadline is not None else configured_timeout)
         # 冷却中的层：零请求跳过，但仍记账 + 事件，不能静默吞错
@@ -452,11 +460,11 @@ class LLMCascade:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= _MIN_TIMEOUT_SEC:
-                    return self._budget_error(limit_sec=budget_sec)
+                    return self._budget_error()
                 timeout_sec = min(configured_timeout, remaining)
             limiter.acquire()
             if deadline is not None and time.monotonic() >= deadline:
-                return self._budget_error(limit_sec=budget_sec)
+                return self._budget_error()
             t0 = time.time()
             try:
                 outcome = self._post_chat(layer, system, current_user,
@@ -481,7 +489,7 @@ class LLMCascade:
                             "total": len(self.layers), "timeout": timeout_sec,
                             "elapsed": round(elapsed, 1), "attempt": attempt,
                             "error_type": _BUDGET_ERROR})
-                return self._budget_error(limit_sec=budget_sec)
+                return self._budget_error()
 
             if outcome["ok"]:
                 data = outcome.get("data")

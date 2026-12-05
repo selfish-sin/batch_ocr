@@ -274,7 +274,7 @@ orig = chunk_pages[page["page_num"]]
 - `core.engine_lanes.OutputPool.pending`；`main._output_workers(config)`。
 
 ### 10.3 Contracts
-- 生成预算从 `pipeline.generate()` 入口计时，贯穿 ④ 的全部重试/层降级；到点后零新增请求、当前结果作废，按既有 `llm_degraded` 路径出书。`llm_budget(start|exhausted)` 与 `report["generation_budget"]` 必须可见；缓存命中 / `structure=none` / 无结构层不发预算事件。
+- 生成预算从 `pipeline.generate()` 入口计时，贯穿 ④ 的全部重试/层降级；到点后零新增请求、当前结果作废，按既有 `llm_degraded` 路径出书。`llm_budget(start|exhausted)` 与 `report["generation_budget"]` 必须可见；`exhausted` 事件的 `budget_sec` 必须是整本预算（默认 300），`elapsed_sec` 必须从 `generate()` 入口起算，不得用 cascade 创建后的剩余值（否则预处理超过预算会报 0/负数）。缓存命中 / `structure=none` / 无结构层不发预算事件。
 - 出书并发默认 2（`batch.output_workers`，显式 1 严格串行）；只影响 `OutputPool`，不改识别 lane 与账号闸门。`OutputPool.pending` 是排队+在跑本数，成功/异常/submit 失败都要归还；投递时发 `[EVENT] output_queue`，只展示不改状态。
 - 结构层共享限流按 `base_url.rstrip("/") + model` 进程级共用；同键不同 `qpm/max_concurrent` 取更保守值，**只收紧同一个对象、绝不替换对象**，否则已持有旧引用的 cascade 会脱闸。注册表不含 api_key/name，不进日志与缓存 key。
 - 结构层 `quota_error/auth_error/missing_api_key` 冷却默认 1800s；键为 `(base_url, model, bool(api_key))`，补 Key 后旧冷却自然失效。冷却期跳过 HTTP 请求但仍写 usage、发 `llm_layer(skip, reason=cooldown, cooldown_remaining_sec=...)`，上层照常降级；`network_error/timeout/json_parse_error` 不写冷却。
