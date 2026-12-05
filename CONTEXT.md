@@ -101,6 +101,7 @@ db 页记录
  → ② page_polish 逐页选优（ocr_md_text > words重排 > ocr_text）+ 内容 hash（缓存 key）
  → ③ evidence    前40页宽松捞候选（宁滥勿缺，LLM 甄别；目录页候选跳过不与 toc_text 重复）
  → ④ llm_structure 查缓存 output/structure_cache/{hash}.json → miss 则多层 LLM cascade
+                   （每层单次硬超时 120s，到点不重试直接切下一层；卡片 `timeout_sec` 可放宽）
                    → 严格 JSON → 【确定性质检门】→ 不过门带反馈重试 ≤2 → 仍不过降级
  → ⑤ assemble    锚点切章（校验与切章共用 match_title_in_pages）+ 字数守恒 ≥95%
  → ⑥ render      clean_publish_markdown 唯一出出口（R3.5 云端 HTML 表格 / R3.6 本地 <fcel> 方言 → markdown 表格）
@@ -111,6 +112,7 @@ db 页记录
 
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
 - **兜底链（永远出书）**：LLM 全败 → GLM 页标题切章 → 整本一章；识别未完成页 → 「⚠️ 识别失败（页 N）」引用块 + 事件 `recognition_incomplete`。
+- **结构分析可见性**（2026-12-05）：④ 开始即发 `[STATUS] step=结构分析`；每层发 `[EVENT] llm_layer`（start/ok/timeout/fail/skip）进前端日志，超时事件明确写「硬切下一层」；GUI 心跳 240s 后每 60s 续报，并显示当前阶段与模型（不再停在 240s）。
 - **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。**降级结果也缓存**（2026-08-27）：条目带 degraded/degradation/gate_forced 字段，`polish.DEGRADED_CACHE_TTL_SEC`(6h) 内复用零 LLM、过期当 miss 给恢复后的 LLM 重试，正常条目永久有效（`outline_cache_usable` 单点判定；tests/generation/test_degraded_cache.py 锁三态）。
 - **成品归属**（10-07）：CLI/GUI 共用 `core.output_identity.output_target`，来源规范化路径持久分配书名；占名时追加稳定摘要后缀。同来源生成与元数据写入受 OS 文件锁保护；EPUB 先暂存、选中格式全产出才发布。`output/.output-ownership/index.json` 记录来源、页指纹和各格式 SHA-256；output=done、指纹与成品均匹配才缓存。无归属旧成品保留，首次重生成另取名。索引损坏显式失败。
 - **report dict** 不默认落盘，质量信息走前端日志（GUI `[EVENT]` 协议 + 标红）；CLI `--save-report` 可选落盘。

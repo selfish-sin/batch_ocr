@@ -152,6 +152,15 @@ class HeartbeatCadenceTests(unittest.TestCase):
         for prev, cur in zip(ticks, ticks[1:]):
             self.assertGreater(cur, prev, "间隔必须单调拉长，不能等频刷屏")
 
+    def test_heartbeat_never_goes_silent_after_240s(self):
+        """240s 后每 60s 续报：用户反馈「后边没秒数了，不知道还在不在等」。"""
+        from gui import BatchOCRGUI
+        self.assertTrue(BatchOCRGUI._heartbeat_due(24))
+        self.assertTrue(BatchOCRGUI._heartbeat_due(30))
+        self.assertTrue(BatchOCRGUI._heartbeat_due(36))
+        self.assertFalse(BatchOCRGUI._heartbeat_due(31))
+        self.assertFalse(BatchOCRGUI._heartbeat_due(35))
+
     def test_cloud_stage_recognized(self):
         """主引擎的云端解析阶段要被识别成独立状态，否则只能刷无信息的秒数。"""
         from gui import BatchOCRGUI

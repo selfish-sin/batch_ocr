@@ -207,6 +207,10 @@ def generate(output_dir: str, filename: str, pages: list,
 
     # ── ④ llm_structure（含缓存）──
     t0 = time.time()
+    # 阶段一开始就报一次：LLM 结构恢复可能卡几十秒到几分钟，前端心跳需要知道
+    # 当前在「结构分析」，而不是停留在上一个阶段（2026-12-05 用户反馈）。
+    _emit(progress_cb, {"type": "stage", "stage": "llm", "phase": "start",
+                        "pages": len(blocks)})
     # 书名先用规则清洗版：喂给 LLM 的提示就不带下载站/格式噪音，
     # LLM 顺带产出的规范书名在 ④ 之后合并（零额外调用，见 title.resolve_book_title）
     from core.generation.title import resolve_book_title
@@ -244,7 +248,11 @@ def generate(output_dir: str, filename: str, pages: list,
             report["cache_hit"] = True
             report["structure_source"] = "cache"
         else:
-            cascade = LLMCascade(struct_layers)
+            cascade = LLMCascade(
+                struct_layers,
+                # 层决策（开始/超时/失败/切换）走 [EVENT] 进前端日志
+                on_event=lambda ev: _emit(progress_cb, {"type": "event", **ev}),
+            )
             if not cascade.layers:
                 # 未配置结构层：降级，不假装成品
                 structure["llm_calls"] = []
@@ -252,7 +260,9 @@ def generate(output_dir: str, filename: str, pages: list,
             else:
                 ran_llm = True
                 report["structure_source"] = "llm"
-                rec_struct = recover_structure(book_title, evidence, blocks, cascade)
+                rec_struct = recover_structure(
+                    book_title, evidence, blocks, cascade,
+                    on_event=lambda ev: _emit(progress_cb, {"type": "event", **ev}))
                 structure.update({
                     "llm_calls": rec_struct.get("llm_calls") or [],
                     "gate_forced": bool(rec_struct.get("gate_forced")),

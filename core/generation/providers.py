@@ -29,8 +29,13 @@ if TYPE_CHECKING:
 # 项目根（core/generation/providers.py 上两级）
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# 可重试的错误类型：网络/限流/服务端抖动，重试有意义
-_RETRYABLE_ERRORS = {"network_error", "rate_limited", "server_error", "timeout"}
+# 可重试的错误类型：网络/限流/服务端抖动，重试有意义。
+# timeout 不在其中：单次调用到点必须硬切下一层，不能在本层再等一轮
+# （2026-12-05 用户要求 120s 硬超时）。
+_RETRYABLE_ERRORS = {"network_error", "rate_limited", "server_error"}
+
+# 单次调用硬超时的下限（秒）：配置写成 0/负数时不至于秒断
+_MIN_TIMEOUT_SEC = 5.0
 
 
 def build_retry_session() -> "requests.Session":
@@ -149,9 +154,11 @@ class LLMLayer:
     # 结构恢复单次要生成大 JSON（30+ 章 × 条目），4096 会掐断输出
     # （K3 温病学实跑：截断的 JSON 解析失败→整层降级）——默认给 8192
     max_tokens: int = 8192
-    # 读超时给到 300s：结构恢复单次要生成大 JSON（30+ 章 × 条目），
-    # GLM-flash 级模型 120s 读超时会掐断长输出（K3 温病学实跑踩过）
-    timeout: tuple = (10, 300)
+    # 单次调用硬超时（秒）：到点直接判 timeout、切下一层，不在本层重试。
+    # 2026-12-05 用户要求：结构分析最多等 120s，不能无限等（原读超时 300s，
+    # 且超时被当成可重试错误，同层再等一轮）。需要长输出的层可在
+    # model_cards.json 用 timeout_sec 单独放宽。
+    timeout_sec: float = 120.0
     qpm: int = 30
     max_concurrent: int = 2
     name: str = ""          # 报告显示名，缺省用 model
@@ -168,19 +175,30 @@ class LLMCascade:
     """多层 LLM 调用器：逐层尝试，层内有限重试，全败返回 error_type 不抛。"""
 
     def __init__(self, layers: list[LLMLayer | dict] | None, *,
-                 session=None, sleep=None):
+                 session=None, sleep=None, on_event=None):
         self.layers: list[LLMLayer] = []
         for l in layers or []:
             self.layers.append(l if isinstance(l, LLMLayer) else LLMLayer(**l))
         self._session = session if session is not None else build_retry_session()
         # sleep 可注入：单测不真等退避
         self._sleep = sleep or time.sleep
+        # 层决策回调（可选）：把「正在调哪层/超时/失败/切换」报给前端日志。
+        # 回调异常不能影响调用（进度展示是旁路）。
+        self._on_event = on_event
         self._limiters = [
             RateLimiter(qpm=l.qpm, max_concurrent=l.max_concurrent)
             for l in self.layers
         ]
         self._usage_log: list[dict] = []
         self._usage_lock = threading.Lock()
+
+    def _emit(self, payload: dict):
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(payload)
+        except Exception:
+            pass
 
     # ---------- 对外主入口 ----------
 
@@ -224,18 +242,28 @@ class LLMCascade:
     def _chat_layer(self, idx: int, layer: LLMLayer, system: str, user: str,
                     *, max_retries: int, retry_feedback: str | None) -> dict:
         limiter = self._limiters[idx]
+        label = layer.display_name
+        timeout_sec = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
         # 配置不全：直接跳到下一层（记账 missing_api_key）
         if not (layer.base_url and layer.api_key and layer.model):
             err = classify_llm_error(has_api_key=bool(layer.api_key), code_prefix="llm")
             self._push_usage({
-                "layer": layer.display_name, "model": layer.model, "attempt": 0,
+                "layer": label, "model": layer.model, "attempt": 0,
                 "ok": False, "error_type": err["error_type"], "elapsed_sec": 0.0,
                 "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
                 "stage": "structure",
             })
+            self._emit({"event": "llm_layer", "phase": "skip", "layer": label,
+                        "model": layer.model, "index": idx + 1,
+                        "total": len(self.layers), "timeout": timeout_sec,
+                        "error_type": err["error_type"], "elapsed": 0.0})
             return {"error_type": err["error_type"], "error": err["error"],
-                    "layer": layer.display_name}
+                    "layer": label}
 
+        # 层开始事件：前端据此显示「正在调哪一层、超时多少秒」
+        self._emit({"event": "llm_layer", "phase": "start", "layer": label,
+                    "model": layer.model, "index": idx + 1,
+                    "total": len(self.layers), "timeout": timeout_sec})
         attempt = 0
         reasked = False
         current_user = user
@@ -247,8 +275,12 @@ class LLMCascade:
                 outcome = self._post_chat(layer, system, current_user)
             except Exception as e:  # requests 未装/代理炸等，归类为网络错误
                 err = classify_llm_error(exception=e, code_prefix="llm")
-                outcome = {"ok": False, "error_type": err["error_type"],
-                           "error": err["error"], "retryable": err["error_type"] in _RETRYABLE_ERRORS,
+                etype = err["error_type"]
+                # 连接/读取超时属于「到点硬切」：不在本层重试，直接下一层
+                if "timeout" in type(e).__name__.lower():
+                    etype = "timeout"
+                outcome = {"ok": False, "error_type": etype,
+                           "error": err["error"], "retryable": etype in _RETRYABLE_ERRORS,
                            "usage_tokens": None}
             finally:
                 limiter.release()
@@ -256,13 +288,17 @@ class LLMCascade:
 
             if outcome["ok"]:
                 data = outcome.get("data")
-                if data is not None:
+                if isinstance(data, dict):
                     self._push_usage({
-                        "layer": layer.display_name, "model": layer.model,
+                        "layer": label, "model": layer.model,
                         "attempt": attempt, "ok": True, "error_type": None,
                         "elapsed_sec": elapsed, **(outcome.get("usage_tokens") or {}),
                         "stage": "structure",
                     })
+                    self._emit({"event": "llm_layer", "phase": "ok", "layer": label,
+                                "model": layer.model, "index": idx + 1,
+                                "total": len(self.layers), "timeout": timeout_sec,
+                                "elapsed": round(elapsed, 1), "attempt": attempt})
                     return data
                 # JSON 解析失败：不重试网络；带反馈可对同层重问一次
                 if retry_feedback is not None and not reasked:
@@ -273,18 +309,23 @@ class LLMCascade:
                     )
                     continue
                 self._push_usage({
-                    "layer": layer.display_name, "model": layer.model,
+                    "layer": label, "model": layer.model,
                     "attempt": attempt, "ok": False, "error_type": "json_parse_error",
                     "elapsed_sec": elapsed, "prompt_tokens": None,
                     "completion_tokens": None, "total_tokens": None, "stage": "structure",
                 })
+                self._emit({"event": "llm_layer", "phase": "fail", "layer": label,
+                            "model": layer.model, "index": idx + 1,
+                            "total": len(self.layers), "timeout": timeout_sec,
+                            "elapsed": round(elapsed, 1), "attempt": attempt,
+                            "error_type": "json_parse_error"})
                 return {"error_type": "json_parse_error",
                         "error": "LLM 返回内容无法解析为 JSON",
-                        "layer": layer.display_name}
+                        "layer": label}
 
             # 请求失败：可重试错误在层内退避重试
             self._push_usage({
-                "layer": layer.display_name, "model": layer.model,
+                "layer": label, "model": layer.model,
                 "attempt": attempt, "ok": False,
                 "error_type": outcome["error_type"], "elapsed_sec": elapsed,
                 **(outcome.get("usage_tokens") or {}), "stage": "structure",
@@ -293,13 +334,24 @@ class LLMCascade:
                 # 指数退避：1s → 2s → 4s，封顶 8s
                 self._sleep(min(2 ** (attempt - 1), 8))
                 continue
+            # 超时单独标 timeout：前端据此显示「硬切下一层」
+            phase = "timeout" if outcome["error_type"] == "timeout" else "fail"
+            self._emit({"event": "llm_layer", "phase": phase, "layer": label,
+                        "model": layer.model, "index": idx + 1,
+                        "total": len(self.layers), "timeout": timeout_sec,
+                        "elapsed": round(elapsed, 1), "attempt": attempt,
+                        "error_type": outcome["error_type"]})
             return {"error_type": outcome["error_type"], "error": outcome.get("error", ""),
-                    "layer": layer.display_name}
+                    "layer": label}
 
     def _post_chat(self, layer: LLMLayer, system: str, user: str) -> dict:
         """发一次 chat.completions 请求。返回:
         {"ok": True, "data": dict|None, "usage_tokens": {...}}  或
         {"ok": False, "error_type", "error", "retryable", "usage_tokens"}
+
+        单次调用有硬超时（layer.timeout_sec，默认 120s）：到点立即返回 timeout，
+        由 cascade 切下一层。requests 自身的 read timeout 只约束「多久没数据」，
+        慢速吐字的总耗时仍可能远超 120s，所以这里用看门狗线程卡总时长。
         """
         url = layer.base_url.rstrip("/")
         if not url.endswith("/chat/completions"):
@@ -320,9 +372,30 @@ class LLMCascade:
             "Authorization": f"Bearer {layer.api_key}",
             "Content-Type": "application/json",
         }
-        resp = self._session.post(url, json=payload, headers=headers,
-                                  timeout=layer.timeout,
-                                  proxies={"http": None, "https": None})
+        timeout_sec = max(_MIN_TIMEOUT_SEC, float(layer.timeout_sec or 120.0))
+        box: dict = {}
+        done = threading.Event()
+
+        def _worker():
+            try:
+                box["resp"] = self._session.post(
+                    url, json=payload, headers=headers,
+                    # connect 10s；read 与硬超时同值，保证后台线程不会无限挂着
+                    timeout=(min(10.0, timeout_sec), timeout_sec),
+                    proxies={"http": None, "https": None})
+            except Exception as exc:
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=_worker, daemon=True, name="llm-http").start()
+        if not done.wait(timeout_sec):
+            return {"ok": False, "error_type": "timeout",
+                    "error": f"单次调用超过 {timeout_sec:g}s 硬超时",
+                    "retryable": False, "usage_tokens": None}
+        if "exc" in box:
+            raise box["exc"]
+        resp = box["resp"]
         tokens = None
         if resp.status_code == 200:
             try:
@@ -382,10 +455,16 @@ def load_struct_layers(model_cards_path: str | Path | None = None) -> list[LLMLa
                 model = (raw.get("model") or "").strip() or env_model
                 if not (base and key and model):
                     continue
+                try:
+                    # 层级硬超时：默认 120s；长输出模型可在卡片里单独放宽
+                    timeout_sec = float(raw.get("timeout_sec") or 120)
+                except (TypeError, ValueError):
+                    timeout_sec = 120.0
                 layers.append(LLMLayer(
                     base_url=base, api_key=key, model=model,
                     temperature=float(raw.get("temperature", 0.0)),
                     max_tokens=int(raw.get("max_tokens", 8192)),
+                    timeout_sec=timeout_sec,
                     qpm=int(raw.get("qpm", 30)),
                     max_concurrent=int(raw.get("max_concurrent", 2)),
                     name=raw.get("name") or f"L{i + 1}",

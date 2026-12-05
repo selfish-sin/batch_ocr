@@ -4140,7 +4140,18 @@ class BatchOCRGUI:
     _SPINNER_STEPS = 8              # 运行中转圈：sync 图标每帧旋转 45°
     # 进度静默时的心跳节奏（单位：10s 的 tick 数）→ 约 30s / 60s / 120s / 240s。
     # 原先是每 10s 一行、连刷 6 次后消失，屏幕上全是重复噪音。
+    # 240s 之后不再静默：每 60s 续报一次（见 _heartbeat_due），否则用户不知道
+    # 进程到底还在等、还是已经死了（2026-12-05 用户反馈）。
     _HEARTBEAT_TICKS = {3, 6, 12, 24}
+    _HEARTBEAT_CONTINUE_EVERY = 6   # 240s 后每 6 个 tick（60s）续报
+
+    @classmethod
+    def _heartbeat_due(cls, tick):
+        """该 tick 是否该打印心跳：前四次按稀疏节奏，之后每 60s 一次。"""
+        return (tick in cls._HEARTBEAT_TICKS
+                or (tick > max(cls._HEARTBEAT_TICKS)
+                    and tick % cls._HEARTBEAT_CONTINUE_EVERY == 0))
+
     _STATUS_ICON = {
         "pending": ("ring", T.MUTED),
         "running": ("sync", "#1677ff"),
@@ -4816,6 +4827,9 @@ class BatchOCRGUI:
         self._append_log(f"环节：{' → '.join(stages)}\n", "info")
         self._append_log(f"命令：{' '.join(cmd)}\n\n", "info")
         self._current_stage = ""
+        self._current_step = ""
+        self._current_engine = ""
+        self._llm_layer_label = ""
 
         env = os.environ.copy(); env["PYTHONIOENCODING"] = "utf-8"
         # 同输出目录只允许一个批次（2026-11-25：3 个批次并发，互相标中断 + 重复上传）。
@@ -4916,12 +4930,12 @@ class BatchOCRGUI:
                     # 心跳是纯显示，它崩了同样不许终止整批监控（见下方同源注释）。
                     # 已暂停时子进程本来就不产出：心跳改成明确提示，不判卡死
                     if getattr(self, "_paused", False):
-                        if stall_count in self._HEARTBEAT_TICKS:
+                        if self._heartbeat_due(stall_count):
                             self._append_log(
                                 "  ⏸ 已暂停，等待继续（当前书已完成，未开始新书）\n",
                                 "dim")
                         continue
-                    if stall_count in self._HEARTBEAT_TICKS:
+                    if self._heartbeat_due(stall_count):
                         try:
                             waited = stall_count * 10
                             if self._current_stage == "云端解析":
@@ -4932,8 +4946,25 @@ class BatchOCRGUI:
                             else:
                                 ctx = self._current_file or "引擎"
                                 pg = f" · {self._current_page}" if self._current_page else ""
-                                self._append_log(
-                                    f"  ⏳ 仍在处理 {ctx}{pg}（已等待 {waited} 秒）\n", "dim")
+                                stage = getattr(self, "_current_stage", "")
+                                step = getattr(self, "_current_step", "")
+                                if stage == "文档生成" and step:
+                                    # 六阶段内部进度：明确「卡在哪一阶段」，
+                                    # 结构分析再带上当前模型（2026-12-05 用户反馈）
+                                    extra = ""
+                                    layer = getattr(self, "_llm_layer_label", "")
+                                    if step == "结构分析" and layer:
+                                        extra = f" · 当前模型 {layer}"
+                                    self._append_log(
+                                        f"  ⏳ 文档生成 · {step}中 {ctx}{pg}"
+                                        f"（已等待 {waited} 秒）{extra}\n", "dim")
+                                elif stage == "文本识别" and getattr(self, "_current_engine", ""):
+                                    self._append_log(
+                                        f"  ⏳ 文本识别 · {self._current_engine} {ctx}{pg}"
+                                        f"（已等待 {waited} 秒）\n", "dim")
+                                else:
+                                    self._append_log(
+                                        f"  ⏳ 仍在处理 {ctx}{pg}（已等待 {waited} 秒）\n", "dim")
                         except Exception:
                             display_errors += 1
                     continue
@@ -5134,6 +5165,16 @@ class BatchOCRGUI:
         # 记住当前环节：心跳要据此区分「云端长阻塞」与「逐页处理」，
         # 否则只能刷出一个没有信息量的秒数（2026-10-10 用户反馈）
         self._current_stage = stage
+        # 换书时清空上一本的阶段/模型，避免心跳把旧书的「结构分析」显示到新书上
+        if stage == "开始":
+            self._current_step = ""
+            self._current_engine = ""
+            self._llm_layer_label = ""
+        # 文档生成内部六阶段（页面收集/结构分析/…）：心跳要显示具体卡在哪一步
+        if data.get("step"):
+            self._current_step = data["step"]
+        if data.get("engine"):
+            self._current_engine = data["engine"]
         self._current_file = fname or self._current_file
         if stage in ("暂停中", "暂停", "继续"):
             self.root.after(0, lambda s=stage: self._on_pause_status(s))
@@ -5364,6 +5405,57 @@ class BatchOCRGUI:
                 self._notify(
                     "book_review", f"{os.path.splitext(base)[0]} 完结复核未过",
                     f"{flagged}/{sampled} 页疑似有问题，详见 books/review/")
+        elif name == "llm_layer":
+            # 结构分析逐层决策：开始 / 成功 / 超时 / 失败 / 跳过。
+            # 用户要能在日志里看到「现在在等哪个模型、为什么切下一层」。
+            phase = ev.get("phase")
+            layer = str(ev.get("layer") or "")
+            model = str(ev.get("model") or "")
+            label = f"{layer}({model})" if model and model != layer else layer
+            label = label or "未命名层"
+            idx, total = ev.get("index"), ev.get("total")
+            seq = f"第 {idx}/{total} 层 " if idx and total else ""
+            timeout = ev.get("timeout")
+            timeout_s = f"{float(timeout):g}" if isinstance(timeout, (int, float)) else "120"
+            elapsed = ev.get("elapsed")
+            elapsed_s = f"，{float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) else ""
+            if phase == "start":
+                self._llm_layer_label = label
+                self._append_log(
+                    f"  🧠 结构分析：{seq}{label} 开始（硬超时 {timeout_s}s）\n",
+                    "info")
+            elif phase == "ok":
+                self._append_log(
+                    f"  ✓ 结构分析：{seq}{label} 返回{elapsed_s}\n", "dim")
+            elif phase == "timeout":
+                self._append_log(
+                    f"  ⏱ 结构分析：{seq}{label} 超过 {timeout_s}s → 硬切下一层\n",
+                    "warning")
+            elif phase == "skip":
+                reason = (_ERROR_TYPE_HUMAN.get(ev.get("error_type"),
+                                                ev.get("error_type")) or "不可用")
+                self._append_log(
+                    f"  ⏭ 结构分析：{seq}{label} 跳过（{reason}）\n", "dim")
+            else:
+                reason = (_ERROR_TYPE_HUMAN.get(ev.get("error_type"),
+                                                ev.get("error_type")) or "未知原因")
+                self._append_log(
+                    f"  ⚠ 结构分析：{seq}{label} 失败（{reason}{elapsed_s}）→ 下一层\n",
+                    "warning")
+        elif name == "llm_gate":
+            # 质检门裁决：过门/不过门都要让用户看到，否则只看到「在等」。
+            rnd, max_rounds = ev.get("round"), ev.get("max_rounds")
+            seq = f"第 {rnd}/{max_rounds} 轮" if rnd else ""
+            if ev.get("ok"):
+                self._append_log(
+                    f"  ✓ 结构分析：质检门通过（{ev.get('mode') or '-'}，"
+                    f"{ev.get('matched', 0)}/{ev.get('returned', 0)} 条命中）\n",
+                    "dim")
+            else:
+                fb = str(ev.get("feedback") or "未命中").replace("\n", " ")[:120]
+                self._append_log(
+                    f"  ⚠ 结构分析：质检门未通过 {seq}：{fb} → 换层重试\n",
+                    "warning")
         elif name == "llm_degraded":
             st["degraded"] += 1
             etype = ev.get("error_type")

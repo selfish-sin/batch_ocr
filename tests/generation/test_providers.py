@@ -97,6 +97,61 @@ class TestCascade(unittest.TestCase):
         result = c.chat_json(self.SYS, self.USR, max_retries=1)
         self.assertEqual(result, {"from": "L2"})
 
+    def test_timeout_hard_switches_without_retry(self):
+        """单层超时不在本层重试，直接切下一层（120s 硬切，2026-12-05）。"""
+        import requests
+        s = FakeSession([requests.exceptions.ReadTimeout("read timed out"),
+                         ok_resp('{"from": "L2"}')])
+        c = LLMCascade([layer(1), layer(2)], session=s, sleep=lambda *_: None)
+        result = c.chat_json(self.SYS, self.USR, max_retries=3)
+        self.assertEqual(result, {"from": "L2"})
+        self.assertEqual(len(s.calls), 2, "超时不允许同层重试")
+        usage = c.take_usage()
+        self.assertEqual(usage[0]["error_type"], "timeout")
+        self.assertTrue(usage[1]["ok"])
+
+    def test_hard_timeout_watchdog_switches_layer(self):
+        """慢速吐字（read 不超时但总时长超限）也硬切：看门狗卡总时长，不是只卡读。"""
+        import time as _time
+        import core.generation.providers as providers
+
+        class SlowThenOk(FakeSession):
+            def post(self, url, json=None, headers=None, timeout=None, proxies=None):
+                self.calls.append({"url": url})
+                if len(self.calls) == 1:
+                    _time.sleep(0.5)
+                    return ok_resp('{"slow": 1}')
+                return ok_resp('{"fast": 1}')
+
+        old = providers._MIN_TIMEOUT_SEC
+        providers._MIN_TIMEOUT_SEC = 0.2
+        try:
+            s = SlowThenOk([])
+            c = LLMCascade([layer(1, timeout_sec=0.2), layer(2, timeout_sec=0.2)],
+                           session=s, sleep=lambda *_: None)
+            result = c.chat_json(self.SYS, self.USR, max_retries=0)
+        finally:
+            providers._MIN_TIMEOUT_SEC = old
+        self.assertEqual(result, {"fast": 1})
+        self.assertEqual(len(s.calls), 2)
+        self.assertEqual(c.take_usage()[0]["error_type"], "timeout")
+
+    def test_layer_events_expose_decisions(self):
+        """逐层决策事件：开始/超时/下一层开始/成功，供前端日志展示。"""
+        import requests
+        events = []
+        s = FakeSession([requests.exceptions.ReadTimeout("t"),
+                         ok_resp('{"a": 1}')])
+        c = LLMCascade([layer(1), layer(2)], session=s, sleep=lambda *_: None,
+                       on_event=events.append)
+        c.chat_json(self.SYS, self.USR)
+        self.assertEqual([e["phase"] for e in events],
+                         ["start", "timeout", "start", "ok"])
+        self.assertEqual(events[0]["timeout"], 120)
+        self.assertEqual(events[0]["index"], 1)
+        self.assertEqual(events[1]["error_type"], "timeout")
+        self.assertEqual(events[3]["index"], 2)
+
     def test_prefer_layer_starts_at_requested_index(self):
         """prefer_layer：从指定下标开始轮转，起始层拿到首发。
 
@@ -270,6 +325,22 @@ class TestLoadStructLayers(unittest.TestCase):
             layers = load_struct_layers(p)
             self.assertEqual(len(layers), 1)  # 禁用/缺 key 的都跳过
             self.assertEqual(layers[0].model, "m1")
+
+    def test_layer_timeout_sec_loaded(self):
+        """卡片可单独放宽层级硬超时；未配置默认 120s。"""
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "cards.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"struct_cards": {"layers": [
+                    {"base_url": "https://a/v1", "api_key": "k1", "model": "m1",
+                     "timeout_sec": 90},
+                    {"base_url": "https://b/v1", "api_key": "k2", "model": "m2"},
+                    {"base_url": "https://c/v1", "api_key": "k3", "model": "m3",
+                     "timeout_sec": "bad"},
+                ]}}, f)
+            layers = load_struct_layers(p)
+            self.assertEqual([l.timeout_sec for l in layers], [90.0, 120.0, 120.0])
 
     def test_missing_struct_cards_backward_compat(self):
         """旧 model_cards.json 无 struct_cards 字段不崩（C10）。"""

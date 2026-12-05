@@ -205,8 +205,18 @@ def _call_entry(usage: dict, *, returned: int, matched: int, dropped: list[str],
     }
 
 
+def _notify(on_event, payload: dict) -> None:
+    """旁路进度事件：回调失败不能影响结构恢复。"""
+    if on_event is None:
+        return
+    try:
+        on_event(payload)
+    except Exception:
+        pass
+
+
 def recover_structure(book_title: str, evidence: dict, pages: list[dict],
-                      cascade, *, max_retries: int = 2) -> dict:
+                      cascade, *, max_retries: int = 2, on_event=None) -> dict:
     """跑 ④ 阶段：cascade 重出 + 质检门带反馈重试回路。
 
     返回：
@@ -264,6 +274,14 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
             llm_calls.append(_call_entry(
                 u, returned=len(outline), matched=len(gate["outline"]),
                 dropped=gate["dropped"], retry_feedback=bool(feedback)))
+        # 质检门裁决实时上报：前端要看到「为什么重试/为什么降级」
+        _notify(on_event, {
+            "event": "llm_gate", "ok": bool(gate["ok"]),
+            "round": attempt + 1, "max_rounds": max_retries + 1,
+            "mode": gate.get("mode"), "returned": len(outline),
+            "matched": len(gate["outline"]),
+            "feedback": (gate.get("feedback") or "")[:200],
+        })
 
         if gate["ok"]:
             return {"ok": True, "outline": gate["outline"], "mode": gate["mode"],

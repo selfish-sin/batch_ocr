@@ -180,6 +180,21 @@ class TestRecoverStructure(unittest.TestCase):
         self.assertEqual(len(c.calls), 2)
         self.assertIn("找不到", c.calls[1]["feedback"])
 
+    def test_gate_events_report_decisions(self):
+        """质检门过/不过都实时上报：前端要看到「为什么重试/为什么通过」。"""
+        bad = {"book_title": "测试书", "toc_pages": [1], "outline": [
+            {"title": "不存在的章", "level": 2, "page_hint": None},
+        ]}
+        events = []
+        c = FakeCascade([bad, GOOD_OUTLINE])
+        r = recover_structure("测试书", collect_evidence(pages()), pages(), c,
+                              on_event=events.append)
+        self.assertTrue(r["ok"])
+        self.assertEqual([e["ok"] for e in events], [False, True])
+        self.assertIn("未在正文命中", events[0]["feedback"])
+        self.assertEqual(events[0]["round"], 1)
+        self.assertEqual(events[1]["mode"], "llm")
+
     def test_gate_exhausted(self):
         """质检门重试用尽 → 失败（不造占位章）。"""
         always_bad = {"book_title": "测试书", "toc_pages": [1], "outline": [
