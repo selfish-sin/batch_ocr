@@ -38,6 +38,8 @@ _jobs/
 build/
 dist/
 *.spec
+# 打包配置本身要入库（上面 *.spec 只用于忽略临时 spec）
+!build.spec
 
 # epubcheck 二进制（项目内依赖，体积大不入 git；用 tools/epubcheck/下载.sh 重建）
 tools/epubcheck/epubcheck-5.3.0/
