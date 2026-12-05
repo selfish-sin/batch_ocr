@@ -3011,6 +3011,7 @@ def _load_config():
         },
         "batch": {
             "max_workers": 1,
+            "output_workers": 2,       # 出书并发；与识别 lane 解耦
             "file_filter": {
                 "extensions": [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"],
                 "min_size": 0, "max_size": 1024000,
@@ -3040,6 +3041,15 @@ def _load_config():
                 base[k] = v
         return base
     return _merge(defaults, data)
+
+
+def _output_workers(config: dict | None = None) -> int:
+    """出书并发数：配置缺失/非法回落 2，显式 <=0 归一到 1。"""
+    try:
+        raw = (((config or {}).get("batch") or {}).get("output_workers", 2))
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 2
 
 
 def _find_card_by_slot(cards, slot_key, pool_type):
@@ -4319,7 +4329,7 @@ def main():
             if _card
         }
         if "output" in stages:
-            output_pool = OutputPool(1)
+            output_pool = OutputPool(_output_workers(cfg))
         try:
             if auto_queue is not None:
                 results = run_auto_lanes(
@@ -4339,7 +4349,7 @@ def main():
         # 文档级单卡：出书走独立输出池，识别立即取下一本（不等本地出书）。
         if (getattr(ocr, "document_level", False)
                 and "recognize" in stages and "output" in stages):
-            output_pool = OutputPool(1)
+            output_pool = OutputPool(_output_workers(cfg))
         try:
             results = run_workflow(db, ocr, files, args.output, stages=stages,
                                    workers=args.workers, pause=pause_ctl,

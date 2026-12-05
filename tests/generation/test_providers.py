@@ -7,6 +7,9 @@ import unittest
 from core.generation.providers import (
     LLMLayer,
     LLMCascade,
+    _reset_shared_state,
+    _SHARED_LIMITERS,
+    _limiter_key,
     classify_llm_error,
     load_struct_layers,
     parse_json_loose,
@@ -61,6 +64,9 @@ class FakeSession:
 
 
 class TestCascade(unittest.TestCase):
+    def setUp(self):
+        _reset_shared_state()
+
     SYS = "你是测试引擎。"
     USR = "分析这本书。"
 
@@ -74,6 +80,21 @@ class TestCascade(unittest.TestCase):
         self.assertEqual(len(usage), 2)
         self.assertEqual(usage[0]["error_type"], "server_error")
         self.assertTrue(usage[1]["ok"])
+
+    def test_shared_limiter_per_endpoint_model(self):
+        """两本书同端点同模型共用限流器，不同端点互不共享。"""
+        a = LLMCascade([layer(1, qpm=100, max_concurrent=2)])
+        b = LLMCascade([layer(1, qpm=100, max_concurrent=2)])
+        c = LLMCascade([layer(2, qpm=100, max_concurrent=2)])
+        self.assertIs(a._limiters[0], b._limiters[0])
+        self.assertIsNot(a._limiters[0], c._limiters[0])
+
+    def test_shared_limiter_uses_conservative_limits(self):
+        """同键配置漂移时取更保守的 QPM/并发，避免并发开大后放大限流。"""
+        LLMCascade([layer(1, qpm=10, max_concurrent=5)])
+        LLMCascade([layer(1, qpm=60, max_concurrent=1)])
+        entry = _SHARED_LIMITERS[_limiter_key(layer(1))]
+        self.assertEqual((entry["qpm"], entry["max_concurrent"]), (10, 1))
 
     def test_network_retry_with_backoff(self):
         """网络错误层内退避重试一次后成功，sleep 收到指数退避值。"""

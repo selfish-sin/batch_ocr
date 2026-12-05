@@ -159,6 +159,7 @@ ocr:
 batch:
   max_workers: 1
   ocr_workers: 0                     # 0=自动（云端逐页→2，本地/文档级→1）
+  output_workers: 2                  # 出书并发；1=严格串行（与识别 lane 解耦）
   file_filter:
     extensions: [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"]
     min_size: 0

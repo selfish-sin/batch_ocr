@@ -70,6 +70,14 @@ def test_safe_batch_slug_keeps_chinese_and_replaces_separators():
     assert main._safe_batch_slug("") == "default"
 
 
+def test_output_workers_config_defaults_and_serial_override():
+    assert main._load_config()["batch"]["output_workers"] == 2
+    assert main._output_workers({}) == 2
+    assert main._output_workers({"batch": {"output_workers": 1}}) == 1
+    assert main._output_workers({"batch": {"output_workers": 0}}) == 1
+    assert main._output_workers({"batch": {"output_workers": "bad"}}) == 2
+
+
 @patch("main.PaddleOCREngine", StubEngine)
 @patch("main.XiaomiOCREngine", StubEngine)
 @patch("main.RapidOCREngine", StubEngine)

@@ -41,6 +41,43 @@ _MIN_TIMEOUT_SEC = 5.0
 _BUDGET_ERROR = "generation_budget_exceeded"
 BUDGET_ERROR_TYPE = _BUDGET_ERROR  # 供 pipeline/报告共用同一错误口径
 
+# 结构层限流注册表（进程级）：出书并发提高后，同一 base_url+model 必须
+# 共用 QPM/并发槽位，否则每本书新建 cascade 会把端点限流按书本数放大。
+# 只存端点与模型，不存 api_key/name，避免配置或日志泄露 Key。
+_SHARED_LIMITERS: dict[tuple[str, str], dict] = {}
+_SHARED_LIMITERS_LOCK = threading.Lock()
+
+
+def _limiter_key(layer: LLMLayer) -> tuple[str, str]:
+    return (str(getattr(layer, "base_url", "") or "").rstrip("/"),
+            str(getattr(layer, "model", "") or ""))
+
+
+def _shared_limiter(layer: LLMLayer) -> RateLimiter:
+    """取共享限流器；同键不同配置取更保守的 qpm/max_concurrent。"""
+    key = _limiter_key(layer)
+    qpm = max(1, int(getattr(layer, "qpm", 30) or 30))
+    max_concurrent = max(1, int(getattr(layer, "max_concurrent", 2) or 2))
+    with _SHARED_LIMITERS_LOCK:
+        entry = _SHARED_LIMITERS.get(key)
+        if entry is None:
+            entry = {"limiter": RateLimiter(qpm=qpm, max_concurrent=max_concurrent),
+                     "qpm": qpm, "max_concurrent": max_concurrent}
+            _SHARED_LIMITERS[key] = entry
+            return entry["limiter"]
+        new_qpm = min(entry["qpm"], qpm)
+        new_concurrent = min(entry["max_concurrent"], max_concurrent)
+        if new_qpm != entry["qpm"] or new_concurrent != entry["max_concurrent"]:
+            entry["qpm"], entry["max_concurrent"] = new_qpm, new_concurrent
+            entry["limiter"] = RateLimiter(qpm=new_qpm, max_concurrent=new_concurrent)
+        return entry["limiter"]
+
+
+def _reset_shared_state() -> None:
+    """仅供测试清理进程级注册表；生产路径不调用。"""
+    with _SHARED_LIMITERS_LOCK:
+        _SHARED_LIMITERS.clear()
+
 
 def build_retry_session() -> "requests.Session":
     """构建带自动重试的 requests Session（应对间歇性网络抖动）。
@@ -194,10 +231,7 @@ class LLMCascade:
         self._deadline = deadline
         self._budget_started = time.monotonic()
         self._budget_emitted = False
-        self._limiters = [
-            RateLimiter(qpm=l.qpm, max_concurrent=l.max_concurrent)
-            for l in self.layers
-        ]
+        self._limiters = [_shared_limiter(l) for l in self.layers]
         self._usage_log: list[dict] = []
         self._usage_lock = threading.Lock()
 
