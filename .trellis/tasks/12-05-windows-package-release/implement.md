@@ -39,7 +39,7 @@
 
 - [ ] `.gitignore` 增加 `!build.spec` 例外。
 - [ ] 重写 `build.spec`：GUI/CLI 双入口、更新 hiddenimports/datas/icon、移除已删除引用。
-- [ ] 改 `build.bat`：使用 `venv\Scripts\python.exe -m PyInstaller`，明确 `--distpath D:\projects\安装包构建\BatchOCR-v2026.12.05\dist` 与 `--workpath D:\projects\安装包构建\BatchOCR-v2026.12.05\build`。
+- [ ] 改 `build.bat`：调用 `scripts/package_release.py`，由脚本在 `BatchOCR-v2026.12.05\src` 副本内构建，输出到该项目的 `build/`、`dist/`。
 - [ ] 安装 PyInstaller 到 venv（需网络/权限）。
 - [ ] 构建源使用 `BatchOCR-v2026.12.05\src` 副本，不在开发版目录内构建。
 

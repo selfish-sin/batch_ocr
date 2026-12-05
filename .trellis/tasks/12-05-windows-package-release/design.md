@@ -61,7 +61,7 @@ D:\projects\安装包构建\
   - `tools/epubcheck/epubcheck.jar` 或 `tools/epubcheck/epubcheck-5.3.0/epubcheck.jar` → `tools/epubcheck/...`（存在才加入）
 - `hiddenimports`：按当前代码实际模块列（database / router / adapters / generation / render / Gui 依赖），移除已删除模块。
 - `excludes`：保留 `torch/tensorflow/matplotlib/pandas/cv2` 等大包排除，但不得误排除 `rapidocr_onnxruntime` / `onnxruntime`。
-- `build.bat`：改用 `venv\Scripts\python.exe -m PyInstaller build.spec --clean --noconfirm`，`--distpath` 指向用户指定目录；无 PyInstaller 时提示安装命令，不自动在 PATH 上乱装。
+- `build.bat`：调用 `scripts/package_release.py`，由脚本复制源码到 `BatchOCR-v2026.12.05\src` 后再构建；禁止直接在开发版目录执行 PyInstaller。无 PyInstaller 时提示安装命令，不自动在 PATH 上乱装。
 
 ## 4. 构建产物与发布包
 
