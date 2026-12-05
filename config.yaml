@@ -165,6 +165,11 @@ batch:
     min_size: 0
     max_size: 1024000
 
+generation:
+  structure:
+    budget_sec: 300              # 单本生成预算；<=0 关闭
+    layer_cooldown_sec: 1800     # 额度/鉴权/缺 Key 层冷却；0 关闭
+
 error_handling:
   page_max_retries: 2
   report_failed_pages: true

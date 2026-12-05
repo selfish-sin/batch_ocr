@@ -73,10 +73,46 @@ def _shared_limiter(layer: LLMLayer) -> RateLimiter:
         return entry["limiter"]
 
 
+# 层冷却：额度/鉴权/缺 Key 属于进程级事实，后续书本不该本本重试。
+# 不存 api_key 值，只存「是否配了 Key」——用户补 Key 后冷却键自然变化。
+_LAYER_COOLDOWN_ERRORS = {"quota_error", "auth_error", "missing_api_key"}
+_LAYER_COOLDOWNS: dict[tuple[tuple[str, str], bool], tuple[float, str]] = {}
+_LAYER_COOLDOWNS_LOCK = threading.Lock()
+
+
+def _cooldown_key(layer: LLMLayer) -> tuple[tuple[str, str], bool]:
+    return (_limiter_key(layer), bool(getattr(layer, "api_key", "")))
+
+
+def _layer_cooldown(key: tuple[tuple[str, str], bool]) -> tuple[float, str] | None:
+    with _LAYER_COOLDOWNS_LOCK:
+        item = _LAYER_COOLDOWNS.get(key)
+        if item is None:
+            return None
+        if item[0] <= time.monotonic():
+            _LAYER_COOLDOWNS.pop(key, None)
+            return None
+        return item
+
+
+def _mark_layer_cooldown(key: tuple[tuple[str, str], bool], error_type: str,
+                         cooldown_sec: float) -> None:
+    if cooldown_sec <= 0 or error_type not in _LAYER_COOLDOWN_ERRORS:
+        return
+    until = time.monotonic() + cooldown_sec
+    with _LAYER_COOLDOWNS_LOCK:
+        old = _LAYER_COOLDOWNS.get(key)
+        # 已有更晚的截止时间不被缩短（多本书同时撞错时取最保守）。
+        if old is None or old[0] < until:
+            _LAYER_COOLDOWNS[key] = (until, error_type)
+
+
 def _reset_shared_state() -> None:
     """仅供测试清理进程级注册表；生产路径不调用。"""
     with _SHARED_LIMITERS_LOCK:
         _SHARED_LIMITERS.clear()
+    with _LAYER_COOLDOWNS_LOCK:
+        _LAYER_COOLDOWNS.clear()
 
 
 def build_retry_session() -> "requests.Session":
@@ -217,7 +253,8 @@ class LLMCascade:
 
     def __init__(self, layers: list[LLMLayer | dict] | None, *,
                  session=None, sleep=None, on_event=None,
-                 deadline: float | None = None):
+                 deadline: float | None = None,
+                 cooldown_sec: float = 1800.0):
         self.layers: list[LLMLayer] = []
         for l in layers or []:
             self.layers.append(l if isinstance(l, LLMLayer) else LLMLayer(**l))
@@ -231,6 +268,7 @@ class LLMCascade:
         self._deadline = deadline
         self._budget_started = time.monotonic()
         self._budget_emitted = False
+        self._cooldown_sec = max(0.0, float(cooldown_sec or 0.0))
         self._limiters = [_shared_limiter(l) for l in self.layers]
         self._usage_log: list[dict] = []
         self._usage_lock = threading.Lock()
@@ -324,9 +362,29 @@ class LLMCascade:
             return self._budget_error(limit_sec=budget_sec)
         timeout_sec = (min(configured_timeout, deadline - time.monotonic())
                        if deadline is not None else configured_timeout)
+        # 冷却中的层：零请求跳过，但仍记账 + 事件，不能静默吞错
+        cooldown = _layer_cooldown(_cooldown_key(layer))
+        if cooldown is not None:
+            remaining_sec = max(0.0, cooldown[0] - time.monotonic())
+            self._push_usage({
+                "layer": label, "model": layer.model, "attempt": 0,
+                "ok": False, "error_type": cooldown[1], "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None,
+                "total_tokens": None, "stage": "structure",
+            })
+            self._emit({"event": "llm_layer", "phase": "skip", "reason": "cooldown",
+                        "layer": label, "model": layer.model, "index": idx + 1,
+                        "total": len(self.layers), "timeout": timeout_sec,
+                        "error_type": cooldown[1], "elapsed": 0.0,
+                        "cooldown_remaining_sec": round(remaining_sec, 1)})
+            return {"error_type": cooldown[1],
+                    "error": f"层冷却中（剩余 {remaining_sec:.0f}s）",
+                    "layer": label}
         # 配置不全：直接跳到下一层（记账 missing_api_key）
         if not (layer.base_url and layer.api_key and layer.model):
             err = classify_llm_error(has_api_key=bool(layer.api_key), code_prefix="llm")
+            _mark_layer_cooldown(_cooldown_key(layer), err["error_type"],
+                                 self._cooldown_sec)
             self._push_usage({
                 "layer": label, "model": layer.model, "attempt": 0,
                 "ok": False, "error_type": err["error_type"], "elapsed_sec": 0.0,
@@ -427,6 +485,9 @@ class LLMCascade:
                 "error_type": outcome["error_type"], "elapsed_sec": elapsed,
                 **(outcome.get("usage_tokens") or {}), "stage": "structure",
             })
+            if outcome["error_type"] in _LAYER_COOLDOWN_ERRORS:
+                _mark_layer_cooldown(_cooldown_key(layer), outcome["error_type"],
+                                     self._cooldown_sec)
             if outcome.get("retryable") and attempt <= max_retries:
                 # 指数退避：1s → 2s → 4s，封顶 8s
                 self._sleep(min(2 ** (attempt - 1), 8))

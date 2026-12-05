@@ -52,7 +52,8 @@ class GenerateOptions:
                  epub_options: "EpubOptions | None" = None,
                  cover_path: str | None = None,
                  save_report_path: str | None = None,
-                 generation_budget_sec: float = 300.0):
+                 generation_budget_sec: float = 300.0,
+                 layer_cooldown_sec: float = 1800.0):
         self.file_path = file_path
         self.cache_dir = cache_dir or "output/structure_cache"
         self.epub_options = epub_options or EpubOptions()
@@ -64,6 +65,7 @@ class GenerateOptions:
         self.save_report_path = save_report_path
         # 整本生成预算（秒）：<=0 关闭。只约束 ④ 结构 LLM 的新增请求。
         self.generation_budget_sec = max(0.0, float(generation_budget_sec or 0.0))
+        self.layer_cooldown_sec = max(0.0, float(layer_cooldown_sec or 0.0))
 
 
 def _resolve_cover(title: str, author: str, options: GenerateOptions,
@@ -270,6 +272,7 @@ def generate(output_dir: str, filename: str, pages: list,
                 # 层决策（开始/超时/失败/切换）走 [EVENT] 进前端日志
                 on_event=lambda ev: _emit(progress_cb, {"type": "event", **ev}),
                 deadline=deadline,
+                cooldown_sec=getattr(options, "layer_cooldown_sec", 1800.0),
             )
             if not cascade.layers:
                 # 未配置结构层：降级，不假装成品

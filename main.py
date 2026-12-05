@@ -2232,7 +2232,18 @@ def _run_output_target(db, filepath, force, formats, target):
     # v2 生成管线：一次跑六阶段，md/epub 共享同一份切章结果
     try:
         from core.generation.pipeline import GenerateOptions
-        opts = GenerateOptions(file_path=str(filepath), epub=want_epub)
+        gen_cfg = ((_load_config().get("generation") or {}).get("structure") or {})
+        try:
+            budget_sec = float(gen_cfg.get("budget_sec", 300))
+        except (TypeError, ValueError):
+            budget_sec = 300.0
+        try:
+            cooldown_sec = float(gen_cfg.get("layer_cooldown_sec", 1800))
+        except (TypeError, ValueError):
+            cooldown_sec = 1800.0
+        opts = GenerateOptions(file_path=str(filepath), epub=want_epub,
+                               generation_budget_sec=budget_sec,
+                               layer_cooldown_sec=cooldown_sec)
         v2 = target.generate(dps, formats, opts, _v2_progress_cb(filename))
         report = v2.get("report") or {}
         # 假成品防线：所有页空白/被排除时 assemble 无章可交，render 兜底只剩
@@ -3015,6 +3026,12 @@ def _load_config():
             "file_filter": {
                 "extensions": [".pdf", ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"],
                 "min_size": 0, "max_size": 1024000,
+            },
+        },
+        "generation": {
+            "structure": {
+                "budget_sec": 300,
+                "layer_cooldown_sec": 1800,
             },
         },
         "error_handling": {

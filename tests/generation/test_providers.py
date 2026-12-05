@@ -9,7 +9,10 @@ from core.generation.providers import (
     LLMCascade,
     _reset_shared_state,
     _SHARED_LIMITERS,
+    _LAYER_COOLDOWNS,
+    _cooldown_key,
     _limiter_key,
+    _mark_layer_cooldown,
     classify_llm_error,
     load_struct_layers,
     parse_json_loose,
@@ -95,6 +98,40 @@ class TestCascade(unittest.TestCase):
         LLMCascade([layer(1, qpm=60, max_concurrent=1)])
         entry = _SHARED_LIMITERS[_limiter_key(layer(1))]
         self.assertEqual((entry["qpm"], entry["max_concurrent"]), (10, 1))
+
+    def test_auth_error_cooldown_skips_next_cascade(self):
+        """鉴权错误冷却 30 分钟口径：后续同层零请求、仍发 skip 事件。"""
+        s = FakeSession([FakeResp(401, text="unauthorized")])
+        c = LLMCascade([layer(1)], session=s, sleep=lambda *_: None,
+                       cooldown_sec=60)
+        self.assertEqual(c.chat_json(self.SYS, self.USR, max_retries=0)["error_type"],
+                         "auth_error")
+        self.assertIn(_cooldown_key(layer(1)), _LAYER_COOLDOWNS)
+
+        events = []
+        s2 = FakeSession([ok_resp('{"a": 1}')])
+        c2 = LLMCascade([layer(1)], session=s2, sleep=lambda *_: None,
+                        cooldown_sec=60, on_event=events.append)
+        result = c2.chat_json(self.SYS, self.USR)
+        self.assertEqual(result["error_type"], "auth_error")
+        self.assertEqual(s2.calls, [], "冷却期不得发请求")
+        skips = [e for e in events if e.get("phase") == "skip"]
+        self.assertEqual(skips[0]["reason"], "cooldown")
+        self.assertGreater(skips[0]["cooldown_remaining_sec"], 0)
+        self.assertEqual(c2.take_usage()[0]["error_type"], "auth_error")
+
+    def test_cooldown_expired_recovers(self):
+        _mark_layer_cooldown(_cooldown_key(layer(1)), "quota_error", -1)
+        s = FakeSession([ok_resp('{"a": 1}')])
+        c = LLMCascade([layer(1)], session=s, sleep=lambda *_: None, cooldown_sec=60)
+        self.assertEqual(c.chat_json(self.SYS, self.USR), {"a": 1})
+        self.assertEqual(len(s.calls), 1)
+
+    def test_transient_error_does_not_cooldown(self):
+        s = FakeSession([FakeResp(500, text="boom"), ok_resp('{"a": 1}')])
+        c = LLMCascade([layer(1)], session=s, sleep=lambda *_: None, cooldown_sec=60)
+        self.assertEqual(c.chat_json(self.SYS, self.USR), {"a": 1})
+        self.assertEqual(_LAYER_COOLDOWNS, {})
 
     def test_network_retry_with_backoff(self):
         """网络错误层内退避重试一次后成功，sleep 收到指数退避值。"""

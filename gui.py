@@ -5434,6 +5434,9 @@ class BatchOCRGUI:
             elif phase == "skip":
                 reason = (_ERROR_TYPE_HUMAN.get(ev.get("error_type"),
                                                 ev.get("error_type")) or "不可用")
+                remain = ev.get("cooldown_remaining_sec")
+                if ev.get("reason") == "cooldown" and isinstance(remain, (int, float)):
+                    reason += f"，冷却剩余 {float(remain):.0f}s"
                 self._append_log(
                     f"  ⏭ 结构分析：{seq}{label} 跳过（{reason}）\n", "dim")
             elif phase == "budget":

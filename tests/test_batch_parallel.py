@@ -71,7 +71,10 @@ def test_safe_batch_slug_keeps_chinese_and_replaces_separators():
 
 
 def test_output_workers_config_defaults_and_serial_override():
-    assert main._load_config()["batch"]["output_workers"] == 2
+    cfg = main._load_config()
+    assert cfg["batch"]["output_workers"] == 2
+    assert cfg["generation"]["structure"]["budget_sec"] == 300
+    assert cfg["generation"]["structure"]["layer_cooldown_sec"] == 1800
     assert main._output_workers({}) == 2
     assert main._output_workers({"batch": {"output_workers": 1}}) == 1
     assert main._output_workers({"batch": {"output_workers": 0}}) == 1
