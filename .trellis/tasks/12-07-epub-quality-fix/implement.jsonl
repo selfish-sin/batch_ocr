@@ -1,0 +1,6 @@
+{"file": ".trellis/tasks/12-07-epub-quality-fix/research/diagnosis-evidence.md", "reason": "本任务查证证据：污染页渲染统计、DB 引擎分布、小节标题确认清单、脚注分型、epubcheck 可用性。定点修复的判据来源。"}
+{"file": "CONTEXT.md", "reason": "项目权威说明：成品 output 布局、DB 约定、EPUB 生成/校验链路。改前必读，避免重复实现与踩坑。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "DB 写入约定：SQLite WAL + threading.Lock、所有写走 Database._exec；本任务要置空 4 页 ocr_text/ocr_md_text。"}
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "删除/归档纪律：原 EPUB/MD/TXT 只做可恢复归档搬移，禁止静默删除。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "成品质量验收口径：字符守恒、链接完整性、epubcheck 硬门。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "历史坑点：EPUB 畸形 XHTML 降级、输出归属/缓存版本等，避免修复触发老问题。"}

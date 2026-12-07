@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-07-epub-quality-fix/research/diagnosis-evidence.md", "reason": "验收基线：4 页空白证据、污染分布、15 个小节标题清单、脚注分型、字符数基线。核对改动是否精确命中这些判据。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "验收口径：字符守恒、链接完整、epubcheck 0错0警、抽样核对。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "核对 DB 写操作是否走受控路径、是否备份、是否只动 4 页。"}
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "核对原文件是否为可恢复归档而非删除。"}
+{"file": "CONTEXT.md", "reason": "核对成品布局与 DB/EPUB 约定是否与权威说明一致。"}
