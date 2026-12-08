@@ -27,6 +27,31 @@ DEFAULT_MAX_ITEMS = 64
 CATEGORIES = frozenset({"text", "formula", "table"})
 MODES = frozenset({"jev", "generic"})
 
+# 原生实现 ``minicpm_ocr_jev`` 扩展的模型：只有它们能直接吃 jev 协议。
+# 其它模型（通用 VLM）收到该扩展会当普通字段忽略 → 回自由文本 → 解析失败。
+JEV_NATIVE_MODELS = frozenset({"minicpm-ocr-jev"})
+
+
+def resolve_judge_mode(model: str, declared: str | None = None) -> tuple[str, str]:
+    """按模型能力决定判分协议，返回 ``(mode, source)``。
+
+    ``source`` 取值：``explicit`` / ``native_default`` / ``auto`` /
+    ``auto_downgrade``（卡片声明 jev 但模型不原生支持，已自动改成 generic）。
+
+    ★2026-12-08：jev-judge 卡把模型换成 Hy4-flash 后仍保留 ``mode=jev``，
+    每次调用都拿到自由文本、报 ``invalid_response``。协议属于模型能力，
+    不属于卡片偏好，所以在构建时纠正而不是让调用方自己记得改。
+    """
+    model_key = str(model or "").strip().lower()
+    native = model_key in JEV_NATIVE_MODELS
+    declared = str(declared or "").strip().lower()
+    if declared == "generic":
+        return "generic", "explicit"
+    if declared == "jev":
+        return ("jev", "explicit") if native else ("generic", "auto_downgrade")
+    return ("jev", "native_default") if native else ("generic", "auto")
+
+
 # generic 模式要求的返回格式；Jev 专用扩展字段对别家端点会被直接忽略，
 # 不给明确指令就会拿到自由文本 → prob_yes 恒 0（2026-12-04 事故面）。
 GENERIC_SCORE_PROMPT = (
@@ -408,16 +433,20 @@ def judge_settings(cards: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         threshold = float(extra.get("threshold", card.get("threshold", 0.5)))
     except (TypeError, ValueError):
         threshold = 0.5
+    model = card.get("model_id") or card.get("model") or DEFAULT_MODEL
+    declared = extra.get("mode") if extra.get("mode") in MODES else None
+    mode, mode_source = resolve_judge_mode(model, declared)
     return {
         "enabled": bool(card),
         "name": card.get("name") or "MiniCPM-OCR-Jev",
         "base_url": card.get("base_url") or DEFAULT_BASE_URL,
-        "model": card.get("model_id") or card.get("model") or DEFAULT_MODEL,
+        "model": model,
         "api_key_env": (card.get("api_key_env")
                         or extra.get("api_key_env") or "MODELBEST_API_KEY"),
         "threshold": min(1.0, max(0.0, threshold)),
         "category": extra.get("category") or "text",
-        "mode": extra.get("mode") if extra.get("mode") in MODES else "jev",
+        "mode": mode,
+        "mode_source": mode_source,
     }
 
 
@@ -425,6 +454,11 @@ def build_judge_client(cards: Optional[Dict[str, Any]] = None,
                        api_key_env: str | None = None) -> JevJudgeClient:
     """按 `model_cards.json -> judge_cards` 构建 Jev 客户端。"""
     settings = judge_settings(cards)
+    if settings.get("mode_source") == "auto_downgrade":
+        # 卡片写着 jev，但模型不实现 minicpm_ocr_jev 扩展：不降级就永远收不到 JSON
+        logger.warning(
+            "判分卡模型 %s 不支持 minicpm_ocr_jev 扩展，已自动改用 generic 协议"
+            "（建议在卡片里把 mode 改成 generic）", settings["model"])
     return JevJudgeClient(
         api_key_env=api_key_env or settings["api_key_env"],
         base_url=settings["base_url"],

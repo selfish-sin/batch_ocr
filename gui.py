@@ -465,6 +465,76 @@ def _is_unisound_async_endpoint(base_url, card=None):
     return str(kind or "") == "unisound_async"
 
 
+def card_probe_plan(card):
+    """连接测试该打哪个端点：返回 ``(kind, endpoint, note)``，纯函数不联网。
+
+    协议判定交给 ``core.engine_lanes.card_api_protocol``（单一事实源），这里只
+    把协议落到具体探针：
+
+    | kind            | 探针                                   | 是否消耗额度 |
+    |-----------------|----------------------------------------|--------------|
+    | local           | 不发请求                               | 否 |
+    | orchestrator    | 只列池内引擎，不发请求                  | 否 |
+    | mineru          | POST 批量上传空文件列表                 | 否 |
+    | paddle          | GET 一个不存在的 jobId                  | 否 |
+    | somark          | POST /usage（表单 api_key）             | 否 |
+    | unisound        | 上传一张 64px 白图 → 建任务 → 轮询一次   | 极小 |
+    | openai_chat     | POST 32px 白图到 /chat/completions      | 极小 |
+    | layout_parsing  | POST 白图到 /layout_parsing             | 极小 |
+    | unknown         | 不发请求，提示补 extra.api_protocol     | 否 |
+
+    ★2026-12-08 之前这里缺失，兜底拼 ``/layout_parsing`` 把 PaddleOCR-VL 打成
+    405、SoMark 打成 404——异步任务型接口没有同步 layout_parsing。
+    """
+    from core.engine_lanes import card_api_protocol, card_engine_id
+
+    proto = card_api_protocol(card)
+    base = _normalize_url(_card_base_url(card))
+    cid = str(card.get("id") or "").strip()
+
+    if proto in ("local", "orchestrator"):
+        return proto, "", ""
+
+    if proto == "doc_async":
+        engine = card_engine_id(card)
+        if cid == "mineru-ocr" or engine == "mineru":
+            return "mineru", base, ""
+        if cid == "paddleocr-vl-1.6" or engine == "paddleocr-vl":
+            return "paddle", base, ""
+        if cid == "somark-ocr" or engine == "somark":
+            return "somark", base, ""
+        if engine == "unisound":
+            return "unisound", base, ""
+        return "unknown", base, "文档级引擎，但没有对应探针"
+
+    if proto == "openai_chat":
+        endpoint = base
+        if not endpoint.endswith("/chat/completions"):
+            endpoint = endpoint.rstrip("/") + "/chat/completions"
+        return "openai_chat", endpoint, ""
+
+    if proto == "layout_parsing":
+        endpoint = base
+        if not endpoint.endswith("/layout_parsing"):
+            endpoint = endpoint.rstrip("/") + "/layout_parsing"
+        return "layout_parsing", endpoint, ""
+
+    return "unknown", base, ""
+
+
+def _auto_lane_order():
+    """``ocr.engines.auto_dispatch.lane_order``（与 main.py:3575/4198 同一事实源）。"""
+    try:
+        import yaml
+        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        engines = ((cfg.get("ocr") or {}).get("engines") or {})
+        lanes = (engines.get("auto_dispatch") or {}).get("lane_order") or []
+        return [str(x) for x in lanes if str(x).strip()]
+    except Exception:
+        return []
+
+
 # 云知声 base_resp.status_code → (是否可用, 标题, 处置建议)。
 # 100105 来自 2026-11-29 实测（上传成功、建任务被拒：模型未开通）。
 _UNISOUND_CODE_HINTS = {
@@ -8701,6 +8771,13 @@ class BatchOCRGUI:
             # URL 只显示主机名：完整地址太长，加下拉后会把「设为当前/编辑/删除」
             # 挤出窗口（860px 第一屏实测截断）。完整值仍可在「编辑」里看。
             info = (f"{mark}{card.get('name') or card.get('id')} · {key_text}")
+            if card.get("type") == "judge":
+                # 协议是模型能力，不是卡片偏好：显示实际生效值，避免「以为在跑 jev」
+                from core.ocr_judge import resolve_judge_mode
+                _mode, _src = resolve_judge_mode(
+                    shown.get("model_id") or card.get("model_id") or "",
+                    (card.get("extra") or {}).get("mode"))
+                info += f" · 协议={_mode}"
             # 按钮先占右侧：长文本 + expand 的 Label 会把 side="left" 的按钮挤出窗口
             self._btn(row, "删除", lambda c=card: self._delete_judge_card(c),
                       "ghost").pack(side="right", padx=2)
@@ -8738,6 +8815,10 @@ class BatchOCRGUI:
 
         只改 model_id / base_url / api_key_env 三要素，不替用户做模态判断
         （判分卡选文本模型是用户自己的事）；保存后重绘该区块。
+
+        例外：判分卡的 ``extra.mode`` 跟着模型能力走——通用 VLM 不支持
+        ``minicpm_ocr_jev`` 扩展，必须同步切 generic，否则每次判分都拿到
+        自由文本、报 ``invalid_response``（2026-12-08 事故面）。
         """
         mid = str(model_id or "").strip()
         if not mid or mid == str(card.get("model_id") or ""):
@@ -8747,6 +8828,11 @@ class BatchOCRGUI:
         if layer is not None:
             card["base_url"] = str(layer.get("base_url") or "").strip()
             card["api_key_env"] = str(layer.get("api_key_env") or "").strip()
+        if str(card.get("type") or "") == "judge":
+            from core.ocr_judge import resolve_judge_mode
+            mode, _source = resolve_judge_mode(
+                mid, (card.get("extra") or {}).get("mode"))
+            card.setdefault("extra", {})["mode"] = mode
         self._save_cards_quiet()
         rerender()
 
@@ -10399,56 +10485,69 @@ class BatchOCRGUI:
         extra = card.get("extra") or {}
         engines = _ocr_engine_cfg()
 
-        if card_id == "mineru-ocr":
-            # MinerU 走 /api/v4 批量上传契约，不是 OpenAI 风格 layout_parsing
-            self._update_status(f"正在测试 {card['name']}（MinerU 上传接口）...")
-            self._test_mineru_card(card, api_key, base_url, dialog)
-        elif card_id == "modelbest-ocr":
+        kind, endpoint, note = card_probe_plan(card)
+
+        if kind == "local":
+            messagebox.showinfo("测试结果", f"✅ {card['name']}\n本地引擎，无需网络连接",
+                                parent=dialog)
+            return
+
+        if kind == "orchestrator":
+            self._update_status(f"正在检查 {card['name']}（编排层，不发请求）...")
+            self._test_orchestrator_card(card, dialog)
+            return
+
+        if card_id == "modelbest-ocr":
+            # 退役卡（已从卡片池移除）：保留旧 document-parse 探针，不新造协议
             cfg = engines.get("modelbest") or {}
-            endpoint = _normalize_url(cfg.get("base_url") or base_url)
-            if endpoint.endswith("/chat/completions"):
-                endpoint = endpoint[: -len("/chat/completions")]
-            if endpoint and not endpoint.endswith("/document-parse"):
-                endpoint = endpoint.rstrip("/") + "/document-parse"
+            mb_endpoint = _normalize_url(cfg.get("base_url") or base_url)
+            if mb_endpoint.endswith("/chat/completions"):
+                mb_endpoint = mb_endpoint[: -len("/chat/completions")]
+            if mb_endpoint and not mb_endpoint.endswith("/document-parse"):
+                mb_endpoint = mb_endpoint.rstrip("/") + "/document-parse"
             model = cfg.get("model") or model_id or "MiniCPM-OCR-1.0"
-            if not endpoint:
+            if not mb_endpoint:
                 self._show_missing_base(card, dialog, "ModelBest 文档解析端点")
                 return
             self._update_status(f"正在测试 {card['name']}（document-parse 接口）...")
-            self._test_modelbest_card(card, api_key, endpoint, model, dialog)
-        elif card_id == "xf-ocr":
-            endpoint = _normalize_url(extra.get("base_url") or base_url)
-            if not endpoint:
-                self._show_missing_base(card, dialog, "讯飞 MaaS chat/completions 端点")
-                return
+            self._test_modelbest_card(card, api_key, mb_endpoint, model, dialog)
+            return
+
+        if kind == "mineru":
+            # MinerU 走 /api/v4 批量上传契约，不是 OpenAI 风格 layout_parsing
+            self._update_status(f"正在测试 {card['name']}（MinerU 上传接口）...")
+            self._test_mineru_card(card, api_key, endpoint or base_url, dialog)
+        elif kind == "paddle":
+            self._update_status(f"正在测试 {card['name']}（PaddleOCR-VL 任务接口）...")
+            self._test_paddle_card(card, api_key, endpoint or base_url, dialog)
+        elif kind == "somark":
+            self._update_status(f"正在测试 {card['name']}（SoMark 额度接口）...")
+            self._test_somark_card(card, api_key, endpoint or base_url, dialog)
+        elif kind == "unisound":
+            # 云知声 u2-ocr：上传 → 建任务 → 轮询，不是同步 layout_parsing
+            self._update_status(f"正在测试 {card['name']}（云知声异步文档解析接口）...")
+            self._test_unisound_async_card(
+                card, api_key, endpoint or base_url, model_id, dialog)
+        elif kind == "openai_chat":
             self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
             self._test_openai_vision_card(
-                card, api_key, endpoint, model_id or extra.get("model")
-                or "xoppaddleocrv16", dialog, "讯飞 MaaS")
-        elif is_visual:
-            if not base_url:
-                self._show_missing_base(card, dialog, "视觉模型 Base URL")
+                card, api_key, endpoint, model_id or extra.get("model"), dialog,
+                "讯飞 MaaS" if card_id == "xf-ocr" else "")
+        elif kind == "layout_parsing":
+            # 只有显式声明该协议的卡才走同步探针（历史遗留）
+            if not endpoint:
+                self._show_missing_base(card, dialog, "layout_parsing 端点")
                 return
-            if _is_unisound_async_endpoint(base_url, card):
-                # 云知声 u2-ocr：上传 → 建任务 → 轮询，不是同步 layout_parsing
-                self._update_status(
-                    f"正在测试 {card['name']}（云知声异步文档解析接口）...")
-                self._test_unisound_async_card(
-                    card, api_key, base_url, model_id, dialog)
-            elif _normalize_url(base_url).endswith("/chat/completions"):
-                # 自定义 OpenAI 兼容视觉卡：不能用 layout_parsing 探针
-                self._update_status(f"正在测试 {card['name']}（chat/completions 接口）...")
-                self._test_openai_vision_card(
-                    card, api_key, _normalize_url(base_url), model_id, dialog, "")
-            else:
-                self._update_status(f"正在测试 {card['name']}（OCR 接口）...")
-                self._test_visual_card(card, api_key, base_url, model_id, dialog)
-        else:
+            self._update_status(f"正在测试 {card['name']}（layout_parsing 接口）...")
+            self._test_visual_card(card, api_key, endpoint, model_id, dialog)
+        elif not is_visual:
             if not base_url:
                 self._show_missing_base(card, dialog, "文本模型 Base URL")
                 return
             self._update_status(f"正在测试 {card['name']} ...")
             self._test_text_card(card, api_key, base_url, model_id, dialog)
+        else:
+            self._show_unknown_protocol(card, note, dialog)
 
     def _show_missing_base(self, card, dialog, what):
         """缺 Base URL 时立刻给出可执行提示，不发请求（避免 Invalid URL 误报网络故障）。"""
@@ -10459,6 +10558,143 @@ class BatchOCRGUI:
         ])
         self._show_test_result(False, card.get("name") or card.get("id", "模型"),
                                detail, dialog)
+
+    def _show_unknown_protocol(self, card, note, dialog):
+        """判不出协议：不发请求，直接教用户补字段（避免又拿 layout_parsing 去试）。"""
+        detail = "\n".join([
+            "❌ 无法判定这张卡的接口协议，未发任何请求",
+            f"   {note}" if note else "   → 卡片缺少可识别的地址或引擎绑定",
+            "   → 打开「编辑模型」把 Base URL 填完整（形如 https://host/v1）",
+            "   → 或在该卡 extra.api_protocol 显式声明："
+            "doc_async / openai_chat / layout_parsing",
+        ])
+        self._show_test_result(False, card.get("name") or card.get("id", "模型"),
+                               detail, dialog)
+
+    def _test_orchestrator_card(self, card, dialog):
+        """编排层没有自己的端点：只列池内引擎与协议，不发任何请求。"""
+        from core.engine_lanes import card_api_protocol, card_has_adapter
+
+        lanes = _auto_lane_order()
+        lines = [f"🔍 {card['name']} 连接测试（编排层，不发请求）", ""]
+        lines.append("自动分发卡本身没有端点：按书把任务分给下列引擎。")
+        if not lanes:
+            lines.append("❌ lane_order 为空：自动分发没有可用的云端引擎")
+        ok = bool(lanes)
+        for cid in lanes:
+            found = self._find_card(cid, "visual") or {}
+            proto = card_api_protocol(found) if found else "unknown"
+            has_adapter = card_has_adapter(cid, found)
+            good = bool(found) and proto == "doc_async" and has_adapter
+            lines.append(f"{'✅' if good else '⚠'} {found.get('name') or cid}")
+            lines.append(f"     协议={proto} · 适配器={'有' if has_adapter else '无'}")
+            if proto != "doc_async":
+                lines.append("     → 不是文档级引擎，启动时会被忽略，建议从分发池移除")
+        self._show_test_result(ok, card['name'], "\n".join(lines), dialog)
+
+    def _test_paddle_card(self, card, api_key, base_url, dialog):
+        """PaddleOCR-VL：GET 一个不存在的 jobId 验鉴权，零解析额度。
+
+        实测契约：有效 Key → ``404 + code=11001``（jobId 不存在，属预期）；
+        无效 Key → ``401 Unauthorized``。比「提交一页 PDF 再放弃」省额度，
+        也不占云端排队位。
+        """
+        def _run():
+            import requests as _req
+            from core.engine_lanes import card_has_adapter
+
+            root = _normalize_url(base_url).rstrip("/")
+            probe = f"{root}/probe-not-exist"
+            lines = [f"🔍 {card['name']} 连接测试（PaddleOCR-VL 任务接口）", ""]
+            lines.append(f"   端点: {probe}")
+            lines.append(f"   模型: {card.get('model_id') or '（卡片未填）'}")
+            if not card_has_adapter(card.get("id"), card):
+                lines.append("   ⚠ 这张卡没有引擎适配器，测试通过也不能用于识别")
+            if not root:
+                self.root.after(0, lambda: self._show_test_result(
+                    False, card['name'], "❌ 未配置 Base URL", dialog))
+                return
+            ok = False
+            try:
+                resp = _req.get(
+                    probe, headers={"Authorization": f"bearer {api_key}"},
+                    timeout=20, proxies={"http": None, "https": None})
+                code = resp.status_code
+                try:
+                    body = resp.json() if resp.text else {}
+                except ValueError:
+                    body = {}
+                biz = body.get("code") if isinstance(body, dict) else None
+                if code == 401:
+                    lines.append("❌ 鉴权失败（HTTP 401）：Key 无效或已过期")
+                elif code == 403:
+                    lines.append("❌ 无权限（HTTP 403）")
+                elif code == 404 and biz in (11001, "11001"):
+                    lines.append("✅ 鉴权通过、服务可达（假 jobId 返回 11001，属预期）")
+                    lines.append("   → 该探针不消耗解析额度")
+                    ok = True
+                elif code == 404:
+                    lines.append("✅ 端点可达（HTTP 404，但没返回 11001）")
+                    lines.append(f"   详情: {str(resp.text)[:160]}")
+                    ok = True
+                else:
+                    lines.append(f"⚠ 返回 HTTP {code}，未按预期响应")
+                    lines.append(f"   详情: {str(resp.text)[:200]}")
+            except Exception as exc:  # noqa: BLE001 — 探针失败只回报，不连坐
+                lines.append(f"❌ 网络异常: {exc}")
+                lines.append("   → 检查代理/VPN/网络")
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_somark_card(self, card, api_key, base_url, dialog):
+        """SoMark：POST /usage 验 Key 并读剩余页数，零额度消耗。
+
+        该接口只认**表单** ``api_key``（不读 Bearer，JSON body 会报
+        ``body.api_key: Field required``）。实测：有效 → ``code=0`` + 剩余页数，
+        无效 → ``code=1107``。
+        """
+        def _run():
+            import requests as _req
+            from core.engine_lanes import card_has_adapter
+
+            url = _api_root(base_url).rstrip("/") + "/usage"
+            lines = [f"🔍 {card['name']} 连接测试（SoMark 额度接口）", ""]
+            lines.append(f"   端点: {url}")
+            if not card_has_adapter(card.get("id"), card):
+                lines.append("   ⚠ 这张卡没有引擎适配器，测试通过也不能用于识别")
+            ok = False
+            try:
+                resp = _req.post(url, data={"api_key": api_key}, timeout=20,
+                                 proxies={"http": None, "https": None})
+                code = resp.status_code
+                try:
+                    body = resp.json() if resp.text else {}
+                except ValueError:
+                    body = {}
+                biz = body.get("code") if isinstance(body, dict) else None
+                if code == 200 and biz in (0, "0"):
+                    data = (body.get("data") or {}) if isinstance(body, dict) else {}
+                    lines.append("✅ 鉴权通过（该探针不消耗解析额度）")
+                    lines.append(f"   剩余付费页: {data.get('remaining_paid_pages')}")
+                    lines.append(f"   今日免费剩余: {data.get('remaining_free_pages_today')}")
+                    ok = True
+                elif biz in (1107, "1107"):
+                    lines.append("❌ Key 无效（1107）：去控制台重新生成")
+                elif code == 422:
+                    lines.append("⚠ 请求格式变了（HTTP 422）：/usage 可能改了参数名")
+                    lines.append(f"   详情: {str(resp.text)[:200]}")
+                else:
+                    lines.append(f"⚠ 返回 HTTP {code}，未按预期响应")
+                    lines.append(f"   详情: {str(resp.text)[:200]}")
+            except Exception as exc:  # noqa: BLE001 — 探针失败只回报，不连坐
+                lines.append(f"❌ 网络异常: {exc}")
+                lines.append("   → 检查代理/VPN/网络")
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _test_text_card(self, card, api_key, base_url, model_id, dialog):
         sdk_base = _api_root(base_url)
