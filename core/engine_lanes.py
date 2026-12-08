@@ -594,6 +594,84 @@ def card_has_adapter(card_id: str, card=None) -> bool:
     return card_engine_id(card) in ADAPTER_ENGINES
 
 
+# ── 卡片接口协议（单一事实源）───────────────────────────────────────────
+# 「协议」= 调用形态，既不是 URL 也不是模型名：
+#   orchestrator   编排层，无自有端点（auto-ocr）
+#   local          本地进程，无网络鉴权
+#   doc_async      提交任务 → 轮询 → 下载结果（MinerU / PaddleOCR-VL / SoMark / 云知声）
+#   openai_chat    OpenAI 兼容 /chat/completions 多模态（逐页引擎）
+#   layout_parsing 同步 POST {base}/layout_parsing（历史遗留，需显式声明）
+#   unknown        判不出来 → 调用方提示补 extra.api_protocol
+# ★2026-12-08 之前 gui._do_test_connection 把「判不出来」兜底成 layout_parsing，
+#   把两张异步文档卡打成 405/404（PaddleOCR-VL / SoMark）。这里禁止再默认。
+PROTOCOLS = frozenset({
+    "orchestrator", "local", "doc_async", "openai_chat",
+    "layout_parsing", "unknown",
+})
+
+_BUILTIN_PROTOCOLS = {
+    "auto-ocr": "orchestrator",
+    "auto": "orchestrator",
+    "xiaomi-ocr": "local",
+    "rapid-ocr": "local",
+    "paddleocr": "local",
+    "mineru-ocr": "doc_async",
+    "u2-ocr": "doc_async",
+    "unisound": "doc_async",
+    "paddleocr-vl-1.6": "doc_async",
+    "somark-ocr": "doc_async",
+    "xf-ocr": "openai_chat",
+    "deepseek-ocr": "openai_chat",
+}
+
+# 这些主机的自建卡默认按「异步文档任务」对待：同步 layout_parsing 一定 404/405。
+_DOC_ASYNC_HOSTS = frozenset({"paddleocr.aistudio-app.com", "somark.cn", "mineru.net"})
+
+
+def url_host(url: Any) -> str:
+    """URL 主机名（小写、去尾点）；空串/非法地址返回空串。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        return (urlsplit(text).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def card_api_protocol(card: Any) -> str:
+    """判定卡片的接口协议，未知返回 ``unknown``（绝不兜底 layout_parsing）。
+
+    判定顺序：``extra.api_protocol`` 显式声明 → 内置卡 id → 引擎绑定 →
+    URL 形态。显式声明最高优先级，便于用户为自建卡指定。
+    """
+    if not isinstance(card, dict):
+        return "unknown"
+    extra = card.get("extra") or {}
+    declared = str(extra.get("api_protocol") or "").strip().lower()
+    if declared in PROTOCOLS and declared != "unknown":
+        return declared
+    if card.get("is_local"):
+        return "local"
+    cid = str(card.get("id") or "").strip()
+    if cid in _BUILTIN_PROTOCOLS:
+        return _BUILTIN_PROTOCOLS[cid]
+    engine = card_engine_id(card)
+    if engine in _BUILTIN_PROTOCOLS:
+        return _BUILTIN_PROTOCOLS[engine]
+    base = card.get("base_url") or extra.get("base_url") or ""
+    if is_unisound_endpoint(base):
+        return "doc_async"
+    host = url_host(base)
+    if host in _DOC_ASYNC_HOSTS or host.endswith(".somark.cn"):
+        return "doc_async"
+    if str(base).strip().rstrip("/").lower().endswith("/chat/completions"):
+        return "openai_chat"
+    return "unknown"
+
+
 def primary_card_problem(card_id: str, built_ids,
                          card: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
     """指定卡片能否当主引擎：``(问题类型, 说明)``，可解析时返回 ``("", "")``。
