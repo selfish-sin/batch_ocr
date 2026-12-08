@@ -120,6 +120,21 @@ class ConfigAuditTests(unittest.TestCase):
             items = hr.check_config(self._ctx(td, "ocr: [unclosed\n"))
         self.assertEqual([i.status for i in items], [hr.FAIL])
 
+    def test_paddle_vl_card_is_not_reported_retired(self):
+        """「paddleocr-vl-1.6」含「paddleocr」，子串匹配会把它误报成退役卡。"""
+        cfg = "slots:\n  ocr: paddleocr-vl-1.6\n"
+        cards = _cards(visual_cards=[{"id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL"}])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_config(self._ctx(td, cfg, cards))
+        self.assertFalse([i for i in items if "退役引擎" in i.name],
+                         "飞桨 VL 是 2026-12-01 上线的现行引擎，不能报退役")
+
+    def test_glm_card_is_reported_retired(self):
+        cards = _cards(visual_cards=[{"id": "glm-ocr", "name": "GLM"}])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_config(self._ctx(td, "slots: {}\n", cards))
+        self.assertTrue(any("退役引擎 glm-ocr" in i.name for i in items))
+
 
 class KeyAuditTests(unittest.TestCase):
     def test_plaintext_key_is_fail(self):

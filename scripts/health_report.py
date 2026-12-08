@@ -339,8 +339,11 @@ def check_config(ctx: Ctx) -> list[Item]:
             items.append(Item(group="", name="主引擎卡片", status=OK,
                               detail=f"{slot}（已启用）"))
 
-    for rid, card in card_map.items():
-        if any(r in rid.lower() for r in ("glm-ocr", "hunyuan-ocr", "vlm-ocr", "paddleocr-vl")):
+    # 已退役的卡片 id（精确匹配）。★不要用子串：「paddleocr-vl-1.6」含
+    # 「paddleocr」，子串匹配会把 2026-12-01 上线的飞桨 VL 卡误报成退役。
+    retired_card_ids = {"glm-ocr", "hunyuan-ocr", "vlm-ocr", "paddleocr"}
+    for rid in card_map:
+        if rid in retired_card_ids:
             items.append(Item(
                 group="", name=f"卡片池退役引擎 {rid}", status=WARN,
                 detail="该引擎不在现行链路，卡片留着只会让人误判",
