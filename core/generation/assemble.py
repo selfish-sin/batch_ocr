@@ -38,6 +38,13 @@ _SECTION_MAX_CHARS = 30
 _SECTION_MAX_PER_CHAPTER = 20
 _SECTION_MIN_COUNT = 2
 _SECTION_TRAILING_PUNCT = tuple("。！？；：，、,.;:!?…")
+# 页眉/页码行：`2 / 现象学和科学基础`、`第一章 不同的实在区域 / 3`、
+# `第一章 标题 11`。这类行独立成段且两侧是长正文，会被误当小节标题
+#（2026-12-08《胡塞尔》重出实测，目录里混进一堆页眉）。
+_SECTION_HEADER_RE = re.compile(
+    r"^\d{1,4}\s*[/／|｜]"
+    r"|[/／|｜]\s*\d{1,4}\s*$"
+    r"|^第[一二三四五六七八九十百零〇\d]{1,3}[章节].{0,24}\s\d{1,4}$")
 _SECTION_LEADING = ("#", ">", "-", "*", "|", "①", "②", "③", "④", "⑤",
                     "⑥", "⑦", "⑧", "⑨", "⑩")
 
@@ -79,6 +86,8 @@ def _promote_sections(chapters: list[dict], *,
             if text.startswith(_SECTION_LEADING):
                 continue
             if text.endswith(_SECTION_TRAILING_PUNCT):
+                continue
+            if _SECTION_HEADER_RE.search(text):
                 continue
             if re.fullmatch(r"[\d\s\.\-—]+", text):
                 continue

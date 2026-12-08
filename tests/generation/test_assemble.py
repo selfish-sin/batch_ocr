@@ -480,3 +480,28 @@ class ShellChapterReportTests(unittest.TestCase):
             "back_matter_start_hint": None, "front_matter_end_hint": None}
         r = assemble_blocks(pages, st, sections_enabled=False)
         self.assertEqual(r["shell_chapters"], [])
+
+
+class SectionHeaderExclusionTests(unittest.TestCase):
+    """页眉/页码行不得被提升为小节（2026-12-08《胡塞尔》重出回归）。"""
+
+    def _pages(self, extra_lines):
+        lines = ["开场正文段，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2,
+                 *extra_lines,
+                 "结尾正文段，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2]
+        return [{"page_num": 1, "content": "第一章 甲\n" + "\n".join(lines),
+                 "engine": "glm", "is_error": False}]
+
+    def test_header_lines_not_promoted(self):
+        pages = self._pages([
+            "2 / 现象学和科学基础",
+            "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2,
+            "第一章 不同的实在区域 / 3",
+            "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2,
+        ])
+        st = {"outline": [{"title": "第一章 甲", "level": 2, "page_hint": 1}],
+              "mode": "llm", "toc_pages": [], "loose_toc_pages": [],
+              "back_matter_start_hint": None, "front_matter_end_hint": None}
+        md = assemble_blocks(pages, st, sections_enabled=True)["chapters"][0]["md"]
+        assert "### 2 /" not in md
+        assert "### 第一章" not in md
