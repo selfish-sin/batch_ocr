@@ -9142,17 +9142,24 @@ class BatchOCRGUI:
                  "不写库、不改交付结论。配置落 model_cards.json，不写 config.yaml。",
             font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
             anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 5))
-        jev_on = False
-        for c in (self._judge_cards() or []):
-            if (isinstance(c, dict) and c.get("id") != "page-review"
-                    and c.get("type") != "page_review" and c.get("enabled")):
-                jev_on = True
-                break
+        judge_card = self._judge_card()
+        jev_on = judge_card is not None
+
+        def _card_model(c):
+            """生效卡实际用的模型名（ref 卡要解析后再取）。"""
+            if not isinstance(c, dict):
+                return ""
+            return str(self._resolve_card(c).get("model_id")
+                       or c.get("model_id") or "")
+
         rv_on = bool(card and card.get("enabled", False))
+        _jm, _rm = _card_model(judge_card), _card_model(card)
+        jev_desc = f"开（{_jm}）" if jev_on and _jm else ("开" if jev_on else "关")
+        rv_desc = f"开（{_rm}）" if rv_on and _rm else ("开" if rv_on else "关")
         tk.Label(
             body,
-            text=(f"当前生效：Jev 判分 {'开' if jev_on else '关'}"
-                  f" · 完结复核 {'开' if rv_on else '关'}"
+            text=(f"当前生效：Jev 判分 {jev_desc}"
+                  f" · 完结复核 {rv_desc}"
                   f"（改动下次批次生效）"),
             font=self._font(8), fg=T.INK_SOFT, bg=T.SURFACE,
             anchor="w", justify="left").pack(fill="x", padx=8, pady=(0, 3))
@@ -9165,7 +9172,9 @@ class BatchOCRGUI:
             return
         row = tk.Frame(body, bg=T.SURFACE)
         row.pack(fill="x", padx=8, pady=2)
-        enabled = tk.BooleanVar(value=bool(card.get("enabled", True)))
+        # 默认关与上面状态行、core 的 fail-closed 一致：缺 enabled 字段时
+        # 勾选框不能显示「已启用」而状态行写「关」。
+        enabled = tk.BooleanVar(value=bool(card.get("enabled", False)))
         tk.Checkbutton(
             row, text="启用", variable=enabled,
             command=lambda v=enabled: (
