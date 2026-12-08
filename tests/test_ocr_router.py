@@ -977,3 +977,30 @@ class DocumentLevelPrimaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestModelReasoningLeak:
+    """MinerU 空白页幻觉：英文自述必须判不合格（2026-12-08 全库 78 页）。"""
+
+    def test_real_hallucination_rejected(self):
+        from core.ocr_router import assess_ocr_quality
+        text = ("The Ground Truth image displays a single, solid horizontal line. "
+                "According to Rule 2 (UNDERSCORE & LINE RULES), this is a stylistic "
+                "or background line, not a placeholder underscore. Therefore, the OCR "
+                "result must ignore it. The provided OCR content is \"____\", which "
+                "consists of four underscores.")
+        ok, reason = assess_ocr_quality(text)
+        assert not ok and reason == "model_reasoning_leak"
+
+    def test_normal_english_page_ok(self):
+        from core.ocr_router import assess_ocr_quality
+        text = ("The present study examines the constitution of meaning in Husserl's "
+                "phenomenology. It argues that intentionality is not a relation between "
+                "two entities but a structural feature of conscious life.")
+        assert assess_ocr_quality(text)[0]
+
+    def test_chinese_page_with_phrase_not_leak(self):
+        from core.ocr_router import assess_ocr_quality
+        text = ("这一段讨论 The Ground Truth image 这个术语在中文语境中的译法，"
+                "并给出若干例句与解释，中文占绝对多数，不应被当成模型自述。")
+        assert assess_ocr_quality(text)[0]

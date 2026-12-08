@@ -22,6 +22,12 @@ _KNOWN_OCR_CHARS = re.compile(
     r"\uff00-\uffef]"
 )
 
+# 模型推理残留高特异句式：MinerU 对空白页会回一段英文自述（2026-12-08 全库
+# 78 页 / 32 本）。只认这几句，避免把正常英文正文误判。
+_MODEL_LEAK_RE = re.compile(
+    r"(?i)(The Ground Truth image|UNDERSCORE\s*&\s*LINE RULES|"
+    r"OCR result must ignore|stylistic lines must be ignored)")
+
 # 「复读机」页：自回归 VL 模型退化，同一小段在单页里重复几十上百次，有时还带
 # 一个递增编号（「（105）试管体表面…（106）试管体表面…」）。这类页字符全合法、
 # 既有门槛（替换符/单字符刷屏/冷僻符号）一条都不触发，于是当正常页入库，成品里
@@ -105,6 +111,13 @@ def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
     body = "".join(text.split())  # 只看内容字符，空白不计
     if len(body) < 6:
         return True, ""  # 太短的页不判（章题页/插图页/扉页合法）
+    # 模型推理残留：MinerU 对空白页会回一段英文自述（2026-12-08 全库 78 页 /
+    # 32 本）。只在高特异句式 + 中文极少 + 英文主导时判，不误伤正常英文页。
+    if _MODEL_LEAK_RE.search(text):
+        zh = len(re.findall(r"[\u4e00-\u9fff]", body))
+        letters = len(re.findall(r"[A-Za-z]", body))
+        if zh / len(body) < 0.02 and letters / len(body) > 0.6:
+            return False, "model_reasoning_leak"
     top_char, top_count = Counter(body).most_common(1)[0]
     if top_count / len(body) > 0.6:
         return False, f"repeated_char:{top_char!r}"

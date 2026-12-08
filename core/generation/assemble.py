@@ -45,6 +45,8 @@ _SECTION_HEADER_RE = re.compile(
     r"^\d{1,4}\s*[/／|｜]"
     r"|[/／|｜]\s*\d{1,4}\s*$"
     r"|^第[一二三四五六七八九十百零〇\d]{1,3}[章节].{0,24}\s\d{1,4}$")
+# 篇标题（上篇/中篇/下篇/第X篇）本身可以没有正文，不算空壳章。
+_PART_TITLE_RE = re.compile(r"^(?:上|中|下)篇|^第[一二三四五六七八九十百零〇\d]{1,3}篇")
 _SECTION_LEADING = ("#", ">", "-", "*", "|", "①", "②", "③", "④", "⑤",
                     "⑥", "⑦", "⑧", "⑨", "⑩")
 
@@ -375,7 +377,9 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
     # 空壳章护栏：只报告不阻断（合法短章不能误伤），供交付报告/GUI 可见。
     shell = [{"title": c.get("title") or "", "chars": int(c.get("chars") or 0)}
              for c in chapters
-             if not c.get("front_matter") and int(c.get("chars") or 0) < 100]
+             if not c.get("front_matter")
+             and not _PART_TITLE_RE.match(c.get("title") or "")
+             and int(c.get("chars") or 0) < 100]
     has_huge = any(int(c.get("chars") or 0) > 30000 for c in chapters)
     shell_chapters = shell if (shell and has_huge) else []
 
