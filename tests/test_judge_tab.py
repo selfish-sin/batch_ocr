@@ -173,6 +173,22 @@ def test_decision_tab_exposes_jev_controls(tmp_path, monkeypatch):
         saved_review = next(c for c in saved["judge_cards"]
                             if c.get("id") == "page-review")
         assert saved_review["model_id"] == "pool-vlm"
+
+        # 开关真实生效（2026-12-08）：GUI 勾选写 model_cards.json，
+        # core 读同一份卡片——不能只改界面不落文件（历史假按钮）。
+        from core.jev_sampling import judge_config
+        from core.page_review import review_settings
+        for card in list(app.cards["judge_cards"]):
+            if (card.get("id") != "page-review"
+                    and card.get("type") != "page_review"):
+                app._toggle_judge(card, tk.BooleanVar(value=False))
+        app._toggle_judge(app._review_card(), tk.BooleanVar(value=False))
+        saved = json.loads(cards_path.read_text(encoding="utf-8"))
+        assert judge_config({}, cards=saved)["enabled"] is False
+        assert review_settings({}, cards=saved)["enabled"] is False
+        app._toggle_judge(app._review_card(), tk.BooleanVar(value=True))
+        saved = json.loads(cards_path.read_text(encoding="utf-8"))
+        assert review_settings({}, cards=saved)["enabled"] is True
     finally:
         root.destroy()
 
