@@ -7550,6 +7550,10 @@ class BatchOCRGUI:
                     current_extra = current.setdefault("extra", {})
                     for extra_key, extra_value in value.items():
                         current_extra.setdefault(extra_key, extra_value)
+                elif key == "enabled":
+                    # 老配置没有 enabled 字段 = 旧版「默认启用」语义：
+                    # 不能因模板新默认 False 就把用户已有的卡静默关掉。
+                    current.setdefault(key, True)
                 else:
                     current.setdefault(key, value)
 
