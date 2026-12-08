@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "验收口径：可测性、不联网单测、既有行为不回归。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对探针失败分支是否沿用既有 error_type 与降级约定，而不是新增一套。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "核对是否与坑点 82（卡片≠引擎、Key 只进 .env）一致，且新增坑点条目描述准确。"}
+{"file": "CONTEXT.md", "reason": "核对改动后 CONTEXT.md 的行号引用与功能描述是否与代码一致。"}

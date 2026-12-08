@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "协议判定/探针失败必须归到既有 error_type 口径（auth_error / quota_error / network_error），不得裸抛或静默吞。"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "协议判定要单点定义并复用，不能在 gui.py 与 adapter 里各写一套；动手前先查是否已有等价实现。"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "确认新增函数应落在 core/engine_lanes.py 与 scripts/，不新建平行模块。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点 82 已记录「卡片存在 ≠ 引擎可用」与各引擎真实契约；本次是其延续，避免重复踩坑与自相矛盾。"}
+{"file": "CONTEXT.md", "reason": "权威说明：gui.py 连接测试、core/ocr_judge.py、core/engine_lanes.py、scripts/health_report.py 的现有职责与行号。"}
