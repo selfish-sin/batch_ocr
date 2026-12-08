@@ -1,0 +1,4 @@
+{"file": "CONTEXT.md", "reason": "结构层与缓存契约：quality_gate、outline 缓存 key、assemble 切章流程。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "结构质量验收：章体量、命中率、导航完整性。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点 23/83：质量门保守判据与畸形内容的处理经验。"}
+{"file": ".trellis/tasks/12-08-doc-generation-quality-hardening/research/audit-findings.md", "reason": "F1/F2/F3 的规模证据与根因锚点（9 本锚点全同、36 本重复过半、198 本平铺）。"}

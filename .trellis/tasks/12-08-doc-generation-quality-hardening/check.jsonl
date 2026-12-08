@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "逐项核对验收口径是否达标：字符守恒、链接、epubcheck、结构基线。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对新判据失败时是否按既有降级链处理、是否静默吞错。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "核对 DB 清理是否先备份、只动目标行、走受控写。"}
+{"file": ".trellis/tasks/12-08-doc-generation-quality-hardening/research/audit-findings.md", "reason": "验收基线：改前规模数字，复扫后逐项对比。"}
+{"file": "CONTEXT.md", "reason": "核对缓存版本、结构层契约与仓库约定是否一致。"}

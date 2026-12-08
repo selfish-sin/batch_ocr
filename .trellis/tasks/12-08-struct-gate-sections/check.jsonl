@@ -1,0 +1,3 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对结构质量验收项是否覆盖：不再空壳章、导航层次、命中率。"}
+{"file": ".trellis/tasks/12-08-doc-generation-quality-hardening/research/audit-findings.md", "reason": "核对新判据是否精确对应 F1/F2/F3，且阈值不误杀合法书。"}
+{"file": "CONTEXT.md", "reason": "核对缓存复核逻辑是否破坏既有缓存契约。"}

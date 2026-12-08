@@ -1,0 +1,7 @@
+{"file": "CONTEXT.md", "reason": "项目权威说明：识别→清洗→结构→交付全链路、缓存与质量门口径。所有子任务改前必读。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "成品质量验收口径：字符守恒、链接完整、epubcheck 硬门、结构基线。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误类型与降级链：质量门不通过如何降级、不拖垮整批。"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "DB 写入约定：清污染页必须走受控写、先备份、只动目标行。"}
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "删除/归档纪律：成品与 DB 只做可恢复备份，禁止静默删除。"}
+{"file": ".trellis/tasks/12-08-doc-generation-quality-hardening/research/audit-findings.md", "reason": "全量体检结论：96 本空壳章、198 本平铺目录、314 本无作者、8 本 JSON 残渣的规模与根因锚点。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点 23/83/98：质量门保守判据、畸形 XHTML、MinerU 空白页幻觉；避免重踩。"}

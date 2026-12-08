@@ -1,0 +1,33 @@
+{
+  "id": "doc-generation-quality-hardening",
+  "name": "doc-generation-quality-hardening",
+  "title": "文档生成全链路质量治理",
+  "description": "全量体检生成链路（结构层/清洗层/元数据/EPUB交付），修机制并重出问题书；用户要求每个环节做到极致",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P0",
+  "creator": "dev",
+  "assignee": "dev",
+  "createdAt": "2026-12-08",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "12-08-struct-gate-sections",
+    "12-08-cleaning-metadata",
+    "12-08-footnote-pipeline",
+    "12-08-reoutput-cleanup",
+    "12-07-epub-toc-hallucination-guard",
+    "12-08-review-chain"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

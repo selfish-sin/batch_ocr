@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "验收口径：字符守恒、链接完整、epubcheck 0错0警、抽样核对。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对质量门不通过时的降级行为是否符合既有错误/回退约定。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "核对是否复用坑点 23/83/98 的既有教训，避免判据误杀与结构分叉。"}
+{"file": "CONTEXT.md", "reason": "核对成品布局、文档级链路与仓库约定是否与权威说明一致。"}

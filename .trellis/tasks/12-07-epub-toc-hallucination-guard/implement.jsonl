@@ -1,0 +1,5 @@
+{"file": "CONTEXT.md", "reason": "项目权威说明：OCR→交付数据流、文档级引擎、EPUB 链路与坑点索引；改质量门与成品前必读。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误类型与降级链：质量门不通过页如何留给逐页兜底，判据命中后的行为口径。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "质量验收口径：字符守恒、链接完整、epubcheck 硬门。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点 23/83/98：质量门保守判据、畸形 XHTML、MinerU 空白页幻觉；避免重踩。"}
+{"file": ".trellis/tasks/archive/2026-12/12-07-epub-quality-fix/research/diagnosis-evidence.md", "reason": "上一轮查证证据：78 页污染样本、4 页空白判定、上一轮成品基线；判据回归与字符守恒的数据源。"}
