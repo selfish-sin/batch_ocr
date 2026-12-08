@@ -1,383 +1,270 @@
 {
   "schema_version": 1,
   "diagram_type": "architecture",
+  "layout": { "mode": "auto" },
   "meta": {
-    "title": "batch_ocr 架构总览",
+    "title": "batch_ocr 架构总览（含外部插件入口）",
     "locale": "zh-CN",
     "quality_profile": "showcase",
-    "viewBox": [
-      1380,
-      580
-    ],
+    "output": "docs/batch_ocr-architecture.html",
+    "repository": {
+      "url": "https://github.com/selfish-sin/batch_ocr.git",
+      "revision": "d226ce3db92a1923bebb3ccd13c2c9bd31e06a76",
+      "link_mode": "web"
+    },
     "views": [
       {
-        "id": "ocr-chain",
-        "label": "OCR 引擎链",
-        "focus": [
-          "entry",
-          "scanner",
-          "router",
-          "mineru",
-          "xiaomi",
-          "paddle",
-          "rapid",
-          "db"
-        ],
-        "note": "MinerU 云作主引擎整本解析，失败页回落本地逐页链"
+        "id": "main-journey",
+        "label": "主链路：导入 → 识别 → 出书",
+        "focus": ["gui", "scanner", "dispatch", "router", "cloud", "local", "db", "generation", "outputs", "validator"],
+        "note": "书级分派与账号闸门在识别段；done 页才进生成管线"
       },
       {
-        "id": "generation",
-        "label": "生成管线",
-        "focus": [
-          "db",
-          "pipeline",
-          "llmcascade",
-          "epubcheck",
-          "outputs"
-        ],
-        "note": "六阶段生成、LLM 级联质检门与四绿硬交付线"
+        "id": "plugin-entry",
+        "label": "插件入口：8003 与本地 Skill",
+        "focus": ["plugin", "api", "router", "cloud"],
+        "note": "codexx 仅见 server.py 注释约定；u1-ocr-parser-pro 为本地安装、未纳入 git"
+      },
+      {
+        "id": "decision-delivery",
+        "label": "决策开关与硬交付线",
+        "focus": ["config", "decision", "generation", "outputs", "validator"],
+        "note": "卡片 enabled 单源；四绿不达标只标需复核，不假装成品"
       }
     ]
   },
   "components": [
     {
-      "id": "entry",
+      "id": "plugin",
+      "type": "external",
+      "label": "外部插件 / 本地 Skill",
+      "sublabel": "u1-ocr-parser-pro · codexx 8003 约定",
+      "tag": "本地安装，未纳入 git",
+      "explanation": "u1-ocr-parser-pro 由 skill.unisound.com 安装（v1.0.3，仓库 .gitignore 排除），以独立 CLI 脚本走云知声异步解析；codexx plugin JSON 只在 server.py 注释里约定端口 8003，协议与调用方不在仓库内。",
+      "sources": [{ "path": "server.py", "line": 4, "end_line": 4 }]
+    },
+    {
+      "id": "gui",
       "type": "frontend",
-      "label": "入口 GUI / CLI",
+      "label": "GUI / CLI 入口",
       "sublabel": "gui.py · main.py",
-      "pos": [
-        40,
-        24
-      ],
-      "size": [
-        180,
-        72
+      "sources": [
+        { "path": "gui.py", "line": 1522, "end_line": 1522 },
+        { "path": "main.py", "line": 3935, "end_line": 3935 }
       ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "FastAPI 任务服务",
+      "sublabel": "server.py · 127.0.0.1:8003",
+      "tag": "异步任务薄壳",
+      "explanation": "对外暴露 /api/health、POST /api/jobs、查询与结果端点；内存保存任务状态，直接调用 run_workflow，不是项目内插件框架。",
+      "sources": [
+        { "path": "server.py", "line": 40, "end_line": 40 },
+        { "path": "server.py", "line": 80, "end_line": 80 },
+        { "path": "server.py", "line": 207, "end_line": 207 }
+      ]
+    },
+    {
+      "id": "config",
+      "type": "database",
+      "label": "卡片与配置",
+      "sublabel": "model_cards.json · config.yaml · .env",
+      "tag": "Key 只进 .env",
+      "sources": [{ "path": "core/generation/providers.py", "line": 643, "end_line": 660 }]
     },
     {
       "id": "scanner",
       "type": "backend",
-      "label": "scanner",
-      "sublabel": "输入扫描 · 多路径 \\| 分隔",
-      "pos": [
-        290,
-        24
-      ],
-      "size": [
-        190,
-        72
+      "label": "输入扫描",
+      "sublabel": "core/scanner.py",
+      "sources": [{ "path": "core/scanner.py", "line": 19, "end_line": 19 }]
+    },
+    {
+      "id": "dispatch",
+      "type": "backend",
+      "label": "书级分派 / 多 lane",
+      "sublabel": "main.run_auto_lanes · AutoBookQueue",
+      "tag": "lane_order 唯一生效源",
+      "explanation": "auto-ocr 不绑定具体引擎：每条 lane 一次跑完一本再领下一本；>300 页的书优先给文档级云；只有 0 产出才换下一家。",
+      "sources": [
+        { "path": "main.py", "line": 2821, "end_line": 2821 },
+        { "path": "core/engine_lanes.py", "line": 767, "end_line": 767 }
+      ]
+    },
+    {
+      "id": "gate",
+      "type": "security",
+      "label": "账号闸门 + 提交账本",
+      "sublabel": "account_gate · ocr_submissions",
+      "tag": "容量默认 1",
+      "explanation": "按「引擎+账号」建进程级信号量，包住提交→轮询→下载；提交前先落账本，重启后按账本只取结果不重传。",
+      "sources": [
+        { "path": "core/account_gate.py", "line": 107, "end_line": 107 },
+        { "path": "core/database.py", "line": 919, "end_line": 919 }
       ]
     },
     {
       "id": "router",
       "type": "backend",
-      "label": "OCREngineRouter",
-      "sublabel": "主引擎 / 兜底链编排",
-      "pos": [
-        600,
-        12
-      ],
-      "size": [
-        210,
-        140
-      ],
-      "tag": "质量门 · 熔断"
+      "label": "OCR 路由 + 质量门",
+      "sublabel": "OCREngineRouter · 熔断/兜底",
+      "sources": [
+        { "path": "core/ocr_router.py", "line": 186, "end_line": 186 },
+        { "path": "core/ocr_router.py", "line": 95, "end_line": 95 }
+      ]
+    },
+    {
+      "id": "cloud",
+      "type": "cloud",
+      "label": "云端文档级引擎",
+      "sublabel": "MinerU · PaddleOCR-VL · SoMark · 讯飞 · 云知声",
+      "tag": "按份/按页计费",
+      "sources": [
+        { "path": "core/extra_engines.py", "line": 96, "end_line": 96 },
+        { "path": "core/unisound_async_adapter.py", "line": 262, "end_line": 262 }
+      ]
+    },
+    {
+      "id": "local",
+      "type": "backend",
+      "label": "本地逐页兜底",
+      "sublabel": "Xiaomi-OCR-0 → RapidOCR",
+      "tag": "免 Key",
+      "sources": [{ "path": "core/ocr_router.py", "line": 186, "end_line": 186 }]
     },
     {
       "id": "db",
       "type": "database",
-      "label": "SQLite",
-      "sublabel": "WAL · 页记录 / 文件状态",
-      "pos": [
-        290,
-        180
-      ],
-      "size": [
-        190,
-        72
+      "label": "SQLite（WAL）",
+      "sublabel": "batch_ocr.db · 文件/页状态",
+      "sources": [
+        { "path": "core/database.py", "line": 20, "end_line": 20 },
+        { "path": "core/database.py", "line": 580, "end_line": 580 },
+        { "path": "core/database.py", "line": 1124, "end_line": 1124 }
       ]
     },
     {
-      "id": "mineru",
+      "id": "generation",
+      "type": "backend",
+      "label": "生成管线（六阶段）",
+      "sublabel": "collect → polish → evidence → LLM → assemble → render",
+      "sources": [{ "path": "core/generation/pipeline.py", "line": 137, "end_line": 137 }]
+    },
+    {
+      "id": "structllm",
       "type": "cloud",
-      "label": "MinerU 云",
-      "sublabel": "文档级主引擎 · 5000 份文件/天",
-      "pos": [
-        950,
-        26
-      ],
-      "size": [
-        180,
-        56
+      "label": "结构层 LLM 级联",
+      "sublabel": "load_struct_layers · 质检门 / outline 缓存",
+      "sources": [
+        { "path": "core/generation/providers.py", "line": 643, "end_line": 643 },
+        { "path": "core/generation/llm_structure.py", "line": 124, "end_line": 124 }
       ]
     },
     {
-      "id": "xiaomi",
-      "type": "backend",
-      "label": "Xiaomi-OCR-0",
-      "sublabel": "本地 llama.cpp · 兜底首选",
-      "pos": [
-        950,
-        118
-      ],
-      "size": [
-        180,
-        56
-      ],
-      "tag": "本地 GPU"
-    },
-    {
-      "id": "paddle",
-      "type": "backend",
-      "label": "PaddleOCR",
-      "sublabel": "常驻 worker · 懒启动",
-      "pos": [
-        950,
-        210
-      ],
-      "size": [
-        180,
-        56
-      ]
-    },
-    {
-      "id": "rapid",
-      "type": "backend",
-      "label": "RapidOCR",
-      "sublabel": "进程内 ONNX · 最后兜底",
-      "pos": [
-        950,
-        302
-      ],
-      "size": [
-        180,
-        56
-      ]
-    },
-    {
-      "id": "pipeline",
-      "type": "backend",
-      "label": "生成管线 pipeline",
-      "sublabel": "六阶段 · outline 缓存 6h TTL",
-      "pos": [
-        600,
-        330
-      ],
-      "size": [
-        230,
-        100
-      ]
-    },
-    {
-      "id": "llmcascade",
-      "type": "cloud",
-      "label": "LLM 多层级联",
-      "sublabel": "glm-5.2 → v4-flash → 纪元律动",
-      "pos": [
-        1160,
-        310
-      ],
-      "size": [
-        190,
-        84
+      "id": "decision",
+      "type": "security",
+      "label": "决策复核（卡片单源）",
+      "sublabel": "Jev 判分 · 完结复核",
+      "tag": "改动下次批次生效",
+      "explanation": "两张卡的 enabled 是唯一开关来源；GUI 原子写 model_cards.json，批次启动输出 [EVENT] jev_decision / page_review_decision。",
+      "sources": [
+        { "path": "core/jev_sampling.py", "line": 41, "end_line": 41 },
+        { "path": "core/page_review.py", "line": 88, "end_line": 88 },
+        { "path": "main.py", "line": 666, "end_line": 666 }
       ]
     },
     {
       "id": "outputs",
       "type": "database",
       "label": "成品输出",
-      "sublabel": "markdown / epub / txt",
-      "pos": [
-        600,
-        486
-      ],
-      "size": [
-        190,
-        72
+      "sublabel": "MD / TXT / EPUB3 · output/books",
+      "sources": [
+        { "path": "core/generation/render.py", "line": 82, "end_line": 82 },
+        { "path": "core/generation/pipeline.py", "line": 459, "end_line": 459 }
       ]
     },
     {
-      "id": "epubcheck",
+      "id": "validator",
       "type": "security",
-      "label": "epubcheck 硬交付线",
-      "sublabel": "0 错 0 警 · 四绿=pass",
-      "pos": [
-        976,
-        486
-      ],
-      "size": [
-        190,
-        72
+      "label": "硬交付线",
+      "sublabel": "epubcheck 0错0警 · 四绿=pass",
+      "sources": [
+        { "path": "core/epub_validator.py", "line": 42, "end_line": 42 },
+        { "path": "core/generation/assemble.py", "line": 439, "end_line": 439 }
       ]
     }
   ],
   "boundaries": [
     {
       "kind": "region",
-      "label": "云端 OCR（key 仅存 .env）",
-      "wraps": [
-        "mineru"
-      ],
-      "pad": 12
+      "label": "云端引擎（Key 仅存 .env）",
+      "wraps": ["cloud"],
+      "pad": 10
     },
     {
       "kind": "region",
-      "label": "本地兜底链（逐页 · 依次回落）",
-      "wraps": [
-        "xiaomi",
-        "paddle",
-        "rapid"
-      ],
-      "pad": 12
-    },
-    {
-      "kind": "region",
-      "label": "LLM 结构层",
-      "wraps": [
-        "llmcascade"
-      ],
-      "pad": 12
+      "label": "本地兜底（逐页）",
+      "wraps": ["local"],
+      "pad": 10
     }
   ],
   "connections": [
-    {
-      "id": "c-import",
-      "from": "entry",
-      "to": "scanner",
-      "label": "导入",
-      "variant": "emphasis"
-    },
-    {
-      "id": "c-dispatch",
-      "from": "scanner",
-      "to": "router",
-      "label": "派发识别"
-    },
-    {
-      "id": "c-register",
-      "from": "scanner",
-      "to": "db",
-      "label": "登记文件",
-      "labelAt": [
-        385,
-        136
-      ]
-    },
-    {
-      "id": "c-mineru",
-      "from": "router",
-      "to": "mineru",
-      "label": "整本上传解析",
-      "labelAt": [
-        845,
-        44
-      ]
-    },
-    {
-      "id": "c-xiaomi",
-      "from": "router",
-      "to": "xiaomi",
-      "label": "失败页回落",
-      "labelAt": [
-        845,
-        128
-      ]
-    },
-    {
-      "id": "c-paddle",
-      "from": "xiaomi",
-      "to": "paddle",
-      "variant": "dashed"
-    },
-    {
-      "id": "c-rapid",
-      "from": "paddle",
-      "to": "rapid",
-      "variant": "dashed"
-    },
-    {
-      "id": "c-writeback",
-      "from": "router",
-      "to": "db",
-      "label": "页记录回写",
-      "fromSide": "bottom"
-    },
-    {
-      "id": "c-collect",
-      "from": "db",
-      "to": "pipeline",
-      "label": "页记录"
-    },
-    {
-      "id": "c-cascade",
-      "from": "pipeline",
-      "to": "llmcascade",
-      "label": "结构恢复",
-      "labelAt": [
-        1136,
-        372
-      ]
-    },
-    {
-      "id": "c-epub",
-      "from": "pipeline",
-      "to": "epubcheck",
-      "label": "EPUB3",
-      "labelAt": [
-        923,
-        461
-      ],
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
-      "id": "c-render",
-      "from": "pipeline",
-      "to": "outputs",
-      "label": "MD/TXT/EPUB3",
-      "labelAt": [
-        715,
-        476
-      ],
-      "variant": "emphasis",
-      "fromSide": "bottom",
-      "toSide": "top"
-    },
-    {
-      "id": "c-verdict",
-      "from": "epubcheck",
-      "to": "outputs",
-      "label": "四绿=pass",
-      "variant": "security"
-    }
+    { "id": "plugin-to-api", "from": "plugin", "to": "api", "label": "8003 任务 API（约定，协议不在仓库）", "variant": "dashed" },
+    { "id": "gui-to-scanner", "from": "gui", "to": "scanner", "label": "导入书单", "variant": "emphasis" },
+    { "id": "api-to-dispatch", "from": "api", "to": "dispatch", "label": "POST /api/jobs → run_workflow", "variant": "dashed" },
+    { "id": "scanner-to-db", "from": "scanner", "to": "db", "label": "登记文件" },
+    { "id": "scanner-to-dispatch", "from": "scanner", "to": "dispatch", "label": "派发" },
+    { "id": "config-to-dispatch", "from": "config", "to": "dispatch", "label": "lane_order / 卡片" },
+    { "id": "dispatch-to-gate", "from": "dispatch", "to": "gate", "label": "账号级串行" },
+    { "id": "gate-to-cloud", "from": "gate", "to": "cloud", "label": "提交→轮询→下载" },
+    { "id": "dispatch-to-router", "from": "dispatch", "to": "router", "label": "逐页识别" },
+    { "id": "router-to-cloud", "from": "router", "to": "cloud", "label": "文档级解析" },
+    { "id": "router-to-local", "from": "router", "to": "local", "label": "失败页回落", "variant": "dashed" },
+    { "id": "cloud-to-db", "from": "cloud", "to": "db", "label": "页记录回写" },
+    { "id": "local-to-db", "from": "local", "to": "db", "label": "页记录回写" },
+    { "id": "db-to-generation", "from": "db", "to": "generation", "label": "done 页", "variant": "emphasis" },
+    { "id": "generation-to-structllm", "from": "generation", "to": "structllm", "label": "结构恢复（缓存优先）" },
+    { "id": "config-to-decision", "from": "config", "to": "decision", "label": "enabled 单源" },
+    { "id": "decision-to-generation", "from": "decision", "to": "generation", "label": "Jev / 复核（下次批次）", "variant": "dashed" },
+    { "id": "generation-to-outputs", "from": "generation", "to": "outputs", "label": "MD / TXT / EPUB3", "variant": "emphasis" },
+    { "id": "outputs-to-validator", "from": "outputs", "to": "validator", "label": "校验" },
+    { "id": "validator-to-outputs", "from": "validator", "to": "outputs", "label": "四绿=pass", "variant": "security" }
   ],
   "cards": [
     {
       "dot": "cyan",
-      "title": "OCR 引擎链",
+      "title": "入口与插件",
       "items": [
-        "主引擎 MinerU 云（文档级）：整本 PDF 上传解析，按页回填 markdown",
-        "单文件 ≤200MB 且 ≤200 页：超体积按体积二分重切，上传超时按体积自适应（120–1800s）",
-        "额度按文件份数计（5000 份/天），云端调用返回即落账；打满冷却到次日零点",
-        "失败页回落本地逐页链：xiaomi-ocr → paddleocr → rapid-ocr"
+        "GUI / CLI 是主入口；server.py 是 8003 端口的异步任务薄壳，直接调 run_workflow",
+        "codexx plugin JSON 只在 server.py:4 注释里约定，协议与调用方不在仓库，不能据此推断调用细节",
+        "u1-ocr-parser-pro 从 skill.unisound.com 安装 v1.0.3，被 .gitignore 排除；它以独立 CLI 走云知声异步解析，与 batch_ocr 适配器共用接口但互不调用"
       ]
     },
     {
       "dot": "emerald",
-      "title": "生成管线（六阶段）",
+      "title": "识别与调度",
       "items": [
-        "collect → page_polish → evidence → llm_structure → assemble → render",
-        "清洗唯一出口 clean_publish_markdown：云端 HTML 表格 → markdown 表格（R3.5，先于去标签）",
-        "确定性质量门不过带反馈重试 ≤2；outline 缓存正常永久有效、降级 6h TTL"
+        "auto-ocr 按 lane_order 在 MinerU → PaddleOCR-VL → SoMark → 讯飞之间按书分派，只有 0 产出才换下一家",
+        "账号闸门容量默认 1，覆盖提交→轮询→下载；提交先落 ocr_submissions 账本，重启后只取结果不重传",
+        "失败页：SoMark 前置救援 → Xiaomi-OCR-0 → RapidOCR → MinerU 后置；三层都救不回才标 error"
       ]
     },
     {
-      "dot": "rose",
-      "title": "硬交付线",
+      "dot": "violet",
+      "title": "生成与交付",
       "items": [
-        "四绿 = epubcheck 0错0警 + 守恒 ≥95% + structure_mode 有依据 + 识别完整",
-        "任一不达标标「需复核」，不假装成品；一个格式失败不连坐其他格式",
-        "LLM 全败兜底：引擎页标题切章 → 整本一章"
+        "六阶段管线 + 结构层 LLM 级联；确定性质检门不过带反馈重试 ≤2，outline 缓存命中零 LLM 调用",
+        "四绿 = epubcheck 0错0警 + 字符守恒 ≥95% + structure_mode 有依据 + 识别完整；任一不达标标「需复核」"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "决策开关",
+      "items": [
+        "Jev 判分与完结复核以 model_cards.json 的卡片 enabled 为唯一开关；GUI 原子写，避免子进程读到半截 JSON",
+        "无卡片时 CLI 回落 config.yaml；两者都没有则关闭（fail-closed）；改动下次批次生效"
       ]
     }
   ]
