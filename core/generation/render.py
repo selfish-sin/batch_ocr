@@ -85,6 +85,7 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
               images_dir: str | None = None, *,
               book_title: str | None = None,
               creator: str | None = None,
+              contributor: str | None = None,
               publisher: str | None = None,
               date: str | None = None) -> tuple[str, dict]:
     """把已切好的章打包为 EPUB3 + epubcheck 硬验收。
@@ -156,6 +157,7 @@ def pack_epub(chapters: list[dict], filename: str, output_dir: str,
     opf = _build_opf(book_id, book_title or filename, chapters, modified,
                      cover_path=cover_path, rights=options.rights,
                      image_names=sorted(images), creator=creator,
+                     contributor=contributor or None,
                      publisher=publisher or None, date=date or None,
                      mathml_flags=["<math" in x for x in chapter_xhtml])
     nav = _build_nav(chapters)

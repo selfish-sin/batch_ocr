@@ -54,6 +54,15 @@ def polish_page_blocks(page_blocks: list[dict]) -> list[dict]:
         p = dict(pb)
         if not p.get("is_error"):
             content = (p.get("content") or "").strip()
+            # PDF 附件/交换元数据页（Anna's Archive 末页那类）：英文说明 + JSON、
+            # 中文极少。整页剔除，否则会原样进正文并被当公式（2026-12-08 实测）。
+            if p.get("engine") == "pdf_text":
+                from core.text_utils import is_source_meta_page
+                if is_source_meta_page(content):
+                    p["content"] = ""
+                    p["char_count"] = 0
+                    polished.append(p)
+                    continue
             if not content:
                 words = p.get("words_json")
                 if words:

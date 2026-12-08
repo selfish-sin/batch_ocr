@@ -858,3 +858,22 @@ class DefinitionListStructureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOpfContributor:
+    def test_dc_contributor_written(self):
+        from core.epub_generator import _build_opf
+        ch = [{"title": "第一章", "md": "正文", "level": 1,
+               "front_matter": False, "sections": []}]
+        opf = _build_opf("urn:x", "书名", ch, "2026-01-01T00:00:00Z",
+                         creator="胡塞尔", contributor="李幼蒸")
+        assert "<dc:creator>胡塞尔</dc:creator>" in opf
+        assert "<dc:contributor>李幼蒸</dc:contributor>" in opf
+
+    def test_empty_contributor_not_written(self):
+        from core.epub_generator import _build_opf
+        ch = [{"title": "第一章", "md": "正文", "level": 1,
+               "front_matter": False, "sections": []}]
+        opf = _build_opf("urn:x", "书名", ch, "2026-01-01T00:00:00Z",
+                         creator="某人", contributor="")
+        assert "<dc:contributor>" not in opf

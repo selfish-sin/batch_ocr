@@ -33,7 +33,15 @@ _AUTHOR_LABEL = re.compile(
     r"(?:作\s*者|著\s*者|编\s*著\s*者?|(?<!副)主\s*编)\s*[:：]\s*([^\n，,。；;、|]{2,20})")
 _AUTHOR_LABEL_SECONDARY = re.compile(
     r"(?:副\s*主\s*编|译\s*者)\s*[:：]\s*([^\n，,。；;、|]{2,20})")
-_AUTHOR_SUFFIX = re.compile(r"^([\u4e00-\u9fff·]{2,12})\s*(?:著|编著|主编|编)\s*$")
+_AUTHOR_SUFFIX = re.compile(r"^([\u4e00-\u9fff·]{2,12})\s*(?:著|编著|主编)\s*$")
+# 单独「XXX 编」只在没有「著」可认时兜底（多为编著者，优先级低于作者）。
+_EDITOR_SUFFIX = re.compile(r"^([\u4e00-\u9fff·]{2,12})\s*编\s*$")
+# CIP 标准著录行：「现象学和科学基础/（德）胡塞尔（Husserl，E.）著；李幼蒸译」
+# 旧规则只认「作者：」「整行 XXX 著」，这类行整条漏掉，或把「李幼蒸 编」当作者。
+_CIP_AUTHOR_WITH_ALIAS = re.compile(
+    r"([\u4e00-\u9fff·]{2,12})\s*[（(][^）)]{0,40}[）)]\s*著")
+_CIP_AUTHOR = re.compile(r"([\u4e00-\u9fff·]{2,12})\s*著")
+_CIP_TRANSLATOR = re.compile(r"([\u4e00-\u9fff·]{2,12})\s*译(?!文|本|者|注|丛|稿)")
 _YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*年")
 _ISBN = re.compile(r"ISBN[\s:：-]*([0-9][0-9\-\s]{9,20})")
 # 明显不是人名的标签命中（「作者简介」这类标题）。
@@ -50,7 +58,8 @@ def extract_metadata(text: str) -> dict:
     返回 ``{author, publisher, year, isbn, source_lines}``。``source_lines``
     是参与判断的版权上下文行数，仅供排查「为什么没抽到」，不参与展示。
     """
-    meta = {"author": "", "publisher": "", "year": "", "isbn": "", "source_lines": 0}
+    meta = {"author": "", "publisher": "", "year": "", "isbn": "",
+            "contributor": "", "source_lines": 0}
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     if not lines:
         return meta
@@ -72,6 +81,23 @@ def extract_metadata(text: str) -> dict:
                 break
         if meta["author"]:
             break
+    # CIP 标准著录行优先于「XXX 编」：「书名/（德）胡塞尔（Husserl，E.）著；李幼蒸译」
+    # 旧顺序先命中「李幼蒸 编」会把编者当作者（2026-12-08 实测）。
+    if not meta["author"]:
+        for pattern in (_CIP_AUTHOR_WITH_ALIAS, _CIP_AUTHOR):
+            for line in lines:
+                if len(line) > 80:
+                    continue
+                match = pattern.search(line)
+                if not match:
+                    continue
+                value = _clean(match.group(1))
+                if (2 <= len(value) <= 12
+                        and not any(bad in value for bad in _BAD_AUTHOR)):
+                    meta["author"] = value
+                    break
+            if meta["author"]:
+                break
     if not meta["author"]:
         for line in lines:
             if len(line) > 40:
@@ -83,6 +109,30 @@ def extract_metadata(text: str) -> dict:
             if 2 <= len(value) <= 20 and not any(bad in value for bad in _BAD_AUTHOR):
                 meta["author"] = value
                 break
+    # 只有「XXX 编」时兜底（编著者）
+    if not meta["author"]:
+        for line in lines:
+            if len(line) > 40:
+                continue
+            match = _EDITOR_SUFFIX.match(line)
+            if not match:
+                continue
+            value = _clean(match.group(1))
+            if 2 <= len(value) <= 20 and not any(bad in value for bad in _BAD_AUTHOR):
+                meta["author"] = value
+                break
+    # 译者单独记 contributor（不冒充作者）
+    for line in lines:
+        if len(line) > 80:
+            continue
+        match = _CIP_TRANSLATOR.search(line)
+        if not match:
+            continue
+        value = _clean(match.group(1))
+        if (2 <= len(value) <= 12 and value != meta["author"]
+                and not any(bad in value for bad in _BAD_AUTHOR)):
+            meta["contributor"] = value
+            break
 
     # 出版社：先看版权行（跳过正文长句）；再看「整行只有 XX出版社」的独立行。
     for line in copyright_lines:

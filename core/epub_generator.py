@@ -879,6 +879,11 @@ def _math_to_mathml(span: str) -> str:
     global _MATHML_IMPORT_WARNED
     display = span.startswith("$$")
     latex = span[2:-2] if display else span[1:-1]
+    # OCR 把 JSON 的 \uXXXX 转义带进公式时，latex2mathml 会把 \u 当命令，
+    # 产出乱码 MathML（2026-12-08《胡塞尔 第4卷》147 个乱码 math）。
+    # 进入转换前先还原成真实字符；还原不了的保持原样交给降级分支。
+    from core.text_utils import decode_u_escapes
+    latex = decode_u_escapes(latex)
     tex = latex.strip()
     missing = tex.count("\\left") - tex.count("\\right")
     if missing > 0:
@@ -1053,6 +1058,7 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
                rights: str = "OCR 识别生成，仅供学习参考",
                image_names: list[str] | None = None,
                creator: str | None = None,
+               contributor: str | None = None,
                publisher: str | None = None,
                date: str | None = None,
                mathml_flags: list[bool] | None = None) -> str:
@@ -1120,6 +1126,8 @@ def _build_opf(book_id: str, title: str, chapters: list[dict],
     meta_extra = ""
     if creator:
         meta_extra = f'<dc:creator>{_xml_escape(creator)}</dc:creator>\n'
+    if contributor:
+        meta_extra += f'<dc:contributor>{_xml_escape(contributor)}</dc:contributor>\n'
     # 出版社 / 年份来自版权页抽取（core.generation.metadata），抽不到就不写，
     # 不用「未知」占位——阅读器书库里一屏「未知出版社」比空更难用。
     if publisher:

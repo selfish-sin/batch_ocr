@@ -471,6 +471,7 @@ def generate(output_dir: str, filename: str, pages: list,
                                          book_title=book_title,
                                          # 版权页作者比书名后缀可靠；两者都没有就留空
                                          creator=title_info["author"] or metadata["author"],
+                                         contributor=metadata.get("contributor") or None,
                                          publisher=metadata["publisher"],
                                          date=metadata["year"])
     report["cover"] = {"mode": cover_mode,

@@ -92,3 +92,23 @@ class OpfMetadataTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCipAuthor:
+    """CIP 著录行：作者与译者分开，译者不得冒充作者（2026-12-08《胡塞尔》回归）。"""
+
+    def test_cip_author_and_translator(self):
+        from core.generation.metadata import extract_metadata
+        text = ("现象学和科学基础/（德）胡塞尔（Husserl，E.）著；李幼蒸译．—北京：中国\n"
+                "人民大学出版社，2013.10\n"
+                "ISBN 978-7-300-18254-4\n"
+                "中国版本图书馆 CIP 数据核字（2013）第 246540 号")
+        meta = extract_metadata(text)
+        assert meta["author"] == "胡塞尔"
+        assert meta["contributor"] == "李幼蒸"
+
+    def test_plain_author_suffix_form(self):
+        from core.generation.metadata import extract_metadata
+        meta = extract_metadata("[斯洛文尼亚] 斯拉沃热·齐泽克 著\n吴静 译\n南京大学出版社 2019 年")
+        assert meta["author"] == "斯拉沃热·齐泽克"
+        assert meta["contributor"] == "吴静"
