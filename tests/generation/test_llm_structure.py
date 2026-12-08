@@ -4,9 +4,11 @@ import unittest
 
 from core.generation.evidence import collect_evidence
 from core.generation.llm_structure import (
+    anchor_spread_ok,
     extract_glm_headings,
     locate_title_in_pages,
     match_title_in_pages,
+    quality_gate,
     recover_structure,
 )
 
@@ -137,6 +139,60 @@ class TestNormLineCache(unittest.TestCase):
         self.assertEqual(locate_title_in_pages("第一章 绪论", pgs), (0, 0))
         # 缓存已就位后再定位，仍走同一命中逻辑
         self.assertEqual(locate_title_in_pages("第一章 绪论", pgs), (0, 0))
+
+
+class TestAnchorSpread(unittest.TestCase):
+    """锚点分散度：全锚同一页的坏大纲必须被拒（2026-12-08《胡塞尔》回归）。"""
+
+    def test_all_same_anchor_rejected(self):
+        outline = [{"title": f"第{i}卷 某书", "level": 1, "anchor_page": 1}
+                   for i in range(1, 9)]
+        ok, msg = anchor_spread_ok(outline)
+        self.assertFalse(ok)
+        self.assertIn("全部锚定", msg)
+
+    def test_half_duplicated_anchor_rejected(self):
+        anchors = [1, 1, 1, 2, 2, 2]
+        outline = [{"title": f"章{i}", "level": 2, "anchor_page": a}
+                   for i, a in enumerate(anchors)]
+        ok, msg = anchor_spread_ok(outline)
+        self.assertFalse(ok)
+        self.assertIn("过度集中", msg)
+
+    def test_well_spread_accepted(self):
+        outline = [{"title": f"章{i}", "level": 2, "anchor_page": i}
+                   for i in range(1, 6)]
+        self.assertEqual(anchor_spread_ok(outline), (True, ""))
+
+    def test_short_book_not_judged(self):
+        """少于 5 章不判：短文/组诗多章同页可能合法。"""
+        outline = [{"title": f"章{i}", "level": 2, "anchor_page": 1}
+                   for i in range(1, 5)]
+        self.assertEqual(anchor_spread_ok(outline), (True, ""))
+
+    def test_quality_gate_rejects_series_catalog(self):
+        """丛书总目被当本书目录：6 条全锚第 1 页，命中率 100% 也必须拒绝。"""
+        # 第 1 页是「丛书总目」，6 个分卷名都在这一页；正文页 2..7 才是各卷正文
+        series = "胡塞尔著作集\n" + "\n".join(
+            f"第{i}卷 某某研究" for i in range(1, 7))
+        pgs = [{"page_num": 1, "content": series, "engine": "pdf_text", "is_error": False}]
+        for i in range(1, 7):
+            pgs.append({"page_num": i + 1, "content": f"第{i}卷 某某研究\n正文内容。",
+                        "engine": "glm", "is_error": False})
+        outline = [{"title": f"第{i}卷 某某研究", "level": 1, "page_hint": None}
+                   for i in range(1, 7)]
+        gate = quality_gate(outline, {"meta": {}, "toc_pages": []}, pgs)
+        self.assertFalse(gate["ok"])
+        self.assertIn("全部锚定", gate["feedback"])
+
+    def test_quality_gate_accepts_normal_outline(self):
+        pgs = [{"page_num": i, "content": f"第{i}章 标题\n正文内容。",
+                "engine": "glm", "is_error": False} for i in range(1, 7)]
+        outline = [{"title": f"第{i}章 标题", "level": 2, "page_hint": None}
+                   for i in range(1, 7)]
+        gate = quality_gate(outline, {"meta": {}, "toc_pages": []}, pgs)
+        self.assertTrue(gate["ok"], gate["feedback"])
+        self.assertEqual([e["anchor_page"] for e in gate["outline"]], [1, 2, 3, 4, 5, 6])
 
 
 class TestRecoverStructure(unittest.TestCase):

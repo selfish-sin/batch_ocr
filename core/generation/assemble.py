@@ -30,6 +30,74 @@ CONSERVATION_RATIO = 0.95
 # 略高于 1，故阈值留到 1.10。
 CONSERVATION_RATIO_MAX = 1.10
 
+# 小节标题提升（规则法）：结构层只让 LLM 输出卷/章两级，章内小节靠 `###` 才能
+# 进 EPUB 二级目录（core.epub_generator._extract_sections）。这里从章内独立短段
+# 提升，避免改提示词导致 695 个 outline 缓存全失效。误判用「每章 ≥2 个才启用 +
+# 前后必须是正文长段」兜底。
+_SECTION_MAX_CHARS = 30
+_SECTION_MAX_PER_CHAPTER = 20
+_SECTION_MIN_COUNT = 2
+_SECTION_TRAILING_PUNCT = tuple("。！？；：，、,.;:!?…")
+_SECTION_LEADING = ("#", ">", "-", "*", "|", "①", "②", "③", "④", "⑤",
+                    "⑥", "⑦", "⑧", "⑨", "⑩")
+
+
+def _sections_enabled() -> bool:
+    """`generation.sections.enabled`，缺省开；读配置失败按开处理（可关闭的增强项）。"""
+    try:
+        import yaml
+        from core.runtime_paths import writable_root
+        cfg = yaml.safe_load((writable_root() / "config.yaml").read_text(
+            encoding="utf-8")) or {}
+        node = ((cfg.get("generation") or {}).get("sections") or {})
+        return bool(node.get("enabled", True))
+    except Exception:
+        return True
+
+
+def _promote_sections(chapters: list[dict], *,
+                      max_per_chapter: int = _SECTION_MAX_PER_CHAPTER,
+                      min_count: int = _SECTION_MIN_COUNT) -> None:
+    """把章内独立短行提升为 `### `，供 nav 二级目录使用。不改正文字符。
+
+    候选：单行、2~30 字、不以句末标点结尾、不以标题/列表/圈码开头、
+    与章标题不同、前后至少一侧是正文长行（≥50 字）。每章命中 <min_count
+    个则不改（防零星误判）。OCR 正文同页内是单换行，故按行判定。
+    """
+    for ch in chapters:
+        if ch.get("front_matter") or ch.get("level", 0) == 0:
+            continue
+        md = ch.get("md") or ""
+        if not md.strip():
+            continue
+        lines = md.split("\n")
+        picked: list[int] = []
+        for i, line in enumerate(lines):
+            text = line.strip()
+            if not (2 <= len(text) <= _SECTION_MAX_CHARS):
+                continue
+            if text.startswith(_SECTION_LEADING):
+                continue
+            if text.endswith(_SECTION_TRAILING_PUNCT):
+                continue
+            if re.fullmatch(r"[\d\s\.\-—]+", text):
+                continue
+            if text == (ch.get("title") or "").strip():
+                continue
+            prev = lines[i - 1].strip() if i > 0 else ""
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            long_prev, long_next = len(prev) >= 50, len(nxt) >= 50
+            if not (long_prev or long_next):
+                continue
+            if not (prev or nxt):
+                continue
+            picked.append(i)
+        if len(picked) < min_count:
+            continue
+        for i in picked[:max_per_chapter]:
+            lines[i] = "### " + lines[i].strip()
+        ch["md"] = "\n".join(lines)
+
 
 def _strip_consumed_heading(md: str, title: str) -> str:
     """切章锚点行已被用作章标题，从章内容里去掉，避免 h1+h2 双重渲染。
@@ -185,7 +253,8 @@ def _find_appendix_start(page_blocks: list[dict], structure: dict) -> int | None
     return None
 
 
-def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
+def assemble_blocks(page_blocks: list[dict], structure: dict,
+                    *, sections_enabled: bool | None = None) -> dict:
     """⑤ 切章 + 字数守恒。返回：
     {chapters, outline_final, conservation, mode, skipped_chapters}
     chapters: [{title, md, level, front_matter, start_page, chars}]
@@ -235,7 +304,7 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
                              "conserved_chars": len(_WARN_BLOCK_RE.sub("", whole))})
         return {"chapters": chapters, "outline_final": [], "conservation":
                 _conservation(page_blocks, chapters, skip_pages),
-                "mode": mode, "skipped_chapters": []}
+                "mode": mode, "skipped_chapters": [], "shell_chapters": []}
 
     # 首锚点是前置类标题（序/前言/导言…）→ 前置内容并入该章，不另造「前言」章
     merge_front = bool(
@@ -287,9 +356,24 @@ def assemble_blocks(page_blocks: list[dict], structure: dict) -> dict:
                              "chars": len(md),
                              "conserved_chars": len(_WARN_BLOCK_RE.sub("", md))})
 
+    # 小节标题提升（规则法）：只在切章后做，不动 chars/conserved_chars
+    #（守恒按切片口径算，加 `### ` 前缀不影响）。
+    if sections_enabled is None:
+        sections_enabled = _sections_enabled()
+    if sections_enabled:
+        _promote_sections(chapters)
+
+    # 空壳章护栏：只报告不阻断（合法短章不能误伤），供交付报告/GUI 可见。
+    shell = [{"title": c.get("title") or "", "chars": int(c.get("chars") or 0)}
+             for c in chapters
+             if not c.get("front_matter") and int(c.get("chars") or 0) < 100]
+    has_huge = any(int(c.get("chars") or 0) > 30000 for c in chapters)
+    shell_chapters = shell if (shell and has_huge) else []
+
     conservation = _conservation(page_blocks, chapters, skip_pages)
     return {"chapters": chapters, "outline_final": outline_final,
-            "conservation": conservation, "mode": mode, "skipped_chapters": []}
+            "conservation": conservation, "mode": mode, "skipped_chapters": [],
+            "shell_chapters": shell_chapters}
 
 
 def _conservation(page_blocks: list[dict], chapters: list[dict],

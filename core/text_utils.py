@@ -204,20 +204,29 @@ _TOC_HEADER_LOOSE_RE = re.compile(r"^#*\s*(?:目\s*录?\s*|CONTENTS)\s*$", re.I)
 _TOC_DOT_RE = re.compile(r"(?:\.{2,}|…{2,}|·{2,})")
 # 目录条目行：短内容 + 尾部页码（GLM 把印刷目录渲染成无点引线的「章名 页码」）
 _TOC_ENTRY_NUM_RE = re.compile(r"[\s\.·…．]?\d{1,4}$")
+# 丛书总目行：「* 第1卷 形式逻辑和先验逻辑」「——第3卷 …」。
+# 单页 ≥3 行即判总目页（见 is_toc_page_loose ④）。
+_VOLUME_LINE_RE = re.compile(
+    r"^[＊*·\-—\s]*第[一二三四五六七八九十百零〇\d]{1,3}卷\b")
 
 
 def is_toc_page_loose(content: str) -> bool:
-    """宽松目录页判定：三种强特征。
+    """宽松目录页判定：四种强特征。
 
     ① 目录头（含 OCR 打碎的「## 目」）
     ② 点引线行 ≥2
     ③ 目录续页：整页都是「短条目 + 尾部页码」且没有长正文句——
        GLM 常把印刷目录渲染成无点引线的「章名 页码」行，①②都抓不住，
        不加这条章锚点会落到目录页上（K3 温病学实跑踩过）
+    ④ 丛书总目：一页列 ≥3 个「第X卷」分卷（2026-12-08《胡塞尔著作集 第4卷》
+       实测：第 2 页是第1～8 卷总目，被 LLM 当成本书目录，8 章全锚到第 1 页）
     """
     lines = [l.strip() for l in (content or "").splitlines() if l.strip()]
     if not lines:
         return False
+    # ④ 先判：丛书总目页往往既无「目录」头也无点引线
+    if sum(1 for l in lines if _VOLUME_LINE_RE.match(l)) >= 3:
+        return True
     dot_lines = sum(1 for l in lines if _TOC_DOT_RE.search(l))
     has_header = any(_TOC_HEADER_LOOSE_RE.match(l) for l in lines)
     if has_header or dot_lines >= 2:

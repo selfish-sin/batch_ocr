@@ -43,6 +43,19 @@ class TestIsTocPageLoose(unittest.TestCase):
     def test_one_dot_line_not_enough(self):
         self.assertFalse(is_toc_page_loose("绪论 ...... 1\n普通正文段落普通正文段落"))
 
+    def test_series_catalog_page(self):
+        """丛书总目：一页 ≥3 个「第X卷」分卷（《胡塞尔著作集 第4卷》第 2 页）。"""
+        catalog = ("胡塞尔著作集\n"
+                   "* 第1卷 形式逻辑和先验逻辑\n"
+                   "* 第2卷 纯粹现象学通论\n"
+                   "——纯粹现象学和现象学哲学的观念 第1卷\n"
+                   "* 第3卷 现象学的构成研究\n"
+                   "* 第4卷 现象学和科学基础\n")
+        self.assertTrue(is_toc_page_loose(catalog))
+
+    def test_single_volume_line_not_toc(self):
+        self.assertFalse(is_toc_page_loose("第一卷 导论\n今天我们讨论意识的结构。"))
+
 
 class TestExpandTocRange(unittest.TestCase):
     def test_fills_small_gaps(self):

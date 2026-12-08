@@ -387,3 +387,96 @@ class EmptyPageBlocksGuardTests(unittest.TestCase):
         from core.generation.assemble import _slice_md
         with self.assertRaises(ValueError):
             _slice_md(book_a(), 99, 0, 99, 0, set())
+
+
+class SectionPromotionTests(unittest.TestCase):
+    """小节规则提升：章内独立短行 -> ###，供 nav 二级目录。"""
+
+    def _pages(self, extra_lines):
+        def pad(line):
+            return line * 2 if len(line) > 30 else line
+        lines = [
+            "开场正文第一段，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2,
+            *[pad(x) for x in extra_lines],
+            "结尾正文段，需要足够长才能作为上下文，重复填充以保证超过五十个字符。" * 2,
+        ]
+        return [{"page_num": 1, "content": "第一章 甲\n" + "\n".join(lines),
+                 "engine": "glm", "is_error": False}]
+
+    def _structure(self):
+        return {"outline": [{"title": "第一章 甲", "level": 2, "page_hint": 1}],
+                "mode": "llm", "toc_pages": [], "loose_toc_pages": [],
+                "back_matter_start_hint": None, "front_matter_end_hint": None}
+
+    def test_two_section_titles_promoted(self):
+        pages = self._pages([
+            "“自创生系统”",
+            "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+            "模因，无处不在的模因",
+            "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=True)
+        md = r["chapters"][0]["md"]
+        self.assertIn("### “自创生系统”", md)
+        self.assertIn("### 模因，无处不在的模因", md)
+
+    def test_single_candidate_not_promoted(self):
+        pages = self._pages([
+            "“只出现一次”",
+            "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=True)
+        self.assertNotIn("###", r["chapters"][0]["md"])
+
+    def test_switch_off_keeps_text(self):
+        pages = self._pages([
+            "“自创生系统”",
+            "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+            "模因，无处不在的模因",
+            "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=False)
+        self.assertNotIn("###", r["chapters"][0]["md"])
+
+    def test_body_sentence_with_punctuation_not_promoted(self):
+        pages = self._pages([
+            "这是一句普通正文，虽然很短。",
+            "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+            "还有一句普通正文，也很短。",
+            "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=True)
+        self.assertNotIn("###", r["chapters"][0]["md"])
+
+
+class ShellChapterReportTests(unittest.TestCase):
+    """空壳章护栏：只报告不阻断，供交付报告可见。"""
+
+    def test_shell_chapter_reported_when_huge_chapter_exists(self):
+        huge = "正文内容。" * 6000  # 30000 字
+        pages = [
+            {"page_num": 1, "content": "第一章 小\n短。", "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "第二章 大\n" + huge, "engine": "glm", "is_error": False},
+        ]
+        st = {"outline": [
+            {"title": "第一章 小", "level": 2, "page_hint": 1},
+            {"title": "第二章 大", "level": 2, "page_hint": 2},
+        ], "mode": "llm", "toc_pages": [], "loose_toc_pages": [],
+            "back_matter_start_hint": None, "front_matter_end_hint": None}
+        r = assemble_blocks(pages, st, sections_enabled=False)
+        self.assertEqual(len(r["shell_chapters"]), 1)
+        self.assertEqual(r["shell_chapters"][0]["title"], "第一章 小")
+
+    def test_no_shell_report_without_huge_chapter(self):
+        pages = [
+            {"page_num": 1, "content": "第一章 小\n短。", "engine": "glm", "is_error": False},
+            {"page_num": 2, "content": "第二章 中\n" + "正文内容。" * 100,
+             "engine": "glm", "is_error": False},
+        ]
+        st = {"outline": [
+            {"title": "第一章 小", "level": 2, "page_hint": 1},
+            {"title": "第二章 中", "level": 2, "page_hint": 2},
+        ], "mode": "llm", "toc_pages": [], "loose_toc_pages": [],
+            "back_matter_start_hint": None, "front_matter_end_hint": None}
+        r = assemble_blocks(pages, st, sections_enabled=False)
+        self.assertEqual(r["shell_chapters"], [])

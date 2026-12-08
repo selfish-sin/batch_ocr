@@ -34,6 +34,29 @@ _MD_HEADING_RE = re.compile(r"^(#{1,2})\s+(.+?)\s*$")
 _MIN_HIT_RATE = 0.6
 _MAX_CHAPTERS = 120
 _MAX_ENTRIES = 300
+# 锚点分散度：LLM 把整本大纲锚到同一页（丛书总目/目录页误判）时，切章会塌缩成
+# 几个空壳章 + 一两个巨型章（2026-12-08《胡塞尔著作集 第4卷》实测：8 章全锚第 1 页，
+# 全书 17.5 万字堆进 2 章）。少于 5 章的书不判——短文/组诗的多章同页可能合法。
+_MIN_ANCHOR_SAMPLE = 5
+_MIN_ANCHOR_SPREAD = 0.5
+
+
+def anchor_spread_ok(outline) -> tuple[bool, str]:
+    """章级锚点是否足够分散。返回 (ok, 反馈)。纯函数：质检门与缓存复核共用。"""
+    anchors = [e.get("anchor_page") for e in (outline or [])
+               if isinstance(e, dict) and e.get("level") in (1, 2)
+               and isinstance(e.get("anchor_page"), int)]
+    if len(anchors) < _MIN_ANCHOR_SAMPLE:
+        return True, ""
+    distinct = len(set(anchors))
+    if distinct == 1:
+        return False, (f"大纲 {len(anchors)} 章全部锚定在第 {anchors[0]} 页，"
+                       "疑似把丛书总目/目录页误当正文")
+    ratio = distinct / float(len(anchors))
+    if ratio < _MIN_ANCHOR_SPREAD:
+        return False, (f"大纲锚点过度集中（{distinct} 个不同页 / {len(anchors)} 章），"
+                       "疑似把丛书总目/目录页误当正文")
+    return True, ""
 # 兜底：产出 Markdown 标题的云端引擎（db 里的 engine 字符串，不是卡片 id）
 # 哪些引擎的页文本带可用的 Markdown 标题（GLM 标题切章降级级）。
 # 2026-12-04：原先只有 glm/vlm，GLM 退役后这一级对主力引擎全失效——
@@ -166,6 +189,13 @@ def quality_gate(outline, evidence: dict, pages: list[dict]) -> dict:
         return {"ok": False,
                 "feedback": (f"outline 命中率 {hit_rate:.0%} < {_MIN_HIT_RATE:.0%}，"
                              f"以下标题在正文找不到：{'、'.join(d for d in dropped if d)[:200]}"),
+                "mode": None, "outline": [], "dropped": dropped}
+
+    # 锚点分散度：命中率全绿但全锚同一页，同样是坏大纲（丛书总目/目录页误判）
+    spread_ok, spread_msg = anchor_spread_ok(kept)
+    if not spread_ok:
+        return {"ok": False,
+                "feedback": spread_msg + "；请只保留本书实际章节，不要把丛书总目或目录页当章",
                 "mode": None, "outline": [], "dropped": dropped}
 
     # 单调性：章(level≤2) 的 page_hint 须单调不减，违者丢弃

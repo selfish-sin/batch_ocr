@@ -18,7 +18,9 @@ from pathlib import Path
 from core.epub_generator import EpubOptions
 from core.generation.assemble import assemble_blocks, delivery_verdict
 from core.generation.evidence import collect_evidence
-from core.generation.llm_structure import extract_glm_headings, recover_structure
+from core.generation.llm_structure import (
+    anchor_spread_ok, extract_glm_headings, recover_structure,
+)
 from core.generation.metadata import PAGES_FOR_METADATA, extract_metadata
 from core.generation.polish import (
     compute_cache_key,
@@ -243,6 +245,14 @@ def generate(output_dir: str, filename: str, pages: list,
             # 过期/不可信的降级条目当 miss：给恢复后的 LLM 重试机会
             cached = None
         if cached:
+            # 旧版质检门没有锚点分散度判据，坏大纲（全锚同一页）会一直命中缓存；
+            # 这里用同一判据复核，坏缓存当 miss，只让这些书重跑 LLM——
+            # 不升 OUTLINE_RULES_VERSION（那会让 695 个缓存全废、全库重跑）。
+            _spread_ok, _spread_msg = anchor_spread_ok(cached.get("outline") or [])
+            if not _spread_ok:
+                logger.warning("淘汰坏 outline 缓存（%s）：%s", filename, _spread_msg)
+                cached = None
+        if cached:
             structure.update({
                 "outline": cached.get("outline") or [],
                 "mode": cached.get("structure_mode"),
@@ -403,6 +413,7 @@ def generate(output_dir: str, filename: str, pages: list,
     assembled = assemble_blocks(blocks, structure)
     report["outline_final"] = assembled["outline_final"]
     report["conservation"] = assembled["conservation"]
+    report["quality"]["shell_chapters"] = assembled.get("shell_chapters") or []
     report["chapters"] = [{"title": c["title"], "start_page": c["start_page"],
                            "chars": c["chars"]} for c in assembled["chapters"]]
     stages["assemble"] = {"ms": int((time.time() - t0) * 1000),
