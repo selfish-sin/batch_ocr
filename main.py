@@ -2772,6 +2772,41 @@ def _drain_output_futures(results):
             r["error"] = r.get("error") or res["error"]
 
 
+def _batch_tally(results):
+    """本批收尾计数：文件成功/失败/跳过 + 页面 done/total。
+
+    results 是 run_workflow* 的返回值。注意阶段内被跳过时 r["output"]
+    是字符串（"skipped_by_user"）而非 dict，这里必须容错。
+    页面数只在跑过识别阶段时才有（纯出书批次为 0）。
+    """
+    results = [r for r in (results or []) if isinstance(r, dict)]
+
+    def _is_skip(r):
+        if r.get("skipped"):
+            return True
+        # 阶段内跳过：fr[st] = "skipped_by_user"（st 可能是 recognize/output）
+        if any(v == "skipped_by_user" for v in r.values()):
+            return True
+        out = r.get("output")
+        return isinstance(out, dict) and out.get("status") == "skipped"
+
+    total = len(results)
+    failed = sum(1 for r in results if r.get("error") or r.get("partial"))
+    skipped = sum(1 for r in results if _is_skip(r))
+    pages = sum(int((r.get("recognize") or {}).get("pages") or 0)
+                for r in results)
+    page_fail = sum(len((r.get("recognize") or {}).get("errors") or [])
+                    for r in results)
+    return {
+        "total": total,
+        "ok": total - failed - skipped,
+        "failed": failed,
+        "skipped": skipped,
+        "pages": pages,
+        "page_fail": page_fail,
+    }
+
+
 def _router_ready(ocr) -> bool:
     """这台 router 的主引擎当下是否可用（缺 Key / 冷却 / 熔断 = 不可用）。
 
@@ -4421,8 +4456,18 @@ def main():
     print(f"  处理完成！")
     print(f"{'=' * 60}")
     print(f"  [*] 耗时: {elapsed}")
-    print(f"  [#] 文件: {st['total_files']}  成功: {st['done_files']}  失败: {st['error_files']}")
-    print(f"  [=] 页面: {st['done_pages']}/{st['total_pages']}")
+    # 收尾数字先给本批口径：跑 1 本时不该看到全库累计（用户实测以为是本批）。
+    # 全库累计退到次行，仅作参考。
+    _tally = _batch_tally(results)
+    print(f"  [#] 本批文件: {_tally['total']}  成功: {_tally['ok']}  "
+          f"失败: {_tally['failed']}  跳过: {_tally['skipped']}")
+    if _tally["pages"]:
+        print(f"  [=] 本批页面: {_tally['pages'] - _tally['page_fail']}"
+              f"/{_tally['pages']}")
+    print(f"  [库] 全库累计: 文件 {st['total_files']} · "
+          f"页面 {st['done_pages']}/{st['total_pages']}")
+    print(f"  [库] 全库累计: 文件 {st['total_files']} · "
+          f"页面 {st['done_pages']}/{st['total_pages']}")
     print(f"  [>] 输出目录: {os.path.abspath(args.output)}/")
 
     usage_report_path = _print_usage_summary(db, _CURRENT_RUN_ID, args.output, elapsed_str=elapsed)
