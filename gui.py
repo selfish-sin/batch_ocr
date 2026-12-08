@@ -5458,6 +5458,19 @@ class BatchOCRGUI:
                     f"守恒 {ratio_s} · {ev.get('structure_mode')}"
                 self._notify("book_review", f"{base} 需人工复核",
                              reason[:120])
+        elif name in ("jev_decision", "page_review_decision"):
+            # 批次启动时把「本批实际生效」写进日志：用户在面板上改了开关，
+            # 这里能看到后端到底按什么跑的（改动只影响下一批）。
+            label = "Jev 判分" if name == "jev_decision" else "完结复核"
+            state = "开" if ev.get("enabled") else "关"
+            if name == "page_review_decision":
+                detail = (f"来源={ev.get('source') or '?'} · "
+                          f"模型={ev.get('model') or '?'} · "
+                          f"抽 {ev.get('pages') or '?'} 页")
+            else:
+                detail = (f"抽样率={ev.get('sample_rate') or '?'} · "
+                          f"上限={ev.get('max_blocks') or '?'} 块/本")
+            self._append_log(f"  · 本批{label}：{state}（{detail}）\n", "dim")
         elif name == "jev_summary":
             judge = st.setdefault("judge", {"scored": 0, "low": 0, "errors": 0})
             for key in ("scored", "low", "errors"):
