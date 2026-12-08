@@ -277,11 +277,12 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
             "assemble_blocks: page_blocks 为空——上游识别 0 页或结果未落库，拒绝空组装")
     # 锚点跳过页 = 宽松判定 ∪ LLM toc_pages ∪ 连续块补齐（与质检门同口径，
     # 保证「校验命中 = 切章命中」）
-    # LLM 的 toc_pages 可能是字符串页码，外层 sorted() 会因 int/str 比较崩；
-    # expand_toc_page_range 内部已过滤非 int 并排序，这里直接传原始并集。
+    # LLM 的 toc_pages 可能是字符串页码，偶尔还会是 dict（实测
+    # `unhashable type: 'dict'` 崩在 set()）——先交给 expand_toc_page_range
+    # 逐项归一，非法项内部丢弃；不要先 set()。
     skip_pages = set(expand_toc_page_range(
-        set(structure.get("toc_pages") or [])
-        | set(structure.get("loose_toc_pages") or [])))
+        list(structure.get("toc_pages") or [])
+        + list(structure.get("loose_toc_pages") or [])))
     anchors = _build_anchors(page_blocks, structure, skip_pages)
     mode = structure.get("mode") or "single_chapter"
 

@@ -505,3 +505,14 @@ class SectionHeaderExclusionTests(unittest.TestCase):
         md = assemble_blocks(pages, st, sections_enabled=True)["chapters"][0]["md"]
         assert "### 2 /" not in md
         assert "### 第一章" not in md
+
+
+class TocPagesTypeSafetyTests(unittest.TestCase):
+    """LLM 把 toc_pages 返回成 dict 时不得崩（2026-12-08 批量重出实测）。"""
+
+    def test_dict_toc_pages_ignored(self):
+        st = structure_llm()
+        st["toc_pages"] = [1, {"page": 2}, "3"]
+        st["loose_toc_pages"] = [{"x": 1}, None]
+        r = assemble_blocks(book_a(), st)
+        self.assertTrue(r["chapters"])
