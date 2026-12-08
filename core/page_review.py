@@ -106,12 +106,14 @@ def review_settings(config: Any, cards: Any = None) -> Dict[str, Any]:
         return default if value is None or value == "" else value
 
     return {
-        # 兼容旧用户：config.yaml 里显式写过的 enabled 优先，避免新卡默认
-        # enabled=True 把用户本来关掉的复核偷偷打开；没有该键才由卡片决定。
+        # 单源开关（2026-12-08）：卡片 enabled 唯一生效。旧实现让
+        # config.yaml 的 `ocr.page_review.enabled` 优先，GUI 只写卡片 →
+        # 用户关掉后批次仍跑复核（实测 13:33 关、13:34 批次、13:40 出报告）。
+        # 无卡片时才回落到 config（CLI 旧配置兼容）；两者都没有 = 关闭（fail-closed）。
         "enabled": _as_bool(
-            raw.get("enabled") if "enabled" in raw else (
-                card.get("enabled") if card and "enabled" in card else True),
-            True),
+            card.get("enabled") if card and "enabled" in card else (
+                raw.get("enabled") if "enabled" in raw else False),
+            False),
         "pages": _as_int(_value(extra.get("pages"), "pages", DEFAULT_PAGES),
                          DEFAULT_PAGES, 1, 30),
         "dpi": _as_int(_value(extra.get("dpi"), "dpi", DEFAULT_DPI),
@@ -171,8 +173,20 @@ def threshold_exceeded(flagged: int, sampled: int, threshold: float) -> bool:
     return flagged / float(sampled) >= float(threshold)
 
 
+_ALLOWED_REVIEW_REASONS = ("漏字", "错字", "多字", "串行")
+
+
+def _norm_cmp(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or ""))
+
+
 def parse_verdict(content: str) -> Optional[dict]:
-    """宽松解析：容忍 markdown 围栏和前后解释文字。解析失败返回 None。"""
+    """宽松解析：容忍 markdown 围栏和前后解释文字。解析失败返回 None。
+
+    2026-12-08：模型会把「两边完全一样」的句子标成串行、把 reason 写成 "ok"
+    也计入差异（实测 10 页全标疑似、20 处大量误报）。这里做三道校验：
+    同串过滤、reason 白名单、去重；过滤后无有效差异则 verdict=ok。
+    """
     s = _strip_fences(content)
     i, j = s.find("{"), s.rfind("}")
     if i < 0 or j <= i:
@@ -183,12 +197,28 @@ def parse_verdict(content: str) -> Optional[dict]:
         return None
     if not isinstance(data, dict):
         return None
-    errors = data.get("errors")
-    data["errors"] = errors if isinstance(errors, list) else []
-    verdict = str(data.get("verdict") or "").strip().lower()
-    if verdict not in ("ok", "bad"):
-        verdict = "bad" if data["errors"] else "ok"
-    data["verdict"] = verdict
+    raw_errors = data.get("errors")
+    errors: list[dict] = []
+    seen: set[tuple] = set()
+    for e in (raw_errors if isinstance(raw_errors, list) else []):
+        if not isinstance(e, dict):
+            continue
+        ocr = str(e.get("ocr") or "").strip()
+        correct = str(e.get("correct") or "").strip()
+        reason = str(e.get("reason") or "").strip()
+        if not ocr and not correct:
+            continue
+        if _norm_cmp(ocr) == _norm_cmp(correct):
+            continue  # 两边相同：模型误报
+        if reason not in _ALLOWED_REVIEW_REASONS:
+            continue  # reason="ok" / 其它非差异类型
+        key = (_norm_cmp(ocr), _norm_cmp(correct), reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        errors.append({"ocr": ocr, "correct": correct, "reason": reason})
+    data["errors"] = errors
+    data["verdict"] = "bad" if errors else "ok"
     return data
 
 

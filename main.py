@@ -659,14 +659,25 @@ def _emit_jev_summary(filename, stat) -> None:
 
 
 def _init_page_review(config, cards=None) -> None:
-    """每批只读一次配置。默认开；缺 Key 时本次静默跳过（不影响交付）。
-
-    cards 为 model_cards.json 内容；页级复核模型在前台「决策」页签管理，
-    不传 cards 时完全回落 config.yaml（CLI 旧行为不变）。
-    """
+    """每批只读一次配置。卡片 enabled 唯一生效；读不到卡片/配置就关闭。"""
     global _PAGE_REVIEW_CFG, _PAGE_REVIEW_CLIENT
+    if cards is None:
+        logger.warning("model_cards.json 未读到：页级复核按关闭处理（fail-closed）")
     _PAGE_REVIEW_CFG = page_review_settings(config, cards)
     _PAGE_REVIEW_CLIENT = None
+    has_card = bool(cards) and any(
+        isinstance(c, dict) and (c.get("id") == "page-review"
+                                 or c.get("type") == "page_review")
+        for c in (cards.get("judge_cards") or []))
+    source = "card" if has_card else "config"
+    logger.info("完结复核决策：enabled=%s source=%s model=%s pages=%s",
+                bool(_PAGE_REVIEW_CFG.get("enabled")), source,
+                _PAGE_REVIEW_CFG.get("model"), _PAGE_REVIEW_CFG.get("pages"))
+    _emit_event(event="page_review_decision",
+                enabled=bool(_PAGE_REVIEW_CFG.get("enabled")),
+                source=source,
+                model=_PAGE_REVIEW_CFG.get("model"),
+                pages=_PAGE_REVIEW_CFG.get("pages"))
 
 
 def _page_review_client():

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+
 from core import page_review as pr
 
 
-def test_settings_default_on():
+def test_settings_default_off():
+    """fail-closed：没有卡片也没有 config 时必须关闭（2026-12-08 开关失效事故）。"""
     s = pr.review_settings({})
-    assert s["enabled"] is True
+    assert s["enabled"] is False
     assert s["pages"] == 10
     assert s["api_key_env"] == "TOKENRHYTHM_API_KEY"
 
@@ -65,7 +68,11 @@ def test_parse_verdict_invalid_returns_none():
 
 def test_parse_verdict_infers_verdict():
     assert pr.parse_verdict('{"errors":[]}')["verdict"] == "ok"
-    assert pr.parse_verdict('{"errors":[{"ocr":"a"}]}')["verdict"] == "bad"
+    # 有效差异（两边不同 + reason 合法）→ bad
+    assert pr.parse_verdict(
+        '{"errors":[{"ocr":"a","correct":"b","reason":"错字"}]}')["verdict"] == "bad"
+    # 残缺条目（缺 correct/reason）不算差异 → ok
+    assert pr.parse_verdict('{"errors":[{"ocr":"a"}]}')["verdict"] == "ok"
 
 
 def test_threshold_requires_min_samples():
@@ -113,3 +120,30 @@ def test_chat_endpoint_normalized():
         "https://tokenrhythm.studio/v1/chat/completions")
     client = pr.PageReviewClient("k", base_url="https://api.modelbest.cn/v1")
     assert client.base_url.endswith("/v1/chat/completions")
+
+
+def test_parse_verdict_filters_false_positives():
+    """同串/非法 reason/重复项必须过滤（2026-12-08 报告 10/10 全标的根因）。"""
+    raw = json.dumps({"verdict": "bad", "errors": [
+        {"ocr": "李幼蒸 译", "correct": "李幼蒸 译", "reason": "串行"},
+        {"ocr": "进行一重要的补充", "correct": "进行一重要的补充", "reason": "ok"},
+        {"ocr": "甲", "correct": "乙", "reason": "错字"},
+        {"ocr": "甲", "correct": "乙", "reason": "错字"},
+    ]}, ensure_ascii=False)
+    d = pr.parse_verdict(raw)
+    assert len(d["errors"]) == 1
+    assert d["verdict"] == "bad"
+
+
+def test_parse_verdict_all_filtered_becomes_ok():
+    raw = json.dumps({"verdict": "bad", "errors": [
+        {"ocr": "x", "correct": "x", "reason": "串行"}]}, ensure_ascii=False)
+    assert pr.parse_verdict(raw)["verdict"] == "ok"
+
+
+def test_parse_verdict_keeps_real_diff():
+    raw = json.dumps({"verdict": "bad", "errors": [
+        {"ocr": "Formale und", "correct": "Formale und Transzendentale Logik",
+         "reason": "漏字"}]}, ensure_ascii=False)
+    d = pr.parse_verdict(raw)
+    assert d["verdict"] == "bad" and len(d["errors"]) == 1

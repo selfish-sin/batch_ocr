@@ -7744,8 +7744,7 @@ class BatchOCRGUI:
         }
         try:
             self._scrub_card_keys()
-            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            self._write_cards_file()
             self._sync_env_file()
             self._update_status("模型配置已保存")
         except Exception as e:
@@ -9166,7 +9165,8 @@ class BatchOCRGUI:
         _host = urlparse(_base).netloc or _base
         info = (f"@ {_host}"
                 f" · 抽 {extra.get('pages', 10)} 页 · 阈值 {extra.get('threshold', 0.3)}"
-                f" · Key 环境变量 {shown.get('api_key_env') or ''}")
+                f" · Key 环境变量 {shown.get('api_key_env') or ''}"
+                f" · 改动下次批次生效")
         tk.Label(detail, text=info, font=self._font(8), fg=T.INK_SOFT,
                  bg=T.SURFACE, anchor="w", justify="left").pack(
             side="left", padx=(26, 0))
@@ -9388,10 +9388,18 @@ class BatchOCRGUI:
                                 width=4 if len(text) > 1 else 2,
                                 command=cmd).pack(side="left", padx=1)
 
+    def _write_cards_file(self):
+        """原子写：临时文件 + os.replace，避免子进程读到半截 JSON。"""
+        tmp = MODEL_CARDS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, MODEL_CARDS_FILE)
+
     def _save_cards_quiet(self):
         self._scrub_card_keys()
-        with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.cards, f, ensure_ascii=False, indent=2)
+        self._write_cards_file()
         self._sync_env_file()
 
     def _add_struct_layer(self):

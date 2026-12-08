@@ -113,10 +113,21 @@ def test_review_settings_card_overrides_config():
     assert out["enabled"] is False
 
 
-def test_review_enabled_config_wins_for_old_users():
+def test_review_card_enabled_wins_over_config():
+    """单源开关：卡片 enabled 唯一生效，config.yaml 不再压过界面（2026-12-08）。"""
     cfg = {"ocr": {"page_review": {"enabled": False}}}
     cards = {"judge_cards": [{"id": "page-review", "enabled": True}]}
-    assert review_settings(cfg, cards)["enabled"] is False
+    assert review_settings(cfg, cards)["enabled"] is True
+
+
+def test_review_missing_card_falls_back_to_config():
+    cfg = {"ocr": {"page_review": {"enabled": True}}}
+    assert review_settings(cfg, {"judge_cards": []})["enabled"] is True
+
+
+def test_review_missing_everywhere_off():
+    """fail-closed：卡片与 config 都没有该键时必须关闭。"""
+    assert review_settings({}, {"judge_cards": []})["enabled"] is False
 
 
 def test_review_settings_falls_back_without_cards():
