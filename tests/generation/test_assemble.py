@@ -410,14 +410,14 @@ class SectionPromotionTests(unittest.TestCase):
 
     def test_two_section_titles_promoted(self):
         pages = self._pages([
-            "“自创生系统”",
+            "## 自创生系统",
             "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
-            "模因，无处不在的模因",
+            "## 模因，无处不在的模因",
             "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
         ])
         r = assemble_blocks(pages, self._structure(), sections_enabled=True)
         md = r["chapters"][0]["md"]
-        self.assertIn("### “自创生系统”", md)
+        self.assertIn("### 自创生系统", md)
         self.assertIn("### 模因，无处不在的模因", md)
 
     def test_single_candidate_not_promoted(self):
@@ -430,13 +430,35 @@ class SectionPromotionTests(unittest.TestCase):
 
     def test_switch_off_keeps_text(self):
         pages = self._pages([
-            "“自创生系统”",
+            "## 自创生系统",
             "小节正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
-            "模因，无处不在的模因",
+            "## 模因，无处不在的模因",
             "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
         ])
         r = assemble_blocks(pages, self._structure(), sections_enabled=False)
         self.assertNotIn("###", r["chapters"][0]["md"])
+
+    def test_single_marked_section_promoted(self):
+        """标记可靠：章内只有一个 ## 小节也要提升（不再要求 ≥2 条）。"""
+        pages = self._pages([
+            "## 共产国际与殖民地世界",
+            "正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=True)
+        self.assertIn("### 共产国际与殖民地世界", r["chapters"][0]["md"])
+
+    def test_chapter_level_marker_not_promoted(self):
+        """章级 ## 标记由切章消费，不当章内小节。"""
+        pages = self._pages([
+            "## 第三十四章",
+            "正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+            "## 共产国际与殖民地世界",
+            "又一段正文，需要足够长才能作为上下文，重复填充以保证超过五十个字符。",
+        ])
+        r = assemble_blocks(pages, self._structure(), sections_enabled=True)
+        md = r["chapters"][0]["md"]
+        self.assertNotIn("### 第三十四章", md)
+        self.assertIn("### 共产国际与殖民地世界", md)
 
     def test_body_sentence_with_punctuation_not_promoted(self):
         pages = self._pages([

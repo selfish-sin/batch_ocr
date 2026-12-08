@@ -30,13 +30,13 @@ CONSERVATION_RATIO = 0.95
 # 略高于 1，故阈值留到 1.10。
 CONSERVATION_RATIO_MAX = 1.10
 
-# 小节标题提升（规则法）：结构层只让 LLM 输出卷/章两级，章内小节靠 `###` 才能
-# 进 EPUB 二级目录（core.epub_generator._extract_sections）。这里从章内独立短段
-# 提升，避免改提示词导致 695 个 outline 缓存全失效。误判用「每章 ≥2 个才启用 +
+# 小节标题提升：结构层只让 LLM 输出卷/章两级，章内小节靠 `###` 才能
+# 进 EPUB 二级目录（core.epub_generator._extract_sections）。直接提升
+# OCR 自带的 `##` 标记：不改提示词、outline 缓存不失效；不再猜独立
+# 短行（跨页断行/正文首行会混进目录，2026-12-08 实测）。
 # 前后必须是正文长段」兜底。
 _SECTION_MAX_CHARS = 30
 _SECTION_MAX_PER_CHAPTER = 20
-_SECTION_MIN_COUNT = 2
 _SECTION_TRAILING_PUNCT = tuple("。！？；：，、,.;:!?…")
 # 页眉/页码行：`2 / 现象学和科学基础`、`第一章 不同的实在区域 / 3`、
 # `第一章 标题 11`。这类行独立成段且两侧是长正文，会被误当小节标题
@@ -47,8 +47,8 @@ _SECTION_HEADER_RE = re.compile(
     r"|^第[一二三四五六七八九十百零〇\d]{1,3}[章节].{0,24}\s\d{1,4}$")
 # 篇标题（上篇/中篇/下篇/第X篇）本身可以没有正文，不算空壳章。
 _PART_TITLE_RE = re.compile(r"^(?:上|中|下)篇|^第[一二三四五六七八九十百零〇\d]{1,3}篇")
-_SECTION_LEADING = ("#", ">", "-", "*", "|", "①", "②", "③", "④", "⑤",
-                    "⑥", "⑦", "⑧", "⑨", "⑩")
+# 章级标记（第X章/第X篇/上中下篇）由切章消费，不能当章内小节
+_CHAPTER_TITLE_RE = re.compile(r"^第[一二三四五六七八九十百零〇\d]{1,3}[章节篇部回卷集]|^[上中下]篇")
 
 
 def _sections_enabled() -> bool:
@@ -64,14 +64,13 @@ def _sections_enabled() -> bool:
         return True
 
 
-def _promote_sections(chapters: list[dict], *,
-                      max_per_chapter: int = _SECTION_MAX_PER_CHAPTER,
-                      min_count: int = _SECTION_MIN_COUNT) -> None:
-    """把章内独立短行提升为 `### `，供 nav 二级目录使用。不改正文字符。
+def _promote_sections(chapters: list[dict]) -> None:
+    """把章内 OCR 自带的 `## ` 小节标记提升为 `### `，供 nav 二级目录。
 
-    候选：单行、2~30 字、不以句末标点结尾、不以标题/列表/圈码开头、
-    与章标题不同、前后至少一侧是正文长行（≥50 字）。每章命中 <min_count
-    个则不改（防零星误判）。OCR 正文同页内是单换行，故按行判定。
+    不再从「独立短行」猜标题：跨页断行、正文首行都独立成段，猜文本会把
+    正文混进目录、同时漏掉真标记的小节（2026-12-08《三个国际的历史》实测：
+    360 个 ## 全没进目录，三条正文断行反倒进了）。章级 `## 第X章` 由切章
+    消费，这里跳过；不改正文字符。
     """
     for ch in chapters:
         if ch.get("front_matter") or ch.get("level", 0) == 0:
@@ -83,32 +82,25 @@ def _promote_sections(chapters: list[dict], *,
         picked: list[int] = []
         for i, line in enumerate(lines):
             text = line.strip()
-            if not (2 <= len(text) <= _SECTION_MAX_CHARS):
+            if not text.startswith("## "):
                 continue
-            if text.startswith(_SECTION_LEADING):
+            title = text[3:].strip()
+            if not title or len(title) > _SECTION_MAX_CHARS:
                 continue
-            if text.endswith(_SECTION_TRAILING_PUNCT):
+            if title.endswith(_SECTION_TRAILING_PUNCT):
                 continue
-            if _SECTION_HEADER_RE.search(text):
+            if _SECTION_HEADER_RE.search(title):
                 continue
-            if re.fullmatch(r"[\d\s\.\-—]+", text):
+            if _CHAPTER_TITLE_RE.match(title):
                 continue
-            if text == (ch.get("title") or "").strip():
-                continue
-            prev = lines[i - 1].strip() if i > 0 else ""
-            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
-            long_prev, long_next = len(prev) >= 50, len(nxt) >= 50
-            if not (long_prev or long_next):
-                continue
-            if not (prev or nxt):
+            if title == (ch.get("title") or "").strip():
                 continue
             picked.append(i)
-        if len(picked) < min_count:
+        if not picked:
             continue
-        for i in picked[:max_per_chapter]:
-            lines[i] = "### " + lines[i].strip()
+        for i in picked[:_SECTION_MAX_PER_CHAPTER]:
+            lines[i] = "### " + lines[i].strip()[3:].lstrip()
         ch["md"] = "\n".join(lines)
-
 
 def _strip_consumed_heading(md: str, title: str) -> str:
     """切章锚点行已被用作章标题，从章内容里去掉，避免 h1+h2 双重渲染。
