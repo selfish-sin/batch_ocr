@@ -25,7 +25,7 @@
 1. **R1 协议单一事实源**：新增 `card_api_protocol(card) -> str`（放 `core/engine_lanes.py`），返回 `orchestrator | local | doc_async | openai_chat | layout_parsing | unknown`。判定顺序：`extra.api_protocol` 显式值 → 内置卡 id → URL 主机/路径形态 → `unknown`。**不得再把未知协议默认成 `layout_parsing`**。
 2. **R2 连接测试按协议分派**：`gui._do_test_connection` 改用 `card_api_protocol`；`doc_async` 再按卡片细分 mineru / paddleocr-vl / somark / 云知声，各自用已验证的免费鉴权探针；`orchestrator` 只列池内各卡协议、不发请求；`unknown` 明确提示「请在卡片里指定协议」。
 3. **R3 判分协议自洽**：`core/ocr_judge.py` 新增纯函数 `resolve_judge_mode(model, declared)`——显式 `generic` 保留；声明 `jev`（或缺失）但模型不是 `MiniCPM-OCR-Jev` 时自动改用 `generic` 并 WARN 一次。`build_judge_client` 与 `judge_settings` 共用该函数。GUI `_set_card_model` 切换判分卡模型时同步写 `extra.mode`，卡片行显示当前协议。
-4. **R4 数据修复**：`model_cards.json` 中 `jev-judge` 的 `extra.mode` 改为 `generic`（保留 Hy4-flash @ AMD）；`page-review` 切回 `tokenrhythm.studio` / `mimo-v2.6-flash` / `TOKENRHYTHM_API_KEY`；`ModelVerse` 结构层的 `base_url` 收敛为 `https://api.modelverse.cn/v1`。
+4. **R4 数据修复**：`model_cards.json` 中 `jev-judge` 的 `extra.mode` 改为 `generic`（保留 Hy4-flash @ AMD）；`page-review` 切回 `tokenrhythm.studio` / `mimo-v2.6-flash` / `TOKENRHYTHM_API_KEY`；8 张视觉卡补 `extra.api_protocol`。~~ModelVerse 结构层 base_url 收敛~~ → 复核后不改：该层本来就不提供 `/models`，404 是探测器拼错地址造成的（`--probe` 已改用 `core.ocr_judge.models_url` 归一），改卡片属于无收益的数据扰动。
 5. **R5 配置自检**：扩展 `scripts/health_report.py`，新增「卡片协议自洽」检查组——逐卡检查协议可判定、有适配器（`card_has_adapter`）、`api_key_env` 在 `.env`；判分卡检查 mode 与模型自洽、`base_url/api_key_env` 是否指向已删除的结构层；只读、默认零网络。
 6. **R6 回归**：新增单测覆盖协议判定、判分 mode 推断、探针端点选择（纯函数，不联网）；既有 `tests/test_gui_unisound_probe.py`、`tests/test_ocr_judge.py`、`tests/test_page_review.py`、`tests/test_judge_tab.py` 全绿。
 

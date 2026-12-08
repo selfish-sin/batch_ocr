@@ -124,7 +124,7 @@ def resolve_judge_mode(model: str, declared: str | None) -> tuple[str, str]:
 | page-review | `model_id` | `step-5` | `mimo-v2.6-flash` |
 | page-review | `base_url` | `https://api.stepfun.com/v1` | `https://tokenrhythm.studio/v1/chat/completions` |
 | page-review | `api_key_env` | `STRUCT_LLM_KEY_STEP` | `TOKENRHYTHM_API_KEY` |
-| 结构层 ModelVerse | `base_url` | `…/v1/chat/completions` | `https://api.modelverse.cn/v1` |
+| 结构层 ModelVerse | `base_url` | `…/v1/chat/completions` | **不改**（见 §6：404 是探测器拼错地址，已改用 `models_url`） |
 | 视觉卡 8 张 | `extra.api_protocol` | 无 | 按 §2 表补齐 |
 
 `api_key` 一律保持空串（红线：提交前 `git diff model_cards.json` 不得出现 `sk-…`）。
