@@ -612,6 +612,51 @@ def check_probe(ctx: Ctx) -> list[Item]:
         else:
             items.append(Item(group="", name=f"结构层 {name} 探活", status=WARN,
                               detail=f"HTTP {code}：{body[:160]}"))
+
+    # 判分/复核卡引用的模型是否还在端点清单里（厂商下线或改名时唯一能自动发现的信号）
+    for card in cards.get("judge_cards") or []:
+        if not isinstance(card, dict):
+            continue
+        label = card.get("name") or card.get("id")
+        model = str(card.get("model_id") or "").strip()
+        base = str(card.get("base_url") or "").strip()
+        env_name = str(card.get("api_key_env") or "").strip()
+        key = ((ctx.env.get(env_name) or "").strip() if env_name
+               else (ctx.env.get("STRUCT_LLM_API_KEY") or "").strip())
+        if not (model and base and key):
+            items.append(Item(group="", name=f"决策卡 {label} 探活", status=SKIP,
+                              detail="模型/端点/Key 缺失，跳过"))
+            continue
+        try:
+            from core.ocr_judge import models_url  # noqa: PLC0415
+            url = models_url(base)
+        except Exception:  # noqa: BLE001
+            url = base.rstrip("/") + "/models"
+        code, body = _http_get(url, key)
+        if code == 200:
+            try:
+                ids = {str(x.get("id")).strip()
+                       for x in (json.loads(body).get("data") or []) if isinstance(x, dict)}
+            except Exception:  # noqa: BLE001
+                ids = set()
+            if ids and model not in ids:
+                items.append(Item(
+                    group="", name=f"决策卡 {label} 探活", status=FAIL,
+                    detail=f"端点清单里没有 {model}（模型可能已下线/改名）",
+                    fix="在卡片行的模型下拉里换一个仍可用的模型"))
+            else:
+                items.append(Item(group="", name=f"决策卡 {label} 探活", status=OK,
+                                  detail=f"{model} 在端点清单中（免费）"))
+        elif code in (401, 403):
+            items.append(Item(group="", name=f"决策卡 {label} 探活", status=FAIL,
+                              detail=f"Key 被拒（HTTP {code}）",
+                              fix=f"核对 {env_name or 'STRUCT_LLM_API_KEY'}"))
+        elif code in (404, 405, -1):
+            items.append(Item(group="", name=f"决策卡 {label} 探活", status=SKIP,
+                              detail=f"端点未提供 /models（HTTP {code}），改用真实调用才知道"))
+        else:
+            items.append(Item(group="", name=f"决策卡 {label} 探活", status=WARN,
+                              detail=f"HTTP {code}：{body[:160]}"))
     return items
 
 
@@ -648,10 +693,136 @@ def check_prompts(ctx: Ctx) -> list[Item]:
     return items
 
 
+# 卡片没有写 api_key_env 时的内置映射（与 GUI `_ENV_KEY_FOR_CARD` 同口径）。
+# 顺序即优先级：Key 池变量优先于单 Key。
+_CARD_KEY_ENVS = {
+    "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+    "xf-ocr": ("XF_MAAS_API_KEY",),
+}
+
+
+def _card_key_env_names(card: dict) -> list[str]:
+    """卡片对应的 .env 变量名（顶层 → extra → 内置映射）。"""
+    extra = card.get("extra") or {}
+    name = str(card.get("api_key_env") or extra.get("api_key_env") or "").strip()
+    if name:
+        return [name]
+    return list(_CARD_KEY_ENVS.get(str(card.get("id") or "").strip(), ()))
+
+
+def check_card_protocols(ctx: Ctx) -> list[Item]:
+    """卡片协议自洽：协议可判定、有适配器、Key 可解析、判分协议与模型匹配。
+
+    只读、零网络。2026-12-08 的两次事故都属于「配置自相矛盾，跑批才暴露」：
+    ① 连接测试把 PaddleOCR-VL / SoMark 当同步 layout_parsing 打（405/404）；
+    ② 判分卡换成通用 VLM 却保留 ``mode=jev``，每次判分都拿到自由文本。
+    这里把这类矛盾提前到体检，而不是等出书时才看见。
+    """
+    items: list[Item] = []
+    cards = _load_cards(ctx)
+    if not cards:
+        return [Item(group="", name="模型卡", status=FAIL,
+                     detail="model_cards.json 缺失或为空",
+                     fix="从仓库恢复 model_cards.json（Key 只在 .env）")]
+
+    sys.path.insert(0, str(ctx.root))
+    try:
+        from core.engine_lanes import card_api_protocol, card_has_adapter  # noqa: PLC0415
+        from core.ocr_judge import resolve_judge_mode  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 - 体检自身不能抛穿
+        return [Item(group="", name="模型卡协议", status=SKIP,
+                     detail=f"无法导入 core 模块：{type(exc).__name__}: {exc}")]
+
+    def _key_ok(card: dict) -> bool:
+        if (card.get("api_key") or "").strip():
+            return True
+        return any((ctx.env.get(n) or "").strip() for n in _card_key_env_names(card))
+
+    for card in cards.get("visual_cards") or []:
+        if not isinstance(card, dict):
+            continue
+        name = card.get("name") or card.get("id")
+        proto = card_api_protocol(card)
+        if proto == "unknown":
+            items.append(Item(
+                group="", name=f"卡片协议 {name}", status=FAIL,
+                detail="判不出接口协议（既不是内置卡，也认不出地址形态）",
+                fix="在该卡 extra.api_protocol 声明 doc_async / openai_chat / layout_parsing",
+            ))
+            continue
+        if not card_has_adapter(card.get("id"), card):
+            items.append(Item(
+                group="", name=f"卡片协议 {name}", status=FAIL,
+                detail=f"协议={proto}，但没有引擎适配器（进了池也只会被静默跳过）",
+                fix="先在 core/engine_lanes.ADAPTER_CARDS 登记，再让它出现在下拉与池里",
+            ))
+            continue
+        if proto in ("orchestrator", "local"):
+            items.append(Item(group="", name=f"卡片协议 {name}", status=OK,
+                              detail=f"协议={proto}"))
+            continue
+        if not _key_ok(card):
+            envs = " / ".join(_card_key_env_names(card)) or "对应变量名"
+            items.append(Item(
+                group="", name=f"卡片协议 {name}", status=FAIL,
+                detail=f"协议={proto}，但 Key 未配置（卡片与 .env 均无）",
+                fix=f"在 .env 配 {envs}",
+            ))
+            continue
+        items.append(Item(group="", name=f"卡片协议 {name}", status=OK,
+                          detail=f"协议={proto}"))
+
+    layers = [l for l in ((cards.get("struct_cards") or {}).get("layers") or [])
+              if isinstance(l, dict) and l.get("enabled", True)]
+    layer_envs = {str(l.get("api_key_env") or "").strip() for l in layers}
+
+    for card in cards.get("judge_cards") or []:
+        if not isinstance(card, dict):
+            continue
+        name = card.get("name") or card.get("id")
+        model = str(card.get("model_id") or "").strip()
+        env_name = str(card.get("api_key_env") or "").strip()
+        if not model:
+            items.append(Item(group="", name=f"决策卡 {name}", status=FAIL,
+                              detail="没有填模型 ID",
+                              fix="在卡片行下拉里选一个已配置的模型"))
+            continue
+        if not _key_ok(card):
+            items.append(Item(group="", name=f"决策卡 {name}", status=FAIL,
+                              detail=f"Key 未配置（需要 {env_name or '对应变量名'}）",
+                              fix=f"在 .env 配 {env_name}"))
+            continue
+        # 引用了 STRUCT_LLM_KEY_*，但启用结构层里没人再用这个变量 → 那条层被删了
+        if env_name.startswith("STRUCT_LLM_KEY_") and env_name not in layer_envs:
+            items.append(Item(
+                group="", name=f"决策卡 {name}", status=FAIL,
+                detail=f"引用的结构层已删除（{env_name} 不再被任何启用层使用）",
+                fix="把卡片切到一个仍存在的层，或换用独立 Key 的端点",
+            ))
+            continue
+        if card.get("type") == "judge" or card.get("id") == "jev-judge":
+            mode, source = resolve_judge_mode(model, (card.get("extra") or {}).get("mode"))
+            if source == "auto_downgrade":
+                items.append(Item(
+                    group="", name=f"决策卡 {name}", status=WARN,
+                    detail=f"卡片声明 jev，但 {model} 不实现 minicpm_ocr_jev 扩展"
+                           "（运行时会自动降级 generic）",
+                    fix="把卡片 extra.mode 改成 generic，避免每次判分都靠兜底",
+                ))
+                continue
+            items.append(Item(group="", name=f"决策卡 {name}", status=OK,
+                              detail=f"协议={mode} · 模型={model}"))
+            continue
+        items.append(Item(group="", name=f"决策卡 {name}", status=OK,
+                          detail=f"模型={model} · Key={env_name or '默认'}"))
+    return items
+
+
 CHECKS = (
     ("解释器与依赖", check_interpreters),
     ("Key 与卡片", check_keys),
     ("配置有效性", check_config),
+    ("卡片协议自洽", check_card_protocols),
     ("引擎与交付资产", check_assets),
     ("提示词资产", check_prompts),
     ("GPU", check_gpu),

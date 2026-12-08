@@ -216,6 +216,102 @@ class DataTests(unittest.TestCase):
         self.assertEqual(items[0].status, hr.WARN)
 
 
+class CardProtocolAuditTests(unittest.TestCase):
+    """卡片协议自洽（2026-12-08：连接测试 405 / 判分协议错配的回归）。"""
+
+    def _ctx(self, td: str, cards: str, env: dict | None = None) -> hr.Ctx:
+        root = Path(td)
+        _write(root / "model_cards.json", cards)
+        return hr.Ctx(root=root, output_dir=root / "output", env=env or {})
+
+    def test_unknown_protocol_is_fail(self):
+        cards = _cards(visual_cards=[{"id": "brand-new", "name": "新卡"}])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(self._ctx(td, cards))
+        self.assertTrue(any(i.status == hr.FAIL and "判不出接口协议" in i.detail
+                            for i in items))
+
+    def test_paddle_card_without_key_is_fail(self):
+        cards = _cards(visual_cards=[{
+            "id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL",
+            "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+            "api_key_env": "PADDLE_AISTUDIO_TOKEN",
+        }])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(self._ctx(td, cards))
+        paddle = next(i for i in items if "PaddleOCR-VL" in i.name)
+        self.assertEqual(paddle.status, hr.FAIL)
+        self.assertIn("PADDLE_AISTUDIO_TOKEN", paddle.fix)
+
+    def test_paddle_card_with_key_is_ok(self):
+        cards = _cards(visual_cards=[{
+            "id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL",
+            "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+            "api_key_env": "PADDLE_AISTUDIO_TOKEN",
+        }])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(
+                self._ctx(td, cards, {"PADDLE_AISTUDIO_TOKEN": "t"}))
+        paddle = next(i for i in items if "PaddleOCR-VL" in i.name)
+        self.assertEqual(paddle.status, hr.OK)
+        self.assertIn("doc_async", paddle.detail)
+
+    def test_orchestrator_needs_no_key(self):
+        cards = _cards(visual_cards=[{"id": "auto-ocr", "name": "自动分发"}])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(self._ctx(td, cards))
+        self.assertEqual(items[0].status, hr.OK)
+        self.assertIn("orchestrator", items[0].detail)
+
+    def test_card_without_adapter_is_fail(self):
+        cards = _cards(visual_cards=[{
+            "id": "custom_9", "name": "自建卡",
+            "base_url": "https://somark.cn/api/v1",
+            "extra": {"api_protocol": "doc_async"},
+        }])
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(self._ctx(td, cards))
+        self.assertTrue(any(i.status == hr.FAIL and "没有引擎适配器" in i.detail
+                            for i in items))
+
+    def test_judge_mode_mismatch_warns(self):
+        cards = _cards(
+            visual_cards=[{"id": "auto-ocr", "name": "自动分发"}],
+            judge_cards=[{
+                "id": "jev-judge", "type": "judge", "name": "判分卡",
+                "model_id": "Hy4-flash", "api_key_env": "STRUCT_LLM_KEY_AMD",
+                "extra": {"mode": "jev"},
+            }],
+            struct_cards={"layers": [
+                {"name": "AMD", "model": "Hy4-flash", "api_key_env": "STRUCT_LLM_KEY_AMD"}]},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(
+                self._ctx(td, cards, {"STRUCT_LLM_KEY_AMD": "k"}))
+        judge = next(i for i in items if "判分卡" in i.name)
+        self.assertEqual(judge.status, hr.WARN)
+        self.assertIn("generic", judge.fix)
+
+    def test_judge_referencing_deleted_layer_is_fail(self):
+        """复刻 step-5 事故：卡片指向已删除的阶跃层。"""
+        cards = _cards(
+            visual_cards=[{"id": "auto-ocr", "name": "自动分发"}],
+            judge_cards=[{
+                "id": "page-review", "type": "page_review", "name": "整页复核",
+                "model_id": "step-5", "api_key_env": "STRUCT_LLM_KEY_STEP",
+                "base_url": "https://api.stepfun.com/v1",
+            }],
+            struct_cards={"layers": [
+                {"name": "AMD", "model": "Hy4-flash", "api_key_env": "STRUCT_LLM_KEY_AMD"}]},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_card_protocols(
+                self._ctx(td, cards, {"STRUCT_LLM_KEY_STEP": "k"}))
+        review = next(i for i in items if "整页复核" in i.name)
+        self.assertEqual(review.status, hr.FAIL)
+        self.assertIn("已删除", review.detail)
+
+
 class RenderTests(unittest.TestCase):
     def test_report_has_summary_and_fix_lines(self):
         ctx = hr.Ctx(root=Path("."), output_dir=Path("."), env={})
