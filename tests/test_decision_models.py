@@ -252,3 +252,15 @@ def test_review_settings_follows_ref():
     assert out["base_url"] == "https://pool.example/v1/chat/completions"
     assert out["api_key_env"] == "POOL_KEY"
     assert out["pages"] == 6
+
+
+def test_judge_config_card_is_single_source():
+    """Jev 卡「启用」必须真正生效（2026-12-08 假按钮修复）。"""
+    from core.jev_sampling import judge_config
+    cfg = {"ocr": {"judge": {"enabled": True}}}
+    cards = {"judge_cards": [{"id": "jev-judge", "enabled": False}]}
+    assert judge_config(cfg, cards)["enabled"] is False
+    cards["judge_cards"][0]["enabled"] = True
+    assert judge_config(cfg, cards)["enabled"] is True
+    assert judge_config(cfg, {"judge_cards": []})["enabled"] is False
+    assert judge_config(cfg)["enabled"] is True  # CLI 无卡片时回落 config

@@ -38,20 +38,26 @@ def _as_float(value: Any, default: float, low: float = 0.0,
     return min(high, max(low, parsed))
 
 
-def judge_config(config: Any) -> Dict[str, Any]:
-    """从 config.yaml 的 `ocr.judge` 读开关；缺键=关闭，零调用。
+def judge_config(config: Any, cards: Any = None) -> Dict[str, Any]:
+    """读开关：卡片 enabled 唯一生效；无卡片时回落 config.yaml 的 `ocr.judge`。
 
-    这里刻意不写 config.yaml：本机该文件的改动由用户持有，代码只读可选键。
+    2026-12-08：旧实现只读 config.yaml，GUI 的 Jev 卡「启用」写的是
+    model_cards.json → 关了也照跑（与页级复核同一类假按钮）。
     """
     ocr_cfg = config.get("ocr") if isinstance(config, dict) else None
     judge = ocr_cfg.get("judge") if isinstance(ocr_cfg, dict) else None
     judge = judge if isinstance(judge, dict) else {}
+    if cards is not None:
+        from core.ocr_judge import judge_card
+        enabled = bool(judge_card(cards))
+    else:
+        enabled = _as_bool(judge.get("enabled", False))
     try:
         cap = max(0, int(judge.get("max_blocks_per_book", 20) or 0))
     except (TypeError, ValueError):
         cap = 20
     return {
-        "enabled": _as_bool(judge.get("enabled", False)),
+        "enabled": enabled,
         "sample_rate": _as_float(judge.get("sample_rate", 0.05), 0.05),
         "max_blocks_per_book": cap,
     }

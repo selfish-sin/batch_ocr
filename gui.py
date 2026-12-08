@@ -7433,7 +7433,7 @@ class BatchOCRGUI:
                 "api_key": "",
                 "api_key_env": "MODELBEST_API_KEY",
                 "builtin": True,
-                "enabled": True,
+                "enabled": False,
                 "extra": {"threshold": 0.5, "category": "text", "mode": "jev"},
             }, {
                 "id": "page-review",
@@ -7445,7 +7445,7 @@ class BatchOCRGUI:
                 "api_key": "",
                 "api_key_env": "TOKENRHYTHM_API_KEY",
                 "builtin": True,
-                "enabled": True,
+                "enabled": False,
                 "note": "完结后整页复核，只出报告不改页；Key 只进 .env",
                 "extra": {"pages": 10, "threshold": 0.3, "dpi": 150, "max_side": 1600},
             }],
@@ -9125,6 +9125,20 @@ class BatchOCRGUI:
                  "不写库、不改交付结论。配置落 model_cards.json，不写 config.yaml。",
             font=self._font(8), fg=T.MUTED, bg=T.SURFACE,
             anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 5))
+        jev_on = False
+        for c in (self._judge_cards() or []):
+            if (isinstance(c, dict) and c.get("id") != "page-review"
+                    and c.get("type") != "page_review" and c.get("enabled")):
+                jev_on = True
+                break
+        rv_on = bool(card and card.get("enabled", False))
+        tk.Label(
+            body,
+            text=(f"当前生效：Jev 判分 {'开' if jev_on else '关'}"
+                  f" · 完结复核 {'开' if rv_on else '关'}"
+                  f"（改动下次批次生效）"),
+            font=self._font(8), fg=T.INK_SOFT, bg=T.SURFACE,
+            anchor="w", justify="left").pack(fill="x", padx=8, pady=(0, 3))
         if card is None:
             tk.Label(body, text="未配置整页复核卡。", font=self._font(8),
                      fg=T.MUTED, bg=T.SURFACE, anchor="w").pack(

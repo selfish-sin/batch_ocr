@@ -620,12 +620,17 @@ def _emit_event(**payload) -> None:
 
 
 def _init_jev_run(config, cards) -> None:
-    """每批只读一次配置；开关默认关，本机 config.yaml 的其它改动不动。"""
+    """每批只读一次配置；卡片 enabled 唯一生效，读不到卡片回落 config。"""
     global _JEV_CONFIG, _JEV_CARDS, _JEV_CLIENT, _JEV_CLIENT_TRIED
-    _JEV_CONFIG = judge_config(config)
+    _JEV_CONFIG = judge_config(config, cards)
     _JEV_CARDS = cards or {}
     _JEV_CLIENT = None
     _JEV_CLIENT_TRIED = False
+    logger.info("Jev 判分决策：enabled=%s", bool(_JEV_CONFIG.get("enabled")))
+    _emit_event(event="jev_decision",
+                enabled=bool(_JEV_CONFIG.get("enabled")),
+                sample_rate=_JEV_CONFIG.get("sample_rate"),
+                max_blocks=_JEV_CONFIG.get("max_blocks_per_book"))
 
 
 def _jev_client():
