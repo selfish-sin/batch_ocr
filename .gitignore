@@ -79,3 +79,8 @@ skills/
 .security/
 .screenshots/
 .vscode/
+
+# 本地工具/IDE 产物：archify 解压工具+生成的架构图+实验 EPUB（34MB，非项目源码），
+# 以及 .arts 编辑器设置。它们不参与构建，源码态/冻结态都不读取（2026-12-09 复查确认）。
+.archify/
+.arts/
