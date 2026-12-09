@@ -1,0 +1,6 @@
+{"file": "CONTEXT.md", "reason": "项目权威说明：引擎档位、兜底链 v4、配置项与关键文件索引；所有切片改前必读，改后必须同步。"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "错误类型与降级链口径：链重组后错误语义、兜底与静默吞错禁令不得破坏。"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "CLI/Tkinter 识别与路由的运行契约；改 main.py 装配链时核对。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "代码规范与 Key 红线：api_key 不入仓、禁止静默吞错。"}
+{"file": ".trellis/tasks/12-09-ocr-chain-unified-management/research/chain-audit.md", "reason": "本任务调研底稿：四条链事实表、配置源/读写方、一致性隐患与测试/文档影响清单。"}
+{"file": "docs/CONTEXT_PITFALLS.md", "reason": "坑点 16/71/89/90/92/94/99：路由与降级的回归约束，避免重踩。"}

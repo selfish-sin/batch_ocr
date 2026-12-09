@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对链变更后错误类型仍走 router 兜底、无静默吞错。"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "核对 CLI 与 GUI 读取同一链配置、运行行为未回退。"}
+{"file": ".trellis/tasks/12-09-ocr-chain-unified-management/research/chain-audit.md", "reason": "验收基线：逐条对比四段链顺序、配置读写方与一致性隐患是否消除。"}
+{"file": "CONTEXT.md", "reason": "核对归档时引擎档位/兜底链 v4/配置/关键文件已同步且行号一致。"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对 Key 红线与提交前 grep、无半截配置写盘。"}
