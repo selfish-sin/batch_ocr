@@ -176,7 +176,7 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 - **0 页门禁**：`run_workflow.do` 在 `run_recognize` 返回且无 `fatal_error` 后查 `db.get_done_pages(fid)`；为空则标 `error`、写日志、跳过 output（同步与 `output_pool` 分支都适用）。
 - **自动分发池**：默认 `AUTO_POOL_ORDER` = `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`；`auto_pool_candidates()` 按「有真实适配器 + 非退役 + 非本地/编排层」动态发现新增云卡。`lane_order` 是 GUI 与 `main._create_ocr_router` 的唯一生效源，`document_order` 仅旧配置兼容；`modelbest-ocr`、`deepseek-ocr` 仍在 `RETIRED_CARDS` 中硬过滤，旧配置也无法拉回。DeepSeek 与 ModelBest 卡片均已删除，不再补回。
 - **新文档级卡**：`paddleocr-vl-1.6`、`somark-ocr` 默认进 `AUTO_POOL_ORDER` / `lane_order`，可在 GUI 自动分发池勾选/排序；SoMark 另按用户要求进入 `fallback_order` 第一项，装配成 router 的 `early_document_fallbacks`（小米前整批救援），不进 `_fallbacks` 逐页链。Token 只读 `.env` 的 `PADDLE_AISTUDIO_TOKEN` / `SOMARK_API_KEY`；GUI 卡 Key 映射必须指向同名变量。
-- **云知声后期自建卡**：`card_engine_id()` 对 Base URL 主机名为 `unisound.com`/`*.unisound.com`（`is_unisound_endpoint()`，非子串匹配）或 `extra.ocr_api=unisound_async` 的卡推断为 `unisound`（无需手写 `extra.engine`）；`extra_engines` 读卡片 `api_key_env` / `qpm` / 超时，`main._create_ocr_router` 把自定义卡 id 注册进 `engine_map`，`u2-ocr` 也是 `unisound` 别名。`normalize_model()` 把 U2-OCR/u2/u2_ocr 归一为 `u2-flash`，`normalize_base_url()` 去尾段 `/v1`；GUI 探针必须走 `endpoint_urls()`（返回 `root+UPLOAD_PATH`/`root+TASK_PATH`，均带 `/v1`），不得自拼路径。Key 只从 `.env` 读（卡片变量为空时回落 `U2OCR_API_KEY`），卡片 `api_key` 恒空。云知声属文档级：`auto_lane_page_cap` 对 `u2-ocr`/`unisound` 及端点绑定卡（传 `card=` 或已建 `engine.document_level`）返回 0。多张卡绑同一引擎时 `auto_pool_candidates` 只保留先出现的一张并告警（引擎实例唯一）。
+- **云知声后期自建卡**：`card_engine_id()` 对 Base URL 主机名为 `unisound.com`/`*.unisound.com`（`is_unisound_endpoint()`，非子串匹配）或 `extra.ocr_api=unisound_async` 的卡推断为 `unisound`（无需手写 `extra.engine`）；`extra_engines` 读卡片 `api_key_env` / `qpm` / 超时，`main._create_ocr_router` 把自定义卡 id 注册进 `engine_map`，`u2-ocr` 也是 `unisound` 别名。`normalize_model()` 把 U2-OCR/u2/u2_ocr/u2ocr 归一为官方文档 model `u2-ocr`（显式指定的其他模型如 `u2-flash`/`u2-med` 原样保留；2026-12-09 前错误地统一归一为 `u2-flash`），`normalize_base_url()` 去尾段 `/v1`；`base_resp.status_code=100110`（5 小时使用上限）归 `quota_error` 走 1800s 冷却，不得按 HTTP 403 误判 `auth_error` 永久判死。GUI 探针必须走 `endpoint_urls()`（返回 `root+UPLOAD_PATH`/`root+TASK_PATH`，均带 `/v1`），不得自拼路径。Key 只从 `.env` 读（卡片变量为空时回落 `U2OCR_API_KEY`），卡片 `api_key` 恒空。云知声属文档级：`auto_lane_page_cap` 对 `u2-ocr`/`unisound` 及端点绑定卡（传 `card=` 或已建 `engine.document_level`）返回 0。多张卡绑同一引擎时 `auto_pool_candidates` 只保留先出现的一张并告警（引擎实例唯一）。
 - **PaddleOCR-VL**：25 页/块；`state=failed` 且错误含 500/503/504 时重提（退避 2/4/8/16/32s）；结果 `layoutParsingResults[]` 按块内顺序映射；401/403 立即停。
 - **SoMark**：≤300 页/块；`pages[].page_num` 是 **0 基**，`orig = chunk_pages[page_num]`；1108/1123 报 `quota_error`，不静默换本地；同步超时/大文件走异步。
 - **Jev**：只接受块级图 + 块级文本；图片长边 >2000 或像素 >2,000,000 或文本 >6000 字直接 `JevInputError`，不发请求。整页图 + 整页文本会把 `}}}` 误选，禁用。
@@ -197,7 +197,8 @@ _emit(cb, {"stage": "llm", "structure_source": "llm",
 | 手动选 `paddleocr-vl-1.6` / `somark-ocr` | 走文档级分支；写入 `lane_order` 时也可进入自动分发池 |
 | GUI 编辑分发池勾选新增云卡并保存 | `config.yaml.lane_order` 生效；`AutoDispatchEngine` 与 GUI 摘要同顺序显示；缺 Key/冷却的运行期跳过 |
 | 后期新增云知声卡（Base URL 含 unisound.com，无 `extra.engine`） | `auto_pool_candidates()` 列出卡片 id；`main` 把该 id 注册到 `unisound`；写入 `lane_order` 后 `AutoDispatchEngine` 落到 unisound |
-| 云知声卡片 `model_id=U2-OCR` / Base URL 带 `/v1` | 实际 model=`u2-flash`、base_url 无尾段 `/v1`；GUI 探针与真实适配器同口径（都请求 `/v1/files/upload`） |
+| 云知声卡片 `model_id=U2-OCR` / Base URL 带 `/v1` | 实际 model=`u2-ocr`、base_url 无尾段 `/v1`；GUI 探针与真实适配器同口径（都请求 `/v1/files/upload`） |
+| 云知声返回 `403 / 100110`（5 小时上限） | `quota_error`、1800s 冷却，`_fatal_error` 保持 None；不得永久判死或移出自动分发池 |
 | 云知声卡缺 Key（`.env` 无变量） | `primary_card_problem` 返回 `not_built`（告警降级），不得报 `no_adapter` 硬失败 |
 | 两张卡都绑 unisound | 自动池只留先出现的一张并告警；构建日志说明其余卡不生效 |
 | SoMark 返回 page_num=0 | 映射到块内第一页 |

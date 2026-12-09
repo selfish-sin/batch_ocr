@@ -527,7 +527,7 @@ AUTO_DOCUMENT_CARDS = (
 ADAPTER_CARDS = frozenset({
     "auto-ocr", "auto",          # 编排层（AutoDispatchEngine），不是具体引擎
     "mineru-ocr",                # 文档级云端
-    "u2-ocr",                    # 云知声异步文档解析（unisound，u2-flash）
+    "u2-ocr",                    # 云知声异步文档解析（unisound，官方 model u2-ocr）
     "paddleocr-vl-1.6",          # 飞桨 AI Studio 文档级（手动选卡）
     "somark-ocr",                # SoMark 文档级（手动选卡）
     "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
