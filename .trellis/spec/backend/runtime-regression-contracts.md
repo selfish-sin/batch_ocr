@@ -294,3 +294,63 @@ orig = chunk_pages[page["page_num"]]
 - `tests/generation/test_structure_visibility.py`：预算报告与缓存命中不误报。
 - `tests/test_engine_lanes.py`：`OutputPool.pending` 成功/异常/submit 失败计数。
 - `tests/test_batch_parallel.py`：`output_workers` 默认值与串行覆盖。
+
+## 11. Scenario: OCR 引擎链单一出口（2026-12-09）
+
+### 11.1 Scope / Trigger
+- 修改 `config.yaml` 的 `ocr.engines.fallback_order` / `auto_dispatch.lane_order` / `max_lanes` / `mineru.fallback` / `ocr.circuit_breaker` / `document_fallback_wait_seconds` / `document_fallback_min_pages` / `quality_gate.enabled`，或改 GUI「引擎链管理」页、`main._create_ocr_router` 的链装配、`scripts/health_report.py` 的链路检查时读取本节。
+- 防御的是「配置看似改了、运行却走老路」与「GUI 与 CLI 各自拼链」两类静默失效。
+
+### 11.2 Signatures
+- `core.ocr_chains.load_chain_config(config_path=None) -> ChainConfig`
+- `core.ocr_chains.chain_config_from_mapping(ocr_eng_cfg, *, circuit_breaker_cfg=None, document_fallback_wait_seconds=None, quality_gate_enabled=None) -> ChainConfig`（调用方已持有配置字典时走这里，**不得强制读磁盘**，否则按书 router/单测会被真实 config.yaml 覆盖）
+- `core.ocr_chains.resolve_chains(cfg, *, primary_card_id=None, primary_engine=None, engine_map=None, cards=None) -> ResolvedChains`
+- `core.ocr_chains.save_chain_config(new: ChainConfig, config_path=None) -> SaveResult(ok, message, backup_path)`
+- `core.ocr_chains.local_page_card_ids(cfg=None, *, cards=None) -> tuple[str,...]`（GUI `_local_ocr_ids()` 的单一来源）
+- `core.ocr_chains.RECOVERABLE_SUBMISSION_ENGINES`（`submission_recovery_report.py` 引用）
+
+### 11.3 Contracts
+- `ChainConfig` 只含**持久化内容**：`fallback_order` / `dispatch_order` / `max_lanes` / `enabled` / `mineru_fallback` / `policy` / `diagnostics`。**后置文档兜底链是运行时派生**（依赖 primary 是否 `document_level` 与 `mineru.fallback`，`main.py:3721-3724`），绝不写进 `ChainConfig`。
+- `ResolvedChains` 四段链统一为 `tuple[ChainEntry(card_id, engine_id, engine, role),...]`；`ids(chain)` 返回**卡片 id**，`engine_id` 单独取用（落库/统计口径）。`inert` 列「配了但没生效」的项及原因（`xf-ocr` 写在 `lane_order` 但 `document_level=False` 是现存实例）。
+- `dispatch` 是**完整有序候选**，不按 `max_lanes` 截断——`AutoDispatchEngine` 需要按序换家；真正 lane 池由 `auto_pool_cards(dispatch, max_lanes)` 截断。`max_lanes=0` 是**单本串行**（仍按 `lane_order` 选引擎），不是关闭自动分发；池构建是「探测 `max_lanes+1` 候选、补满 `max_lanes` 家即停」（`main.py:4251/4265`）。
+- 能力判定优先用引擎实例 `engine.document_level`（`core/engine_lanes.auto_is_document_level(card_id, card, engine)`），GUI 无实例时只传 card 进入**预览模式**，必须标注「实际批次以 CLI 解析为准」。
+- `enabled` 只管理**配置里已存在的键**（`config.yaml:8/10/13/51/65/74/84/95`）；`xf-ocr`、云知声卡没有该键，不凭空造开关。
+- 写入只碰 `config.yaml` 已知键：备份到 `output/logs/config.backup_<stamp>.yaml` → 行式改写保留注释 → `yaml.safe_load` 自检 → 写后校验；失败返回错误且文件字节不变；不写 `model_cards.json`/`.env`/按书 manifest。
+- CLI `--auto-lanes` 显式优先；否则**仅当主卡为 auto/auto-ocr** 时读 `ChainConfig.max_lanes`（解析必须放在 `default_card` 算出之后，`main.py:4109-4110`），其他主卡保持 0。
+
+### 11.4 Validation & Error Matrix
+| 条件 | 必须发生 |
+|---|---|
+| `fallback_order` 含文档级卡 | 进 `early_document`（前置救援），**不进** router 逐页链 |
+| 主卡=Xiaomi 且 `fallback_order` 也含 Xiaomi | 主卡自身进 `inert`（`main.py:3684` 语义），逐页链只剩 Rapid |
+| `lane_order` 含 `xf-ocr`（逐页） | 不进 `dispatch`；`inert` 标「逐页/本地引擎，不能进自动分发链」 |
+| 主卡是文档级 / auto | `post_document` 恒空（避免整本双倍计费） |
+| `max_lanes=0` | `dispatch` 仍完整；lane 池至少 1 家，文案为「单本串行」 |
+| 写盘目标键缺失 / YAML 自检失败 / 写后校验不符 | `SaveResult(ok=False)`，目标文件逐字节不变，返回错误串给 GUI 弹窗 |
+| 配置字典传入 `_create_ocr_router` | 用 `chain_config_from_mapping`，**不得**被磁盘 config.yaml 覆盖 |
+
+### 11.5 Good / Base / Bad Cases
+- Good：用户在 GUI 调 SoMark 到救援链首位 → 保存 → 下一批 CLI 日志显示 `Fallback 前置文档替代 somark 已就绪（排在 Xiaomi 之前）`。
+- Base：`lane_order` 保持默认四家，体检「链路自洽」返回 OK 摘要。
+- Bad：GUI 显示 4 家参与但 CLI 只读 `document_order` 跑 1 家（旧坑）；或体检把 `document_fallback_wait_seconds` 报成「已知无作用」（2026-12-09 已修，`main.py:1403/2967/4135` 真实读取）。
+
+### 11.6 Tests Required
+- `tests/test_ocr_chains.py`：四段链顺序、`xf-ocr` inert、`max_lanes=0` 不截断 dispatch、预览模式、写盘失败文件字节不变、不写 `model_cards.json`。
+- `tests/test_somark_fallback.py` / `test_auto_dispatch.py` / `test_main_engine_selection.py`：主引擎装配与兜底链未被改造破坏。
+- `tests/test_health_report.py`：`check_chain_consistency` 对 inert 项报 WARN、正常链报 OK；`document_fallback_wait_seconds` 不再进 NOOP 断言。
+- `tests/test_gui_auto_dispatch.py`：`_save_auto_dispatch` 薄封装仍只改两行并保留注释。
+
+### 11.7 Wrong vs Correct
+```python
+# Wrong: GUI 与 CLI 各自读配置拼链；后置链写进静态配置。
+fallback = cfg["ocr"]["fallback_order"]          # 路径写错，永远回落硬编码
+post = ["mineru"] if cfg["mineru"]["fallback"] else []   # 忽略 primary，文档级主引擎会双倍计费
+
+# Correct: 单一出口，静态配置与运行时派生分离。
+cfg = load_chain_config()
+resolved = resolve_chains(cfg, primary_card_id=card_id, primary_engine=primary,
+                          engine_map=engine_map, cards=cards)
+early = resolved.ids("early_document")
+local = resolved.ids("local_page")
+post = resolved.ids("post_document")   # primary 文档级时恒空
+```
