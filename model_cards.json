@@ -142,12 +142,12 @@
       "name": "MiniCPM-OCR-Jev（块级判分）",
       "provider": "ModelBest",
       "type": "judge",
-      "model_id": "Hy4-flash",
-      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+      "model_id": "MiniCPM-V-4.7-1B",
+      "base_url": "https://api.modelbest.cn/v1",
       "api_key": "",
-      "api_key_env": "STRUCT_LLM_KEY_AMD",
+      "api_key_env": "STRUCT_LLM_KEY_MODELBEST",
       "builtin": true,
-      "enabled": true,
+      "enabled": false,
       "note": "只对 bbox 裁剪块评分；整页图会误判，不接逐页热路径",
       "extra": {
         "threshold": 0.5,
@@ -160,12 +160,12 @@
       "name": "整页复核（VLM）",
       "provider": "TokenRhythm",
       "type": "page_review",
-      "model_id": "mimo-v2.6-flash",
-      "base_url": "https://tokenrhythm.studio/v1/chat/completions",
+      "model_id": "Hy4-flash",
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
       "api_key": "",
-      "api_key_env": "TOKENRHYTHM_API_KEY",
+      "api_key_env": "STRUCT_LLM_KEY_AMD",
       "builtin": true,
-      "enabled": true,
+      "enabled": false,
       "note": "完结后整页复核，只出报告不改页；Key 只进 .env",
       "extra": {
         "pages": 10,
@@ -182,20 +182,20 @@
   "struct_cards": {
     "layers": [
       {
+        "base_url": "https://opencsg.com/aigateway/v1",
+        "api_key": "",
+        "model": "deepseek-v4.1-flash-1017",
+        "enabled": true,
+        "name": "opencsg",
+        "api_key_env": "STRUCT_LLM_KEY_OPENCSG"
+      },
+      {
         "base_url": "https://api.modelbest.cn/v1",
         "api_key": "",
         "model": "MiniCPM-V-4.7-1B",
         "enabled": true,
         "name": "modelbest",
         "api_key_env": "STRUCT_LLM_KEY_MODELBEST"
-      },
-      {
-        "base_url": "https://developer.amd.com.cn/radeon/api/v1",
-        "api_key": "",
-        "model": "Hy4-flash",
-        "enabled": true,
-        "name": "AMD",
-        "api_key_env": "STRUCT_LLM_KEY_AMD"
       },
       {
         "base_url": "https://api.modelverse.cn/v1/chat/completions",

@@ -114,7 +114,7 @@ ocr:
       # 大书（>300 页）优先给文档级云；只有队列里剩下的全是这种书时，
       # 空闲的逐页 lane 才兜底领一本——保证每家云都有活干、不空转。
       # 某家云端临时故障就把它从这行删掉；缺 Key / 冷却中的卡运行期还会自动跳过。
-      lane_order: ["mineru-ocr", "paddleocr-vl-1.6", "xf-ocr", "custom_1796122902"]
+      lane_order: ["mineru-ocr", "custom_1796122902", "xf-ocr", "paddleocr-vl-1.6"]
       # 书级并发上限：选 auto-ocr 时最多同时跑几本（界面「同时跑几本书」）。
       # 实际并发 = min(界面上限, 可用引擎数)；池里只有一家时退回单卡模式。
       max_lanes: 4
