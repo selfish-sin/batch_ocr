@@ -192,24 +192,41 @@ def _get_path(cfg: Any, path: Iterable[str]) -> Any:
     return cur
 
 
-def load_chain_config(config_path: Optional[str | os.PathLike[str]] = None) -> ChainConfig:
-    """从 config.yaml 读取链配置；缺字段/非法值回落默认，不要求用户迁移。"""
-    import yaml  # noqa: PLC0415 — 只在读取配置时用
+def chain_config_from_mapping(
+    ocr_eng_cfg: Optional[Mapping[str, Any]],
+    *,
+    circuit_breaker_cfg: Optional[Mapping[str, Any]] = None,
+    document_fallback_wait_seconds: Optional[float] = None,
+    quality_gate_enabled: Optional[bool] = None,
+) -> ChainConfig:
+    """从已在内存里的配置字典构造 ChainConfig。
 
-    path = _config_path(config_path)
-    diagnostics: list[Diagnostic] = []
-    try:
-        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except Exception as exc:  # noqa: BLE001 — 配置损坏要回显，不能静默用空配置
-        logger.warning("读取 OCR 链配置失败，使用默认值：%s", exc)
-        diagnostics.append(Diagnostic("config_unreadable", f"config.yaml 读取失败：{exc}"))
-        cfg = {}
+    main._create_ocr_router 的调用方（CLI、GUI 按书 router、单测）都传字典进来，
+    不能强制它再读磁盘文件——否则测试/按书配置会被真实 config.yaml 覆盖。
+    """
+    engines = ocr_eng_cfg if isinstance(ocr_eng_cfg, Mapping) else {}
+    ocr: dict[str, Any] = {
+        "circuit_breaker": circuit_breaker_cfg if isinstance(circuit_breaker_cfg, Mapping) else {},
+        "document_fallback_wait_seconds": document_fallback_wait_seconds,
+        "document_fallback_min_pages": None,
+        "quality_gate": {"enabled": quality_gate_enabled},
+    }
+    # 未传的参数用 ChainPolicy 默认，不让 None 污染策略解析。
+    ocr = {k: v for k, v in ocr.items() if v is not None}
+    ocr["quality_gate"] = {"enabled": quality_gate_enabled} if quality_gate_enabled is not None else {}
+    return _chain_config_from_data(engines, ocr)
 
-    engines = _get_path(cfg, ("ocr", "engines")) or {}
-    ocr = cfg.get("ocr") if isinstance(cfg, Mapping) else {}
-    ocr = ocr if isinstance(ocr, Mapping) else {}
 
-    raw_fallback = _get_path(cfg, KEY_MAP["fallback_order"])
+def _chain_config_from_data(
+    engines: Mapping[str, Any],
+    ocr: Mapping[str, Any],
+    *,
+    diagnostics: Optional[list[Diagnostic]] = None,
+) -> ChainConfig:
+    """把 ocr.engines / ocr 两个字典翻译成 ChainConfig（读取与写后校验共用）。"""
+    diagnostics = list(diagnostics or [])
+
+    raw_fallback = engines.get("fallback_order")
     fallback = _as_id_list(raw_fallback)
     if fallback is None:
         if raw_fallback is not None:
@@ -218,7 +235,9 @@ def load_chain_config(config_path: Optional[str | os.PathLike[str]] = None) -> C
         fallback = DEFAULT_FALLBACK_ORDER
     fallback = tuple(CARD_ALIASES.get(cid, cid) for cid in fallback)
 
-    raw_dispatch = _get_path(cfg, KEY_MAP["dispatch_order"])
+    auto_dispatch = engines.get("auto_dispatch")
+    auto_dispatch = auto_dispatch if isinstance(auto_dispatch, Mapping) else {}
+    raw_dispatch = auto_dispatch.get("lane_order") or auto_dispatch.get("document_order")
     dispatch = _as_id_list(raw_dispatch)
     if dispatch is None:
         if raw_dispatch is not None:
@@ -265,12 +284,32 @@ def load_chain_config(config_path: Optional[str | os.PathLike[str]] = None) -> C
     return ChainConfig(
         fallback_order=fallback,
         dispatch_order=dispatch,
-        max_lanes=max(0, _as_int(_get_path(cfg, KEY_MAP["max_lanes"]), DEFAULT_MAX_LANES)),
+        max_lanes=max(0, _as_int(auto_dispatch.get("max_lanes"), DEFAULT_MAX_LANES)),
         enabled=enabled,
         mineru_fallback=mineru_fallback,
         policy=policy,
         diagnostics=tuple(diagnostics),
     )
+
+
+def load_chain_config(config_path: Optional[str | os.PathLike[str]] = None) -> ChainConfig:
+    """从 config.yaml 读取链配置；缺字段/非法值回落默认，不要求用户迁移。"""
+    import yaml  # noqa: PLC0415 — 只在读取配置时用
+
+    path = _config_path(config_path)
+    diagnostics: list[Diagnostic] = []
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001 — 配置损坏要回显，不能静默用空配置
+        logger.warning("读取 OCR 链配置失败，使用默认值：%s", exc)
+        diagnostics.append(Diagnostic("config_unreadable", f"config.yaml 读取失败：{exc}"))
+        cfg = {}
+
+    ocr = cfg.get("ocr") if isinstance(cfg, Mapping) else {}
+    ocr = ocr if isinstance(ocr, Mapping) else {}
+    engines = ocr.get("engines") if isinstance(ocr, Mapping) else {}
+    engines = engines if isinstance(engines, Mapping) else {}
+    return _chain_config_from_data(engines, ocr, diagnostics=diagnostics)
 
 
 # ── 解析 ────────────────────────────────────────────────────────────────────

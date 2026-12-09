@@ -197,6 +197,7 @@ from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.auto_dispatch import AutoDispatchEngine
 from core.xf_ocr_adapter import XFOCREngine
 from core.xiaomi_ocr_adapter import XiaomiOCREngine
+from core.ocr_chains import chain_config_from_mapping, load_chain_config, resolve_chains
 from core.utils import setup_logging, ensure_dir, Timer, page_hint
 from core.single_instance import batch_mutex_name, is_first_instance
 from core.page_integrity import check_page_integrity, compress_page_nums
@@ -3064,7 +3065,7 @@ def _load_config():
                 "mineru": {"enabled": True, "fallback": True,
                           "daily_file_cap": 5000,
                           "transient_cooldown_seconds": 30},  # 云端文档级（需 MINERU_API_KEY；兜底位时接主引擎失败页，主引擎位时每本计 1 份起）
-                "fallback_order": ["xiaomi-ocr", "paddleocr", "rapid-ocr"],
+                # 链默认值单点定义在 core.ocr_chains.DEFAULT_FALLBACK_ORDER。
             },
             "circuit_breaker": {"failure_threshold": 5, "cooldown_seconds": 30,
                                 "max_cooldown_seconds": 300},
@@ -3623,33 +3624,21 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     # 分发规则与依据见 core/auto_dispatch.py 顶部说明。
     auto_engine = None
     if card_id == "auto-ocr" or bool((card.get("extra") or {}).get("auto_dispatch")):
-        _auto_cfg = ocr_eng_cfg.get("auto_dispatch", {}) or {}
-        # GUI「编辑分发池」写的是 lane_order：它必须是唯一生效源，
-        # 否则界面上勾了新引擎、_auto_docs 仍只读 document_order，改了等于没改。
-        # document_order 只作旧配置/旧卡片兼容，lane_order 缺失时才用。
-        _auto_order = (_auto_cfg.get("lane_order")
-                       or _auto_cfg.get("document_order")
-                       or (card.get("extra") or {}).get("document_order")
-                       or ["mineru-ocr"])
-        _auto_aliases = {
-            "mineru": "mineru-ocr",
-            "paddleocr-vl": "paddleocr-vl-1.6",
-            "somark": "somark-ocr",
-            "u2-ocr": "unisound",
-        }
-        _auto_docs: list[tuple[str, Any]] = []
-        for _cid in _auto_order:
-            _key = _auto_aliases.get(str(_cid), str(_cid))
-            _hit = engine_map.get(_key)
-            if not _hit:
-                logger.info("自动分发：文档级引擎 %s 未配置/未构建成功，跳过", _cid)
-                continue
-            _eid, _eng = _hit
-            if _eng is None or not getattr(_eng, "document_level", False):
-                logger.warning("自动分发：%s 不是文档级引擎，忽略", _cid)
-                continue
-            if all(_eng is not eng for _, eng in _auto_docs):
-                _auto_docs.append((_eid, _eng))
+        # 链顺序与文档级过滤统一由 core.ocr_chains 解析（GUI 与 CLI 同一口径）。
+        # dispatch 保留完整候选，不按 max_lanes 截断——AutoDispatchEngine 按序换家。
+        _spec = chain_config_from_mapping(
+            ocr_eng_cfg, circuit_breaker_cfg=circuit_breaker_cfg,
+            document_fallback_wait_seconds=document_fallback_wait_seconds,
+            quality_gate_enabled=quality_gate_enabled)
+        _resolved = resolve_chains(
+            _spec, primary_card_id=card_id, primary_engine=primary,
+            engine_map=engine_map, cards=cards)
+        _auto_docs: list[tuple[str, Any]] = [
+            (entry.engine_id, entry.engine) for entry in _resolved.dispatch
+            if entry.engine is not None
+        ]
+        for _item in _resolved.inert:
+            logger.info("自动分发：忽略 %s（%s）", _item.card_id, _item.reason)
         auto_engine = AutoDispatchEngine(_auto_docs)
         if _auto_docs:
             primary = auto_engine
@@ -3661,49 +3650,33 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             logger.warning("自动分发：没有任何可用的云端文档级引擎（缺 Key），"
                            "本次退回逐页链，主引擎=%s", primary_id)
 
-    # --- Fallback: SoMark（小米前文档替代）→ Xiaomi-OCR-0 → Rapid（顺序可配） ---
-    fallback_order = ocr_eng_cfg.get("fallback_order") or _DEFAULT_FALLBACK_ORDER
-    if not isinstance(fallback_order, (list, tuple)):
-        logger.warning(
-            "config ocr.engines.fallback_order 非法（应为列表），回退默认: %r", fallback_order)
-        fallback_order = _DEFAULT_FALLBACK_ORDER
-    # 旧配置/旧默认链里的短键名归一化成 engine_map 的注册键，避免启动刷
-    # 「Fallback 引擎 xxx 未配置或未构建成功」误导日志。
-    # glm-ocr 保留归一化：老配置里还写着它，映射后走「未构建成功，跳过」而不是被当成未知卡。
-    fallback_order = [
-        {"glm": "glm-ocr", "mineru": "mineru-ocr",
-         "xiaomi": "xiaomi-ocr", "hunyuan": "hunyuan-ocr",
-         "rapid": "rapid-ocr", "somark": "somark-ocr",
-         "paddleocr-vl": "paddleocr-vl-1.6"}.get(fid, fid)
-        for fid in fallback_order
+    # --- Fallback: 前置文档替代（SoMark）→ 本地逐页（Xiaomi/Rapid）→ 后置文档 ---
+    # 顺序、短名归一化、文档级分流统一走 spec；available=False 仍加入链路的
+    # 既有语义保留在 router 里（engine 实例原样传入），这里不再复制一套判定。
+    _spec = locals().get("_spec") or chain_config_from_mapping(
+        ocr_eng_cfg, circuit_breaker_cfg=circuit_breaker_cfg,
+        document_fallback_wait_seconds=document_fallback_wait_seconds,
+        quality_gate_enabled=quality_gate_enabled)
+    _resolved = resolve_chains(
+        _spec, primary_card_id=card_id, primary_engine=primary,
+        engine_map=engine_map, cards=cards)
+    fallback_engines: list[tuple[str, Any]] = [
+        (entry.engine_id, entry.engine) for entry in _resolved.local_page
+        if entry.engine is not None
     ]
-    fallback_engines: list[tuple[str, Any]] = []
-    early_doc_engines: list[tuple[str, Any]] = []
-    seen_ids: set[str] = set()
-    for fid in fallback_order:
-        if fid == card_id:
-            continue
-        if fid not in engine_map:
-            logger.info("Fallback 引擎 %s 未配置或未构建成功，跳过", fid)
-            continue
-        eid, engine = engine_map[fid]
-        if eid in seen_ids or engine is None:
-            continue
-        seen_ids.add(eid)
-        is_available = getattr(engine, "available", True)
-        if getattr(engine, "document_level", False):
-            # SoMark 这类文档级替代不能进 router 的逐页链；进 main 的前置救援链。
-            early_doc_engines.append((eid, engine))
-            if is_available:
-                logger.info("Fallback 前置文档替代 %s 已就绪（排在 Xiaomi 之前）", eid)
-            else:
-                logger.warning("Fallback 前置文档替代 %s 不可用，仍加入链路以备恢复", eid)
-            continue
-        if is_available:
-            logger.info("Fallback 引擎 %s 已就绪", eid)
-        else:
-            logger.warning("Fallback 引擎 %s 不可用 (available=False)，仍加入链路以备恢复", eid)
-        fallback_engines.append((eid, engine))
+    early_doc_engines: list[tuple[str, Any]] = [
+        (entry.engine_id, entry.engine) for entry in _resolved.early_document
+        if entry.engine is not None
+    ]
+    for _entry in _resolved.early_document:
+        if _entry.engine is not None:
+            logger.info("Fallback 前置文档替代 %s 已就绪（排在 Xiaomi 之前）",
+                        _entry.engine_id)
+    for _entry in _resolved.local_page:
+        if _entry.engine is not None:
+            logger.info("Fallback 引擎 %s 已就绪", _entry.engine_id)
+    for _item in _resolved.inert:
+        logger.info("Fallback 忽略 %s（%s）", _item.card_id, _item.reason)
 
     # 卡片「OCR 精度」渲染 DPI 注入（模型通用）：主引擎由 router.get_recommended_dpi
     # 读取；兜底引擎一并注入，便于将来按引擎渲染时口径一致
@@ -3717,11 +3690,10 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     # 主引擎本身是文档级（MinerU 作主）时不挂文档级兜底：
     # 整本已经交给云端了，再挂一条文档级链只会让失败页整本重传一次（双倍计费）。
     # 此时失败页走本地逐页链，链路终点由 main 的 2.7 收尾。
-    _doc_chain: list[Any] = []
-    if not getattr(primary, "document_level", False):
-        if (mineru_fallback and mineru_engine is not None
-                and mineru_engine is not primary):
-            _doc_chain.append(mineru_engine)
+    _doc_chain: list[Any] = [
+        entry.engine for entry in _resolved.post_document
+        if entry.engine is not None and entry.engine is not primary
+    ]
 
     return OCREngineRouter(
         rapid_engine=rapid,
@@ -4095,7 +4067,9 @@ def main():
             auto_lanes = max(0, int(args.auto_lanes))
         except (TypeError, ValueError):
             auto_lanes = 0
-    lanes_mode = bool(args.file_engines) or auto_lanes > 0
+    # 裸 CLI 也要读 config 的 max_lanes，但只对 auto 主卡生效：
+    # default_card 下面才算得出，所以这里先记「需要按配置补」，算完再决定。
+    auto_lanes_from_config = args.auto_lanes is None
     # 本次运行的账号在飞上限：所有 router（主卡 + 各 lane 卡）共用同一个值。
     # 取值优先级：--cloud-inflight（界面「同时上传」）> config mineru.max_inflight > 2
     global _CLOUD_INFLIGHT
@@ -4128,6 +4102,9 @@ def main():
             sys.exit(2)
         print(f"   按书选模型: {len(manifest_map)} 条显式选择，"
               f"默认卡片 {default_card or '(槽位)'}", flush=True)
+    if auto_lanes_from_config and default_card in ("auto", "auto-ocr"):
+        auto_lanes = max(0, load_chain_config().max_lanes)
+    lanes_mode = bool(args.file_engines) or auto_lanes > 0
     try:
         ocr, engine_meta = _create_ocr_router(
             ocr_eng_cfg, cards, requested_card_id=(args.primary or args.ocr_card),
@@ -4246,7 +4223,10 @@ def main():
         # 跳过不可用的，多探一个备胎。router 会进缓存，lane 阶段直接复用。
         # 候选顺序可由 config ocr.engines.auto_dispatch.lane_order 覆盖：
         # 某家云端故障时把它从列表删掉即可止损，不用改代码。
-        _lane_order = (ocr_eng_cfg.get("auto_dispatch") or {}).get("lane_order")
+        # 与 _create_ocr_router 同一份解析结果：GUI 保存 lane_order 后，
+        # 主引擎候选与批次 lane 池顺序必须一致。
+        _lane_spec = load_chain_config()
+        _lane_order = list(_lane_spec.dispatch_order)
         auto_pool = []
         for _cid in ready_auto_pool(order=_lane_order, max_lanes=auto_lanes + 1,
                                     cards=cards):
