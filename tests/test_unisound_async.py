@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """unisound 异步文档解析适配器：按页回填 / 页码映射 / 错误分类。
 
-真实链路见 `_jobs/u2_ocr_probe/`（2026-11-29 实测：u2-flash 可用，
-u2-ocr/u2 返回 100105）。这里全部用假客户端，不联网。
+真实链路见 `_jobs/u2_ocr_probe/`（2026-11-29 首探）；2026-12-09 复测：
+u2-ocr 已开通（建任务返回 100002 data not found），u2-flash 有 5 小时
+上限（100110）。这里全部用假客户端，不联网。
 """
 import pytest
 
@@ -188,3 +189,38 @@ def test_endpoint_urls_keep_v1_prefix():
     upload2, task2 = ua.endpoint_urls("https://maas-api.unisound.com")
     assert upload2 == upload
     assert task2 == task
+
+
+def test_normalize_model_uses_official_u2_ocr_id():
+    """权益名/旧别名收敛到官方 u2-ocr；显式指定的其他模型原样保留。"""
+    assert ua.DEFAULT_MODEL == "u2-ocr"
+    for raw in ("U2-OCR", "u2-ocr", "u2_ocr", "u2ocr", "u2", "", None):
+        assert ua.normalize_model(raw) == "u2-ocr"
+    assert ua.normalize_model("u2-flash") == "u2-flash"
+    assert ua.normalize_model("u2-med") == "u2-med"
+
+
+def test_five_hour_quota_limit_is_not_auth_error():
+    """100110（5 小时上限）带 HTTP 403：归 quota_error，不能永久判死。"""
+    import json as _json
+    body = _json.dumps({"base_resp": {
+        "status_code": 100110,
+        "status_msg": "已达到 5 小时的使用上限。您的限额将在23:38重置。",
+    }})
+
+    class _Resp:
+        status_code = 403
+        text = body
+
+        @staticmethod
+        def json():
+            return _json.loads(body)
+
+    with pytest.raises(ua.UnisoundApiError) as ei:
+        ua._raise_for(_Resp(), _json.loads(body), body, "建任务")
+    assert ei.value.error_type == "quota_error"
+
+    eng = _engine(FakeClient([]))
+    eng._mark_failure("quota_error")
+    assert eng.available is False
+    assert eng._fatal_error is None          # 限时冷却，不是永久判死

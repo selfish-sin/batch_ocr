@@ -76,7 +76,7 @@ def test_unisound_custom_card_endpoint_binding(monkeypatch):
     eng = engines["unisound"]
     assert eng.api_key == "k-custom"
     assert eng.api_key_env == "CARD_KEY_UNISOUND_PROBE"
-    assert eng.model == "u2-flash"
+    assert eng.model == "u2-ocr"
     assert eng.client.base_url == "https://maas-api.unisound.com"
     # 卡片里的 QPM 必须真的接到限速器上（别只认 rpm 键名）
     assert eng.limiter.interval == pytest.approx(60.0 / 60)

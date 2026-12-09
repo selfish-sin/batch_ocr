@@ -9,9 +9,11 @@
 4. 取 ``json_file_url``：**块列表**，每块带 ``page_number``，块内 ``content`` 是
    段落/表格条目 → 按页聚合成 markdown
 
-★模型 id 是 ``u2-flash``（本账号有权限）；``u2-ocr`` / ``u2``（含卡片写的
-``U2-OCR``）返回 ``100105 no model ... permission``，统一由 ``normalize_model``
-归一到 u2-flash，不要反复重试。
+★模型 id 按官方文档用 ``u2-ocr``（订阅权益名 ``U2-OCR`` 的 API id）。
+2026-12-09 实测：写 ``u2-ocr`` 建任务返回 ``100002 data not found``（模型
+已开、只是探针 file_id 无效），``u2`` 仍是 ``100105 no model permission``。
+旧的"统一归一到 u2-flash"结论已失效——u2-flash 是通用快模型，有 5 小时
+使用上限（100110），不是文档解析的推荐模型；显式写它仍保留兼容。
 ★JSON 的 ``page_number`` 是**本次上传文件内**的页码（1 基），所以按页取子集
 上传时要自己映射回原书页号（见 ``ocr_document``）。
 """
@@ -35,7 +37,7 @@ from core.task_errors import classify_task_failure
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://maas-api.unisound.com"
-DEFAULT_MODEL = "u2-flash"      # 实测本账号可用；u2-ocr/u2 无权限
+DEFAULT_MODEL = "u2-ocr"        # 官方文档异步解析 model id；2026-12-09 实测权限已开
 UPLOAD_PATH = "/v1/files/upload"
 
 
@@ -52,15 +54,20 @@ def normalize_base_url(base_url: str) -> str:
 
 
 def normalize_model(model: str) -> str:
-    """U2-OCR 是订阅权益名；异步解析接口真正接受的 model 是 u2-flash。
+    """把订阅权益名/旧别名收敛成官方文档的异步解析 model id。
 
-    2026-12-01 实测 `/v1/models` 只列 u2-flash / u2-med / u2-radimed，
-    写 U2-OCR 建任务会返回 100105（模型未开通）。
+    2026-12-09 实测：卡片写 ``U2-OCR``，用 ``u2-ocr`` 建任务返回
+    ``100002 data not found``（模型已开通、只是探针 file_id 无效），
+    ``u2`` 仍是 ``100105 no model permission``。旧的"统一归一到
+    u2-flash"结论已失效：u2-flash 有 5 小时上限（100110）。
+    显式指定的其他 model（u2-flash / u2-med 等）原样保留。
     """
     text = str(model or DEFAULT_MODEL).strip()
-    if text.lower() in {"u2-ocr", "u2", "u2_ocr"}:
+    if not text:
         return DEFAULT_MODEL
-    return text or DEFAULT_MODEL
+    if text.lower() in {"u2-ocr", "u2_ocr", "u2", "u2ocr"}:
+        return DEFAULT_MODEL
+    return text
 
 TASK_PATH = "/v1/files/parser/tasks"
 
@@ -79,10 +86,13 @@ IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
 
 # base_resp.status_code → 项目统一 error_type。
 # 100105 = 账号没开通该模型：属永久错误，重试只会白等。
+# 100110 = 5 小时使用上限（有明确重置时间）：限时配额，不是鉴权失败，
+#          归 quota_error 走 1800s 冷却；否则 HTTP 403 会被当成 auth_error 永久判死。
 _CODE_TO_TYPE = {
     100101: "auth_error",        # 未带 Key / Key 无效
     100104: "quota_error",       # 账户欠费/额度用尽（充值后可用，不是 Key 错）
     100105: "model_permission",  # 模型未开通（不是网络问题）
+    100110: "quota_error",       # 5 小时使用上限，到点重置
     100301: "bad_request",       # 路径错误
     100501: "bad_request",       # 文件不合法
 }

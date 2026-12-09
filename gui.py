@@ -489,12 +489,14 @@ def _auto_lane_order():
 # 云知声 base_resp.status_code → (是否可用, 标题, 处置建议)。
 # 100105 来自 2026-11-29 实测（上传成功、建任务被拒：模型未开通）。
 _UNISOUND_CODE_HINTS = {
-    100001: (False, "❌ 参数错误（100001）", "请求参数不被接受：核对 model（u2-flash）与 file_id"),
+    100001: (False, "❌ 参数错误（100001）", "请求参数不被接受：核对 model（u2-ocr）与 file_id"),
     100101: (False, "❌ 鉴权失败（100101）", "Key 无效或已过期：去控制台重新生成"),
     100104: (False, "❌ 账户欠费（100104）",
              "额度用尽/欠费：去 https://maas.unisound.com/admin/finance/overview 充值后重试"),
     100105: (False, "❌ 模型未开通（100105）",
-             "这个 Key 没有该模型权限：本账号可用 u2-flash（u2-ocr/u2 需单独开通）"),
+             "这个 Key 没有该模型权限：核对 model id 是否与控制台已开通的模型一致（u2 实测无权限）"),
+    100110: (True, "⏳ 5 小时上限（100110）",
+             "当前模型 5 小时使用限额已满，到重置时间后再试；也可换用其他已开通模型"),
     100301: (False, "❌ 路径错误（100301）",
              "接口路径不对：Base URL 应是 https://maas-api.unisound.com/v1"),
     100501: (True, "⚠ 触发限流（100501）", "Key 有效，但 RPM 超限：稍后重试"),
@@ -11081,7 +11083,7 @@ class BatchOCRGUI:
 
             # 与真实适配器同口径：/v1 由 endpoint_urls 统一补，探针不自己拼路径。
             upload_url, task_url = endpoint_urls(base_url)
-            # 卡片写 U2-OCR 是权益名，适配器统一归一到账号可用的 u2-flash。
+            # 卡片写 U2-OCR 是订阅权益名，适配器统一归一到官方文档的 u2-ocr。
             model = normalize_model(model_id)
             lines = [f"🔍 {card['name']} 连接测试（云知声异步文档解析）", ""]
             lines.append(f"   上传: {upload_url}")

@@ -219,9 +219,9 @@ def build_extra_engines(cfg: Dict[str, Any],
             except Exception as exc:
                 logger.error("SoMark 构建失败: %s", exc, exc_info=True)
 
-    # ── 云知声异步文档解析（u2-flash，文档级）──
+    # ── 云知声异步文档解析（u2-ocr，文档级）──
     # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。卡片写 U2-OCR 是权益名，
-    # API model 由适配器归一到 u2-flash；base_url 尾段 /v1 也由适配器去掉。
+    # API model 由适配器归一到官方文档的 u2-ocr；base_url 尾段 /v1 也由适配器去掉。
     us_cfg = engines_cfg.get("unisound") or {}
     if isinstance(us_cfg, dict) and us_cfg.get("enabled", True):
         card = _card_for_engine(cards, "unisound")
@@ -253,7 +253,7 @@ def build_extra_engines(cfg: Dict[str, Any],
             raw_model = (card.get("model_id") or extra.get("model")
                          or us_cfg.get("model") or _US_MODEL)
             if normalize_model(raw_model) != str(raw_model).strip():
-                logger.info("Unisound 卡片模型 %s 归一为 %s（账号实测只有 u2-flash 可建任务）",
+                logger.info("Unisound 卡片模型 %s 归一为 API model %s",
                             raw_model, normalize_model(raw_model))
             rpm_raw = extra.get("rpm")
             if rpm_raw in (None, ""):
