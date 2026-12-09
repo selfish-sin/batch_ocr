@@ -34,6 +34,10 @@ from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 # 都直接读 os.environ。批处理是另一条子进程（main.py 导入时各自 load_env），
 # 此处不加载的话，Key 只存 .env 时界面会误报「无Key」且测试必然失败。
 from core.env_loader import load_env
+from core.ocr_chains import (
+    ChainConfig, chain_config_from_mapping, load_chain_config,
+    local_page_card_ids, resolve_chains, save_chain_config,
+)
 from core.runtime_paths import (
     default_output_dir, ensure_runtime_files, is_frozen, resource_root,
     writable_root,
@@ -224,68 +228,22 @@ def _save_cover_ai_enabled(enabled: bool) -> None:
 
 
 def _save_auto_dispatch(lane_order, max_lanes):
-    """把自动分发池顺序与并发上限写回 config.yaml（行式改写，保留注释）。
+    """自动分发池保存的薄封装：统一走 core.ocr_chains.save_chain_config。
 
-    只改 `ocr.engines.auto_dispatch.lane_order` 与 `max_lanes`；写盘前先自检
-    （改完的全文必须能解析，且新值确实落在 auto_dispatch 下），校验不过就不
-    写盘，不会留下半截配置。成功返回 None，失败返回错误描述（调用方决定是否弹窗）。
+    保留原签名与「成功 None / 失败错误串」契约，避免 GUI 弹窗与既有测试改动。
     """
-    import json
-    import re
-    import yaml
     try:
-        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
-            original = f.read()
-        lines = original.splitlines()
-        # 用 json.dumps 生成合法 YAML 数组：引擎名含引号/反斜杠也不会写坏
-        order_literal = json.dumps([str(c) for c in lane_order], ensure_ascii=False)
-        in_ocr = in_engines = in_dispatch = False
-        dispatch_indent = ""
-        hit_order = hit_lanes = False
-        drop_rows = set()          # 块状列表的 `- "x"` 续行，改写时一并删除
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = line[:len(line) - len(line.lstrip())]
-            if re.match(r"^\S", line):                     # 顶层键：一切归零
-                in_ocr = stripped == "ocr:"
-                in_engines = in_dispatch = False
-                continue
-            if in_dispatch and len(indent) <= len(dispatch_indent) \
-                    and not re.match(r"^(lane_order|max_lanes)\s*:", stripped):
-                in_dispatch = False                        # 离开 auto_dispatch 块
-            if stripped == "engines:" and in_ocr:
-                in_engines = True
-                in_dispatch = False
-            elif stripped == "auto_dispatch:" and in_engines:
-                in_dispatch = True
-                dispatch_indent = indent
-            elif in_dispatch and re.match(r"^lane_order\s*:", stripped) and not hit_order:
-                lines[i] = f"{indent}lane_order: {order_literal}"
-                hit_order = True
-                # 块状写法：紧随其后的 `- "x"` 行属于旧值，必须删掉否则成孤儿
-                j = i + 1
-                while j < len(lines) and re.match(r"^\s*-\s", lines[j]):
-                    drop_rows.add(j)
-                    j += 1
-            elif in_dispatch and re.match(r"^max_lanes\s*:", stripped) and not hit_lanes:
-                # max_lanes 0 = 关闭自动分发，是合法值，不能用 `or 4` 兜底
-                lines[i] = f"{indent}max_lanes: {max(0, int(max_lanes))}"
-                hit_lanes = True
-        kept = [ln for idx, ln in enumerate(lines) if idx not in drop_rows]
-        new_text = "\n".join(kept) + "\n"
-        # 写盘前自检：YAML 必须能解析，且新值确实落到了 auto_dispatch 下
-        parsed = yaml.safe_load(new_text) or {}
-        dispatch = (((parsed.get("ocr") or {}).get("engines") or {})
-                    .get("auto_dispatch") or {})
-        if not (hit_order and hit_lanes):
-            return "配置里没找到 auto_dispatch.lane_order / max_lanes，未写入"
-        if dispatch.get("lane_order") != [str(c) for c in lane_order]:
-            return "写入后校验失败（lane_order 未生效），已放弃本次保存"
-        with open(_GUI_CONFIG_FILE, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        return None
+        current = load_chain_config(_GUI_CONFIG_FILE)
+        new = ChainConfig(
+            fallback_order=current.fallback_order,
+            dispatch_order=tuple(str(c) for c in lane_order),
+            max_lanes=max(0, int(max_lanes)),
+            enabled=current.enabled,
+            mineru_fallback=current.mineru_fallback,
+            policy=current.policy,
+        )
+        result = save_chain_config(new, _GUI_CONFIG_FILE)
+        return None if result.ok else result.message
     except Exception as exc:  # noqa: BLE001 — 写配置失败应回显而不是崩界面
         return str(exc)
 
@@ -379,10 +337,7 @@ _CONC_PRESETS = (
      "hint": "下面三个旋钮由你决定（改动任意一个都会切到这里）"},
 )
 
-# 本地逐页引擎（多批共用一份，允许并行；排队即可）。
-# 口径与 config.yaml 的 ocr.fallback_order 一致——那张表就是本地兜底链，
-# 改引擎归属只改 config，不要在这里另立一份名单。
-_LOCAL_OCR_FALLBACK = ("xiaomi-ocr", "rapid-ocr")
+# 本地逐页链：单一事实源在 core.ocr_chains（不再硬编码、不再读错路径）。
 _local_ocr_cache = None
 
 
@@ -390,16 +345,12 @@ def _local_ocr_ids():
     global _local_ocr_cache
     if _local_ocr_cache is not None:
         return _local_ocr_cache
-    ids = None
     try:
-        import yaml
-        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        order = ((cfg.get("ocr") or {}).get("fallback_order")) or []
-        ids = {str(x).strip() for x in order if str(x).strip()}
-    except Exception:
-        ids = None
-    _local_ocr_cache = frozenset(ids or _LOCAL_OCR_FALLBACK)
+        ids = frozenset(local_page_card_ids())
+    except Exception as exc:  # noqa: BLE001 — 显示层读配置失败不应拖垮主流程
+        logger.warning("读取本地逐页链失败：%s", exc)
+        ids = frozenset(("xiaomi-ocr", "rapid-ocr"))
+    _local_ocr_cache = ids
     return _local_ocr_cache
 
 
@@ -7727,8 +7678,10 @@ class BatchOCRGUI:
                 text = "未配置（自动分发不可用）"
             else:
                 text = f"{' → '.join(active)}　·　最多同时 {lanes} 本"
+                if lanes == 0:
+                    text += "（单本串行）"
                 if inert:
-                    text += f"　·　⚠ 忽略 {len(inert)} 个无适配器项"
+                    text += f"　·　⚠ 忽略 {len(inert)} 个无效项"
         except Exception as exc:
             logger.warning("读自动分发配置失败：%s", exc)
             text = f"读取 config.yaml 失败：{exc}"
@@ -8159,8 +8112,234 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.MUTED, font=self._font(8), justify="left",
         )
         self._auto_dispatch_label.pack(side="left", fill="x", expand=True)
-        self._btn(row, "编辑分发池", self._edit_auto_dispatch, "ghost",
+        self._btn(row, "引擎链管理", self._edit_engine_chains, "ghost",
                   icon="edit").pack(side="left", padx=4)
+
+    def _edit_engine_chains(self):
+        """引擎链管理：分发池 / 救援链 / 开关策略 / 生效预览，四处一屏一次保存。
+
+        保留旧 `_edit_auto_dispatch` 供既有调用；按钮改走这里。所有配置通过
+        core.ocr_chains 读写，GUI 不复制链判定逻辑。
+        """
+        global _local_ocr_cache
+        try:
+            spec = load_chain_config(_GUI_CONFIG_FILE)
+        except Exception as exc:  # noqa: BLE001 — 读失败弹错误，不拖垮界面
+            messagebox.showerror("引擎链管理", f"读取 config.yaml 失败：{exc}",
+                                 parent=self.root)
+            return
+
+        cards = getattr(self, "cards", None) or {}
+        names = {c.get("id"): c.get("name", c.get("id"))
+                 for c in cards.get("visual_cards", []) if c.get("id")}
+        dispatch_pool = [cid for cid in _auto_pool_adapters(cards) if cid in names]
+        dispatch_stale = [c for c in spec.dispatch_order if c not in dispatch_pool]
+        fallback_pool = [cid for cid in names if cid not in ("auto-ocr", "auto")]
+        fallback_stale = [c for c in spec.fallback_order if c not in fallback_pool]
+
+        w = tk.Toplevel(self.root)
+        w.title("引擎链管理")
+        w.geometry("760x620")
+        w.transient(self.root)
+        w.grab_set()
+
+        state = {
+            "dispatch": [c for c in spec.dispatch_order if c in dispatch_pool],
+            "fallback": [c for c in spec.fallback_order if c in fallback_pool],
+            "enabled": dict(spec.enabled),
+            "mineru_fallback": spec.mineru_fallback,
+            "policy": spec.policy,
+        }
+
+        def _order_pane(parent, title, chosen, pool, stale):
+            """可勾选/上移下移的顺序列表；返回 frame。"""
+            frame = tk.Frame(parent, bg=T.BG)
+            tk.Label(frame, text=title, font=("Microsoft YaHei", 9, "bold"),
+                     anchor="w", bg=T.BG, fg=T.INK).pack(fill="x", padx=10, pady=(10, 4))
+            lf = tk.Frame(frame, bg=T.BG); lf.pack(fill="both", expand=True, padx=10)
+            lb = tk.Listbox(lf, selectmode="extended", height=9,
+                            font=("Microsoft YaHei", 9), exportselection=False)
+            sb = tk.Scrollbar(lf, orient="vertical", command=lb.yview)
+            lb.config(yscrollcommand=sb.set)
+            lb.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            row_ids: list[str] = []
+
+            def _refresh():
+                nonlocal row_ids
+                lb.delete(0, "end"); row_ids = []
+                for cid in chosen:
+                    lb.insert("end", f"☑ {names.get(cid, cid)}")
+                    row_ids.append(cid)
+                for cid in pool:
+                    if cid not in chosen:
+                        lb.insert("end", f"☐ {names.get(cid, cid)}")
+                        row_ids.append(cid)
+                for cid in stale:
+                    lb.insert("end", f"⚠ {cid}（无效，保存后移除）")
+                    row_ids.append(cid)
+                    lb.itemconfig(len(row_ids) - 1, foreground=T.WARN)
+
+            def _toggle(_e=None):
+                for idx in lb.curselection():
+                    if idx >= len(row_ids):
+                        continue
+                    cid = row_ids[idx]
+                    if cid not in pool:
+                        continue
+                    if cid in chosen:
+                        chosen.remove(cid)
+                    else:
+                        chosen.append(cid)
+                _refresh()
+
+            def _move(delta):
+                sel = list(lb.curselection())
+                if not sel or sel[0] >= len(chosen):
+                    return
+                i = sel[0]; j = i + delta
+                if 0 <= j < len(chosen):
+                    chosen[i], chosen[j] = chosen[j], chosen[i]
+                    _refresh(); lb.selection_set(j)
+
+            lb.bind("<Double-Button-1>", _toggle)
+            ops = tk.Frame(frame, bg=T.BG); ops.pack(fill="x", padx=10, pady=6)
+            self._plain_btn(ops, "上移", icon="prev", width=6,
+                            command=lambda: _move(-1)).pack(side="left", padx=2)
+            self._plain_btn(ops, "下移", icon="next", width=6,
+                            command=lambda: _move(1)).pack(side="left", padx=2)
+            self._plain_btn(ops, "勾选/取消", width=10,
+                            command=_toggle).pack(side="left", padx=2)
+            _refresh()
+            return frame
+
+        nb = ttk.Notebook(w); nb.pack(fill="both", expand=True, padx=10, pady=10)
+        nb.add(_order_pane(nb, "自动分发顺序（云端文档级；上=优先）",
+                           state["dispatch"], dispatch_pool, dispatch_stale),
+               text="分发池")
+        nb.add(_order_pane(nb, "救援顺序（文档级→前置救援，逐页→本地救援）",
+                           state["fallback"], fallback_pool, fallback_stale),
+               text="救援链")
+
+        page_policy = tk.Frame(nb, bg=T.BG); nb.add(page_policy, text="开关与策略")
+        tk.Label(page_policy, text="引擎开关（仅列配置里已存在的 enabled 键）",
+                 font=("Microsoft YaHei", 9, "bold"), anchor="w",
+                 bg=T.BG, fg=T.INK).pack(fill="x", padx=12, pady=(10, 4))
+        for key, value in state["enabled"].items():
+            var = tk.BooleanVar(value=bool(value))
+            state[f"enabled_var_{key}"] = var
+            tk.Checkbutton(page_policy, text=key, variable=var, bg=T.BG, fg=T.INK,
+                           selectcolor=T.SURFACE,
+                           font=("Microsoft YaHei", 9)).pack(anchor="w", padx=16)
+        kb = tk.Frame(page_policy, bg=T.BG); kb.pack(fill="x", padx=12, pady=6)
+        mf_var = tk.BooleanVar(value=bool(state["mineru_fallback"]))
+        qg_var = tk.BooleanVar(value=bool(state["policy"].quality_gate_enabled))
+        tk.Checkbutton(kb, text="mineru.fallback（后置文档兜底）", variable=mf_var,
+                       bg=T.BG, fg=T.INK, selectcolor=T.SURFACE,
+                       font=("Microsoft YaHei", 9)).pack(side="left", padx=(0, 16))
+        tk.Checkbutton(kb, text="质量门（乱码页走兜底）", variable=qg_var,
+                       bg=T.BG, fg=T.INK, selectcolor=T.SURFACE,
+                       font=("Microsoft YaHei", 9)).pack(side="left")
+
+        entries: dict[str, tk.StringVar] = {}
+        pol = state["policy"]
+        fields = (
+            ("max_lanes", "最多同时几本（0=单本串行）", spec.max_lanes),
+            ("failure_threshold", "熔断失败次数", pol.failure_threshold),
+            ("cooldown_seconds", "熔断冷却秒", pol.cooldown_seconds),
+            ("max_cooldown_seconds", "冷却封顶秒", pol.max_cooldown_seconds),
+            ("quality_failure_limit", "质检失败熔断阈值", pol.quality_failure_limit),
+            ("document_fallback_wait_seconds", "主引擎恢复等待秒", pol.document_fallback_wait_seconds),
+            ("document_fallback_min_pages", "文档兜底最小页数", pol.document_fallback_min_pages),
+        )
+        grid = tk.Frame(page_policy, bg=T.BG); grid.pack(fill="x", padx=12, pady=8)
+        for row, (key, label, value) in enumerate(fields):
+            tk.Label(grid, text=label, font=("Microsoft YaHei", 9), anchor="w",
+                     bg=T.BG, fg=T.MUTED).grid(row=row, column=0, sticky="w", pady=2)
+            var = tk.StringVar(value=str(value)); entries[key] = var
+            tk.Entry(grid, textvariable=var, width=10,
+                     font=("Microsoft YaHei", 9)).grid(row=row, column=1, sticky="w",
+                                                       padx=8, pady=2)
+
+        page_preview = tk.Frame(nb, bg=T.BG); nb.add(page_preview, text="生效预览")
+        preview = scrolledtext.ScrolledText(
+            page_preview, height=18, font=("Microsoft YaHei", 9),
+            bg=T.SURFACE, fg=T.INK, wrap="word")
+        preview.pack(fill="both", expand=True, padx=10, pady=10)
+        preview.configure(state="disabled")
+
+        def _build_spec():
+            enabled = {}
+            for k, v in state.items():
+                if k.startswith("enabled_var_"):
+                    enabled[k[len("enabled_var_"):]] = bool(v.get())
+            return ChainConfig(
+                fallback_order=tuple(state["fallback"]),
+                dispatch_order=tuple(state["dispatch"]),
+                max_lanes=max(0, int(entries["max_lanes"].get() or 0)),
+                enabled=enabled,
+                mineru_fallback=bool(mf_var.get()),
+                policy=pol.__class__(
+                    failure_threshold=max(1, int(entries["failure_threshold"].get() or 5)),
+                    cooldown_seconds=max(0.0, float(entries["cooldown_seconds"].get() or 30)),
+                    max_cooldown_seconds=max(0.0, float(entries["max_cooldown_seconds"].get() or 300)),
+                    quality_failure_limit=max(1, int(entries["quality_failure_limit"].get() or 20)),
+                    document_fallback_wait_seconds=max(
+                        0.0, float(entries["document_fallback_wait_seconds"].get() or 120)),
+                    document_fallback_min_pages=max(
+                        0, int(entries["document_fallback_min_pages"].get() or 50)),
+                    quality_gate_enabled=bool(qg_var.get()),
+                ),
+            )
+
+        def _show_preview():
+            try:
+                resolved = resolve_chains(_build_spec(), cards=cards)
+                lines = [
+                    f"自动分发：{' → '.join(resolved.ids('dispatch')) or '（空）'}",
+                    f"前置文档：{' → '.join(resolved.ids('early_document')) or '（空）'}",
+                    f"本地逐页：{' → '.join(resolved.ids('local_page')) or '（空）'}",
+                    f"后置文档：{' → '.join(resolved.ids('post_document')) or '（空）'}",
+                    "",
+                ]
+                if resolved.inert:
+                    lines.append("忽略项：" + "；".join(
+                        f"{i.card_id}（{i.reason}）" for i in resolved.inert))
+                for d in resolved.diagnostics:
+                    lines.append(f"提示：{d.message}")
+                lines.append("（预览：未构建引擎实例，实际批次以 CLI 解析为准）")
+                text = "\n".join(lines)
+            except Exception as exc:  # noqa: BLE001 — 预览失败只显示文字
+                text = f"预览失败：{exc}"
+            preview.configure(state="normal")
+            preview.delete("1.0", "end"); preview.insert("1.0", text)
+            preview.configure(state="disabled")
+
+        nb.bind("<<NotebookTabChanged>>", lambda _e: _show_preview())
+        _show_preview()
+
+        def _save():
+            try:
+                new = _build_spec()
+            except (TypeError, ValueError) as exc:
+                messagebox.showerror("引擎链管理", f"参数不是合法数字：{exc}", parent=w)
+                return
+            result = save_chain_config(new, _GUI_CONFIG_FILE)
+            if not result.ok:
+                messagebox.showerror("写入失败", result.message, parent=w)
+                return
+            _local_ocr_cache = None
+            self._auto_dispatch_label.config(
+                text=self._auto_dispatch_text(new.dispatch_order, new.max_lanes, cards))
+            self._refresh_conc_pool(new.dispatch_order, new.max_lanes)
+            self._update_status("引擎链配置已保存")
+            w.destroy()
+
+        btn_row = tk.Frame(w, bg=T.BG); btn_row.pack(fill="x", padx=12, pady=8)
+        self._plain_btn(btn_row, "保存", icon="save", width=10,
+                        command=_save).pack(side="right", padx=4)
+        self._plain_btn(btn_row, "取消", width=10,
+                        command=w.destroy).pack(side="right", padx=4)
 
     @staticmethod
     def _auto_dispatch_text(order, lanes, cards=None):
@@ -8168,12 +8347,11 @@ class BatchOCRGUI:
         if not active:
             return "未配置（自动分发不可用）"
         text = f"参与引擎（顺序即优先级）：{' → '.join(active)}　·　最多同时 {lanes} 本"
-        # main.py 按 max_lanes 截断（多探一家只作故障备份）：写清楚哪几家真会分书，
-        # 否则用户看到多家「参与」而实际只有前 max_lanes 家在跑。
+        # main.py:4251/4265 是「探测 max_lanes+1 个候选，补满 max_lanes 家即停」。
         if lanes >= 1 and len(active) > lanes:
-            text += f"\n（前 {lanes} 家实际分书，后面的只作故障备份）"
+            text += f"\n（探测 {lanes + 1} 个候选，补满 {lanes} 家即停）"
         elif lanes == 0:
-            text += "\n（max_lanes=0：自动分发已关闭，引擎池不生效）"
+            text += "\n（max_lanes=0：单本串行，仍按分发顺序选引擎）"
         if inert:
             text += (f"\n⚠ 已忽略无效项：{', '.join(inert)}"
                      "（无适配器，主流程不会路由到它）")
