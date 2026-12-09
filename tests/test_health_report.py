@@ -72,7 +72,8 @@ class ConfigAuditTests(unittest.TestCase):
         _write(root / "model_cards.json", cards if cards is not None else _cards())
         return hr.Ctx(root=root, output_dir=root / "output", env={})
 
-    def test_known_noop_keys_warn_but_do_not_fail(self):
+    def test_wait_seconds_is_no_longer_reported_as_noop(self):
+        """2026-12-09：document_fallback_wait_seconds 真实生效，不再报已知无作用。"""
         cfg = (
             "ocr:\n"
             "  circuit_breaker:\n"
@@ -85,16 +86,11 @@ class ConfigAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             items = hr.check_config(self._ctx(td, cfg))
         by_name = {i.name: i for i in items}
-        # 2026-11-25 兜底链 v3 之后只剩这一条仍是「有条件生效」：
-        # circuit_breaker 对逐页主引擎已生效、mineru.fallback 已决定是否进兜底链，
-        # 两者都不再是死键，不该继续报「已知无作用」。
-        self.assertEqual(
-            by_name["已知无作用配置 ocr.document_fallback_wait_seconds"].status, hr.WARN)
+        self.assertNotIn("已知无作用配置 ocr.document_fallback_wait_seconds", by_name)
         self.assertNotIn("已知无作用配置 ocr.circuit_breaker", by_name)
         self.assertNotIn("已知无作用配置 ocr.engines.mineru.fallback", by_name)
         self.assertFalse([i for i in items if i.status == hr.FAIL],
-                         "已知无作用是设计取舍，不是故障")
-
+                         "链策略键都真实生效，不该报故障")
     def test_missing_primary_card_is_fail(self):
         cfg = "slots:\n  ocr: mineru-ocr\n"
         with tempfile.TemporaryDirectory() as td:
@@ -325,6 +321,45 @@ class CardProtocolAuditTests(unittest.TestCase):
         review = next(i for i in items if "整页复核" in i.name)
         self.assertEqual(review.status, hr.FAIL)
         self.assertIn("已删除", review.detail)
+
+
+class ChainConsistencyTests(unittest.TestCase):
+    def _ctx(self, td: str, config_text: str) -> hr.Ctx:
+        root = Path(td)
+        _write(root / "config.yaml", config_text)
+        _write(root / "model_cards.json", _cards())
+        return hr.Ctx(root=root, output_dir=root / "output", env={})
+
+    def test_inert_dispatch_entries_are_reported(self):
+        cfg = (
+            "ocr:\n"
+            "  engines:\n"
+            "    fallback_order: [\"somark-ocr\", \"xiaomi-ocr\", \"rapid-ocr\"]\n"
+            "    auto_dispatch:\n"
+            "      lane_order: [\"mineru-ocr\", \"xf-ocr\", \"siliconflow-ocr\"]\n"
+            "      max_lanes: 2\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_chain_consistency(self._ctx(td, cfg))
+        names = {i.name: i for i in items}
+        self.assertIn("链上无效项 xf-ocr", names)
+        self.assertEqual(names["链上无效项 xf-ocr"].status, hr.WARN)
+        self.assertIn("链上无效项 siliconflow-ocr", names)
+
+    def test_ok_chain_reports_summary(self):
+        cfg = (
+            "ocr:\n"
+            "  engines:\n"
+            "    fallback_order: [\"somark-ocr\", \"xiaomi-ocr\", \"rapid-ocr\"]\n"
+            "    auto_dispatch:\n"
+            "      lane_order: [\"mineru-ocr\"]\n"
+            "      max_lanes: 1\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            items = hr.check_chain_consistency(self._ctx(td, cfg))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].status, hr.OK)
+        self.assertIn("链路自洽", items[0].name)
 
 
 class RenderTests(unittest.TestCase):

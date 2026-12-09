@@ -65,6 +65,11 @@ _CARD_ENGINE_IDS: dict[str, str] = {
     "deepseek-ocr": "deepseek",
     "paddleocr": "paddleocr",
 }
+# 有文档级提交恢复能力的引擎 id（与 main._submission_engines 的过滤口径一致）。
+# 供体检/恢复脚本引用，避免各处硬编码一份集合后漂移。
+RECOVERABLE_SUBMISSION_ENGINES: frozenset[str] = frozenset(
+    {"mineru", "somark", "paddleocr-vl", "unisound"})
+
 # 允许写到 config.yaml 的 enabled 键（config.yaml:8/10/13/51/65/74/84/95）
 ENABLED_ENGINE_KEYS: tuple[str, ...] = (
     "paddleocr", "rapid", "mineru", "deepseek", "modelbest",

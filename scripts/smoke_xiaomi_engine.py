@@ -29,6 +29,7 @@ def main_smoke() -> int:
     router, _meta = main._create_ocr_router(
         ocr_cfg.get("engines", {}) or {},
         cards,
+        # 故意固定卡：这是 Xiaomi 引擎冒烟脚本，不跟随链配置变化。
         requested_card_id="xiaomi-ocr",
         circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
         document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),

@@ -30,8 +30,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DB = os.path.join(ROOT, "output", "batch_ocr.db")
 CARDS = os.path.join(ROOT, "model_cards.json")
 
-# 有 recover_document_submission 的引擎（与 main._submission_engines 的过滤口径一致）
-RECOVERABLE_ENGINES = {"mineru", "somark", "paddleocr-vl", "unisound"}
+# 有 recover_document_submission 的引擎：单一事实源在 core.ocr_chains。
+sys.path.insert(0, ROOT)
+from core.ocr_chains import RECOVERABLE_SUBMISSION_ENGINES as RECOVERABLE_ENGINES  # noqa: E402
 
 
 def _read_rows(db_path: str) -> list[dict]:

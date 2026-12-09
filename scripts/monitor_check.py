@@ -46,6 +46,8 @@ SIG_PROBLEMS = [
     ("missing", "no such file"),
 ]
 # 正常签名（只计数，用于节奏感）
+# 正常签名：只数日志里真实出现的成功行，不硬编码引擎清单
+# （引擎集合由 core.ocr_chains 管理，日志签名随引擎日志文案变化时单独同步）。
 SIG_OK = [
     ("mineru_ok", "MinerU 文档级 OCR: 成功"),
 ]

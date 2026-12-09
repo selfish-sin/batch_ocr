@@ -45,11 +45,10 @@ _DEPS_MAIN = ("pytest", "ruff")
 
 # 当前架构下「配了也不生效」的键，来自坑点 36 的实测结论。
 # 报「警告 + 已知无作用」而不是「失败」——它们是可保留的兼容占位。
-_KNOWN_NOOP = {
-    # 2026-11-25 兜底链 v3 之后：熔断器对逐页主引擎（xf-ocr/xiaomi/paddle）已生效，
-    # 只有「主引擎是文档级」时才不进状态机；不再是死键，留作说明而不再报无作用。
-    "ocr.document_fallback_wait_seconds": "仅主引擎是文档级时才用于整本切换前的等恢复",
-}
+# 2026-12-09 修正：ocr.document_fallback_wait_seconds 不是 NOOP——
+# main._wait_for_primary_recovery() 在文档救援前真实读取它（main.py:1403/2967/4135）。
+# 旧体检把它列为「已知无作用」是错误口径，已移除；保留空集合兼容读取方。
+_KNOWN_NOOP: dict[str, str] = {}
 
 # 已退役引擎（config / 卡片里残留只会被忽略，不会报错）
 _RETIRED_ENGINES = ("glm", "hunyuan", "vlm-ocr", "paddleocr-vl")
@@ -821,10 +820,58 @@ def check_card_protocols(ctx: Ctx) -> list[Item]:
     return items
 
 
+def check_chain_consistency(ctx: Ctx) -> list[Item]:
+    """链路自洽：退役卡、重复卡、逐页卡误入分发链、缺适配器/Key 的链项。
+
+    复用 core.ocr_chains 的解析与诊断，避免体检与运行时两套判据。
+    只读、零网络；预览模式（无 engine_map）的结果按 diagnostics/inert 展示。
+    """
+    items: list[Item] = []
+    sys.path.insert(0, str(ctx.root))
+    try:
+        from core.ocr_chains import load_chain_config, resolve_chains  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 - 体检自身不能抛穿
+        return [Item(group="", name="链路自洽", status=SKIP,
+                     detail=f"无法导入 core.ocr_chains：{type(exc).__name__}: {exc}")]
+    try:
+        cfg_path = ctx.root / "config.yaml"
+        if not cfg_path.exists():
+            return [Item(group="", name="链路自洽", status=SKIP,
+                         detail="config.yaml 不存在")]
+        spec = load_chain_config(cfg_path)
+        cards = _load_cards(ctx)
+        resolved = resolve_chains(spec, cards=cards)
+    except Exception as exc:  # noqa: BLE001 - 配置异常应显示，不阻断其他检查
+        return [Item(group="", name="链路自洽", status=FAIL,
+                     detail=f"链配置解析失败：{exc}", fix="检查 config.yaml 的 ocr 段")]
+
+    for d in spec.diagnostics:
+        if d.code in ("duplicate_card", "retired_card", "invalid_fallback_order",
+                      "invalid_lane_order"):
+            items.append(Item(group="", name=f"链路配置 {d.code}", status=WARN,
+                              detail=d.message, fix="在 GUI「引擎链管理」里修正顺序"))
+
+    for inert in resolved.inert:
+        if inert.reason.startswith("主引擎自身") or "预览" in inert.reason:
+            continue
+        items.append(Item(group="", name=f"链上无效项 {inert.card_id}", status=WARN,
+                          detail=inert.reason,
+                          fix="在 GUI「引擎链管理」里移除或修正该卡"))
+
+    if not items:
+        items.append(Item(group="", name="链路自洽", status=OK,
+                          detail=f"分发 {len(resolved.dispatch)} · 前置 "
+                                 f"{len(resolved.early_document)} · 逐页 "
+                                 f"{len(resolved.local_page)} · 后置 "
+                                 f"{len(resolved.post_document)}"))
+    return items
+
+
 CHECKS = (
     ("解释器与依赖", check_interpreters),
     ("Key 与卡片", check_keys),
     ("配置有效性", check_config),
+    ("链路自洽", check_chain_consistency),
     ("卡片协议自洽", check_card_protocols),
     ("引擎与交付资产", check_assets),
     ("提示词资产", check_prompts),
