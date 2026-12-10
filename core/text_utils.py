@@ -121,9 +121,8 @@ _PAGE_NOISE_RE = re.compile(
     re.I,
 )
 
-# 后置材料（索引/参考文献/附录等）识别。原定义在 core/epub_generator.py，
-# 2026-12-10 迁到纯工具层：消费者是 core/generation/assemble.py（切附录章），
-# 与 EPUB 无关；删 EPUB 时不能连带删除。
+# 后置材料（索引/参考文献/附录等）识别。消费者是 core/generation/assemble.py
+# （切附录章），与 EPUB 无关；原随该能力迁出，2026-12-10 删 EPUB 时保留在此。
 _BACK_MATTER_RE = re.compile(
     r"^(?:"
     r"索引$|[^\n]*索引|参考文献|主要参考文献|"

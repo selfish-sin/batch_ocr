@@ -384,40 +384,7 @@ def check_assets(ctx: Ctx) -> list[Item]:
             fix="换回带 CUDA 的 llama.cpp 构建（见 docs/CUDA_ENV.md）",
         ))
 
-    font = ctx.output_dir / "assets" / "fonts" / "LXGWWenKai-Regular.ttf"
-    if font.is_file():
-        items.append(Item(group="", name="封面字体", status=OK, detail=_rel(font, ctx)))
-    else:
-        items.append(Item(
-            group="", name="封面字体", status=WARN,
-            detail="缺霞鹜文楷：封面会退到系统字体（STKAITI/msyh），可能没有封面",
-            fix="把字体放到 output/assets/fonts/，或用 BATCH_OCR_COVER_FONT 指定",
-        ))
-
-    # epubcheck 是交付硬线的一部分，但缺 jar 时 validate_epub 会「安静返回通过」
-    # （core/epub_validator.py：jar 缺失 -> (True, "未安装，跳过校验")），属于
-    # 典型的静默降质。体检必须把它报出来。
-    # 口径与 core/epub_validator._JAR_CANDIDATES 一致（这里按 ctx.root 找，
-    # 便于测试隔离）。
-    jar = next((p for p in (
-        ctx.root / "tools" / "epubcheck" / "epubcheck-5.3.0" / "epubcheck.jar",
-        ctx.root / "tools" / "epubcheck" / "epubcheck.jar",
-    ) if p.is_file()), None)
-    if jar is None:
-        items.append(Item(
-            group="", name="epubcheck", status=FAIL,
-            detail="缺 epubcheck.jar：EPUB 交付线会静默跳过校验（不报错，但也没验）",
-            fix="从备份恢复 tools/epubcheck/，或按 tools/epubcheck/下载.sh 重新下载；仅需本机 Java",
-        ))
-    elif not shutil.which("java"):
-        items.append(Item(
-            group="", name="epubcheck", status=WARN,
-            detail=f"{_rel(jar, ctx)} 存在，但找不到 java：校验会被跳过",
-            fix="装 JRE/JDK 并确认 java 在 PATH 上",
-        ))
-    else:
-        items.append(Item(group="", name="epubcheck", status=OK,
-                          detail=f"{_rel(jar, ctx)} + java 就绪"))
+    # 封面字体 / epubcheck 随 EPUB 生成一并下线（2026-12-10），不再体检
     return items
 
 
@@ -457,7 +424,7 @@ def check_data(ctx: Ctx) -> list[Item]:
             fix=f'python main.py --input <目录> --output "{out}"',
         )]
 
-    for name, sub in (("Markdown 成品", "books/markdown"), ("EPUB 成品", "books/epub"),
+    for name, sub in (("Markdown 成品", "books/markdown"),
                       ("TXT 成品", "books/txt")):
         d = out / sub
         if d.is_dir():

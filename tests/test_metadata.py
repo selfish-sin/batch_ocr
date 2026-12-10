@@ -1,13 +1,12 @@
 """版权页元数据抽取的离线回归。
 
-原则：宁可抽不到，不可抽错——错作者/错出版社写进 EPUB 后用户很难发现，
+原则：宁可抽不到，不可抽错——错作者/错出版社写进成品后用户很难发现，
 所以每条规则都要求上下文（标签、版权词、行长限制）。这里锁住边界。
 """
 from __future__ import annotations
 
 import unittest
 
-from core.epub_generator import _build_opf
 from core.generation.metadata import extract_metadata
 
 _COPYRIGHT_PAGE = """\
@@ -69,25 +68,6 @@ class ExtractMetadataTests(unittest.TestCase):
         meta = extract_metadata("出版说明\n本书数据截至 1899 年的时间范围。")
         self.assertEqual(meta["year"], "")
 
-
-class OpfMetadataTests(unittest.TestCase):
-    def _opf(self, **kwargs) -> str:
-        return _build_opf("book-id", "测试书名", [], "2026-01-01T00:00:00Z", **kwargs)
-
-    def test_publisher_and_date_are_written_when_given(self):
-        opf = self._opf(publisher="人民卫生出版社", date="2020")
-        self.assertIn("<dc:publisher>人民卫生出版社</dc:publisher>", opf)
-        self.assertIn("<dc:date>2020</dc:date>", opf)
-
-    def test_empty_publisher_and_date_are_omitted(self):
-        """抽不到就不写，不用「未知」占位（阅读器书库里空比假值好）。"""
-        opf = self._opf(publisher="", date=None)
-        self.assertNotIn("<dc:publisher>", opf)
-        self.assertNotIn("<dc:date>", opf)
-
-    def test_creator_still_works(self):
-        opf = self._opf(creator="张伯礼")
-        self.assertIn("<dc:creator>张伯礼</dc:creator>", opf)
 
 
 if __name__ == "__main__":

@@ -149,8 +149,6 @@ def test_md_output_ships_images_sidecar_and_prunes_dead_refs(books):
     图片资产库是**共享内容寻址**的 `<out>/assets/images/<sha>.<ext>`（所有书一份，
     不按 fid 分目录）——交付层不必知道 fid 就能取图，续跑/重输出同理。
     """
-    import zipfile
-
     db, sources, out = books
     source, fid = sources[0]
     sha = "c" * 64
@@ -164,7 +162,7 @@ def test_md_output_ships_images_sidecar_and_prunes_dead_refs(books):
         md_text=(f"正文段落。\n\n![](images/{sha}.gif)\n\n图 1-1 示意图\n\n"
                  f"![](images/{missing}.gif)"),
     )
-    _, result = run_output(db, source, out, formats=["md", "epub"])
+    _, result = run_output(db, source, out, formats=["md"])
 
     md_path = Path(result["md"])
     md = md_path.read_text(encoding="utf-8")
@@ -172,23 +170,6 @@ def test_md_output_ships_images_sidecar_and_prunes_dead_refs(books):
     assert missing not in md, "资产目录里没有的图不能留在成品里当死链"
     sidecar = md_path.parent / "images" / f"{sha}.gif"
     assert sidecar.read_bytes() == TINY_GIF
-
-    with zipfile.ZipFile(result["epub"]) as zf:
-        names = set(zf.namelist())
-        assert f"OEBPS/Images/{sha}.gif" in names
-        assert zf.read(f"OEBPS/Images/{sha}.gif") == TINY_GIF
-        opf = zf.read("OEBPS/content.opf").decode("utf-8")
-        assert f'Images/{sha}.gif' in opf, "内嵌图必须进 manifest，否则 epubcheck 报未声明资源"
-        text = "".join(
-            zf.read(n).decode("utf-8", "replace")
-            for n in names if n.startswith("OEBPS/Text/"))
-        assert f"../Images/{sha}.gif" in text, "章内引用要指向 EPUB 内相对路径"
-        assert missing not in text
-
-    # 内嵌图必须过 epubcheck 硬验收：manifest 漏声明会让它 RSC-007 直接判失败
-    from core.epub_validator import validate_epub
-    ok, message = validate_epub(result["epub"])
-    assert ok, f"内嵌图片的 EPUB 未过 epubcheck: {message}"
 
 
 
@@ -206,47 +187,40 @@ def test_gui_reoutput_shares_cli_ownership(books):
     assert "book B." in Path(result["md"]).read_text(encoding="utf-8")
 
 
-def test_epub_is_staged_and_published_to_owned_name(books):
-    db, sources, out = books
-
-    def fake_pack(chapters, filename, output_dir, *args, **kwargs):
-        path = Path(output_dir) / "epub" / f"{filename}.epub"
-        path.parent.mkdir()
-        path.write_bytes(chapters[0]["md"].encode("utf-8"))
-        return str(path), {"pass": True, "message": "test stub"}
-
-    with patch("core.generation.pipeline.pack_epub", side_effect=fake_pack):
-        results = [run_output(db, source, out, formats=["md", "txt", "epub"])[1]
-                   for source, _ in sources]
-    assert results[0]["epub"] != results[1]["epub"]
-    for result, letter in zip(results, "AB"):
-        assert f"book {letter}." in Path(result["epub"]).read_text(encoding="utf-8")
-
-
 def test_missing_selected_format_does_not_replace_previous_output(books):
-    """EPUB 失败不得连坐 md——md 是新算出来的，识别成果不该被一个格式拖死。
+    """单个格式失败不得连坐另一个——识别成果不该被一个格式拖死。
 
     2026-10-10 行为变更：原先「所选格式缺任一个就整本 raise」，staging 临时
     目录随异常一起删除，识别完美的书交付 0 个文件。现逐格式独立落盘记账，
     失败的格式单独记账、其余照常交付。
     """
+    import core.generation.pipeline as pipeline_mod
+
     db, sources, out = books
     _, initial = run_output(db, sources[0][0], out)
     original = Path(initial["md"]).read_bytes()
-    with patch("core.generation.pipeline.pack_epub", return_value=(None, {"pass": False})):
-        _, result = run_output(db, sources[0][0], out, force=True, formats=["md", "epub"])
+    real_generate = pipeline_mod.generate
+
+    def generate_without_txt(*args, **kwargs):
+        result = real_generate(*args, **kwargs)
+        result["txt"] = None
+        return result
+
+    with patch("core.generation.pipeline.generate", side_effect=generate_without_txt):
+        _, result = run_output(db, sources[0][0], out, force=True, formats=["md", "txt"])
     assert not result.get("error"), "md 已产出，整本不该被判失败"
     assert db.is_stage_done(sources[0][1], "output")
     assert result.get("md") and Path(result["md"]).read_bytes() == original
-    assert not result.get("epub"), "epub 没产出就不能报成功"
+    assert not result.get("txt"), "txt 没产出就不能报成功"
 
 
 def test_all_formats_failing_still_fails_the_book(books):
     """兜底：所有格式都没产出时仍必须判失败（不能交付 0 文件假 done）。"""
     db, sources, out = books
-    with patch("core.generation.pipeline.pack_epub", return_value=(None, {"pass": False})):
-        # 只选 epub：唯一格式失败 → 没有可交付内容
-        _, result = run_output(db, sources[0][0], out, force=True, formats=["epub"])
+    fake = {"md": None, "txt": None,
+            "report": {"chapters": [{"title": "章", "start_page": 1, "chars": 10}]}}
+    with patch("core.generation.pipeline.generate", return_value=fake):
+        _, result = run_output(db, sources[0][0], out, force=True, formats=["md", "txt"])
     assert result.get("error")
     assert not db.is_stage_done(sources[0][1], "output")
 

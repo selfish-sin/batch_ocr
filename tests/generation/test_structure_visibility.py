@@ -37,8 +37,7 @@ class TestStructureVisibility(unittest.TestCase):
         if calls is None:
             calls = [{"layer": l.name, "model": l.model, "ok": True} for l in layers]
         opts = pipeline.GenerateOptions(
-            file_path="books/a.pdf", cache_dir=self.cache_dir, structure=structure,
-            epub=False)
+            file_path="books/a.pdf", cache_dir=self.cache_dir, structure=structure)
         with mock.patch.object(pipeline, "load_struct_layers", return_value=layers), \
              mock.patch.object(pipeline, "recover_structure", return_value={
                  "ok": True, "outline": [{"title": "第一章 绪论", "level": 1,
@@ -89,7 +88,7 @@ class TestStructureVisibility(unittest.TestCase):
                   "error_type": "generation_budget_exceeded"}]
         opts = pipeline.GenerateOptions(
             file_path="books/a.pdf", cache_dir=self.cache_dir, structure="llm",
-            epub=False, generation_budget_sec=300)
+            generation_budget_sec=300)
         with mock.patch.object(pipeline, "load_struct_layers", return_value=[_layer()]), \
              mock.patch.object(pipeline, "recover_structure", return_value={
                  "ok": False, "outline": [], "toc_pages": [], "llm_calls": calls,

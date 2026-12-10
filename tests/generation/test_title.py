@@ -3,14 +3,13 @@
 锁住四件事：
 1. 规则清洗只吃「下载站/格式/编号/副本序号」噪音，**不误伤**版本卷次（第9版/卷（2））；
 2. LLM 顺带产出的书名可用（零额外调用），但坏标题、丢版本信息的标题一律不采信；
-3. 归一后的书名进 EPUB dc:title / 封面，**输出文件名仍按源文件名**（归属稳定）；
+3. 归一后的书名进 report["book_title"]（供 MD front matter 与后续排版使用）；
 4. LLM 书名随 outline 缓存持久化，重输出命中缓存时书名不丢。
 """
 
 import os
 import tempfile
 import unittest
-import zipfile
 from unittest.mock import patch
 
 from core.generation.pipeline import GenerateOptions, generate
@@ -146,35 +145,11 @@ class PipelineTitleTests(unittest.TestCase):
         base.update(kw)
         return GenerateOptions(**base)
 
-    def _dc_title(self, epub_path):
-        with zipfile.ZipFile(epub_path) as z:
-            opf = z.read("OEBPS/content.opf").decode("utf-8")
-        start = opf.index("<dc:title>") + len("<dc:title>")
-        return opf[start:opf.index("</dc:title>", start)]
-
-    def test_epub_metadata_uses_clean_title(self):
+    def test_clean_title_in_report(self):
         name = "围城(z-lib.org)"
         result = generate(self.tmp, name, _pages(),
                           self._opts(structure="none"))
         self.assertEqual(result["report"]["book_title"]["title"], "围城")
-        self.assertEqual(self._dc_title(result["epub"]), "围城")
-        # 输出文件名仍按源文件名（归属稳定，不因改名被当新书）
-        self.assertTrue(os.path.basename(result["epub"]).startswith(name))
-
-    def test_cover_uses_clean_title(self):
-        from core.generation.cover import generate_cover
-        if generate_cover("探针", os.path.join(self.tmp, "probe")) is None:
-            self.skipTest("本机无中文字体")
-        result = generate(self.tmp, "围城(z-lib.org)", _pages(),
-                          self._opts(structure="none"))
-        self.assertEqual(result["report"]["cover"]["mode"], "generated")
-        covers = os.path.join(self.tmp, "assets", "covers")
-        # 封面缓存摘要含章数/字数（底行文字），复现期望路径要带同一组参数
-        expected = generate_cover("围城", covers,
-                                  chapters=len(result["report"]["chapters"]),
-                                  words_wan=round(len(result["txt"]) / 10000) or None)
-        self.assertEqual(os.path.normcase(result["report"]["cover"]["path"]),
-                         os.path.normcase(expected))
 
     def test_llm_title_preferred_and_survives_cache(self):
         fake = _FakeCascade([GOOD])
@@ -182,7 +157,7 @@ class PipelineTitleTests(unittest.TestCase):
             r1 = generate(self.tmp, "9787117312345_内科学_第9版_扫描版", _pages(),
                           self._opts())
         self.assertEqual(r1["report"]["book_title"]["source"], "llm")
-        self.assertEqual(self._dc_title(r1["epub"]), "内科学（第9版）")
+        self.assertEqual(r1["report"]["book_title"]["title"], "内科学（第9版）")
         self.assertEqual(fake.calls, 1)
 
         # 第二次命中 outline 缓存：零 LLM 调用，LLM 书名不丢
@@ -191,7 +166,7 @@ class PipelineTitleTests(unittest.TestCase):
         self.assertTrue(r2["report"]["cache_hit"])
         self.assertEqual(fake.calls, 1)
         self.assertEqual(r2["report"]["book_title"]["source"], "llm")
-        self.assertEqual(self._dc_title(r2["epub"]), "内科学（第9版）")
+        self.assertEqual(r2["report"]["book_title"]["title"], "内科学（第9版）")
 
     def test_bad_llm_title_falls_back_to_filename(self):
         bad = {**GOOD, "book_title": "null"}
@@ -199,7 +174,7 @@ class PipelineTitleTests(unittest.TestCase):
         with patch("core.generation.pipeline.LLMCascade", return_value=fake):
             r = generate(self.tmp, "伤寒论 第2版_扫描版", _pages(), self._opts())
         self.assertEqual(r["report"]["book_title"]["source"], "filename")
-        self.assertEqual(self._dc_title(r["epub"]), "伤寒论 第2版")
+        self.assertEqual(r["report"]["book_title"]["title"], "伤寒论 第2版")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 
 结构层配置：model_cards.json struct_cards.layers 或 .env 的
 STRUCT_LLM_BASE_URL / STRUCT_LLM_API_KEY / STRUCT_LLM_MODEL。
-输出 output/regression/{md,epub,reports,cache,summary.json}。
+输出 output/regression/{md,txt,reports,cache,summary.json}。
 退出码 0=全指标达线，1=有不达标项（不许 T10 删除段）。
 """
 
@@ -29,13 +29,14 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 from core.env_loader import load_env  # noqa: E402
 load_env()
 
-from core.epub_generator import EpubOptions  # noqa: E402
 from core.generation.pipeline import GenerateOptions, generate  # noqa: E402
 from core.generation.providers import load_struct_layers  # noqa: E402
 
-# §8 通过线（按 108 本口径的比例，N 本书时按比例取整）
+# §8 通过线（按 108 本口径的比例，N 本书时按比例取整）。
+# EPUB 生成已于 2026-12-10 下线，epubcheck 阈值随之移除；质量改用
+# content_quality.tier（quality_scan.classify 的 severity 映射）做分布统计，
+# 只报告不设硬线——避免用未经实测的数字当门槛。
 THRESHOLDS = {
-    "epubcheck": 106 / 108,
     "structure": 104 / 108,
     "conservation": 106 / 108,
     "delivery": 100 / 108,
@@ -67,8 +68,7 @@ def run_book(book: dict, out_dir: str, cache_dir: str, report_dir: str,
     stem = Path(book["name"]).stem
     opts = GenerateOptions(
         file_path=book["path"], cache_dir=cache_dir,
-        structure=structure, epub=True,
-        epub_options=EpubOptions(),
+        structure=structure,
         save_report_path=str(Path(report_dir) / f"{stem}.json"),
     )
     result = generate(out_dir, stem, book["pages"], opts, None)
@@ -129,7 +129,7 @@ def main():
         except Exception as e:
             report = {"quality": {"overall": "review"}, "structure_mode": "crashed",
                       "conservation": {"ok": False, "ratio": 0.0}, "chapters": [],
-                      "epubcheck": {"pass": False, "message": f"EXC {e}"},
+                      "content_quality": {"tier": "未能检查"},
                       "review_reasons": [f"管线异常: {e}"]}
         row = {
             "idx": i,
@@ -137,7 +137,7 @@ def main():
             "mode": report.get("structure_mode"),
             "chapters": len(report.get("chapters") or []),
             "ratio": (report.get("conservation") or {}).get("ratio"),
-            "epubcheck": bool((report.get("epubcheck") or {}).get("pass")),
+            "tier": (report.get("content_quality") or {}).get("tier") or "",
             "overall": (report.get("quality") or {}).get("overall"),
             "usable": structure_usable(report),
             "toc_pages": len(((report.get("stages") or {}).get("evidence") or {})
@@ -168,7 +168,7 @@ def main():
             secs = row.pop("_secs")
             print(f"  [{done_count:>3}/{n}] {row['name'][:28]:<28} mode={row['mode']:<12} "
                   f"章={row['chapters']:<4} 守恒={row['ratio']:.3f} "
-                  f"epubcheck={'OK' if row['epubcheck'] else 'FAIL'} "
+                  f"质量={row['tier'] or '-'} "
                   f"交付={row['overall']} ({secs:.0f}s)", flush=True)
 
     # ── 缓存确定性（C2）：首轮 llm 模式的书重跑，大纲逐字节一致 + 零 LLM 调用 ──
@@ -189,7 +189,7 @@ def main():
     toc_leak = [r["name"] for r in rows
                 if r["toc_pages"] > 0 and r["mode"] == "no_chapters"]
 
-    # ── 无 LLM 层基线（C4）：抽 8 本 structure=none，守恒与 epubcheck 仍须达标 ──
+    # ── 无 LLM 层基线（C4）：抽 8 本 structure=none，守恒与出章仍须达标 ──
     baseline = []
     if not args.skip_baseline:
         step = max(1, n // 8)
@@ -199,7 +199,7 @@ def main():
             baseline.append({
                 "name": Path(book["name"]).stem, "mode": report.get("structure_mode"),
                 "conservation_ok": bool((report.get("conservation") or {}).get("ok")),
-                "epubcheck": bool((report.get("epubcheck") or {}).get("pass")),
+                "chapters": len(report.get("chapters") or []),
             })
 
     # ── 汇总与门槛 ──
@@ -209,8 +209,6 @@ def main():
     summary = {
         "total": n, "elapsed_sec": int(time.time() - t0),
         "metrics": {
-            "epubcheck": {"pass": count("epubcheck"),
-                          "line": math.ceil(n * THRESHOLDS["epubcheck"])},
             "structure": {"pass": count("usable"),
                           "line": math.ceil(n * THRESHOLDS["structure"])},
             "conservation": {
@@ -233,7 +231,7 @@ def main():
         for c in cache_checks) if cache_checks else True
     verdicts["no_chapters_guard"] = len(toc_leak) == 0
     if baseline:
-        verdicts["baseline"] = all(b["conservation_ok"] and b["epubcheck"]
+        verdicts["baseline"] = all(b["conservation_ok"] and b["chapters"] > 0
                                    for b in baseline)
     summary["verdicts"] = verdicts
     summary["all_pass"] = all(verdicts.values())
@@ -252,7 +250,7 @@ def main():
     if baseline:
         print(f"  {'✓' if verdicts['baseline'] else '✗'} 无LLM层基线(C4): "
               + "; ".join(f"{b['name'][:12]}守恒{'OK' if b['conservation_ok'] else 'FAIL'}"
-                          f"/epub{'OK' if b['epubcheck'] else 'FAIL'}" for b in baseline))
+                          f"/章{b['chapters']}" for b in baseline))
     print(f"\n[regress] 总耗时 {summary['elapsed_sec']}s | summary → {out_dir}/summary.json")
     print(f"[regress] 结论: {'全部达线 ✓' if summary['all_pass'] else '有不达标项 ✗（不许 T10 删除段）'}")
     sys.exit(0 if summary["all_pass"] else 1)

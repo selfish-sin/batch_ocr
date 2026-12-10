@@ -238,9 +238,9 @@ class OutputTarget:
                               images_dir=str(self.root / "assets" / "images"))
             if not (result.get("report") or {}).get("chapters"):
                 raise RuntimeError("v2 无有效内容（所有页均空白/被排除），不产出空壳输出")
-            # 逐格式独立落盘 + 独立记账：一个格式失败（如 EPUB 依赖缺失）不得
-            # 连坐其余已算好的格式——原先缺任一格式就 raise，staging 目录随
-            # 临时目录一起删除，识别完美的书交付 0 个文件（2026-10-10 排查）。
+            # 逐格式独立落盘 + 独立记账：一个格式失败不得连坐其余已算好的格式——
+            # 原先缺任一格式就 raise，staging 目录随临时目录一起删除，识别完美的
+            # 书交付 0 个文件（2026-10-10 排查）。
             content = {}
             failed = {}
             for fmt in formats:
@@ -249,8 +249,7 @@ class OutputTarget:
                     failed[fmt] = "所选格式未产出"
                     continue
                 try:
-                    content[fmt] = (Path(value).read_bytes() if fmt == "epub"
-                                    else value.encode("utf-8"))
+                    content[fmt] = value.encode("utf-8")
                 except Exception as exc:
                     logger.warning("格式 %s 取内容失败: %s", fmt, exc)
                     failed[fmt] = str(exc)
@@ -268,7 +267,7 @@ class OutputTarget:
             if "md" in content:
                 # MD 里的 `![](images/<sha>.jpg)` 要能点开：把引用到的图片从资产目录
                 # （<out>/assets/images/，名字就是内容哈希，全部书共用一个目录不会撞名）
-                # 复制到 md 同级 images/ 下。EPUB 走内嵌，不经这里。
+                # 复制到 md 同级 images/ 下。
                 self._copy_md_images(content["md"].decode("utf-8", "replace"))
             out = {**result, **{fmt: str(self.path(fmt)) for fmt in content}}
             if failed:

@@ -192,7 +192,6 @@ from core.pdf_utils import (get_pdf_page_count, pdf_to_images, image_to_array,
                              extract_pdf_text_pages)
 from core.preprocessor import preprocess_image, is_low_quality_image
 from core.output_manager import save_markdown_output
-from core.epub_generator import save_epub_output
 from core.mineru_cloud_adapter import MinerUCloudEngine
 from core.auto_dispatch import AutoDispatchEngine
 from core.xf_ocr_adapter import XFOCREngine
@@ -2196,9 +2195,9 @@ def _fb(fid, pn, result, eng, db, fb_p, sf_p, nf_p, pe):
 # ═══════════════════════════════════════════════════════════
 def run_output(db, filepath, output_dir, force=False, output_name=None,
                formats=None):
-    """按 formats 生成输出（md / epub / txt）。force=False 且环节已完成时复用已有文件。
+    """按 formats 生成输出（md / txt）。force=False 且环节已完成时复用已有文件。
 
-    formats: None 或 list，默认 ["md"]。可用值 "md" / "epub" / "txt"。
+    formats: None 或 list，默认 ["md"]。可用值 "md" / "txt"。
     """
     formats = list(formats) if formats else ["md"]
     from core.output_identity import output_target
@@ -2214,7 +2213,6 @@ def _run_output_target(db, filepath, force, formats, target):
     dps = db.get_all_pages(fid)
 
     md_path = target.path("md")
-    epub_path = target.path("epub")
     txt_path = target.path("txt")
 
     # 输出前完整性校验：漏页（库里缺行）不会改变成品指纹，缓存分支也会照样
@@ -2227,7 +2225,6 @@ def _run_output_target(db, filepath, force, formats, target):
 
     # 缓存命中：所有已选格式文件都在才算跳过
     want_md = "md" in formats
-    want_epub = "epub" in formats
     want_txt = "txt" in formats
     all_cached = (
         db.is_stage_done(fid, "output") and not force
@@ -2237,7 +2234,6 @@ def _run_output_target(db, filepath, force, formats, target):
         db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(formats)}")
         _status(file=filename, stage="文档生成", step="缓存", conf="100%")
         return fid, {"md": str(md_path) if want_md else None,
-                     "epub": str(epub_path) if want_epub else None,
                      "txt": str(txt_path) if want_txt else None,
                      "generated": [], "status": "skipped"}
 
@@ -2246,11 +2242,10 @@ def _run_output_target(db, filepath, force, formats, target):
 
     generated = []
     md_result = None
-    epub_result = None
     txt_result = None
     failed = []
 
-    # v2 生成管线：一次跑六阶段，md/epub 共享同一份切章结果
+    # v2 生成管线：一次跑六阶段，md/txt 共享同一份切章结果
     try:
         from core.generation.pipeline import GenerateOptions
         gen_cfg = ((_load_config().get("generation") or {}).get("structure") or {})
@@ -2262,7 +2257,7 @@ def _run_output_target(db, filepath, force, formats, target):
             cooldown_sec = float(gen_cfg.get("layer_cooldown_sec", 1800))
         except (TypeError, ValueError):
             cooldown_sec = 1800.0
-        opts = GenerateOptions(file_path=str(filepath), epub=want_epub,
+        opts = GenerateOptions(file_path=str(filepath),
                                generation_budget_sec=budget_sec,
                                layer_cooldown_sec=cooldown_sec)
         v2 = target.generate(dps, formats, opts, _v2_progress_cb(filename))
@@ -2276,16 +2271,12 @@ def _run_output_target(db, filepath, force, formats, target):
             md_result = str(md_path)
             generated.append(md_result)
             _status(file=filename, stage="文档生成", step="Markdown", conf="60%")
-        if want_epub and v2.get("epub") and "epub" not in failed_fmts:
-            epub_result = v2["epub"]
-            generated.append(epub_result)
-            _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
         if want_txt and "txt" not in failed_fmts:
             txt_result = str(txt_path)
             generated.append(txt_result)
             _status(file=filename, stage="文档生成", step="TXT", conf="100%")
         # 部分格式失败：成功的照常交付，只把失败的记进日志与复核原因，
-        # 绝不因为一个格式（EPUB 依赖缺失之类）把其余已算好的全扔掉
+        # 绝不因为一个格式失败把其余已算好的全扔掉
         for fmt, why in failed_fmts.items():
             logger.warning("%s: 格式 %s 未产出（%s），其余格式照常交付",
                            filename, fmt, why)
@@ -2307,7 +2298,7 @@ def _run_output_target(db, filepath, force, formats, target):
     if not generated:
         db.mark_stage(fid, "output", "error")
         db.update_file_status(fid, "error", error_msg=f"run_output: {'; '.join(failed) or '无输出'}")
-        return fid, {"md": None, "epub": None, "txt": None, "generated": [],
+        return fid, {"md": None, "txt": None, "generated": [],
                      "error": "; ".join(failed) or "无输出"}
 
     db.mark_stage(fid, "output", "done")
@@ -2315,7 +2306,7 @@ def _run_output_target(db, filepath, force, formats, target):
     # 完结复核：只读页文本 + 原 PDF，写一份报告；不改页、不阻断返回。
     _submit_page_review(filename, filepath, dps, target.stem, target.root,
                         force=force)
-    return fid, {"md": md_result, "epub": epub_result, "txt": txt_result,
+    return fid, {"md": md_result, "txt": txt_result,
                  "generated": generated}
 
 
@@ -2497,7 +2488,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                  output_pool=None, pause=None, preview=True, show_progress=True):
     """批量执行环节 — 每个文件依次经过指定 stages
 
-    formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "epub" / "txt"。
+    formats: 输出格式 list，默认 ["md"]，透传给 run_output。可用 "md" / "txt"。
     output_pool: 非空时 output 环节异步提交（识别不等出书，下一本可立即开始）。
     pause: PauseController；书边界检查，暂停期间不开始新书。
     preview/show_progress: 多 lane 并行时只有首 lane 打开，避免重复刷屏。
@@ -3876,12 +3867,12 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
 
 
 def _parse_formats(s: str) -> list[str]:
-    """校验 --formats：md/epub/txt 的任意顺序子集，返回 list。"""
+    """校验 --formats：md/txt 的任意顺序子集，返回 list。"""
     parts = [x.strip() for x in s.split(",") if x.strip()]
-    bad = [x for x in parts if x not in ("md", "epub", "txt")]
+    bad = [x for x in parts if x not in ("md", "txt")]
     if bad:
         raise argparse.ArgumentTypeError(
-            f"未知输出格式: {', '.join(bad)}（可用 md/epub/txt）")
+            f"未知输出格式: {', '.join(bad)}（可用 md/txt）")
     return parts or ["md"]
 
 
@@ -3932,7 +3923,7 @@ def main():
     p.add_argument("--json", action="store_true",
                    help="配合 --list-batches 以 JSON 输出，便于 GUI 画进度")
     p.add_argument("--formats", default="md", type=_parse_formats,
-                   help="输出格式: md/epub/txt 任意组合，逗号分隔（默认 md）")
+                   help="输出格式: md/txt 任意组合，逗号分隔（默认 md）")
     p.add_argument("--stages", default="recognize,output",
                    help="环节: recognize,output")
     p.add_argument("--repair-blank", action="store_true",
@@ -4331,7 +4322,7 @@ def main():
     # 解析输出格式：_parse_formats 已校验并返回 list
     out_formats = args.formats or ["md"]
 
-    fmt_labels = {"md": "Markdown", "epub": "EPUB", "txt": "TXT"}
+    fmt_labels = {"md": "Markdown", "txt": "TXT"}
     print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
     print(f"    目录: {os.path.abspath(args.output)}/")
     print(f"    环节: {' → '.join(stages)}")
@@ -4462,7 +4453,7 @@ def main():
             print(f"    ⏭ {fn}: 已跳过（之前已完成）")
             continue
         shown = False
-        for key, label in [("md", "Markdown"), ("epub", "EPUB"), ("txt", "TXT")]:
+        for key, label in [("md", "Markdown"), ("txt", "TXT")]:
             p = out.get(key) if isinstance(out, dict) else None
             if p:
                 size_str = ""

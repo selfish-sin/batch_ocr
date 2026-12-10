@@ -77,7 +77,7 @@ def save_markdown_output(output_dir: str, filename: str, pages: list) -> str:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}.md"
 
-    result = generate(output_dir, filename, pages, GenerateOptions(epub=False))
+    result = generate(output_dir, filename, pages, GenerateOptions())
     out_path.write_text(result.get("md") or "", encoding="utf-8")
     return str(out_path)
 
@@ -96,6 +96,6 @@ def save_txt_output(output_dir: str, filename: str, pages: list) -> str:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{filename}.txt"
 
-    result = generate(output_dir, filename, pages, GenerateOptions(epub=False))
+    result = generate(output_dir, filename, pages, GenerateOptions())
     out_path.write_text(result.get("txt") or "", encoding="utf-8")
     return str(out_path)

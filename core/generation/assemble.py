@@ -30,7 +30,7 @@ CONSERVATION_RATIO = 0.95
 CONSERVATION_RATIO_MAX = 1.10
 
 # 小节标题提升：结构层只让 LLM 输出卷/章两级，章内小节靠 `###` 才能
-# 进 EPUB 二级目录（core.epub_generator._extract_sections）。直接提升
+# 形成三级目录。直接提升
 # OCR 自带的 `##` 标记：不改提示词、outline 缓存不失效；不再猜独立
 # 短行（跨页断行/正文首行会混进目录，2026-12-08 实测）。
 # 前后必须是正文长段」兜底。

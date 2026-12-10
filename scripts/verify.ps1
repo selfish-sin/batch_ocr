@@ -5,7 +5,7 @@
 .DESCRIPTION
   检查项与对应事故：
     - F821 未定义名       → 坑点 48（漏 self. 的类属性裸名拖住两天、重复扣额度）、坑点 41（改名漏改报告出口）
-    - venv 关键 import    → 坑点 20（venv 缺 markdown 导致 EPUB 批量全挂）
+    - venv 关键 import    → 坑点 20（venv 缺依赖导致出书批量全挂）
     - 混合行尾            → 坑点 28（AI 工具写 LF，git diff 放大到几千行）
     - pytest 全量         → 项目现有回归契约
 
@@ -44,7 +44,7 @@ try {
 
     # 2) GUI 运行环境的依赖冒烟：GUI 从 venv 启动，OCR/出书就走这一套解释器。
     Write-Host '==> venv 关键依赖' -ForegroundColor Cyan
-    & 'venv\Scripts\python.exe' -c "import markdown, fastapi, uvicorn, yaml, fitz; print('venv deps OK')"
+    & 'venv\Scripts\python.exe' -c "import fastapi, uvicorn, yaml, fitz; print('venv deps OK')"
     if ($LASTEXITCODE -ne 0) { $failures.Add('venv deps') }
 
     # 3) 行尾：git 自己会标 w/mixed；.gitattributes 已把口径随仓库固定下来。

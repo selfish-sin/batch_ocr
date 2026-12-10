@@ -131,7 +131,7 @@ def main() -> int:
         if ok % 200 == 0:
             print(f"  已写入 {ok}/{len(changed)} 页…")
     print(f"完成：{ok} 页已回填（{total_new} 条公式）。")
-    print("下一步：python main.py --input <书路径> --stages output --force --formats md,epub,txt")
+    print("下一步：python main.py --input <书路径> --stages output --force --formats md,txt")
     return 0
 
 

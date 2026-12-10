@@ -4,10 +4,9 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from core.generation.pipeline import GenerateOptions, generate
-from core.generation.render import pack_epub, render_markdown, render_txt
+from core.generation.render import render_markdown, render_txt
 from core.text_utils import clean_publish_markdown, strip_markdown
 
 
@@ -149,52 +148,6 @@ class TestRenderTxt(unittest.TestCase):
         self.assertIn("⚠️ 识别失败（页 7）", txt)
 
 
-class TestPackEpub(unittest.TestCase):
-    def test_pack_creates_valid_zip(self):
-        with tempfile.TemporaryDirectory() as td:
-            path, result = pack_epub(chapters_fixture(), "测试书", td)
-            self.assertTrue(os.path.exists(path))
-            self.assertIn("pass", result)
-            import zipfile
-            with zipfile.ZipFile(path) as z:
-                names = z.namelist()
-                self.assertIn("mimetype", names)
-                self.assertIn("OEBPS/content.opf", names)
-                self.assertIn("OEBPS/nav.xhtml", names)
-                self.assertTrue(any(n.startswith("OEBPS/Text/chapter-") for n in names))
-                self.assertEqual(z.read("mimetype"), b"application/epub+zip")
-
-    def test_mathml_property_only_when_xhtml_has_math(self):
-        """公式降级成 math-raw 时不得声明 properties="mathml"（epubcheck OPF-015）。
-
-        回归：MinerU 把参考文献包成 `$reference_listtext...$`，latex2mathml 缺失
-        时降级为纯文本，但 OPF 仍按 md 的 $ 声明 mathml → 整本判「需人工复核」。
-        """
-        import zipfile
-        chapters = [{"title": "附录", "md": "参考文献 $reference_listtext30, 154-161$。",
-                     "level": 2, "front_matter": False}]
-        with tempfile.TemporaryDirectory() as td, \
-                patch("core.epub_generator._math_to_mathml",
-                      return_value='<span class="math-raw">x</span>'):
-            path, _ = pack_epub(chapters, "公式降级测试", td)
-            with zipfile.ZipFile(path) as z:
-                opf = z.read("OEBPS/content.opf").decode("utf-8")
-                chapter = z.read("OEBPS/Text/chapter-0.xhtml").decode("utf-8")
-        self.assertIn("math-raw", chapter)
-        self.assertNotIn('properties="mathml"', opf)
-
-    def test_mathml_property_kept_when_math_rendered(self):
-        import zipfile
-        chapters = [{"title": "第一章", "md": "公式 $x^2$ 结束。",
-                     "level": 2, "front_matter": False}]
-        with tempfile.TemporaryDirectory() as td:
-            path, _ = pack_epub(chapters, "公式正常测试", td)
-            with zipfile.ZipFile(path) as z:
-                opf = z.read("OEBPS/content.opf").decode("utf-8")
-                chapter = z.read("OEBPS/Text/chapter-0.xhtml").decode("utf-8")
-        self.assertIn("<math", chapter)
-        self.assertIn('properties="mathml"', opf)
-
 
 class TestPipeline(unittest.TestCase):
     def setUp(self):
@@ -217,7 +170,6 @@ class TestPipeline(unittest.TestCase):
             events = []
             result = generate(td, "测试书", book_pages(), opts, events.append)
             self.assertIsNotNone(result["md"])
-            self.assertIsNotNone(result["epub"])
             self.assertIsNotNone(result["txt"])
             self.assertIn("绪论正文第一段", result["txt"])
             self.assertNotIn("书签", result["txt"])
@@ -283,13 +235,16 @@ class TestPipeline(unittest.TestCase):
             r = result["report"]
             for key in ("file", "generated_at", "pipeline", "structure_mode",
                         "quality", "stages", "llm_calls", "outline_final",
-                        "chapters", "conservation", "recognition", "epubcheck"):
+                        "chapters", "conservation", "recognition"):
                 self.assertIn(key, r)
             self.assertIn("overall", r["quality"])
             self.assertIn("gates", r["quality"])
             self.assertIn("conservation", r["quality"]["gates"])
             # 三绿口径：epubcheck 已从交付门移除（2026-12-10）
             self.assertNotIn("epubcheck", r["quality"]["gates"])
+            # EPUB 生成已下线：报告不再有 epubcheck / cover 记账
+            self.assertNotIn("epubcheck", r)
+            self.assertNotIn("cover", r)
             # 章节不带整段 md（报告只记元信息）
             self.assertTrue(all("md" not in c for c in r["chapters"]))
 

@@ -31,7 +31,7 @@ def _pair(src, dest):
     return (src, dest) if os.path.exists(src) else None
 
 
-# ── 只读资源（resource_root）：默认模板、提示词、图标、epubcheck、封面字体 ──
+# ── 只读资源（resource_root）：默认模板、提示词、图标 ──
 datas = [
     _pair(os.path.join(ROOT, "config.yaml"), "."),
     _pair(os.path.join(ROOT, "model_cards.json"), "."),
@@ -39,10 +39,6 @@ datas = [
     _pair(os.path.join(ROOT, "prompts"), "prompts"),
     _pair(os.path.join(ROOT, "QQ_1783700246356_256x256.ico"), "."),
     _pair(os.path.join(ROOT, "core", "paddleocr_worker.py"), "core"),
-    _pair(os.path.join(ROOT, "output", "assets", "fonts",
-                       "LXGWWenKai-Regular.ttf"), "output/assets/fonts"),
-    _pair(os.path.join(ROOT, "tools", "epubcheck", "epubcheck-5.3.0"),
-          "tools/epubcheck/epubcheck-5.3.0"),
 ]
 datas = [d for d in datas if d]
 
@@ -70,21 +66,9 @@ hiddenimports = [
     "openai",
     "requests",
     "docx",
-    "markdown",
-    "latex2mathml.converter",
     "tkinterdnd2",
     "pystray",
     "pystray._win32",
-]
-# markdown 扩展按名字动态加载，必须显式列
-hiddenimports += [
-    "markdown.extensions.abbr",
-    "markdown.extensions.def_list",
-    "markdown.extensions.fenced_code",
-    "markdown.extensions.footnotes",
-    "markdown.extensions.md_in_html",
-    "markdown.extensions.tables",
-    "markdown.extensions.sane_lists",
 ]
 try:
     hiddenimports += collect_submodules("rapidocr_onnxruntime")

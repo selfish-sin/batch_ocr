@@ -60,8 +60,7 @@ class DegradedCacheTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def _run(self):
-        opts = GenerateOptions(file_path="books/x.pdf", cache_dir=self.td.name,
-                               epub=False)
+        opts = GenerateOptions(file_path="books/x.pdf", cache_dir=self.td.name)
         out = generate(self.td.name, "x", _pages(), options=opts)
         return out
 

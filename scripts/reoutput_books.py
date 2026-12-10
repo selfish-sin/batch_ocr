@@ -8,8 +8,7 @@
     重渲染即修。pipeline 六阶段不打开源 PDF（file_path 只用于封面同名图
     存在性检查与缓存 key），**源文件不在盘也能跑**；outline 缓存按
     「路径+每页内容 hash」命中，页没变就零 LLM。
-  - **output 阶段失败但识别完整**的书（如 10-31 两本 EpubOptions 报错，
-    封面 v2 落地前夜的 WIP 代码报的）。
+  - **output 阶段失败但识别完整**的书（历史版本渲染/选项报错导致的 output 失败）。
 
 明确不修（列出并跳过，写明原因）：
   - 重复块（坑点 51）：判据未修，重输出只会原样再来一遍
@@ -44,7 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 DEFAULT_OUTPUT = ROOT / "output"
-FORMATS = ("md", "txt", "epub")
+FORMATS = ("md", "txt")
 # 这些残留重渲染即修；识别未完成不属于本脚本（见模块 docstring）。
 # 重复块在 --include-repeats 下纳入（assemble 双切修复后重输出即消）。
 FIXABLE_RESIDUES = {"html_table", "table_marks", "xiaomi_dialect", "bare_image_path"}
@@ -193,7 +192,7 @@ def _plan_with_db(f, rows, output_dir, index, owned_stems, db):
             if stem_taken_by_other:
                 plan.note = "原名已被其他源登记，重生成将带哈希后缀"
             else:
-                for fmt, sub in (("md", "markdown"), ("txt", "txt"), ("epub", "epub")):
+                for fmt, sub in (("md", "markdown"), ("txt", "txt")):
                     p = output_dir / "books" / sub / f"{stem}.{fmt}"
                     if p.is_file():
                         plan.archive.append(str(p))
@@ -203,7 +202,7 @@ def _plan_with_db(f, rows, output_dir, index, owned_stems, db):
             # 它不在上面按 stem 找的归档清单里，得自己归档自己，否则计划空转、
             # 打印「只归档旧副本」却什么都没动（中药学_790471519c0d 实测）。
             if _OWNERSHIP_SUFFIX.match(f["name"]):
-                for fmt, sub in (("md", "markdown"), ("txt", "txt"), ("epub", "epub")):
+                for fmt, sub in (("md", "markdown"), ("txt", "txt")):
                     p = output_dir / "books" / sub / f"{f['name']}.{fmt}"
                     if p.is_file() and str(p) not in plan.archive:
                         plan.archive.append(str(p))
@@ -233,7 +232,7 @@ def error_recoverable_plans(db, output_dir: Path) -> list[Plan]:
                     source_path=d["path"], owned_stem=index.get(key),
                     note="error 状态但识别完整，重输出恢复")
         if plan.owned_stem != stem:
-            for fmt, sub in (("md", "markdown"), ("txt", "txt"), ("epub", "epub")):
+            for fmt, sub in (("md", "markdown"), ("txt", "txt")):
                 p = output_dir / "books" / sub / f"{stem}.{fmt}"
                 if p.is_file() and stem.casefold() not in owned_stems:
                     plan.archive.append(str(p))
@@ -303,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="显式干跑（默认即干跑，写出来只为意图明确）")
     ap.add_argument("--limit", type=int, default=0, help="最多处理 N 本（调试用）")
-    ap.add_argument("--formats", default="md,txt,epub")
+    ap.add_argument("--formats", default="md,txt")
     args = ap.parse_args(argv)
     if args.apply and args.dry_run:
         print("[ERROR] --apply 与 --dry-run 互斥", file=sys.stderr)

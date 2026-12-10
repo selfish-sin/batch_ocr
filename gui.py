@@ -58,14 +58,6 @@ except Exception as _e:  # 缺依赖也不影响主流程
     save_markdown_output = None
     save_txt_output = None
 
-# EPUB 依赖 markdown 库，缺失时仅禁用 epub，不影响 md
-try:
-    from core.epub_generator import save_epub_output
-    HAS_EPUB_LIB = True
-except Exception:
-    save_epub_output = None
-    HAS_EPUB_LIB = False
-
 # tkinterdnd2: 可靠的 Tkinter 原生拖拽支持
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -181,50 +173,6 @@ def _load_gui_config():
         return {"tray": tray, "notifications": notif, "batches": batches}
     except Exception:
         return default
-
-
-def _save_cover_ai_enabled(enabled: bool) -> None:
-    """把「AI 封面背景」勾选写回 config.yaml 的 output.cover.ai。
-
-    只改那一行、保留注释与其余配置；写回失败不弹窗也不崩界面，
-    下次启动仍按配置旧值显示（日志里留痕）。
-    """
-    import re
-    try:
-        with open(_GUI_CONFIG_FILE, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-        value = "true" if enabled else "false"
-        in_output = in_cover = False
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if re.match(r"^\S", line):                  # 顶层键
-                in_output = stripped == "output:"
-                in_cover = False
-            elif stripped == "cover:" and in_output:
-                in_cover = True
-            elif in_cover and re.match(r"^ai\s*:", stripped):
-                indent = line[:len(line) - len(line.lstrip())]
-                lines[i] = f"{indent}ai: {value}"
-                break
-        else:
-            # 配置里没有 output.cover.ai（老配置/被手删）→ 补一段
-            at = next((i + 1 for i, l in enumerate(lines)
-                       if re.match(r"^output:\s*$", l)), None)
-            if at is None:
-                lines += ["", "output:", "  cover:", f"    ai: {value}"]
-            elif any(re.match(r"^  cover:\s*$", l) for l in lines):
-                ci = next(i for i, l in enumerate(lines)
-                          if re.match(r"^  cover:\s*$", l))
-                lines.insert(ci + 1, f"    ai: {value}")
-            else:
-                lines.insert(at, "  cover:")
-                lines.insert(at + 1, f"    ai: {value}")
-        with open(_GUI_CONFIG_FILE, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-    except Exception as exc:
-        print(f"[封面] 写回 config.yaml 失败（本次勾选未持久化）：{exc}")
 
 
 def _save_auto_dispatch(lane_order, max_lanes):
@@ -606,7 +554,6 @@ _REVIEW_ADVICE = (
     ("LLM 结构恢复失败", "重新生成试试；仍失败建议人工核对章标题"),
     ("质检门放行", "章节结构存疑，建议人工核对目录后重新生成"),
     ("字数守恒", "部分页未被正文纳入，建议核对缺页/空白页"),
-    ("epubcheck", "EPUB 未过校验，可改用 MD/TXT 格式"),
     ("识别未完成页", "有识别失败页，建议重跑该书或核对缺页"),
     ("识别未完成", "有识别失败页，建议重跑该书或核对缺页"),
 )
@@ -1519,16 +1466,7 @@ class BatchOCRGUI:
         self.ocr_workers_var = tk.IntVar(value=2)    # 页面级 OCR 并发（自动分发默认 2）
         self.cloud_inflight_var = tk.IntVar(value=2)  # 同一账号在飞任务数（1=严格一收一出）
         self.out_md_var = tk.BooleanVar(value=True)
-        # EPUB 默认勾选（2026-10-10 起，恢复默认产出）：原先因「章节 XHTML 不合法
-        # → 整章降级为纯文本、丢格式」而默认关闭；表格 thead 重复包裹（epubcheck
-        # RSC-005 ×288）修复后做过语料级复核——58/58 本 epubcheck 0 错 0 警，
-        # 故与 MD/TXT 并列默认产出；不需要时手动取消勾选。
-        self.out_epub_var = tk.BooleanVar(value=True)
         self.out_txt_var = tk.BooleanVar(value=True)
-        # AI 封面背景默认关（2026-11-27 用户拍板）：勾选写回 config.yaml，
-        # GUI 子进程与 CLI 都从同一处读，改完下一批/重输出即生效。
-        from core.generation.cover import cover_ai_enabled
-        self.cover_ai_var = tk.BooleanVar(value=cover_ai_enabled())
 
         self.running = False
         self.process = None
@@ -2253,8 +2191,7 @@ class BatchOCRGUI:
             justify="left", anchor="w", wraplength=345)
         self._rerun_effective.pack(fill="x", pady=(5, 0))
 
-        # 产出格式：只决定交付什么文件，不掺杂重跑开关。四个选项排成 2×2，
-        # 卡内下半段放得下，也不再把左卡单独撑成一张。
+        # 产出格式：只决定交付什么文件，不掺杂重跑开关。
         tk.Frame(body, bg=T.LINE, height=1).pack(fill="x", pady=(10, 6))
         self._caption(body, "产出格式", "download").pack(anchor="w", pady=(0, 2))
         _fmt = tk.Frame(body, bg=T.SURFACE)
@@ -2264,10 +2201,7 @@ class BatchOCRGUI:
         self._fmt_checks = []
         for _i, (_text, _var, _cmd) in enumerate((
                 ("Markdown", self.out_md_var, None),
-                ("EPUB", self.out_epub_var, None),
-                ("TXT", self.out_txt_var, None),
-                ("AI 封面背景", self.cover_ai_var,
-                 lambda: _save_cover_ai_enabled(bool(self.cover_ai_var.get()))))):
+                ("TXT", self.out_txt_var, None))):
             _r, _c = divmod(_i, 2)
             _fmt.rowconfigure(_r, weight=1)
             _cb = tk.Checkbutton(
@@ -3728,8 +3662,6 @@ class BatchOCRGUI:
         if "output" in stages:      # 不生成文件时格式无意义，与主入口一致
             if self.out_md_var.get():
                 formats.append("md")
-            if self.out_epub_var.get():
-                formats.append("epub")
             if self.out_txt_var.get():
                 formats.append("txt")
             if not formats:
@@ -4784,8 +4716,6 @@ class BatchOCRGUI:
         if "output" in stages:
             if self.out_md_var.get():
                 formats.append("md")
-            if self.out_epub_var.get():
-                formats.append("epub")
             if self.out_txt_var.get():
                 formats.append("txt")
             # 环节开着但一种格式都没勾：保 Markdown，避免零产出
@@ -6830,8 +6760,6 @@ class BatchOCRGUI:
         formats = set()
         if self.ro_md_var.get():
             formats.add("md")
-        if self.ro_epub_var.get():
-            formats.add("epub")
         if self.ro_txt_var.get():
             formats.add("txt")
         if not formats:
@@ -6913,23 +6841,19 @@ class BatchOCRGUI:
             return False, (f"该书页记录不全（库里 {len(_all)} 页 / 应 {_total} 页），"
                            f"重输出会得到缺页书；请先重跑识别补齐页记录")
 
-        want_md, want_epub, want_txt = ("md" in formats, "epub" in formats, "txt" in formats)
-        if want_epub and not HAS_EPUB_LIB:
-            self._append_log(f"[重输出] {stem} epub 跳过：缺少 markdown 依赖\n", "error")
-            want_epub = False
+        want_md, want_txt = "md" in formats, "txt" in formats
 
-        # v2 管线一次跑六阶段，md/txt/epub 共享同一份结构切章结果——
+        # v2 管线一次跑六阶段，md/txt 共享同一份结构切章结果——
         # 逐格式各跑一次 = LLM 结构恢复 ×format 次数（最多 3 轮×N 层/次）
         try:
             from core.generation.pipeline import GenerateOptions
             from core.output_identity import output_target
-            selected = [fmt for fmt, wanted in (("md", want_md), ("epub", want_epub),
-                                                ("txt", want_txt)) if wanted]
+            selected = [fmt for fmt, wanted in (("md", want_md), ("txt", want_txt))
+                        if wanted]
             source = filepath or str(Path(out_dir) / f"file_{fid}")
             with output_target(out_dir, source, stem) as target:
                 result = target.generate(dps, selected,
-                                         GenerateOptions(file_path=str(filepath or ""),
-                                                         epub=bool(want_epub)))
+                                         GenerateOptions(file_path=str(filepath or "")))
 
             # 假成品防线：无章可交时 render 只剩书名标题行——空壳拒绝落盘
             report = result.get("report") or {}
@@ -6942,11 +6866,6 @@ class BatchOCRGUI:
             if want_md:
                 if result.get("md"):
                     generated.append("md")
-            if want_epub:
-                if result.get("epub"):
-                    generated.append("epub")
-                else:
-                    self._append_log(f"[重输出] {stem} epub 生成失败（见进度日志）\n", "error")
             if want_txt:
                 if result.get("txt"):
                     generated.append("txt")
@@ -7072,13 +6991,7 @@ class BatchOCRGUI:
             bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
             font=self._font(9),
         ).pack(side="left")
-        # 与主流程默认对齐：重输出默认也勾 MD + TXT + EPUB
-        self.ro_epub_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            fmt_row, text="EPUB", variable=self.ro_epub_var,
-            bg=T.SURFACE, fg=T.INK, selectcolor=T.SURFACE, activebackground=T.SURFACE,
-            font=self._font(9),
-        ).pack(side="left", padx=(12, 0))
+        # 与主流程默认对齐：重输出默认也勾 MD + TXT
         self.ro_txt_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             fmt_row, text="TXT", variable=self.ro_txt_var,

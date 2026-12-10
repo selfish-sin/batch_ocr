@@ -1,7 +1,9 @@
 """
 T6 生成管线唯一入口
 负责：db 页记录 → 六阶段（collect → polish → evidence → llm_structure → assemble → render）
-      → {md, epub, report}。任何阶段失败都自动兜底 + 报告标 review，绝不中断出书。
+      → {md, txt, report}。任何阶段失败都自动兜底 + 报告标 review，绝不中断出书。
+
+EPUB 生成已于 2026-12-10 下线（外包给其他 agent 基于 MD 制作精排电子书）。
 
 progress_cb 协议（供 GUI/CLI 消费）：
 - {"type": "stage", "stage": "...", ...}  六阶段进度（对应 [STATUS]）
@@ -13,9 +15,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
-from core.epub_generator import EpubOptions
 from core.generation.assemble import assemble_blocks, delivery_verdict
 from core.generation.evidence import collect_evidence
 from core.generation.llm_structure import (
@@ -32,7 +32,7 @@ from core.generation.polish import (
 from core.generation.providers import (
     BUDGET_ERROR_TYPE, LLMCascade, load_struct_layers, struct_signature,
 )
-from core.generation.render import pack_epub, render_markdown, render_txt
+from core.generation.render import render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
 
 logger = logging.getLogger(__name__)
@@ -46,13 +46,10 @@ class GenerateOptions:
     """管线选项（向后兼容：缺省全用 v2 默认）。
 
     - structure: "llm"（默认，走 ④）| "none"（跳过结构恢复，直接降级切章）
-    - epub: 是否生成 EPUB（缺 markdown 库时上层禁用，md 不受影响）
     """
 
     def __init__(self, file_path: str = "", cache_dir: str = "",
-                 structure: str | None = None, epub: bool = True,
-                 epub_options: "EpubOptions | None" = None,
-                 cover_path: str | None = None,
+                 structure: str | None = None,
                  save_report_path: str | None = None,
                  generation_budget_sec: float = 300.0,
                  layer_cooldown_sec: float = 1800.0):
@@ -61,41 +58,10 @@ class GenerateOptions:
         # structure 默认值单点内联（原在 EpubOptions.structure，2026-12-10 S2 迁移：
         # 该字段与 EPUB 无关，删 EPUB 时不能连带丢失默认值）
         self.structure = structure or "llm"
-        self.epub = bool(epub)
-        self.epub_options = epub_options or EpubOptions()
-        self.cover_path = cover_path
         self.save_report_path = save_report_path
         # 整本生成预算（秒）：<=0 关闭。只约束 ④ 结构 LLM 的新增请求。
         self.generation_budget_sec = max(0.0, float(generation_budget_sec or 0.0))
         self.layer_cooldown_sec = max(0.0, float(layer_cooldown_sec or 0.0))
-
-
-def _resolve_cover(title: str, author: str, options: GenerateOptions,
-                   output_dir: str, images_dir: str | None,
-                   chapters: int, words_wan: int | None = None) -> tuple[str | None, str]:
-    """定封面：显式传入 > 源文件同名图 > 按书名自动生成 > 无。
-
-    title/author 用**归一后的书内书名**（见 title.resolve_book_title），不用原始文件名。
-    自动生成的封面与图片资产同库（<output>/assets/covers/），内容寻址命名，
-    重复输出同一本书直接复用；生成失败只是没封面，不影响出书。
-    chapters/words_wan 只进封面底行「约 N 万字 · 全 M 章」与缓存摘要。
-    返回 (封面路径|None, 来源说明) 供 report 记账。
-    """
-    if options.cover_path:
-        return options.cover_path, "explicit"
-    if options.file_path:
-        from core.generation.cover import find_sibling_cover
-        found = find_sibling_cover(options.file_path)
-        if found:
-            return found, "source_file"
-    if not options.epub_options.auto_cover:
-        return None, "none"
-    from core.generation.cover import generate_cover
-    cache_dir = (Path(images_dir).parent / "covers" if images_dir
-                 else Path(output_dir) / "assets" / "covers")
-    path = generate_cover(title, cache_dir, author=author,
-                          chapters=chapters, words_wan=words_wan)
-    return (path, "generated") if path else (None, "none")
 
 
 def _emit(progress_cb, payload: dict) -> None:
@@ -110,7 +76,7 @@ def _normalize_pages(pages: list) -> list:
     """输入归一化：db 页记录原样；已是 page_blocks（含 content 无 ocr_status 键）
     的转伪 db 行，让 _collect_page_blocks 统一处理（含跨页合并）。
 
-    save_epub_output 的调用方（GUI 重输出 / 通用入口）两种输入都要支持。
+    历史调用方（GUI 重输出 / 通用入口）两种输入都要支持。
     """
     if not pages:
         return pages
@@ -140,9 +106,9 @@ def generate(output_dir: str, filename: str, pages: list,
     """唯一入口。pages: db 页面记录（含 ocr_status/ocr_md_text/...）。
 
     images_dir：图片资产目录（output/assets/images）。渲染常发生在临时 staging 目录里，
-    资产目录不在 staging 下，必须显式传进来，否则 EPUB 图片全被判死链删掉。
+    资产目录不在 staging 下，必须显式传进来，否则 MD 里的图片引用全被判死链删掉。
 
-    返回 {"md": str|None, "txt": str|None, "epub": str|None, "report": dict}。
+    返回 {"md": str|None, "txt": str|None, "report": dict}。
     """
     t_all = time.time()
     options = options or GenerateOptions()
@@ -166,8 +132,6 @@ def generate(output_dir: str, filename: str, pages: list,
         "degradation": None,
         "chapters": [],
         "recognition": {"pending_pages": 0, "error_pages": 0},
-        "epubcheck": {"pass": True, "message": ""},
-        "cover": {"mode": "none", "path": None},
     }
 
     # ── ① collect ──
@@ -425,14 +389,13 @@ def generate(output_dir: str, filename: str, pages: list,
 
     # ── ⑥ render ──
     t0 = time.time()
-    # 每章 clean_publish_markdown 一次（幂等），MD/EPUB 共用——
+    # 每章 clean_publish_markdown 一次（幂等），MD/TXT 共用——
     # 计划 T6「唯一出出口」：圈号脚注/点引线/元数据清洗对两种格式同时生效
     from core.text_utils import clean_publish_markdown, resolve_own_image_refs
     for ch in assembled["chapters"]:
         ch["md"] = clean_publish_markdown(ch.get("md") or "")
     md_text = render_markdown(assembled["chapters"], book_title)
     # 图片引用收口：资产目录里没有文件的引用整条删掉，MD 里不留点不开的死链
-    # （EPUB 侧 pack_epub 用同一套口径，前缀换成 ../Images/）。
     if images_dir and "![" in md_text:
         md_text, _ = resolve_own_image_refs(md_text, images_dir)
     txt_text = render_txt(assembled["chapters"], book_title)
@@ -461,31 +424,9 @@ def generate(output_dir: str, filename: str, pages: list,
         logger.warning("内容质量检查失败（不影响交付）: %s", exc)
         report["content_quality"] = {"tier": "未能检查", "error": str(exc)}
 
-    epub_path, epubcheck = None, {"pass": True, "message": "未生成 EPUB"}
-    cover_path, cover_mode = None, "none"
-    if options.epub:
-        # 字数口径 = OCR 全文字符数（TXT 纯文本）；不足 5000 字 round 成 0 → 不显
-        words_wan = round(len(txt_text) / 10000) or None
-        cover_path, cover_mode = _resolve_cover(
-            book_title, title_info["author"], options, output_dir, images_dir,
-            len(assembled["chapters"]), words_wan)
-        # filename 决定输出路径与 book id（归属稳定），book_title 只进元数据
-        epub_path, epubcheck = pack_epub(assembled["chapters"], filename,
-                                         output_dir, options.epub_options,
-                                         cover_path, images_dir=images_dir,
-                                         book_title=book_title,
-                                         # 版权页作者比书名后缀可靠；两者都没有就留空
-                                         creator=title_info["author"] or metadata["author"],
-                                         contributor=metadata.get("contributor") or None,
-                                         publisher=metadata["publisher"],
-                                         date=metadata["year"])
-    report["cover"] = {"mode": cover_mode,
-                       "path": str(cover_path) if cover_path else None}
-    report["epubcheck"] = epubcheck
-    stages["render"] = {"ms": int((time.time() - t0) * 1000),
-                        "epubcheck": epubcheck["pass"]}
+    stages["render"] = {"ms": int((time.time() - t0) * 1000)}
     _emit(progress_cb, {"type": "stage", "stage": "render",
-                        "epubcheck": epubcheck["pass"]})
+                        "chars": len(md_text)})
 
     # ── 硬交付线 ──
     overall = delivery_verdict(report)
@@ -509,8 +450,6 @@ def generate(output_dir: str, filename: str, pages: list,
                 "（切章区间重叠或内容重复，需人工核对）")
         else:
             reasons.append(f"字数守恒 {report['conservation']['ratio']:.0%} < 95%")
-    if not report["epubcheck"].get("pass"):
-        reasons.append("epubcheck 未通过")
     if report["recognition"].get("pending_pages") or report["recognition"].get("error_pages"):
         reasons.append("存在识别未完成页（正文中以⚠块标注）")
     # 就绪度提示（目录死链/超长行/空节）：只提示，不参与 delivery_verdict
@@ -538,4 +477,4 @@ def generate(output_dir: str, filename: str, pages: list,
                         "quality_tier": (report.get("content_quality") or {}).get("tier", ""),
                         "report_path": options.save_report_path})
 
-    return {"md": md_text, "txt": txt_text, "epub": epub_path, "report": report}
+    return {"md": md_text, "txt": txt_text, "report": report}

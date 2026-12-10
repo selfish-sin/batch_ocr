@@ -64,11 +64,7 @@ README_TEXT = """批量OCR处理系统 — 运行说明（Windows 打包版）
   体积过大不随包发布。需要时把完整的 vendor/ 放到 EXE 同目录即可；
   只使用云端引擎时不需要 vendor/。
 
-五、EPUB 校验（可选）
-  包内已带 epubcheck；本机需安装 Java 才能执行校验。
-  没有 Java 时生成流程不受影响，只会跳过校验并提示。
-
-六、常见问题
+五、常见问题
   - 界面提示“无 Key”：检查 EXE 同目录 .env 是否存在、变量名是否匹配。
   - 本地引擎启动失败：确认 vendor/ 与 EXE 同级，且模型文件完整。
   - 输出目录：默认在 EXE 同目录 output/，可在界面中改成已有输出目录。
@@ -102,19 +98,6 @@ def prepare_source():
     if SRC.exists():
         shutil.rmtree(SRC)
     shutil.copytree(PROJECT_ROOT, SRC, ignore=_ignore)
-
-    # 构建需要、但被 .gitignore 忽略的本地资源
-    font = PROJECT_ROOT / "output" / "assets" / "fonts" / "LXGWWenKai-Regular.ttf"
-    if font.is_file():
-        dst = SRC / "output" / "assets" / "fonts"
-        dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(font, dst / font.name)
-    epub = PROJECT_ROOT / "tools" / "epubcheck" / "epubcheck-5.3.0"
-    if epub.is_dir():
-        dst = SRC / "tools" / "epubcheck" / "epubcheck-5.3.0"
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.copytree(epub, dst)
 
     # 双保险：副本里不能出现真实 Key / 历史 / 数据库
     for bad in (SRC / ".env", SRC / ".gui_history.json"):

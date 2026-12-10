@@ -98,14 +98,13 @@ class PlanTests(unittest.TestCase):
         src = env.root / "gone" / "书A.pdf"
         env.add_file(src)
         env.make_product("书A", "md")
-        env.make_product("书A", "epub")
 
         (plan,) = rb.build_plans([_finding("书A", residues={"html_table": 9})],
                                  env.db, env.root)
 
         self.assertTrue(plan.regenerate)
         self.assertEqual(sorted(Path(a).name for a in plan.archive),
-                         ["书A.epub", "书A.md"])
+                         ["书A.md"])
 
     def test_owned_flagged_regenerates_in_place(self):
         tmp = Path(tempfile.mkdtemp())
