@@ -106,13 +106,17 @@ python -m pytest -q -x
 ```
 回滚点：本片单独 commit。
 
-## S7 删除 EPUB 生成侧 + **阶段 A 验证**
+## S7 删除 EPUB 生成侧 + **阶段 A 验证**（与 S8 合并为一个 commit `82780ef`）
 
-- [ ] `core/generation/render.py` 删 `pack_epub` 与 EPUB import。
-- [ ] `core/generation/pipeline.py` 删 `epub`/`epub_options`/`cover_path`/`_resolve_cover`/`pack_epub` 调用/`report["epubcheck"]`/`report["cover"]`/`stages["render"]["epubcheck"]`/返回值 `"epub"` 键。
-- [ ] 删 `core/epub_generator.py`、`core/epub_validator.py`、`core/generation/cover.py`。
-- [ ] `core/output_identity.py`：`generate()` 删 `fmt=="epub"` 字节分支；`_FORMATS` 保留 legacy 键。
-- [ ] `core/output_manager.py` 的 `GenerateOptions(epub=False)` 参数清理。
+> 合并原因：`main.py`/`gui.py` 在导入期与运行期直接引用被删符号，只做核心侧会让全量测试
+> 连收集都失败（`GenerateOptions(epub=...)` / `HAS_EPUB_LIB`）。两片作为「删除 EPUB
+> 能力」一个逻辑单元提交，阶段 A 验证在合并后的代码上执行。
+
+- [x] `core/generation/render.py` 删 `pack_epub` 与 EPUB import。
+- [x] `core/generation/pipeline.py` 删 `epub`/`epub_options`/`cover_path`/`_resolve_cover`/`pack_epub` 调用/`report["epubcheck"]`/`report["cover"]`/`stages["render"]["epubcheck"]`/返回值 `"epub"` 键。
+- [x] 删 `core/epub_generator.py`、`core/epub_validator.py`、`core/generation/cover.py`。
+- [x] `core/output_identity.py`：`generate()` 删 `fmt=="epub"` 字节分支；`_FORMATS` 保留 legacy 键。
+- [x] `core/output_manager.py` 的 `GenerateOptions(epub=False)` 参数清理。
 
 **阶段 A 验证（删除安全性，最关键）**：
 ```bash
@@ -120,17 +124,20 @@ python -m pytest -q -x
 python -m pytest -q -x
 grep -rn "pack_epub\|validate_epub\|EpubOptions\|epub_generator" core/ main.py gui.py scripts/
 ```
-回滚点：本片单独 commit。
+**实测结果（2026-12-10）**：三本（教材 361 页 / 辞典 785K 字 / 扫描件）删除后
+MD 298954 / 785504 / 189673 字符，sha256 与删除前基线（`output/_phase_a_before_1.json`，
+两次跑一致）逐字节相同；TXT 同。全量 1313 passed。grep 只剩 3 处历史注释。
+回滚点：本片单独 commit `82780ef`。
 
 ## S8 删除外围：CLI / GUI / 脚本 / 依赖 / 打包
 
-- [ ] `main.py`：死导入、`--formats` 白名单改 `md/txt`、epub 分支与返回键、help、labels、汇总打印。
-- [ ] `gui.py`：12 处触点（`HAS_EPUB_LIB`、三处勾选框、封面开关、复核文案、依赖缺失跳过、产出判定）；历史路径映射保留。
-- [ ] `scripts/`：`reoutput_books.py` 默认格式、`regress_v2.py` 阈值与 `EpubOptions`、`health_report.py` 体检项、`package_release.py` 资源、`verify.ps1` markdown 检查、`latex_delim_backfill.py` 提示。
-- [ ] **回归基线**：`regress_v2.py` 用 `quality_scan.classify` severity 分布 + 守恒/结构命中率替代 epubcheck 阈值。
-- [ ] `requirements.txt` 删 `markdown`/`latex2mathml`；`build.spec` 删 epubcheck/字体/markdown hiddenimports。
-- [ ] `.env.example`/`config.yaml` 删 AI 封面项。
-- [ ] `tools/epubcheck`：只有 `下载.sh` 在 git，jar 不在——按 `cleanup-policy.md` 判定，不走 `git rm`。
+- [x] `main.py`：死导入、`--formats` 白名单改 `md/txt`、epub 分支与返回键、help、labels、汇总打印。
+- [x] `gui.py`：12 处触点（`HAS_EPUB_LIB`、三处勾选框、封面开关、复核文案、依赖缺失跳过、产出判定）；历史路径映射保留。
+- [x] `scripts/`：`reoutput_books.py` 默认格式、`regress_v2.py` 阈值与 `EpubOptions`、`health_report.py` 体检项、`package_release.py` 资源、`verify.ps1` markdown 检查、`latex_delim_backfill.py` 提示。
+- [x] **回归基线**：`regress_v2.py` 用 `quality_scan.classify` severity 分布 + 守恒/结构命中率替代 epubcheck 阈值（tier 只统计不设硬线，避免编造未实测门槛）。
+- [x] `requirements.txt` 删 `markdown`/`latex2mathml`；`build.spec` 删 epubcheck/字体/markdown hiddenimports。
+- [x] `.env.example`/`config.yaml` 删 AI 封面项。
+- [ ] `tools/epubcheck`：只有 `下载.sh` 在 git，jar 不在——按 `cleanup-policy.md` 判定，不走 `git rm`。**未动**：目录保留在原地，不删（保护区/未跟踪 jar）。
 
 验证：
 ```bash
@@ -138,7 +145,8 @@ python -m pytest -q -x
 grep -rn "epub\|latex2mathml" core/ main.py gui.py scripts/ requirements.txt build.spec
 python main.py --help
 ```
-回滚点：本片单独 commit。
+**实测**：1313 passed；grep 仅剩历史注释与 `_FORMATS` legacy 键；`--formats` help 为 `md/txt`。
+回滚点：本片单独 commit `82780ef`。
 
 ## S9 MD 体例重构（核心，agent 可消费）
 
