@@ -173,6 +173,8 @@ def test_rerun_plan_output_only_says_always_regenerated():
         text, level = rerun_plan(False, True, force, False)
         assert level == "info"
         assert "只重出成品" in text and "必然重新生成" in text
+        # 清洗规则版本要露出来：缓存指纹随版本失效，用户才知道旧成品会被重写
+        assert "清洗规则 v" in text
 
 
 def test_rerun_plan_recognize_only_variants():

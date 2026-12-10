@@ -822,7 +822,7 @@ def settlement_snapshot(task_statuses, task_paths, stats, review_books, when=Non
 def tier_summary_parts(stats):
     """内容质量档位 → 展示片段（如 ["良好 12", "一般 2"]）；无数据返回 []。
 
-    档位只做展示：交付判定仍是四绿（pass/review），不因档位改判。
+    档位只做展示：交付判定仍是三绿（pass/review），不因档位改判。
     """
     tiers = (stats or {}).get("tiers") or {}
     return [f"{name} {tiers[name]}" for name in ("良好", "一般", "建议复核")
@@ -1266,7 +1266,12 @@ def rerun_plan(recognize, output, force, force_ocr):
     if not rec and not out:
         return ("未勾选任何环节：点「开始处理」会被拦下", "warn")
     if out and not rec:
-        return ("只重出成品：识别结果直接复用，成品必然重新生成", "info")
+        try:
+            from core.output_identity import OUTPUT_RULES_VERSION as _rules_v
+        except Exception:
+            _rules_v = "?"
+        return (f"只重出成品：识别结果直接复用，成品按当前清洗规则 v{_rules_v} "
+                "必然重新生成（旧版本产出的成品会被重写）", "info")
     if rec and not out:
         if force_ocr:
             return ("只跑文本识别：所有页强制走 OCR 重识别，不产出成品", "info")

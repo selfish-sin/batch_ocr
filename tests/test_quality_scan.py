@@ -108,5 +108,44 @@ class SingleSourceTests(unittest.TestCase):
         self.assertIs(ab.is_template_line, qs.is_template_line)
 
 
+class TestReadiness(unittest.TestCase):
+    """交付就绪度：只出数字与提示，不参与交付判定。"""
+
+    def test_clean_book_has_no_warnings(self):
+        md = ("## 书签\n\n- [第一章](#第一章)\n\n---\n\n"
+              "<a id=\"第一章\"></a>\n## 第一章\n\n正文。\n")
+        ready = qs.scan_readiness(md)
+        self.assertEqual(ready["toc_links"], 1)
+        self.assertEqual(ready["toc_dead_links"], 0)
+        self.assertEqual(qs.readiness_warnings(ready), [])
+
+    def test_dead_toc_link_flagged(self):
+        md = "## 书签\n\n- [不存在](#不存在)\n\n---\n\n## 第一章\n\n正文。\n"
+        ready = qs.scan_readiness(md)
+        self.assertEqual(ready["toc_dead_links"], 1)
+        self.assertIn("不存在的锚点", qs.readiness_warnings(ready)[0])
+
+    def test_long_line_flagged(self):
+        ready = qs.scan_readiness("正文。" + "字" * 2100)
+        self.assertEqual(ready["long_lines"], 1)
+        self.assertTrue(any("超长" in w for w in qs.readiness_warnings(ready)))
+
+    def test_empty_sections_counted(self):
+        md = "## 一\n\n## 二\n\n正文\n\n## 三\n\n"
+        self.assertEqual(qs.scan_readiness(md)["empty_sections"], 2)
+
+    def test_duplicate_headings_counted_but_not_warned(self):
+        # 教材「【词解】」按条重复是正常结构，只计数不提示
+        md = "## 【词解】\n\n正文\n\n## 【词解】\n\n正文\n"
+        ready = qs.scan_readiness(md)
+        self.assertEqual(ready["duplicate_headings"], 1)
+        self.assertEqual(qs.readiness_warnings(ready), [])
+
+    def test_empty_text_safe(self):
+        ready = qs.scan_readiness("")
+        self.assertEqual(ready["headings"], 0)
+        self.assertEqual(qs.readiness_warnings(ready), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -305,9 +305,11 @@ class TestDeliveryVerdict(unittest.TestCase):
         self.assertEqual(delivery_verdict(self._report(structure_mode="single_chapter")),
                          "review")
 
-    def test_epubcheck_fail_review(self):
-        self.assertEqual(delivery_verdict(
-            self._report(epubcheck={"pass": False, "message": "x"})), "review")
+    def test_epubcheck_no_longer_gates(self):
+        """2026-12-10 起 EPUB 生成下线：epubcheck 失败不再判 review（四绿 → 三绿）。"""
+        r = self._report(epubcheck={"pass": False, "message": "x"})
+        self.assertEqual(delivery_verdict(r), "pass")
+        self.assertNotIn("epubcheck", r["quality"]["gates"])
 
     def test_conservation_fail_review(self):
         self.assertEqual(delivery_verdict(

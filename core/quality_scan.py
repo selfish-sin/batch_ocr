@@ -194,7 +194,7 @@ def classify(result: dict, window: int = 6) -> tuple[str, list[str]]:
 def quality_tier(result: dict, window: int = 6) -> str:
     """质量档位：良好 / 一般 / 建议复核（severity 的用户语言映射）。
 
-    不新增状态机：交付判定仍以四绿为准，档位只影响展示与离线清单。
+    不新增状态机：交付判定仍以三绿为准，档位只影响展示与离线清单。
     """
     severity, _ = classify(result, window)
     if severity == "ok":
@@ -202,3 +202,72 @@ def quality_tier(result: dict, window: int = 6) -> str:
     if severity == "warn":
         return TIER_FAIR
     return TIER_REVIEW
+
+
+# ── 交付就绪度（readiness）：只进报告与 review_reasons，**不参与交付判定** ──
+# 既有契约（assemble.delivery_verdict / spec §4.5-3）禁止新增判死指标：
+# 存量书不能因为口径变化被自动改判，所以这些数字只作提示。
+_READY_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_READY_TOC_LINK = re.compile(r"^\s*-\s*\[[^\]]+\]\(#([^)]+)\)\s*$", re.M)
+_READY_ANCHOR = re.compile(r'<a id="([^"]+)"></a>')
+_READY_FOOTNOTE_REF = re.compile(r"\[\^(\d+)\]")
+_READY_CIRCLED = re.compile(r"[\u2460-\u2473\u3251-\u325f]")
+READY_LONG_LINE_CHARS = 2000
+
+
+def scan_readiness(text: str) -> dict:
+    """交付就绪度：目录死链 / 重复标题 / 空节 / 超长行 / 脚注与圈码。
+
+    与 `scan_markdown` 分工：那边判「内容有没有坏」，这里判「结构好不好交给
+    下游排版」。只返回数字，不做判定。
+    """
+    if not text:
+        return {"headings": 0, "duplicate_headings": 0, "empty_sections": 0,
+                "toc_links": 0, "toc_dead_links": 0, "long_lines": 0,
+                "footnote_refs": 0, "circled_marks": 0}
+
+    lines = text.splitlines()
+    titles: list[str] = []
+    empty_sections = 0
+    for i, raw in enumerate(lines):
+        m = _READY_HEADING.match(raw.strip())
+        if not m:
+            continue
+        titles.append(re.sub(r"[\s\u3000]+", "", m.group(2)))
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j >= len(lines) or _READY_HEADING.match(lines[j].strip()):
+            empty_sections += 1
+
+    anchors = set(_READY_ANCHOR.findall(text))
+    links = _READY_TOC_LINK.findall(text)
+    return {
+        "headings": len(titles),
+        "duplicate_headings": len(titles) - len(set(titles)),
+        "empty_sections": empty_sections,
+        "toc_links": len(links),
+        "toc_dead_links": sum(1 for x in links if x not in anchors),
+        "long_lines": sum(1 for ln in lines if len(ln.strip()) > READY_LONG_LINE_CHARS),
+        "footnote_refs": len(_READY_FOOTNOTE_REF.findall(text)),
+        "circled_marks": len(_READY_CIRCLED.findall(text)),
+    }
+
+
+def readiness_warnings(ready: dict) -> list[str]:
+    """就绪度 → 人话提示。只进 `review_reasons`，不改 `overall`。
+
+    重复标题不提示：教材里「【词解】」「(一) 选择题」按条重复是正常结构
+    （存量 95406 个标题里 26672 个同名，集中在中医教材）。
+    """
+    out: list[str] = []
+    if ready.get("toc_dead_links"):
+        out.append(f"目录有 {ready['toc_dead_links']} 条链接指向不存在的锚点")
+    if ready.get("long_lines"):
+        out.append(f"仍有 {ready['long_lines']} 行超长（>{READY_LONG_LINE_CHARS} 字，"
+                   "多为表格/公式/英文段，未自动切分）")
+    headings = ready.get("headings") or 0
+    empty = ready.get("empty_sections") or 0
+    if headings and empty > max(20, headings * 0.3):
+        out.append(f"空章节偏多（{empty}/{headings} 个标题下没有正文）")
+    return out

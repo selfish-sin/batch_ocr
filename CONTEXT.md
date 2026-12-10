@@ -113,7 +113,7 @@ db 页记录
  → ⑥ render      clean_publish_markdown 唯一出出口（R3.5 云端 HTML 表格 / R3.6 本地 <fcel> 方言 → markdown 表格）
                   → 图片收口 resolve_own_image_refs：缺文件的引用两侧同删（MD 不留死链 / EPUB 不留 RSC-007）
                   → MD(TOC) + TXT(纯文本) + EPUB3 → epubcheck 0错0警
-                  → 【硬交付线】四绿=pass 成品；不达标标「需复核」
+                  → 【硬交付线】三绿=pass 成品（守恒/结构/识别完整；epubcheck 已随 EPUB 下线移除）；不达标标「需复核」
 ```
 
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。

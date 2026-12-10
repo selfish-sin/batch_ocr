@@ -96,7 +96,9 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 #    不 +1 已有书重输出仍报「已跳过」（2026-11-30）
 # 7: MathML 合法化——`\mathop{…}\limits` 曾产出空 <munderover/> 与 <mo><mrow>，
 #    epubcheck 报 RSC-005（坑点 86 补）——存量 EPUB 需重出，不 +1 会一直「已跳过」（2026-12-01）
-OUTPUT_RULES_VERSION = 7
+# 8: MD 清洗范式改口径——R14 圈码回退（[^N] → ①）、R15 页眉页脚、R16 超长行、
+#    目录条目上限 500（2026-12-10）。旧成品里仍是字面 [^1] 与 5 万字符长行。
+OUTPUT_RULES_VERSION = 8
 
 
 def _open_lock_handle(path: Path):

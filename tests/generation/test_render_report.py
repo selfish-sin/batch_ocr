@@ -287,7 +287,9 @@ class TestPipeline(unittest.TestCase):
                 self.assertIn(key, r)
             self.assertIn("overall", r["quality"])
             self.assertIn("gates", r["quality"])
-            self.assertIn("epubcheck", r["quality"]["gates"])
+            self.assertIn("conservation", r["quality"]["gates"])
+            # 三绿口径：epubcheck 已从交付门移除（2026-12-10）
+            self.assertNotIn("epubcheck", r["quality"]["gates"])
             # 章节不带整段 md（报告只记元信息）
             self.assertTrue(all("md" not in c for c in r["chapters"]))
 

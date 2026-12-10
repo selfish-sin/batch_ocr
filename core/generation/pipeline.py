@@ -441,8 +441,10 @@ def generate(output_dir: str, filename: str, pages: list,
     # 只写报告与日志，**不进 delivery_verdict**：存量书不因口径变化被自动改判
     # （spec §4.5-3）。images_dir 必须传，否则所有图片引用都会被算成死链。
     try:
-        from core.quality_scan import quality_tier, scan_markdown
+        from core.quality_scan import (quality_tier, readiness_warnings,
+                                       scan_markdown, scan_readiness)
         _scan = scan_markdown(md_text, images_dir=images_dir or None)
+        _ready = scan_readiness(md_text)
         report["content_quality"] = {
             "tier": quality_tier(_scan),
             "repeated_blocks": _scan["repeated_blocks"],
@@ -450,6 +452,9 @@ def generate(output_dir: str, filename: str, pages: list,
             "incomplete_marks": _scan["incomplete_marks"],
             "residues": _scan["residues"],
             "dead_image_refs": _scan["dead_image_refs"],
+            # 就绪度：只进报告与 review_reasons，不进 delivery_verdict
+            "readiness": _ready,
+            "readiness_warnings": readiness_warnings(_ready),
         }
         logger.info("内容质量档位：%s", report["content_quality"]["tier"])
     except Exception as exc:   # 检查自身失败不能连坐出书（spec §4.2-1）
@@ -508,6 +513,8 @@ def generate(output_dir: str, filename: str, pages: list,
         reasons.append("epubcheck 未通过")
     if report["recognition"].get("pending_pages") or report["recognition"].get("error_pages"):
         reasons.append("存在识别未完成页（正文中以⚠块标注）")
+    # 就绪度提示（目录死链/超长行/空节）：只提示，不参与 delivery_verdict
+    reasons.extend((report.get("content_quality") or {}).get("readiness_warnings") or [])
     report["review_reasons"] = reasons
 
     if options.save_report_path:
