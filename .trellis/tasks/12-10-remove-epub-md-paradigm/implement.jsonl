@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/cleanup-policy.md", "reason": "删除 EPUB 模块/资产前必须遵守的清理策略与保护区判定"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "成品暂存/发布与失败不连坐的回归契约，删 EPUB 后仍需满足"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "代码质量与错误处理要求，适用于清洗规则与交付门改造"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/epub-touchpoints.md", "reason": "EPUB 全量触点与先迁后删清单"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/md-quality-evidence.md", "reason": "583 份真实 MD 的缺陷规模与根因，R14-R16 的依据"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/review-corrections.md", "reason": "代码级复查纠错：交付门契约冲突、脚注规则拆分、TOC 幂等性前置、分阶段验证"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/md-format-redesign.md", "reason": "目录来源排查结论与新体例设计（front matter/稳定ID/页码锚点/结构化TOC/agent映射表）"}

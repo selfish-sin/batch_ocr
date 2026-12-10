@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "检查代码质量与错误处理是否达标"}
+{"file": ".trellis/spec/backend/runtime-regression-contracts.md", "reason": "核对成品发布/缓存失效/失败不连坐契约"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/md-quality-evidence.md", "reason": "按缺陷清单逐项核对修复效果与验收口径"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/epub-touchpoints.md", "reason": "核对 EPUB 是否删净、共用能力是否误删"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/review-corrections.md", "reason": "核对是否违反既有契约、是否遗漏触点、阶段 A/B 验证是否执行"}
+{"file": ".trellis/tasks/12-10-remove-epub-md-paradigm/research/md-format-redesign.md", "reason": "核对体例是否满足 agent 可消费性：front matter 齐备、TOC 与锚点一致、页码覆盖、语义元素约定"}

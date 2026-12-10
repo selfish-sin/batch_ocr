@@ -1,0 +1,205 @@
+# 执行计划：删 EPUB + MD 范式与体例重构
+
+> 前置：S0 评审通过后 `task.py start`。每片一个 commit，验证不通过不进入下一片。
+> 全程不重出存量（用户 2026-12-10 明确）。
+> **本文件已按 `research/review-corrections.md` 与 `research/md-format-redesign.md` 重排**（S1-S10）。
+> **2026-12-10 需求变更**：EPUB 外包给其他 agent，MD 定位改为「人类可读 + agent 可消费」的中间表示，新增 S9 体例重构。
+
+## S0 规划评审（本文件所在阶段）
+
+- [ ] 用户评审 `prd.md` / `design.md` / 本文件；确认 D1-D8 默认值。
+- [ ] `python ./.trellis/scripts/task.py start 12-10-remove-epub-md-paradigm`
+- 验证：`task.py current --source` 指向本任务，status=in_progress。
+
+## S1 修 TOC 注入 4 个既有缺陷（独立切片）
+
+> 与删 EPUB 无关，先修是因为 S9 体例改造会放大它。四个缺陷见 `research/md-format-redesign.md` §二。
+
+- [ ] **不幂等**：`_TOC_HEADER_RE`（`core/text_utils.py:196`）增加「书签」；或函数入口检测已存在 `## 书签` 块则直接返回。
+- [ ] **标题降级丢 `#`**：`text_utils.py:396-398` 的 `body_lines.append(title)` 改为保留原 `line`（含 `#` 前缀）。
+- [ ] **去重丢条目**：`seen_norms` 命中时不再静默丢弃，改为后续同名标题加序号并生成独立锚点。
+- [ ] **显示名被改写**：去掉 `if len(title) > len(first["title"]): first["title"] = title` 的升级逻辑，TOC 显示名必须与锚点处标题一致。
+- [ ] 加幂等断言到 `tests/test_publish_clean.py`。
+
+验证：
+```bash
+python -m pytest tests/test_publish_clean.py -q
+python -c "from core.text_utils import inject_heading_anchors_and_toc as f; a,_=f('## A\n\nx\n'); b,_=f(a); print('IDEMPOTENT:', a.strip()==b.strip())"
+```
+回滚点：本片单独 commit。
+
+## S2 迁移伪 EPUB 符号（零行为变更）
+
+- [ ] `_is_back_matter`/`_BACK_MATTER_RE` 迁到 `core/generation/assemble.py`。
+- [ ] `split_title_author` 迁到 `core/generation/title.py`。
+- [ ] `GenerateOptions.structure` 默认值内联 `"llm"`；理顺 `pipeline.py:61/63/65` 的 `epub_options` 重复赋值与依赖。
+- [ ] `epub_generator.py` 从这两处消费者中解耦（可临时 re-export 保持兼容）。
+
+验证：
+```bash
+python -m pytest tests/generation/test_assemble.py tests/generation/test_title.py -q
+python -m pytest -q -x
+```
+回滚点：本片单独 commit。
+
+## S3 圈码：R14 无定义引用回退（原 R14+R17 方案实测否决，见 design §3.1）
+
+- [x] **R14**：`revert_undefined_footnote_refs()` 落在 `core/text_utils.py`——有 `[^N]:` 定义保留，无定义回退成印刷体圈码（`①`/`㉑`/`（40）`）。
+- [x] 位置两处：R8 之后（赶在 R9 伪链接前）、公式还原后补跑（`[^1]` 的 `^1` 会被裸公式定界当上标隔离）。
+- [x] 不迁 `_extract_inline_footnotes`、不做行首裸圈码转脚注（实测：65443 处引用 0 条定义，引用后是正文续句；行首圈码是【词解】/参考书目等可见正文）。
+- [x] 补用例：CIP `I. $\textcircled{1}$内…` → `I. ①内…`、参考书目 `[^7]，第211页` → `⑦`、【词解】行原位保留、有定义保留、`（40）` 兜底、公式内引用补跑、幂等。
+- [x] 全库 583 本验证：回退后 0 处残留 `[^N]`；除标记外正文零差异（归一化比对）。
+- [x] 既有断言同步：`test_epub_generator.py` 的 `[^1]`/`[^2]` 断言改为 `①`/`②`。
+
+验证：
+```bash
+python -m pytest tests/test_publish_clean.py tests/test_output_readability.py -q
+python -m pytest -q -x
+```
+回滚点：本片单独 commit。
+
+## S4 页眉页脚（R15）+ 超长行（R16）
+
+- [ ] **R15**：统计 4-40 字符非 Markdown 结构重复行，超 `max(20, 行数×0.5%)` 且间隔均匀 → 整行删；装饰页码（`· 207 ·`）正则直删。
+- [ ] **R16**：单行 >500 字符且无表格管道/公式定界符，按 `。！？；` 切段插空行；保留列表前缀与缩进。
+- [ ] 补用例：`· 207 ·` 971 次、`Anmerkungen.` 6129 次、50764 字符单行、幂等。
+
+验证：
+```bash
+python -m pytest tests/test_publish_clean.py -q
+python -m pytest -q -x
+```
+回滚点：本片单独 commit。
+
+## S5 结构层 level 3
+
+> 原「TOC 两遍」已并入 S1（修缺陷）与 S9（结构化生成），本片只做结构层。
+
+- [ ] 结构层小节规则产出 `###`；`render_markdown` 支持 level 3（`ch.get("level")` 映射）。
+- [ ] 目录条目上限 500 + 截断提示（主 TOC 在 S9 由 chapters 生成）。
+
+验证：
+```bash
+python -m pytest tests/generation/test_structure_visibility.py tests/test_publish_clean.py -q
+python -m pytest -q -x
+```
+回滚点：本片单独 commit。
+
+## S6 交付门三绿 + readiness 指标（只进报告）
+
+- [ ] `assemble.delivery_verdict` 四绿 → 三绿（删 `epub_ok` 与 `quality["gates"]["epubcheck"]`）。
+- [ ] `quality_scan.scan_markdown` 扩展：脚注定义覆盖率、TOC 死链数、空章比例、超长行数、重复标题数。
+- [ ] 指标写入 `report["content_quality"]["readiness"]`；超阈值追加 `review_reasons` 提示。
+- [ ] **不得**把 readiness 接进 `overall` 判定（遵守既有契约）。
+- [ ] `OUTPUT_RULES_VERSION` 7 → 8；GUI 重输出面板加缓存失效提示。
+
+验证：
+```bash
+python -m pytest tests/generation/test_assemble.py tests/test_output_identity.py -q
+python -m pytest -q -x
+```
+回滚点：本片单独 commit。
+
+## S7 删除 EPUB 生成侧 + **阶段 A 验证**
+
+- [ ] `core/generation/render.py` 删 `pack_epub` 与 EPUB import。
+- [ ] `core/generation/pipeline.py` 删 `epub`/`epub_options`/`cover_path`/`_resolve_cover`/`pack_epub` 调用/`report["epubcheck"]`/`report["cover"]`/`stages["render"]["epubcheck"]`/返回值 `"epub"` 键。
+- [ ] 删 `core/epub_generator.py`、`core/epub_validator.py`、`core/generation/cover.py`。
+- [ ] `core/output_identity.py`：`generate()` 删 `fmt=="epub"` 字节分支；`_FORMATS` 保留 legacy 键。
+- [ ] `core/output_manager.py` 的 `GenerateOptions(epub=False)` 参数清理。
+
+**阶段 A 验证（删除安全性，最关键）**：
+```bash
+# 删除前后各抽 3 本书重出到临时目录，MD 应逐字节一致
+python -m pytest -q -x
+grep -rn "pack_epub\|validate_epub\|EpubOptions\|epub_generator" core/ main.py gui.py scripts/
+```
+回滚点：本片单独 commit。
+
+## S8 删除外围：CLI / GUI / 脚本 / 依赖 / 打包
+
+- [ ] `main.py`：死导入、`--formats` 白名单改 `md/txt`、epub 分支与返回键、help、labels、汇总打印。
+- [ ] `gui.py`：12 处触点（`HAS_EPUB_LIB`、三处勾选框、封面开关、复核文案、依赖缺失跳过、产出判定）；历史路径映射保留。
+- [ ] `scripts/`：`reoutput_books.py` 默认格式、`regress_v2.py` 阈值与 `EpubOptions`、`health_report.py` 体检项、`package_release.py` 资源、`verify.ps1` markdown 检查、`latex_delim_backfill.py` 提示。
+- [ ] **回归基线**：`regress_v2.py` 用 `quality_scan.classify` severity 分布 + 守恒/结构命中率替代 epubcheck 阈值。
+- [ ] `requirements.txt` 删 `markdown`/`latex2mathml`；`build.spec` 删 epubcheck/字体/markdown hiddenimports。
+- [ ] `.env.example`/`config.yaml` 删 AI 封面项。
+- [ ] `tools/epubcheck`：只有 `下载.sh` 在 git，jar 不在——按 `cleanup-policy.md` 判定，不走 `git rm`。
+
+验证：
+```bash
+python -m pytest -q -x
+grep -rn "epub\|latex2mathml" core/ main.py gui.py scripts/ requirements.txt build.spec
+python main.py --help
+```
+回滚点：本片单独 commit。
+
+## S9 MD 体例重构（核心，agent 可消费）
+
+> 依据 `research/md-format-redesign.md`。放在删除之后，因为阶段 A 验证要求"仅删除时 MD 逐字节一致"。
+
+- [ ] **front matter**：新增生成逻辑，数据源 `title_info` / `metadata` / `len(page_blocks)` / `len(chapters)` / `OUTPUT_RULES_VERSION`；抽不到写**空字符串**不写 `null`；YAML 手写序列化（值含 `:`/`"`/换行加引号），不引入 PyYAML。
+- [ ] **稳定章节 ID**：`ch-{i:03d}` / 章内 `ch-{i:03d}-{j:03d}`，替代中文 slug。
+- [ ] **页码锚点**：改 `_slice_md`（`assemble.py:185`）在每页首行前插 `<!-- page:{page_num} -->`。
+- [ ] **主 TOC 改为结构化生成**：由 `assembled["chapters"]` 直接生成，**不再扫描文本**；标题 `## 书签` → `## 目录`；加 `<!-- toc:begin -->`/`<!-- toc:end -->` 边界注释 + 显式序号。
+- [ ] **章内小节**：扫描逻辑限定章内（依赖 S1 已修的 4 个缺陷）。
+- [ ] **TOC 自检**：每条链接必须有对应 `<a id>`，不通过则不输出 TOC 段。
+- [ ] **语义约定**：图片 alt 必须非空；表格带表题行；脚注 `[^N]` + 章末定义。
+- [ ] **派生适配**：`strip_markdown` 跳过 front matter 与 HTML 注释；`pdf_generator.py` 书签改从结构化 chapters 取。
+- [ ] 补单测：front matter 合法性、TOC 条目数 == `<a id>` 数、孤儿锚点 = 0、页码覆盖范围、TXT 首行不是 `---`。
+
+验证：
+```bash
+python -m pytest tests/test_publish_clean.py tests/generation/ tests/test_output_identity.py -q
+python -m pytest -q -x
+# 抽 1 本重出到临时目录，人工核对 front matter / TOC / 页码锚点
+```
+回滚点：本片单独 commit。
+
+## S10 测试清理 + 文档回写 + 阶段 B 验收
+
+- [ ] 删 `tests/test_epub_generator.py`、`tests/generation/test_cover.py` EPUB 用例、`test_render_report.py::TestPackEpub`、`test_metadata.py::OpfMetadataTests` 等。
+- [ ] **把 `CleanTests` 中仍适用 MD 的清洗断言迁到 `test_publish_clean.py`**（不丢覆盖）。
+- [ ] 删根目录 `test_semantic.py` 或迁移其断言。
+- [ ] 更新 README / CONTEXT.md / `docs/CONTEXT_PITFALLS.md` / `docs/RESTORE.md` / `.trellis/spec/backend/runtime-regression-contracts.md`。
+- [ ] 新增 `docs/md-generation-paradigm.md`：R1-R16 顺序与幂等约束、front matter 字段契约、agent → EPUB3 映射表。
+
+**阶段 B 验证（体例 + 质量效果）**：
+```bash
+# 抽 3 本（教材/学术/扫描件）重出到临时目录，核对：
+#   front matter 字段齐备、TOC 条目数 == <a id> 数、孤儿锚点 = 0、页码锚点覆盖全书
+#   脚注引用 100% 有定义、无重复页眉页脚、无 500+ 字符黏连行、图片 alt 非空
+#   TXT 首行不是 ---
+python -m pytest -q
+```
+
+## 最终验收命令
+
+```bash
+# 1. 全量测试
+python -m pytest -q
+# 2. EPUB 残留（只允许 legacy/注释）
+grep -rn "epub" core/ main.py gui.py scripts/ --include=*.py | grep -vi "legacy\|历史\|迁移"
+# 3. 存量未被改动 —— output/ 不受 git 跟踪，用 mtime 快照验证
+python - <<'PY'
+import os,glob,hashlib
+files=sorted(glob.glob('output/books/markdown/*.md'))
+print('md count:', len(files))
+print('sha256:', hashlib.sha256(''.join(f+str(os.path.getmtime(f)) for f in files).encode()).hexdigest()[:16])
+PY
+# 4. 版本已递增
+grep -n "OUTPUT_RULES_VERSION = " core/output_identity.py
+# 5. TOC 幂等
+python -c "from core.text_utils import inject_heading_anchors_and_toc as f; a,_=f('## A\n\nx\n'); b,_=f(a); print('IDEMPOTENT:', a.strip()==b.strip())"
+# 6. 体例自检（新生成样书）
+python - <<'PY'
+import re
+t=open('output/books/markdown/<样书>.md',encoding='utf-8').read()
+assert t.startswith('---\n'), 'front matter missing'
+toc=re.search(r'<!-- toc:begin -->(.*?)<!-- toc:end -->',t,re.S)
+links=re.findall(r'\]\(#([^)]+)\)',toc.group(1)) if toc else []
+ids=set(re.findall(r'<a id="([^"]+)"></a>',t))
+print('toc:',len(links),'ids:',len(ids),'orphan:',len(ids-set(links)),'dead:',len(set(links)-ids))
+print('pages:',len(re.findall(r'<!-- page:\d+ -->',t)))
+PY
+```
