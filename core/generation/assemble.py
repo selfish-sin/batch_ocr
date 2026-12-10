@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import re
 
-from core.epub_generator import _BACK_MATTER_RE, _is_back_matter
 from core.generation.evidence import expand_toc_page_range
 from core.generation.llm_structure import extract_glm_headings, locate_title_in_pages
-from core.text_utils import _normalize_title
+from core.text_utils import _BACK_MATTER_RE, _normalize_title, is_back_matter as _is_back_matter
 
 # 图表占位页：整页只有 [图]/[表]/[公式] 等占位符（守恒分母排除项）
 _CHART_PLACEHOLDER_RE = re.compile(r"^\[?(?:图|表|公式|图片|表格|插图)[\d．.\-\s]*\]?$")

@@ -31,8 +31,10 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 
+from core.generation.title import split_title_author
 from core.output_manager import _collect_page_blocks
 from core.text_utils import (
+    _BACK_MATTER_RE,
     _MD_HEADING_RE,
     _PAGE_NOISE_RE,
     _looks_like_body_sentence,
@@ -40,6 +42,7 @@ from core.text_utils import (
     clean_publish_markdown,
     heading_slug,
     hold_math_spans,
+    is_back_matter as _is_back_matter,
     release_math_spans,
 )
 
@@ -321,22 +324,8 @@ math[display="block"] { display: block; margin: 0.75em 0; text-align: center; }
 
 
 # 后置内容关键词：索引、参考文献、附录等
-_BACK_MATTER_RE = re.compile(
-    r"^(?:"
-    r"索引$|[^\n]*索引|参考文献|主要参考文献|"
-    r"附录|附方|后记|跋$|缩略语表|"
-    r"[A-Z]\s*$"  # 索引字母标头（A/B/C...单独成行）
-    r")",
-    re.MULTILINE,
-)
-
-
-def _is_back_matter(content: str) -> bool:
-    """检测内容是否为后置材料（索引/参考文献/附录等）。"""
-    if not content:
-        return False
-    head = content[:500]
-    return bool(_BACK_MATTER_RE.search(head))
+# _BACK_MATTER_RE / _is_back_matter 已迁到 core.text_utils（2026-12-10 S2），
+# 此处通过顶部 import re-export，保留旧调用方兼容；随 EPUB 删除一并移除。
 
 
 def _extract_sections(chapters: list[dict]) -> None:
@@ -1032,17 +1021,8 @@ def _chapter_to_xhtml(title: str | None, md: str, level: int = 0,
     )
 
 
-def split_title_author(title: str) -> tuple[str, str]:
-    """拆书名/作者：文件名常是「书名,作者」或「书名（第X版）人卫十四五 作者」。
-
-    作者口径沿用旧行为——只认最后一个逗号后的短片段（≤20 字），
-    其余情况整串当书名。EPUB 元数据与自动封面共用这一份判断。
-    """
-    if "," in title:
-        head, tail = title.rsplit(",", 1)
-        if len(tail.strip()) <= 20 and tail.strip():
-            return head.strip(), tail.strip()
-    return title, ""
+# split_title_author 已迁到 core.generation.title（2026-12-10 S2），
+# 此处通过顶部 import re-export，保留旧调用方兼容；随 EPUB 删除一并移除。
 
 
 def _md_has_math(md: str) -> bool:

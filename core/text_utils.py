@@ -121,6 +121,26 @@ _PAGE_NOISE_RE = re.compile(
     re.I,
 )
 
+# 后置材料（索引/参考文献/附录等）识别。原定义在 core/epub_generator.py，
+# 2026-12-10 迁到纯工具层：消费者是 core/generation/assemble.py（切附录章），
+# 与 EPUB 无关；删 EPUB 时不能连带删除。
+_BACK_MATTER_RE = re.compile(
+    r"^(?:"
+    r"索引$|[^\n]*索引|参考文献|主要参考文献|"
+    r"附录|附方|后记|跋$|缩略语表|"
+    r"[A-Z]\s*$"  # 索引字母标头（A/B/C...单独成行）
+    r")",
+    re.MULTILINE,
+)
+
+
+def is_back_matter(content: str) -> bool:
+    """检测内容是否为后置材料（索引/参考文献/附录等）。"""
+    if not content:
+        return False
+    head = content[:500]
+    return bool(_BACK_MATTER_RE.search(head))
+
 # 结构标题（严格）：只认这些，不靠字号/裸数字
 # 顺序敏感：更具体的规则放前面（第X节 先于 第X章/篇/…）
 _STRUCT_RULES: list[tuple[re.Pattern[str], int]] = [

@@ -58,9 +58,9 @@ class GenerateOptions:
                  layer_cooldown_sec: float = 1800.0):
         self.file_path = file_path
         self.cache_dir = cache_dir or "output/structure_cache"
-        self.epub_options = epub_options or EpubOptions()
-        # structure 单点定义在 EpubOptions（计划 T10）；这里解析默认值
-        self.structure = (structure or self.epub_options.structure or "llm")
+        # structure 默认值单点内联（原在 EpubOptions.structure，2026-12-10 S2 迁移：
+        # 该字段与 EPUB 无关，删 EPUB 时不能连带丢失默认值）
+        self.structure = structure or "llm"
         self.epub = bool(epub)
         self.epub_options = epub_options or EpubOptions()
         self.cover_path = cover_path

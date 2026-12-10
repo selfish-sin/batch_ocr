@@ -22,6 +22,20 @@ from __future__ import annotations
 import re
 import unicodedata
 
+
+def split_title_author(title: str) -> tuple[str, str]:
+    """拆书名/作者：文件名常是「书名,作者」或「书名（第X版）人卫十四五 作者」。
+
+    作者口径沿用旧行为——只认最后一个逗号后的短片段（≤20 字），
+    其余情况整串当书名。原定义在 core/epub_generator.py，2026-12-10 迁到
+    书名模块：消费者是本文件与 EPUB 元数据（后者随 EPUB 一起删除）。
+    """
+    if "," in title:
+        head, tail = title.rsplit(",", 1)
+        if len(tail.strip()) <= 20 and tail.strip():
+            return head.strip(), tail.strip()
+    return title, ""
+
 # 下载站/资源站裸词（做单词边界，避免误伤正文词）
 _SITE_TOKENS = (
     "z-lib", "zlibrary", "z-library", "1lib", "libgen", "annas-archive",
@@ -141,8 +155,6 @@ def resolve_book_title(filename: str, llm_title: str | None = None) -> dict:
     source: "llm"（LLM 书名更干净/更准）| "filename"（规则清洗版或原名兜底）。
     作者口径与 EPUB 元数据共用 split_title_author（最后一个逗号后的短片段）。
     """
-    from core.epub_generator import split_title_author
-
     original = (filename or "").strip()
     raw_title, raw_author = split_title_author(original)
     clean = clean_book_title(raw_title)
