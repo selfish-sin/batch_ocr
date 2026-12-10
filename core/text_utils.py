@@ -221,9 +221,13 @@ _TOC_HEADER_RE = re.compile(r"^(?:目\s*录|目录|书签|CONTENTS)\s*$", re.I)
 _TOC_BLOCK_RE = re.compile(
     r"^##[ \t]*(?:书签|目录)[ \t]*\n\n"
     r"(?:[ \t]*-[ \t]*\[[^\]]+\]\(#[^)]+\)[ \t]*\n)+"
+    r"(?:\n[ \t]*>[^\n]*\n)?"
     r"\n[ \t]*---[ \t]*$",
     re.M,
 )
+# 目录条目上限：存量实测 32 本 >500 条（金融学 1644 条、岳美中全集中 1534 条），
+# 目录比正文还长，读者要滚 1600 行才见第一章。超限只截列表，正文锚点照旧全加。
+_TOC_MAX_ITEMS = 500
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -462,10 +466,15 @@ def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
         return text, []
 
     toc_lines = ["## 书签", ""]
-    for item in outline:
+    for item in outline[:_TOC_MAX_ITEMS]:
         indent = "  " * max(0, item["level"] - 1)
         toc_lines.append(f"{indent}- [{item['title']}](#{item['slug']})")
     toc_lines.append("")
+    if len(outline) > _TOC_MAX_ITEMS:
+        toc_lines.append(
+            f"> 目录条目过多（共 {len(outline)} 条），此处仅列前 {_TOC_MAX_ITEMS} 条；"
+            f"其余标题仍带锚点，位于正文。")
+        toc_lines.append("")
     toc_lines.append("---")
     toc_lines.append("")
 

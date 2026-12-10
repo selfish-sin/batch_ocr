@@ -159,6 +159,17 @@ class TestHeadingTocInjection:
         # 不同标题各自成条，显示名与正文一致（不再被"升级"改写）
         assert [i["title"] for i in outline] == ["第一节 概述", "第一节 概述（续）"]
 
+    def test_toc_capped_at_500_with_notice(self):
+        # 存量 32 本目录 >500 条（金融学 1644 条）：列表截断、锚点照旧全加
+        from core.text_utils import inject_heading_anchors_and_toc
+        src = "".join(f"## 标题{chr(0x4e00 + i)}\n\n正文。\n\n" for i in range(600))
+        out, outline = inject_heading_anchors_and_toc(src)
+        assert len(outline) == 600
+        assert out.count("- [") == 500
+        assert "仅列前 500 条" in out
+        assert out.count("<a id=") == 600
+        assert inject_heading_anchors_and_toc(out)[0] == out
+
 
 class TestUndefinedFootnoteRefRevert:
     """R14：没有定义的 [^N] 回退成印刷体圈码。
