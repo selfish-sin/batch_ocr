@@ -764,8 +764,7 @@ def own_image_names(md: str) -> list[str]:
 def rewrite_own_image_refs(md: str, resolve) -> str:
     """按 resolve(名字) → 新路径 | None 重写图片引用（None = 该引用整条删掉）。
 
-    导出层用它把 `images/x.jpg` 改写成 `../Images/x.jpg`（EPUB），
-    并把找不到文件的引用删掉——留着就是 epubcheck RSC-007 死链。
+    导出层用它把找不到文件的引用删掉——留着就是点不开的死链。
     """
     def _swap(m: re.Match) -> str:
         name = m.group(1)
@@ -777,13 +776,11 @@ def rewrite_own_image_refs(md: str, resolve) -> str:
     return MD_IMG_REF_RE.sub(_swap, md or "")
 
 
-def resolve_own_image_refs(md: str, images_dir, prefix: str = "") -> tuple[str, list[str]]:
+def resolve_own_image_refs(md: str, images_dir) -> tuple[str, list[str]]:
     """按资产目录里**真实存在**的文件收口图片引用：缺文件的引用整条删掉。
 
     → (处理后的 md, 实际存在的图片名列表，去重保序)
-    MD 与 EPUB 共用这一套口径：成品里不能留指向不存在文件的图片链接
-    （MD 点不开、EPUB 直接 epubcheck RSC-007 报错）。prefix 是导出侧的目录前缀
-    （EPUB 章在 OEBPS/Text/ 下，要写 `../Images/`；MD 与 images/ 同级，留空）。
+    成品里不能留指向不存在文件的图片链接（MD 点不开、外部转换器也取不到图）。
     """
     base = Path(images_dir) if images_dir else None
     present: list[str] = []
@@ -791,12 +788,8 @@ def resolve_own_image_refs(md: str, images_dir, prefix: str = "") -> tuple[str, 
         if base is not None and (base / Path(name).name).is_file():
             present.append(name)
 
-    def _target(name: str) -> str:
-        # prefix 为空=与图片同目录，保留原路径；否则换成导出侧目录（EPUB 的 Images/）
-        return f"{prefix}{Path(name).name}" if prefix else name
-
     resolved = rewrite_own_image_refs(
-        md or "", lambda n: _target(n) if n in present else None)
+        md or "", lambda n: n if n in present else None)
     return resolved, present
 
 

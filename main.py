@@ -1117,7 +1117,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                 _eng_tag, filename, len(pnums), max(1, _est // 60), max(2, _est // 30))
     # 图片资产目录：内容寻址共享库 `<output_dir>/assets/images/<sha>.<ext>`——文件名就是
     # 内容哈希，所有书共用一份，重复图天然去重。共享而非按 fid 分目录，是为了让
-    # 交付层（MD 随附目录 / EPUB 内嵌）不必知道 fid 也能取到图，续跑与重输出同理。
+    # 交付层（MD 随附 images/ 目录）不必知道 fid 也能取到图，续跑与重输出同理。
     assets_dir = os.path.join(output_dir, "assets") if output_dir else None
     # 提交账本：先注入落库回调，云端**发请求之前**就会落一条记录——
     # 进程被杀时上层仍知道「远端可能有任务」，否则重跑只能重传（双倍计费）

@@ -231,7 +231,7 @@ class OutputTarget:
     def generate(self, pages: list[dict[str, Any]], formats: list[str],
                  options: Any, progress_cb: Any = None) -> dict:
         from core.generation.pipeline import generate
-        # EPUB writes during rendering; stage it so a failed run cannot clobber a book.
+        # 生成先在 staging 临时目录跑，失败一趟不能污染已交付的书。
         with tempfile.TemporaryDirectory(dir=self.meta_dir, prefix="render-") as staging:
             title = Path(options.file_path).stem if options.file_path else self.stem
             result = generate(staging, title, pages, options, progress_cb,

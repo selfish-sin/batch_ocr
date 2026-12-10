@@ -425,9 +425,9 @@ def _parse_zip_with_images(zip_bytes: bytes, expected_pages: int | None = None
     return md_by_idx, images
 
 
-# 图片魔数：落盘前先认一遍。云端若给了坏图（或把非图片当图片引用），文件仍会进
-# EPUB，而 epubcheck 对坏图是 PKG-021 报错——0 错 0 警的硬交付线会被**一张坏图**
-# 整本拖死。坏图直接不落盘：引用因「文件不存在」在导出层被删掉，书照常交付。
+# 图片魔数：落盘前先认一遍。云端若给了坏图（或把非图片当图片引用），坏文件会被
+# MD 引用、外部转换器也会失败。坏图直接不落盘：引用因「文件不存在」在导出层
+# 被删掉，书照常交付。
 _IMG_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM")
 
 

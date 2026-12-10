@@ -1,6 +1,6 @@
 """冻结态（PyInstaller）与源码态的运行时路径。
 
-- ``resource_root()``：只读资源根（prompts、图标、epubcheck、默认模板）。
+- ``resource_root()``：只读资源根（prompts、图标、默认模板）。
   冻结态指向 PyInstaller 的 ``sys._MEIPASS``。
 - ``writable_root()``：可写根（``.env``、``config.yaml``、``model_cards.json``、
   ``output/``、信号文件）。冻结态指向 EXE 所在目录，避免写进临时解包目录

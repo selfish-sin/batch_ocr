@@ -6,7 +6,7 @@
 2. **规则清洗**——去下载站/文件格式/编号/副本序号/ISBN/URL 等噪音。
 3. **原始文件名**——清洗后为空时兜底，绝不出空书名。
 
-边界：只影响「书内显示的书名」（EPUB dc:title、封面、md/txt 兜底标题、报告），
+边界：只影响「书内显示的书名」（MD front matter `title`、md/txt 兜底标题、报告），
 **不影响输出文件名**——文件归属、去重与缓存靠源文件名（core/output_identity.py），
 改名会让同一本书被当成新书。
 
@@ -27,8 +27,8 @@ def split_title_author(title: str) -> tuple[str, str]:
     """拆书名/作者：文件名常是「书名,作者」或「书名（第X版）人卫十四五 作者」。
 
     作者口径沿用旧行为——只认最后一个逗号后的短片段（≤20 字），
-    其余情况整串当书名。原定义在 core/epub_generator.py，2026-12-10 迁到
-    书名模块：消费者是本文件与 EPUB 元数据（后者随 EPUB 一起删除）。
+    其余情况整串当书名。原定义在 core/epub_generator.py（已删除），2026-12-10
+    迁到书名模块。
     """
     if "," in title:
         head, tail = title.rsplit(",", 1)

@@ -5,7 +5,7 @@
 v2 起（.zcode/plans/v2-refactor-final.md T10）：
 - save_markdown_output 保留旧签名，内部改走 core.generation.pipeline（六阶段），
   GUI/调用方零改动；旧 structure_document_markdown 调用点已移除。
-- _collect_page_blocks 仍是 md/epub 共享的页面收集不变量（md>text、空白跳过、
+- _collect_page_blocks 是 MD 生成的页面收集不变量（md>text、空白跳过、
   错误页标记、跨页合并），供 v2 管线 ① collect 复用。
 """
 
@@ -16,7 +16,7 @@ def _collect_page_blocks(pages: list) -> list[dict]:
     """把数据库页面记录归一化为统一的 page_blocks。
 
     返回 [{page_num, content, is_error}, ...]，按页序。
-    供 v2 pipeline.collect / save_epub_output 共用，避免两条收集逻辑漂移。
+    供 v2 pipeline.collect 使用（单点定义，避免收集逻辑漂移）。
 
     - ocr_md_text 优先于 ocr_text；二者皆空则跳过（空白页不占位）
     - ocr_status != done 视为错误页，错误信息进 content 且 is_error=True
