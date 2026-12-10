@@ -91,11 +91,13 @@ python -m pytest -q -x
 
 ## S6 交付门三绿 + readiness 指标（只进报告）
 
-- [ ] `assemble.delivery_verdict` 四绿 → 三绿（删 `epub_ok` 与 `quality["gates"]["epubcheck"]`）。
-- [ ] `quality_scan.scan_markdown` 扩展：脚注定义覆盖率、TOC 死链数、空章比例、超长行数、重复标题数。
-- [ ] 指标写入 `report["content_quality"]["readiness"]`；超阈值追加 `review_reasons` 提示。
-- [ ] **不得**把 readiness 接进 `overall` 判定（遵守既有契约）。
-- [ ] `OUTPUT_RULES_VERSION` 7 → 8；GUI 重输出面板加缓存失效提示。
+- [x] `assemble.delivery_verdict` 四绿 → 三绿（删 `epub_ok` 与 `quality["gates"]["epubcheck"]`）。
+- [x] `quality_scan.scan_readiness`：目录死链、重复标题、空节、超长行、脚注引用、圈码数。
+- [x] 指标写入 `report["content_quality"]["readiness"]`；`readiness_warnings()` 追加 `review_reasons` 提示。
+- [x] **不接进 `overall`**（遵守既有契约）：`delivery_verdict` 只看守恒/结构/识别。
+- [x] 重复标题只计数不提示——存量 95406 个标题里 26672 个同名，集中在中医教材的【词解】按条重复，提示会全库刷屏。
+- [x] `OUTPUT_RULES_VERSION` 7 → 8；GUI `rerun_plan` 的「只重出成品」文案带上规则版本号。
+- [x] 同步 `CONTEXT.md` 交付线描述与 `gui.py` 档位注释里的「四绿」。
 
 验证：
 ```bash
