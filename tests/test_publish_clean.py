@@ -115,3 +115,46 @@ class TestSourceMetaPage:
                "—北京：中国人民大学出版社，2013.10\nISBN 978-7-300-18254-4\n"
                "中国版本图书馆 CIP 数据核字（2013）第 246540 号")
         assert not is_source_meta_page(raw)
+
+
+class TestHeadingTocInjection:
+    """TOC 注入的 4 个既有缺陷（2026-12-10 修）。
+
+    - 不幂等：二次调用嵌套目录 + 重复 <a id>
+    - 标题降级丢 `#` 前缀
+    - 同名标题去重时改写 TOC 显示名
+    - 同名标题后续无锚点导致 TOC/锚点不一致
+    """
+
+    def test_idempotent(self):
+        from core.text_utils import inject_heading_anchors_and_toc
+        src = "## 第一章\n\n正文一\n\n## 第二章\n\n正文二\n"
+        once, _ = inject_heading_anchors_and_toc(src)
+        twice, outline2 = inject_heading_anchors_and_toc(once)
+        assert once.strip() == twice.strip()
+        assert outline2 == []
+        assert once.count("<a id=") == twice.count("<a id=")
+
+    def test_degraded_heading_keeps_hash_prefix(self):
+        from core.text_utils import inject_heading_anchors_and_toc
+        title = "这是一个超过四十八个字符的很长很长的标题用来测试降级时是否保留井号前缀不会被吞掉"
+        out, _ = inject_heading_anchors_and_toc(f"## {title}\n\n正文\n")
+        body = out.split("---", 1)[-1]
+        assert f"## {title}" in body
+        assert f"\n{title}\n" not in body
+
+    def test_duplicate_heading_no_toc_and_no_extra_anchor(self):
+        from core.text_utils import inject_heading_anchors_and_toc
+        src = "## 第一节 概述\n\nA\n\n## 第一节 概述\n\nB\n"
+        out, outline = inject_heading_anchors_and_toc(src)
+        assert len(outline) == 1
+        assert out.count("<a id=") == 1
+        # 后续同名标题保留标题样式，不降级成正文
+        assert out.count("## 第一节 概述") == 2
+
+    def test_toc_display_name_matches_anchor_title(self):
+        from core.text_utils import inject_heading_anchors_and_toc
+        src = "## 第一节 概述\n\nA\n\n## 第一节 概述（续）\n\nB\n"
+        out, outline = inject_heading_anchors_and_toc(src)
+        # 不同标题各自成条，显示名与正文一致（不再被"升级"改写）
+        assert [i["title"] for i in outline] == ["第一节 概述", "第一节 概述（续）"]

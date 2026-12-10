@@ -193,7 +193,17 @@ _TOC_DOT_LINE_RE = re.compile(
     r"(?:[\s\u3000]*[\.·…．。…]{2,}[\s\u3000]*|[\s\u3000]{2,}|[\s\u3000]+)"
     r"(?P<page>\d{1,4})\s*$"
 )
-_TOC_HEADER_RE = re.compile(r"^(?:目\s*录|目录|CONTENTS)\s*$", re.I)
+_TOC_HEADER_RE = re.compile(r"^(?:目\s*录|目录|书签|CONTENTS)\s*$", re.I)
+# 已注入的 TOC 块（文首）：「## 书签/目录 + 列表 + ---」。
+# 幂等检测用：inject_heading_anchors_and_toc 二次调用必须原样返回，
+# 否则会把已生成的目录当正文标题，产出嵌套两层目录 + 重复 <a id>
+# （2026-12-10 实测 IDEMPOTENT: False）。
+_TOC_BLOCK_RE = re.compile(
+    r"^##[ \t]*(?:书签|目录)[ \t]*\n\n"
+    r"(?:[ \t]*-[ \t]*\[[^\]]+\]\(#[^)]+\)[ \t]*\n)+"
+    r"\n[ \t]*---[ \t]*$",
+    re.M,
+)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -376,9 +386,17 @@ def heading_slug(title: str, used: dict[str, int] | None = None) -> str:
 def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
     """给标题加锚点，并生成文首书签 TOC。返回 (新文本, 大纲条目)。
 
-    同名标题只保留第一次出现（书签去重，避免目录页+正文互顶）。
+    同名标题只保留第一次出现（书签去重，避免目录页+正文互顶）——后续同名标题
+    保留标题样式但不加锚点、不进 TOC，保证 TOC 与 `<a id>` 一一对应。
+
+    幂等：文首已存在 TOC 块（`## 书签`/`## 目录` + 列表 + `---`）时原样返回，
+    不重复注入（2026-12-10 修：此前二次调用会嵌套目录 + 重复锚点）。
     """
     if not text or not text.strip():
+        return text, []
+
+    # 幂等闸门：已注入过 TOC 直接返回（TOC 恒在文首）
+    if _TOC_BLOCK_RE.match(text.lstrip()):
         return text, []
 
     used: dict[str, int] = {}
@@ -394,7 +412,9 @@ def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
         level = len(m.group(1))
         title = m.group(2).strip()
         if _PAGE_NOISE_RE.match(title) or _looks_like_body_sentence(title):
-            body_lines.append(title)
+            # 保留原行（含 # 前缀）：此前 append(title) 会把章节标题降级成
+            # 普通段落（2026-12-10 实测 151/231 本正文出现「TOC 标题当普通行」）
+            body_lines.append(line)
             continue
         # 目录本身不当成书签目标重复出现
         if _TOC_HEADER_RE.match(title):
@@ -402,12 +422,11 @@ def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
             continue
 
         norm = _normalize_title(title)
-        # 已出现过：正文保留标题样式，但书签不重复；锚点指向首次
+        # 已出现过：正文保留标题样式，但书签不重复、不加锚点
+        # （TOC 与 <a id> 必须一一对应；教材类「【病因和发病机制】」重复 41 次，
+        #   若每条都进目录会刷爆书签）。不再「升级书签名」——那会让 TOC 显示名
+        # 与锚点处实际标题不一致（实测 30 本 72 处）。
         if norm and norm in seen_norms:
-            first = seen_norms[norm]
-            # 若本次标题更完整，升级书签名（仍指向首次锚点）
-            if len(title) > len(first["title"]):
-                first["title"] = title
             body_lines.append(f"{'#' * level} {title}")
             continue
 
