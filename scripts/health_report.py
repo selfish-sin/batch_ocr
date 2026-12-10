@@ -39,7 +39,7 @@ FAIL = "失败"
 SKIP = "未能检查"
 
 # venv 是 GUI 的启动环境（start.vbs -> venv pythonw），缺依赖会整类格式失败（坑点 20）
-_DEPS_VENV = ("markdown", "fastapi", "uvicorn", "yaml", "fitz")
+_DEPS_VENV = ("fastapi", "uvicorn", "yaml", "fitz")
 # 主解释器承担 pytest/ruff 验收（verify.ps1 口径）
 _DEPS_MAIN = ("pytest", "ruff")
 
