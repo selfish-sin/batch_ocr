@@ -181,6 +181,18 @@ def _build_anchors(page_blocks: list[dict], structure: dict, skip_pages: set) ->
     return anchors
 
 
+# 页码锚点不计入字数守恒：<!-- page:N --> 是结构标记，不是正文
+_PAGE_MARKER_RE = re.compile(r"<!--\s*page:\d+\s*-->\n*")
+
+
+def _content_chars(md: str, *, keep_warn: bool = False) -> int:
+    """正文有效字符数：剥掉页码锚点（可选保留 ⚠ 块，口径见 _conservation）。"""
+    s = _PAGE_MARKER_RE.sub("", md or "")
+    if not keep_warn:
+        s = _WARN_BLOCK_RE.sub("", s)
+    return len(s)
+
+
 def _slice_md(page_blocks: list[dict], start_pi: int, start_li: int,
               end_pi: int, end_li: int, skip_pages: set) -> str:
     """半开区间 [start, end) 的 md 切片：跳过目录页/图表占位页；错误页转引用块。
@@ -206,7 +218,8 @@ def _slice_md(page_blocks: list[dict], start_pi: int, start_li: int,
         if pb.get("page_num") in skip_pages or _is_chart_placeholder(pb):
             return ""
         lines = _page_view(pb).splitlines()
-        return "\n".join(lines[start_li:end_li]) if end_li > start_li else ""
+        body = "\n".join(lines[start_li:end_li]) if end_li > start_li else ""
+        return _with_page_marker(pb, body) if body.strip() else ""
 
     parts: list[str] = []
     # 上界含 end_pi（收该页前 end_li 行），封顶在最后一页
@@ -223,8 +236,18 @@ def _slice_md(page_blocks: list[dict], start_pi: int, start_li: int,
             e = end_li
         if e <= s:
             continue
-        parts.append("\n".join(lines[s:e]))
-    return "\n\n".join(p for p in parts if p.strip())
+        body = "\n".join(lines[s:e])
+        if body.strip():
+            parts.append(_with_page_marker(pb, body))
+    return "\n\n".join(parts)
+
+
+def _with_page_marker(pb: dict, body: str) -> str:
+    """页首插 `<!-- page:N -->`：给 MD 保留页码坐标（agent 生成 page-list / 校对定位）。
+
+    注释在 clean_publish_markdown 里整段隔离，不会被尖括号清洗破坏。
+    """
+    return f"<!-- page:{pb.get('page_num', 0)} -->\n\n{body}"
 
 
 def _find_appendix_start(page_blocks: list[dict], structure: dict) -> int | None:
@@ -304,7 +327,7 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
                              "front_matter": False,
                              "start_page": page_blocks[0].get("page_num"),
                              "chars": len(whole),
-                             "conserved_chars": len(_WARN_BLOCK_RE.sub("", whole))})
+                             "conserved_chars": _content_chars(whole)})
         return {"chapters": chapters, "outline_final": [], "conservation":
                 _conservation(page_blocks, chapters, skip_pages),
                 "mode": mode, "skipped_chapters": [], "shell_chapters": []}
@@ -318,7 +341,7 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
                          "front_matter": True,
                          "start_page": page_blocks[0].get("page_num"),
                          "chars": len(front_md),
-                         "conserved_chars": len(_WARN_BLOCK_RE.sub("", front_md))})
+                         "conserved_chars": _content_chars(front_md)})
 
     # 按锚点逐章切
     for i, a in enumerate(anchors):
@@ -340,8 +363,8 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
         # 守恒基数按剥离前的原始切片算：标题行没有被丢，只是改以章名呈现
         # conserved_chars 同在剥离前算，只多剥一层 ⚠️ 引用块（错误页不进
         # 分母，⚠ 块是渲染层标记不是内容）
-        chars = len(md)
-        conserved = len(_WARN_BLOCK_RE.sub("", md))
+        chars = _content_chars(md, keep_warn=True)
+        conserved = _content_chars(md)
         md = _strip_consumed_heading(md, a["title"])
         chapters.append({"title": a["title"], "md": md, "level": a["level"],
                          "front_matter": False, "start_page": a["anchor_page"],
@@ -356,8 +379,8 @@ def assemble_blocks(page_blocks: list[dict], structure: dict,
             chapters.append({"title": "附录", "md": md, "level": 2,
                              "front_matter": False,
                              "start_page": page_blocks[appendix_pi].get("page_num"),
-                             "chars": len(md),
-                             "conserved_chars": len(_WARN_BLOCK_RE.sub("", md))})
+                             "chars": _content_chars(md, keep_warn=True),
+                             "conserved_chars": _content_chars(md)})
 
     # 小节标题提升（规则法）：只在切章后做，不动 chars/conserved_chars
     #（守恒按切片口径算，加 `### ` 前缀不影响）。
@@ -410,7 +433,7 @@ def _conservation(page_blocks: list[dict], chapters: list[dict],
     # 内容——不剥会让有错误页的书 ratio 虚高，误触上限门。conserved_chars
     # 由 assemble 在切片上现算（剥标题行前的口径，与 chars 对齐）。
     numerator = sum(ch.get("conserved_chars",
-                           len(_WARN_BLOCK_RE.sub("", ch.get("md", ""))))
+                           _content_chars(ch.get("md", "")))
                     for ch in chapters)
     ratio = (numerator / denominator) if denominator else 0.0
     ok = ratio >= CONSERVATION_RATIO

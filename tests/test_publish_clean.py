@@ -117,58 +117,95 @@ class TestSourceMetaPage:
         assert not is_source_meta_page(raw)
 
 
-class TestHeadingTocInjection:
-    """TOC 注入的 4 个既有缺陷（2026-12-10 修）。
+class TestStructuredToc:
+    """结构化目录（2026-12-10 S9）：由 chapters 生成，不扫全文。
 
-    - 不幂等：二次调用嵌套目录 + 重复 <a id>
-    - 标题降级丢 `#` 前缀
-    - 同名标题去重时改写 TOC 显示名
-    - 同名标题后续无锚点导致 TOC/锚点不一致
+    覆盖旧注入逻辑的 4 个缺陷（幂等/丢 #/同名条目/显示名改写）在新实现下的表现：
+    - 同名小节各得唯一 ID，各进目录，显示名与正文标题逐字一致
+    - 目录条目数与锚点数一一对应（无孤儿、无死链）
+    - 超过 500 条只截列表，锚点照旧
     """
 
-    def test_idempotent(self):
-        from core.text_utils import inject_heading_anchors_and_toc
-        src = "## 第一章\n\n正文一\n\n## 第二章\n\n正文二\n"
-        once, _ = inject_heading_anchors_and_toc(src)
-        twice, outline2 = inject_heading_anchors_and_toc(once)
-        assert once.strip() == twice.strip()
-        assert outline2 == []
-        assert once.count("<a id=") == twice.count("<a id=")
+    @staticmethod
+    def _render(chapters, **kw):
+        from core.generation.render import render_markdown
+        return render_markdown(chapters, "测试书", **kw)
 
-    def test_degraded_heading_keeps_hash_prefix(self):
-        from core.text_utils import inject_heading_anchors_and_toc
+    def test_deterministic_and_idempotent_input(self):
+        chapters = [{"title": "第一章", "md": "正文一", "level": 2},
+                    {"title": "第二章", "md": "正文二", "level": 2}]
+        once = self._render(chapters)
+        twice = self._render(chapters)
+        assert once == twice
+        assert once.count("<a id=") == 2
+
+    def test_body_heading_keeps_hash_prefix(self):
         title = "这是一个超过四十八个字符的很长很长的标题用来测试降级时是否保留井号前缀不会被吞掉"
-        out, _ = inject_heading_anchors_and_toc(f"## {title}\n\n正文\n")
-        body = out.split("---", 1)[-1]
-        assert f"## {title}" in body
-        assert f"\n{title}\n" not in body
+        out = self._render([{"title": "章", "md": f"## {title}\n\n正文", "level": 1}])
+        assert f"## {title}" in out
+        assert f"\n{title}\n" not in out
 
-    def test_duplicate_heading_no_toc_and_no_extra_anchor(self):
-        from core.text_utils import inject_heading_anchors_and_toc
-        src = "## 第一节 概述\n\nA\n\n## 第一节 概述\n\nB\n"
-        out, outline = inject_heading_anchors_and_toc(src)
-        assert len(outline) == 1
-        assert out.count("<a id=") == 1
-        # 后续同名标题保留标题样式，不降级成正文
-        assert out.count("## 第一节 概述") == 2
+    def test_duplicate_sections_get_unique_ids(self):
+        out = self._render([{"title": "章", "md": "### 第一节 概述\n\nA\n\n### 第一节 概述\n\nB",
+                             "level": 1}])
+        assert out.count("### 第一节 概述") == 2
+        assert out.count('id="ch-000-001"') == 1
+        assert out.count('id="ch-000-002"') == 1
+        toc = out.split("<!-- toc:begin -->")[1].split("<!-- toc:end -->")[0]
+        assert toc.count("[第一节 概述]") == 2
 
     def test_toc_display_name_matches_anchor_title(self):
-        from core.text_utils import inject_heading_anchors_and_toc
-        src = "## 第一节 概述\n\nA\n\n## 第一节 概述（续）\n\nB\n"
-        out, outline = inject_heading_anchors_and_toc(src)
-        # 不同标题各自成条，显示名与正文一致（不再被"升级"改写）
-        assert [i["title"] for i in outline] == ["第一节 概述", "第一节 概述（续）"]
+        out = self._render([{"title": "章", "md": "### 第一节 概述\n\nA\n\n### 第一节 概述（续）\n\nB",
+                             "level": 1}])
+        toc = out.split("<!-- toc:begin -->")[1].split("<!-- toc:end -->")[0]
+        assert "[第一节 概述](#ch-000-001)" in toc
+        assert "[第一节 概述（续）](#ch-000-002)" in toc
 
     def test_toc_capped_at_500_with_notice(self):
         # 存量 32 本目录 >500 条（金融学 1644 条）：列表截断、锚点照旧全加
-        from core.text_utils import inject_heading_anchors_and_toc
-        src = "".join(f"## 标题{chr(0x4e00 + i)}\n\n正文。\n\n" for i in range(600))
-        out, outline = inject_heading_anchors_and_toc(src)
-        assert len(outline) == 600
-        assert out.count("- [") == 500
-        assert "仅列前 500 条" in out
-        assert out.count("<a id=") == 600
-        assert inject_heading_anchors_and_toc(out)[0] == out
+        body = "".join(f"### 标题{chr(0x4e00 + i)}\n\n正文。\n\n" for i in range(600))
+        out = self._render([{"title": "章", "md": body, "level": 1}])
+        toc = out.split("<!-- toc:begin -->")[1].split("<!-- toc:end -->")[0]
+        # 1 个章条目 + 499 个小节条目 = 500；其余 101 条只保留锚点
+        assert toc.count("[标题") == 499
+        assert "仅列前 500 条" in toc
+        assert "共 601 条" in toc
+        assert out.count("<a id=") == 601  # 1 个章锚点 + 600 个小节锚点
+
+    def test_every_toc_link_has_anchor(self):
+        chapters = [{"title": "第一章", "md": "### 小节一\n\nA\n\n### 小节二\n\nB", "level": 1},
+                    {"title": "第二章", "md": "正文", "level": 2}]
+        out = self._render(chapters)
+        import re
+        links = set(re.findall(r"\]\(#([^)]+)\)", out))
+        anchors = set(re.findall(r'<a id="([^"]+)"></a>', out))
+        assert links and links <= anchors
+
+    def test_front_matter_and_toc_structure(self):
+        fm = {"title": "内科学", "author": "", "pages": 407, "rules_version": 8}
+        out = self._render([{"title": "第一章", "md": "正文", "level": 1}],
+                           front_matter=fm)
+        assert out.startswith("---\n")
+        head = out.split("---\n", 2)
+        assert 'title: "内科学"' in out
+        assert 'author: ""' in out          # 缺失写空串，不写 null
+        assert "pages: 407" in out          # 数字裸写
+        assert "## 目录" in out
+        assert out.index("<!-- toc:begin -->") < out.index("<!-- toc:end -->")
+        assert "<!-- page:" not in out      # 渲染层不造页码，页码由切章插入
+
+    def test_front_matter_is_valid_yaml(self):
+        import yaml
+        fm = {"title": '带"引号": 与冒号', "author": "", "contributor": "李 四",
+              "publisher": "某出版社", "year": "2021", "isbn": "",
+              "language": "zh-CN", "pages": 12, "chapters": 2,
+              "generator": "batch_ocr", "rules_version": 8}
+        out = self._render([{"title": "章", "md": "正文", "level": 1}],
+                           front_matter=fm)
+        block = out.split("---\n", 2)[1]
+        loaded = yaml.safe_load(block)
+        assert loaded == fm
+
 
 
 class TestUndefinedFootnoteRefRevert:

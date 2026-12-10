@@ -71,7 +71,9 @@ GOOD = {
 class TestRenderMarkdown(unittest.TestCase):
     def test_chapters_to_md_with_toc(self):
         md = render_markdown(chapters_fixture(), "测试书")
-        self.assertIn("## 书签", md)
+        self.assertIn("## 目录", md)
+        self.assertIn("<!-- toc:begin -->", md)
+        self.assertIn("(#ch-000)", md)
         self.assertIn("## 第一章 绪论", md)
         self.assertIn("## 第二章 方法", md)
         self.assertIn("绪论正文第一段", md)

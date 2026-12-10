@@ -34,6 +34,7 @@ from core.generation.providers import (
 )
 from core.generation.render import render_markdown, render_txt
 from core.output_manager import _collect_page_blocks
+from core.output_identity import OUTPUT_RULES_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -394,7 +395,22 @@ def generate(output_dir: str, filename: str, pages: list,
     from core.text_utils import clean_publish_markdown, resolve_own_image_refs
     for ch in assembled["chapters"]:
         ch["md"] = clean_publish_markdown(ch.get("md") or "")
-    md_text = render_markdown(assembled["chapters"], book_title)
+    # front matter：书级元数据显式化（agent 直接映射 OPF；抽不到写空串不写 null）
+    fm_fields = {
+        "title": book_title,
+        "author": title_info["author"] or metadata["author"],
+        "contributor": metadata.get("contributor") or "",
+        "publisher": metadata["publisher"],
+        "year": metadata["year"],
+        "isbn": metadata.get("isbn") or "",
+        "language": "zh-CN",
+        "pages": len(blocks),
+        "chapters": len(assembled["chapters"]),
+        "generator": "batch_ocr",
+        "rules_version": OUTPUT_RULES_VERSION,
+    }
+    md_text = render_markdown(assembled["chapters"], book_title,
+                              front_matter=fm_fields)
     # 图片引用收口：资产目录里没有文件的引用整条删掉，MD 里不留点不开的死链
     if images_dir and "![" in md_text:
         md_text, _ = resolve_own_image_refs(md_text, images_dir)

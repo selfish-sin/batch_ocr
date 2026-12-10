@@ -4,7 +4,7 @@
 
 v2 起（.zcode/plans/v2-refactor-final.md T10）：结构恢复（大纲抽取/标题提升/
 目录判定）已整体移入 core/generation/（LLM cascade + 质检门），本模块只保留
-无 LLM 依赖的基础件：words_to_markdown、inject_heading_anchors_and_toc、
+无 LLM 依赖的基础件：words_to_markdown、anchor_chapter_sections（章内小节锚点）、
 clean_publish_markdown（R1-R16）、is_toc_page_loose（宽松目录判定单点）、
 _merge_cross_page_paragraphs（跨页断句合并）。
 """
@@ -12,7 +12,6 @@ _merge_cross_page_paragraphs（跨页断句合并）。
 from __future__ import annotations
 
 import re
-import unicodedata
 from html import unescape as _html_unescape
 from pathlib import Path
 
@@ -213,17 +212,6 @@ _TOC_DOT_LINE_RE = re.compile(
     r"(?P<page>\d{1,4})\s*$"
 )
 _TOC_HEADER_RE = re.compile(r"^(?:目\s*录|目录|书签|CONTENTS)\s*$", re.I)
-# 已注入的 TOC 块（文首）：「## 书签/目录 + 列表 + ---」。
-# 幂等检测用：inject_heading_anchors_and_toc 二次调用必须原样返回，
-# 否则会把已生成的目录当正文标题，产出嵌套两层目录 + 重复 <a id>
-# （2026-12-10 实测 IDEMPOTENT: False）。
-_TOC_BLOCK_RE = re.compile(
-    r"^##[ \t]*(?:书签|目录)[ \t]*\n\n"
-    r"(?:[ \t]*-[ \t]*\[[^\]]+\]\(#[^)]+\)[ \t]*\n)+"
-    r"(?:\n[ \t]*>[^\n]*\n)?"
-    r"\n[ \t]*---[ \t]*$",
-    re.M,
-)
 # 目录条目上限：存量实测 32 本 >500 条（金融学 1644 条、岳美中全集中 1534 条），
 # 目录比正文还长，读者要滚 1600 行才见第一章。超限只截列表，正文锚点照旧全加。
 _TOC_MAX_ITEMS = 500
@@ -392,92 +380,34 @@ def _line_is_heading(text: str, height: float = 0.0, median_h: float = 0.0) -> t
     return classify_heading(text, height=height, median_h=median_h)
 
 
-def heading_slug(title: str, used: dict[str, int] | None = None) -> str:
-    """生成稳定锚点 id（中文保留，去空白）。"""
-    raw = _HTML_TAG_RE.sub("", title or "").strip()
-    raw = unicodedata.normalize("NFKC", raw)
-    raw = re.sub(r"\s+", "-", raw)
-    raw = re.sub(r"[^\w\u4e00-\u9fff\-]+", "", raw, flags=re.UNICODE)
-    raw = raw.strip("-") or "sec"
-    if used is None:
-        return raw
-    n = used.get(raw, 0)
-    used[raw] = n + 1
-    return raw if n == 0 else f"{raw}-{n}"
+def anchor_chapter_sections(md: str, chapter_id: str) -> tuple[str, list[dict]]:
+    """给章内标题加 `<a id="{chapter_id}-{j:03d}">` 锚点，返回 (md, 小节条目)。
 
-
-def inject_heading_anchors_and_toc(text: str) -> tuple[str, list[dict]]:
-    """给标题加锚点，并生成文首书签 TOC。返回 (新文本, 大纲条目)。
-
-    同名标题只保留第一次出现（书签去重，避免目录页+正文互顶）——后续同名标题
-    保留标题样式但不加锚点、不进 TOC，保证 TOC 与 `<a id>` 一一对应。
-
-    幂等：文首已存在 TOC 块（`## 书签`/`## 目录` + 列表 + `---`）时原样返回，
-    不重复注入（2026-12-10 修：此前二次调用会嵌套目录 + 重复锚点）。
+    章级目录由 render 从结构化 chapters 直接生成，这里只处理章内小节。
+    页码噪声行、正文句、目录标题保持原样（不加锚点、不进目录）。
+    同名小节不去重——ID 按出现顺序编号，天然唯一；目录显示名与正文标题一致
+    （2026-12-10 S9：替代扫全文的旧 TOC 注入）。
     """
-    if not text or not text.strip():
-        return text, []
-
-    # 幂等闸门：已注入过 TOC 直接返回（TOC 恒在文首）
-    if _TOC_BLOCK_RE.match(text.lstrip()):
-        return text, []
-
-    used: dict[str, int] = {}
-    outline: list[dict] = []
-    seen_norms: dict[str, dict] = {}  # norm -> first outline item
-    body_lines: list[str] = []
-
-    for line in text.splitlines():
+    if not md or not md.strip():
+        return md or "", []
+    out: list[str] = []
+    sections: list[dict] = []
+    for line in md.splitlines():
         m = _MD_HEADING_RE.match(line.strip())
         if not m:
-            body_lines.append(line)
+            out.append(line)
             continue
         level = len(m.group(1))
         title = m.group(2).strip()
-        if _PAGE_NOISE_RE.match(title) or _looks_like_body_sentence(title):
-            # 保留原行（含 # 前缀）：此前 append(title) 会把章节标题降级成
-            # 普通段落（2026-12-10 实测 151/231 本正文出现「TOC 标题当普通行」）
-            body_lines.append(line)
+        if (_PAGE_NOISE_RE.match(title) or _looks_like_body_sentence(title)
+                or _TOC_HEADER_RE.match(title)):
+            out.append(line)
             continue
-        # 目录本身不当成书签目标重复出现
-        if _TOC_HEADER_RE.match(title):
-            body_lines.append(line)
-            continue
-
-        norm = _normalize_title(title)
-        # 已出现过：正文保留标题样式，但书签不重复、不加锚点
-        # （TOC 与 <a id> 必须一一对应；教材类「【病因和发病机制】」重复 41 次，
-        #   若每条都进目录会刷爆书签）。不再「升级书签名」——那会让 TOC 显示名
-        # 与锚点处实际标题不一致（实测 30 本 72 处）。
-        if norm and norm in seen_norms:
-            body_lines.append(f"{'#' * level} {title}")
-            continue
-
-        slug = heading_slug(title, used)
-        item = {"level": level, "title": title, "slug": slug}
-        outline.append(item)
-        if norm:
-            seen_norms[norm] = item
-        body_lines.append(f'<a id="{slug}"></a>')
-        body_lines.append(f"{'#' * level} {title}")
-
-    if not outline:
-        return text, []
-
-    toc_lines = ["## 书签", ""]
-    for item in outline[:_TOC_MAX_ITEMS]:
-        indent = "  " * max(0, item["level"] - 1)
-        toc_lines.append(f"{indent}- [{item['title']}](#{item['slug']})")
-    toc_lines.append("")
-    if len(outline) > _TOC_MAX_ITEMS:
-        toc_lines.append(
-            f"> 目录条目过多（共 {len(outline)} 条），此处仅列前 {_TOC_MAX_ITEMS} 条；"
-            f"其余标题仍带锚点，位于正文。")
-        toc_lines.append("")
-    toc_lines.append("---")
-    toc_lines.append("")
-
-    return "\n".join(toc_lines + body_lines).strip() + "\n", outline
+        slug = f"{chapter_id}-{len(sections) + 1:03d}"
+        sections.append({"level": level, "title": title, "slug": slug})
+        out.append(f'<a id="{slug}"></a>')
+        out.append(line)
+    return "\n".join(out), sections
 
 
 def _detect_columns(items: list[dict]) -> int:
@@ -1163,6 +1093,33 @@ def release_math_spans(text: str, spans: list[str]) -> str:
         text)
 
 
+# HTML 注释（`<!-- page:12 -->` / `<!-- toc:begin -->`）是结构标记，不是正文。
+# 清洗链里的 R4/R12 会把 `<` 当 HTML 标签/尖括号残片处理，必须整段隔离；
+# 占位符用与公式不同的私有区段（\ue100..\ue101），避免被 release_math_spans 提前还原。
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_COMMENT_HOLD_RE = re.compile("\ue100(\\d+)\ue101")
+
+
+def hold_html_comments(text: str) -> tuple[str, list[str]]:
+    """把 HTML 注释换成私有区占位符，返回 (文本, 注释列表)。"""
+    spans: list[str] = []
+
+    def _hold(m):
+        spans.append(m.group(0))
+        return f"\ue100{len(spans) - 1}\ue101"
+
+    return _HTML_COMMENT_RE.sub(_hold, text), spans
+
+
+def release_html_comments(text: str, spans: list[str]) -> str:
+    """还原 hold_html_comments 抠出的注释（片段缺失时保留占位符原样）。"""
+    if not spans:
+        return text
+    return _COMMENT_HOLD_RE.sub(
+        lambda m: spans[int(m.group(1))] if int(m.group(1)) < len(spans) else m.group(0),
+        text)
+
+
 def _trim_math_span(seg: str) -> str:
     """去掉截断处残留的噪声，但**保留合法花括号**。
 
@@ -1457,6 +1414,8 @@ def clean_publish_markdown(md: str) -> str:
       R6 $\textcircled{N}$ → [^N] 脚注引用（**提前**：公式一旦被隔离就看不见它了）
       R0 公式定界 + 整段保护（**必须在 R3/R4/R12 之前**：R4 会把 `$a<b$ 与 $c>d$`
           中间的 `<b$ 与 $c>` 当标签吃掉，R12 会把公式里的 `<` 转义成 `&lt;`）
+      R0b 结构注释 `<!-- page:N -->` / `<!-- toc:* -->` 整段隔离（R4/R12 会改 `<`），
+          收尾还原
       R2 删来源链接行（annas.blog.org 等）
       R3 删图片占位符死链 ![](page=N,bbox=[...])
       R3.5 HTML 表格 → markdown 表格（**必须先于 R4**：否则去标签会把整张表
@@ -1489,6 +1448,9 @@ def clean_publish_markdown(md: str) -> str:
     # markdown 库会把 ```json 块渲染成 <pre><code>，元数据若已在代码块里，
     # 上面两条已清掉内容，残留空代码块清掉
     s = re.sub(r"```(?:json)?\s*\n\s*\n\s*```", "", s)
+
+    # 结构注释（page/toc 锚点）整段隔离：R4 会去标签、R12 会转义尖括号
+    s, _comments = hold_html_comments(s)
 
     # R6 圈号 → 脚注引用。**提前到公式保护之前**：`$\textcircled{2}$` 也要转成
     # `[^2]`，一旦公式被占位符隔离就再也看不见了。
@@ -1595,6 +1557,8 @@ def clean_publish_markdown(md: str) -> str:
     # R14 补跑：首轮被公式占位符隔离的 [^N]（`[^1]` 的 `^1` 会被 R0 的裸公式
     # 定界当成上标，整段换成占位符）到这里才重新可见——不补跑会留悬空引用。
     s = revert_undefined_footnote_refs(s)
+    # 结构注释还原放在最后：清洗链任何一条规则都不能改注释内容
+    s = release_html_comments(s, _comments)
     return s.strip() + "\n" if s.strip() else ""
 
 
@@ -1823,6 +1787,17 @@ _TXT_HTML_TAG_RE = re.compile(r"<[^>\n]{1,80}>")                          # <a i
 _TXT_CODE_FENCE_RE = re.compile(r"^```[^\n]*$", re.M)                     # 代码围栏行
 
 
+_FRONT_MATTER_HEAD_RE = re.compile(r"\A---[ \t]*\n(?:[a-z_]+:.*\n)+---[ \t]*\n", re.M)
+
+
+def strip_front_matter(md: str) -> str:
+    """去掉文首 YAML front matter（只认 `---` + `key: value` 行 + `---`）。
+
+    必须要求中间有 YAML 键行：正文开头的水平分隔线 `---` 不能当元数据删掉。
+    """
+    return _FRONT_MATTER_HEAD_RE.sub("", md or "", count=1)
+
+
 def strip_markdown(md: str) -> str:
     """出版级 markdown → 纯文本（TXT 输出专用）。
 
@@ -1835,6 +1810,9 @@ def strip_markdown(md: str) -> str:
     if not md or not md.strip():
         return ""
     s = md
+    # 文首 front matter（书级元数据）与结构注释不是正文：TXT 首行不能是 `---`
+    s = strip_front_matter(s)
+    s = _HTML_COMMENT_RE.sub("", s)
     # 图片先于链接：![alt](url) 里的 [alt](url) 会被链接规则剥掉 ! 前缀
     s = _TXT_IMG_RE.sub(lambda m: m.group(1) or "", s)
     s = _MD_LINK_RE.sub(lambda m: m.group(1), s)

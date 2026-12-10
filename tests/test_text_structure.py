@@ -8,11 +8,7 @@ from unittest.mock import patch
 
 from core.database import Database
 from core.output_manager import save_markdown_output
-from core.text_utils import (
-    classify_heading,
-    inject_heading_anchors_and_toc,
-    words_to_markdown,
-)
+from core.text_utils import classify_heading, words_to_markdown
 
 
 class ClassifyHeadingTests(unittest.TestCase):
@@ -40,15 +36,6 @@ class ClassifyHeadingTests(unittest.TestCase):
         self.assertTrue(classify_heading("序")[0])
         self.assertTrue(classify_heading("前言")[0])
         self.assertTrue(classify_heading("目录")[0])
-
-
-class TocAnchorTests(unittest.TestCase):
-    def test_inject_toc_anchors(self):
-        text = "## 第一章 测试\n\n正文\n\n## 第二节 方法\n"
-        out, outline = inject_heading_anchors_and_toc(text)
-        self.assertIn("## 书签", out)
-        self.assertIn("[第一章 测试](#", out)
-        self.assertTrue(any(e["title"].startswith("第一章") for e in outline))
 
 
 class WordsToMarkdownHeadingTests(unittest.TestCase):
@@ -141,7 +128,8 @@ class OutputMarkdownTests(unittest.TestCase):
             ]
             path = save_markdown_output(tmp, "t", pages)
             content = Path(path).read_text(encoding="utf-8")
-            self.assertIn("书签", content)
+            self.assertIn("## 目录", content)
+            self.assertIn("<!-- toc:begin -->", content)
             self.assertIn("第一章", content)
             self.assertNotIn("第 2 页", content)
 
@@ -157,10 +145,9 @@ class OutputMarkdownTests(unittest.TestCase):
             ]
             path = save_markdown_output(tmp, "t2", pages)
             content = Path(path).read_text(encoding="utf-8")
-            self.assertNotIn("第 17 页", content.split("书签")[0] if "书签" in content else content)
-            # 书签区不应有页码标题
-            if "## 书签" in content:
-                toc = content.split("---")[0]
+            # 目录区不应有页码标题
+            if "<!-- toc:begin -->" in content:
+                toc = content.split("<!-- toc:begin -->")[1].split("<!-- toc:end -->")[0]
                 self.assertNotIn("第 17 页", toc)
             self.assertIn("第四章", content)
 
