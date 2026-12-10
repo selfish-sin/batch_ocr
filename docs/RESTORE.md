@@ -74,7 +74,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
 
 | 体检项 | 失败/警告含义 | 动作 |
 |---|---|---|
-| 项目 venv（GUI 启动环境） | 缺 markdown/fastapi/uvicorn/yaml/fitz | `venv\Scripts\python -m pip install -r requirements.txt`（坑点 20） |
+| 项目 venv（GUI 启动环境） | 缺 fastapi/uvicorn/yaml/fitz | `venv\Scripts\python -m pip install -r requirements.txt`（坑点 20） |
 | 结构恢复可用层 | 全层不可用 → 全书降级出书 | 至少补齐一层的 base_url + model + Key |
 | 已知无作用配置 | 设计取舍，不是故障 | 不用管；想减少困惑可删（先看 config.yaml 注释） |
 | Xiaomi-OCR-0 资产 | 本地兜底链首环不可用 | 恢复 `vendor/` |

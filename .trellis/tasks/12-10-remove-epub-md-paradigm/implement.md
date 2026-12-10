@@ -160,7 +160,7 @@ python main.py --help
 - [x] **TOC 自检**：`_toc_self_check` 每条链接必须有对应 `<a id>`，不通过则整段目录不输出（只留空边界注释）。
 - [ ] **语义约定（未做，转契约）**：图片 alt 非空 / 表格表题行 / 脚注 `[^N]` + 章末定义 —— 前两项现状由源数据决定（alt 来自图注/文件名），第三项的「章末定义提取」经测量否决（R14/R17 已取消），现只保证「无定义脚注回退圈码」。均写入 `docs/md-generation-paradigm.md` 作为对上游数据的约束，不在渲染层强制。
 - [x] **派生适配**：`strip_markdown` 跳过 front matter（`strip_front_matter`）与 HTML 注释。`pdf_generator.py` 无任何调用方（历史遗留），未动。
-- [x] 补单测：`TestStructuredToc` 7 例（front matter `yaml.safe_load` 合法、500 上限、每条链接有锚点、TXT 首行不是 `---` 等）。
+- [x] 补单测：`TestStructuredToc` 8 例（front matter `yaml.safe_load` 合法、500 上限、每条链接有锚点等）；TXT 首行/注释清理在 `test_render_report.py::TestStripMarkdown`，页锚点不计守恒在 `test_assemble.py::ConservationUpperBoundTests`。
 
 **实测（2026-12-10）**：全量 `pytest` 1314 passed；真实书《图表解中医备考丛书 中医内科学》重出：front matter 出版社/年份/ISBN 抽取正确、`author: ""`；3 章 + 1 小节；345 个页锚点、4 个 `ch-*` 锚点、4 条目录链接；守恒比 1.0019；overall pass。TXT 首行 `前言`，无 `---`/`<!--`。
 
@@ -178,6 +178,7 @@ python -m pytest -q -x
 - [x] 更新 README / CONTEXT.md / `docs/CONTEXT_PITFALLS.md`（交付门改三绿 + EPUB 历史条目说明）/ `docs/RESTORE.md`（删 epubcheck/Java/字体行）/ `.trellis/spec/backend/runtime-regression-contracts.md`（staging 表述去 EPUB）。`docs/CONTEXT_STATUS_HISTORY.md`、`docs/quality-audit-2026-10-07.md` 是历史快照，不改写。
 - [x] 新增 `docs/md-generation-paradigm.md`：R1-R16 顺序与幂等约束、front matter 字段契约、agent → EPUB3 映射表。
 - [x] 附带修：`scripts/health_report.py` 的 venv 依赖清单去掉已删依赖 `markdown`（否则体检误报缺依赖）。
+- [x] **终审修复（trellis-check 发现）**：`core/quality_scan.py` 的就绪度判据只认旧体例——`_READY_TOC_LINK` 只匹配 `- [x](#id)` 无序列表、空节判定把 `<!-- page:N -->`/`<a id>` 当正文，导致新产物 `toc_links`/`empty_sections` 恒为 0（静默显示通过）。已改为兼容有序列表 `1. [x](#id)`，`_next_content_line` 跳过空行/HTML 注释/裸锚点行；补新体例用例（`test_structured_toc_links_counted`、`test_structured_dead_toc_link_flagged`、`test_empty_section_ignores_page_markers_and_anchors`）。
 - 遗留：`docs/architecture.json` / `docs/batch_ocr-architecture.html` 是 archify 预渲染快照（12-08），仍画着 EPUB 节点，未重新生成——不影响运行与契约，下次用 archify 时一并重出。
 
 **阶段 B 验证（体例 + 质量效果）——2026-12-10 实测通过**：
@@ -201,7 +202,7 @@ python -m pytest -q -x
 ③ 已知数据问题：u2-ocr 页带云端签名图 URL（空 alt、会过期），属引擎层未落本地图片，渲染层不处理。
 
 ```bash
-python -m pytest -q   # 2026-12-10：1315 passed, 75 subtests passed
+python -m pytest -q   # 2026-12-10：1320 passed, 75 subtests passed
 ```
 
 ## 最终验收命令

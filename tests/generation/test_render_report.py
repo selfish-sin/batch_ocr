@@ -123,6 +123,17 @@ class TestStripMarkdown(unittest.TestCase):
         once = strip_markdown(src)
         self.assertEqual(once, strip_markdown(once))
 
+    def test_front_matter_and_comments_removed(self):
+        """TXT 派生：文首 front matter 与 HTML 注释（页锚点）不能漏进纯文本。"""
+        src = ("---\ntitle: \"书\"\nauthor: \"\"\n---\n\n"
+               "## 第一章\n\n<!-- page:1 -->\n\n正文。\n")
+        out = strip_markdown(src)
+        self.assertFalse(out.lstrip().startswith("---"))
+        self.assertNotIn("title:", out)
+        self.assertNotIn("<!--", out)
+        self.assertIn("第一章", out)
+        self.assertIn("正文。", out)
+
     def test_empty(self):
         self.assertEqual(strip_markdown(""), "")
         self.assertEqual(strip_markdown("   \n  "), "")
@@ -131,7 +142,7 @@ class TestStripMarkdown(unittest.TestCase):
 class TestRenderTxt(unittest.TestCase):
     def test_txt_no_toc_no_md_syntax(self):
         txt = render_txt(chapters_fixture(), "测试书")
-        self.assertNotIn("书签", txt)   # 不带文首书签 TOC
+        self.assertNotIn("目录", txt)   # 不带文首目录 TOC
         self.assertNotIn("##", txt)     # 标题还原纯文本
         self.assertNotIn("<a ", txt)    # 无锚点
         self.assertIn("第一章 绪论", txt)

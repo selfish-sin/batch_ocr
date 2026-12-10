@@ -134,6 +134,34 @@ class TestReadiness(unittest.TestCase):
         md = "## 一\n\n## 二\n\n正文\n\n## 三\n\n"
         self.assertEqual(qs.scan_readiness(md)["empty_sections"], 2)
 
+    def test_structured_toc_links_counted(self):
+        """新体例（2026-12-10）：有序列表目录 + ch-NNN 锚点必须被识别。"""
+        md = ("---\ntitle: \"x\"\n---\n\n## 目录\n\n<!-- toc:begin -->\n"
+              "1. [前言](#ch-000)\n2. [第一章](#ch-001)\n"
+              "    1. [小节](#ch-001-001)\n<!-- toc:end -->\n\n"
+              "<a id=\"ch-000\"></a>\n## 前言\n\n<!-- page:1 -->\n\n正文。\n\n"
+              "<a id=\"ch-001\"></a>\n# 第一章\n\n<!-- page:2 -->\n\n正文。\n\n"
+              "<a id=\"ch-001-001\"></a>\n## 小节\n\n<!-- page:3 -->\n\n正文。\n")
+        ready = qs.scan_readiness(md)
+        self.assertEqual(ready["toc_links"], 3)
+        self.assertEqual(ready["toc_dead_links"], 0)
+        self.assertEqual(ready["empty_sections"], 0)
+        self.assertEqual(qs.readiness_warnings(ready), [])
+
+    def test_structured_dead_toc_link_flagged(self):
+        md = ("## 目录\n\n<!-- toc:begin -->\n1. [不存在](#ch-999)\n"
+              "<!-- toc:end -->\n\n## 第一章\n\n<!-- page:1 -->\n\n正文。\n")
+        ready = qs.scan_readiness(md)
+        self.assertEqual(ready["toc_dead_links"], 1)
+        self.assertIn("不存在的锚点", qs.readiness_warnings(ready)[0])
+
+    def test_empty_section_ignores_page_markers_and_anchors(self):
+        """新体例：标题后紧跟页锚点/裸锚点行，不能算「有正文」。"""
+        md = ("<a id=\"ch-001\"></a>\n# 一\n\n<!-- page:1 -->\n\n"
+              "<a id=\"ch-002\"></a>\n# 二\n\n<!-- page:2 -->\n\n正文\n\n"
+              "<a id=\"ch-003\"></a>\n## 三\n\n<!-- page:3 -->\n")
+        self.assertEqual(qs.scan_readiness(md)["empty_sections"], 2)
+
     def test_duplicate_headings_counted_but_not_warned(self):
         # 教材「【词解】」按条重复是正常结构，只计数不提示
         md = "## 【词解】\n\n正文\n\n## 【词解】\n\n正文\n"

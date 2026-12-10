@@ -58,7 +58,7 @@ rules_version: 8
 | `contributor` | string | 版权页译者 | 同上 |
 | `publisher` / `year` / `isbn` | string | 版权页前 5 页 | 抽不到写 `""`，绝不猜 |
 | `language` | string | 固定 `zh-CN` | |
-| `pages` | int | 页块数 | |
+| `pages` | int | 页块数（空白页不计） | 不等于 PDF 总页数；页范围以 `<!-- page:N -->` 为准 |
 | `chapters` | int | 结构化章数 | |
 | `generator` | string | 固定 `batch_ocr` | |
 | `rules_version` | int | `OUTPUT_RULES_VERSION` | 清洗/渲染规则版本；变化即缓存失效 |
@@ -89,6 +89,7 @@ rules_version: 8
   - 目录显示名与正文标题逐字一致（不做「升级书名」改写）；
   - 同名标题各得唯一 ID，不再出现孤儿锚点。
 - 条目上限 500：超出只截目录列表并附一行 `> 目录条目过多…` 提示，正文锚点照旧全加。
+  该提示行在 `<!-- toc:begin/end -->` **块内**，按条目解析时跳过 `>` 开头的行。
 
 ## 五、语义元素 → EPUB3 映射
 
@@ -111,9 +112,9 @@ rules_version: 8
 | 规则 | 内容 | 顺序约束 |
 |---|---|---|
 | R1 | 删源文件元数据 JSON/英文说明 | 最先 |
+| R0b | HTML 注释（`<!-- page/toc -->`）整段隔离 | 早于 R6/R4/R12，收尾还原 |
 | R6 | `$\textcircled{N}$` → `[^N]` | 早于公式隔离 |
 | R0 | 公式定界 + `hold_math_spans` 整段隔离 | 早于 R3/R4/R12 |
-| R0b | HTML 注释（`<!-- page/toc -->`）整段隔离 | 早于 R4/R12，收尾还原 |
 | R2 | 删来源链接行 | |
 | R3 | 删图片死链占位；自有 `images/<sha>` 先摘出再放回 | 早于 R4 |
 | R3.5/R3.6 | HTML 表格 / `<fcel>` 方言 → markdown 表格 | 早于 R4/R12 |

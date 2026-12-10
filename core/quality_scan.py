@@ -208,11 +208,39 @@ def quality_tier(result: dict, window: int = 6) -> str:
 # 既有契约（assemble.delivery_verdict / spec §4.5-3）禁止新增判死指标：
 # 存量书不能因为口径变化被自动改判，所以这些数字只作提示。
 _READY_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_READY_TOC_LINK = re.compile(r"^\s*-\s*\[[^\]]+\]\(#([^)]+)\)\s*$", re.M)
+# 目录条目：兼容旧体例无序列表（`- [x](#id)`）与新体例有序列表（`1. [x](#id)`，
+# 见 docs/md-generation-paradigm.md §四）；缩进任意。
+_READY_TOC_LINK = re.compile(
+    r"^\s*(?:[-*+]|\d+\.)\s*\[[^\]]+\]\(#([^)]+)\)\s*$", re.M)
 _READY_ANCHOR = re.compile(r'<a id="([^"]+)"></a>')
+_READY_ANCHOR_LINE = re.compile(r'^\s*<a id="[^"]+"></a>\s*$')
 _READY_FOOTNOTE_REF = re.compile(r"\[\^(\d+)\]")
 _READY_CIRCLED = re.compile(r"[\u2460-\u2473\u3251-\u325f]")
 READY_LONG_LINE_CHARS = 2000
+
+
+def _next_content_line(lines: list[str], j: int) -> int:
+    """跳过空行、HTML 注释（含跨行）与裸锚点行，返回第一条正文行下标。
+
+    新体例的章节标题后紧跟 `<!-- page:N -->` / `<a id="ch-NNN"></a>`，
+    它们是结构标记不是正文；不跳过会把空壳章误判为有内容。
+    """
+    while j < len(lines):
+        s = lines[j].strip()
+        if not s or _READY_ANCHOR_LINE.match(s):
+            j += 1
+            continue
+        if s.startswith("<!--"):
+            if "-->" in s:
+                j += 1
+                continue
+            j += 1
+            while j < len(lines) and "-->" not in lines[j]:
+                j += 1
+            j += 1
+            continue
+        break
+    return j
 
 
 def scan_readiness(text: str) -> dict:
@@ -234,9 +262,7 @@ def scan_readiness(text: str) -> dict:
         if not m:
             continue
         titles.append(re.sub(r"[\s\u3000]+", "", m.group(2)))
-        j = i + 1
-        while j < len(lines) and not lines[j].strip():
-            j += 1
+        j = _next_content_line(lines, i + 1)
         if j >= len(lines) or _READY_HEADING.match(lines[j].strip()):
             empty_sections += 1
 

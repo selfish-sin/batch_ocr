@@ -5,8 +5,8 @@
   - **清洗规则旧产物**：R3.5/R3.6 表格清洗（2026-10-10）之前产出的成品，
     带 html_table / bare_image_path 残留、图片死链——DB 里的页文本完好
     （抽查 fid 77：库里是正常中文+HTML 表格，成品却印着 HTML），
-    重渲染即修。pipeline 六阶段不打开源 PDF（file_path 只用于封面同名图
-    存在性检查与缓存 key），**源文件不在盘也能跑**；outline 缓存按
+    重渲染即修。pipeline 六阶段不打开源 PDF（file_path 只用于 outline 缓存 key
+    与报告里的书名），**源文件不在盘也能跑**；outline 缓存按
     「路径+每页内容 hash」命中，页没变就零 LLM。
   - **output 阶段失败但识别完整**的书（历史版本渲染/选项报错导致的 output 失败）。
 

@@ -266,6 +266,14 @@ class AppendixOverlapRegressionTests(unittest.TestCase):
 class ConservationUpperBoundTests(unittest.TestCase):
     """守恒上限门：重叠切章/内容重复会让分子翻倍，只查下限放它过线。"""
 
+    def test_page_markers_not_counted_in_conservation(self):
+        """页锚点只作坐标：带不带 `<!-- page:N -->` 的守恒字符数必须相同。"""
+        from core.generation.assemble import _content_chars
+
+        body = "正文第一段。\n\n正文第二段。"
+        self.assertEqual(_content_chars(body),
+                         _content_chars(f"<!-- page:7 -->\n\n{body}"))
+
     def test_over_max_flagged_not_ok(self):
         from core.generation.assemble import _conservation
         pages = [{"page_num": 1, "content": "正文字符" * 100,
