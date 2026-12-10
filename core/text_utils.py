@@ -5,7 +5,7 @@
 v2 起（.zcode/plans/v2-refactor-final.md T10）：结构恢复（大纲抽取/标题提升/
 目录判定）已整体移入 core/generation/（LLM cascade + 质检门），本模块只保留
 无 LLM 依赖的基础件：words_to_markdown、inject_heading_anchors_and_toc、
-clean_publish_markdown（R1-R11）、is_toc_page_loose（宽松目录判定单点）、
+clean_publish_markdown（R1-R14）、is_toc_page_loose（宽松目录判定单点）、
 _merge_cross_page_paragraphs（跨页断句合并）。
 """
 
@@ -933,6 +933,7 @@ _TOC_DOTS_ONLY_LINE_RE = re.compile(
 # R6 LaTeX 圈号：$\textcircled{N}$ → markdown 脚注引用 [^N]
 # 实测世纪.epub 有三种包裹：紧贴 $\textcircled{1}$、带空格 $ \textcircled{1} $、
 # 上标 $^{\textcircled{1}}$。核心 \textcircled{N} 一致，外围 $...$ 与可选 ^{} / 空格放宽。
+# 落定由 R14 负责：没有定义行的 [^N] 会回退成 ①（绝大多数书属此列）。
 _LATEX_CIRCLED_RE = re.compile(r"\$\s*\^?\{?\\textcircled\{(\d+)\}\}?\s*\$")
 # R7 接页标记
 _PAGE_CONT_RE = re.compile(r"【接上页】|【接下页】")
@@ -940,6 +941,15 @@ _PAGE_CONT_RE = re.compile(r"【接上页】|【接下页】")
 _LONE_PAGE_NUM_RE = re.compile(
     r"^\s*(?:—\s*\d{1,4}\s*—|\d{1,4})\s*$"
 )
+# R14 圈码回退：没有定义的 [^N] 还原成印刷体圈码。
+# 依据（2026-12-10 存量 583 本实测）：65443 处 [^N] 引用里 **0 条** [^N]: 定义行；
+# 引用后紧跟的文本绝大多数是正文续句（首字 Top5 = ，/这/在/的/因），
+# 抽成定义等于把正文搬去章末——全库只有 5 处像真的行内注释。
+# 而纸书原本印的就是 ①（行首词解「①头项强痛：…」、参考书目、CIP 均是），
+# 回退既与纸书一致，也不产生悬空脚注。
+_CIRCLED_DIGITS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟"
+_FOOTNOTE_REF_RE = re.compile(r"\[\^(\d+)\]")
+_FOOTNOTE_DEF_RE = re.compile(r"(?m)^[\s\u3000]*\[\^(\d+)\]:")
 # R9 伪链接：OCR 引注把「（见 p.159）」识别成 [text](p.159) 这类 markdown 链接，
 # 渲染成非法/死 URL（epubcheck RSC-020/RSC-007 实测）。去链接语法、保留文字。
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(([^)\n]{1,120})\)")
@@ -1279,6 +1289,32 @@ def _strip_latex_residue(s: str) -> str:
     return re.sub(r"([_^])\{([^{}]*)\}", r"\1\2", s)
 
 
+def _circled_char(num: int) -> str:
+    """数字 → 印刷体圈码；超出 ㉟ 用「（N）」兜底（正文里从未出现，仅防御）。"""
+    return _CIRCLED_DIGITS[num - 1] if 1 <= num <= len(_CIRCLED_DIGITS) else f"（{num}）"
+
+
+def revert_undefined_footnote_refs(md: str) -> str:
+    """R14：把没有定义的 `[^N]` 还原成印刷体圈码（`①`/`㉑`/`（21）`）。
+
+    只回退、不抽定义。有 `[^N]:` 定义的引用原样保留（将来若真有人喂定义，
+    仍能渲染成脚注）；没有定义的一律回退——宁可与纸书一致，也不留
+    「[^1]」这种在 markdown 里原样显示的悬空标记。
+
+    幂等：回退后不再含 `[^N]`，二次调用无变化。
+    """
+    if not md or "[^" not in md:
+        return md
+    defined = set(_FOOTNOTE_DEF_RE.findall(md))
+    if not defined:
+        return _FOOTNOTE_REF_RE.sub(
+            lambda m: _circled_char(int(m.group(1))), md)
+    return _FOOTNOTE_REF_RE.sub(
+        lambda m: m.group(0) if m.group(1) in defined
+        else _circled_char(int(m.group(1))),
+        md)
+
+
 def clean_publish_markdown(md: str) -> str:
     """出版前清洗 OCR/MD 杂字。adapter 入库前 + 输出层兜底共用此函数。
 
@@ -1297,6 +1333,7 @@ def clean_publish_markdown(md: str) -> str:
       R5 删目录点引线+页码（保留标题）
       R7 删【接上页】/【接下页】
       R8 删孤立页码行
+      R14 无定义的 [^N] 回退成印刷体圈码（`①`；有定义则保留为脚注引用）
       R10 公式区间**外**的 LaTeX 残片清洗（解包会拼出新伪链接，故先于 R9）
       R0' 落定：R4/R10 去掉标签、展开 `^{x}` 后才暴露的公式补一次定界
       R9 伪链接去链接语法留文字（殿后兜 R10 的产物）
@@ -1375,6 +1412,10 @@ def clean_publish_markdown(md: str) -> str:
         if not _LONE_PAGE_NUM_RE.match(line.strip())
     )
 
+    # R14 圈码回退：R6 转出的 [^N] 若没有定义行，还原成印刷体圈码。
+    # 放在 R10/R9 之前：`[^1]` 紧跟 `(...)` 时会被 R9 当伪链接，回退后就没这问题。
+    s = revert_undefined_footnote_refs(s)
+
     # R10 LaTeX 残片：公式已在入口被隔离，这里只清「确认不是公式」的区间外残片
     s = _strip_latex_residue(s)
 
@@ -1408,6 +1449,10 @@ def clean_publish_markdown(md: str) -> str:
     s = re.sub(r"\n{3,}", "\n\n", s)
     # 公式还原放在最后：整条链路（R4/R9/R11/R12/R13）都不能碰公式内容
     s = release_math_spans(s, _math_spans)
+
+    # R14 补跑：首轮被公式占位符隔离的 [^N]（`[^1]` 的 `^1` 会被 R0 的裸公式
+    # 定界当成上标，整段换成占位符）到这里才重新可见——不补跑会留悬空引用。
+    s = revert_undefined_footnote_refs(s)
     return s.strip() + "\n" if s.strip() else ""
 
 

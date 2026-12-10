@@ -450,12 +450,13 @@ class CleanTests(unittest.TestCase):
         self.assertNotIn("001", out)
 
     def test_clean_latex_circle(self):
-        """R6：$\\textcircled{1}$ 转 [^1]。"""
+        """R6+R14：$\\textcircled{1}$ 无定义时回退成印刷体圈码 ①。"""
         from core.text_utils import clean_publish_markdown
         md = "I. $\\textcircled{1}$供注释。"
         out = clean_publish_markdown(md)
-        self.assertIn("[^1]", out)
+        self.assertIn("①供注释", out)
         self.assertNotIn("textcircled", out)
+        self.assertNotIn("[^", out)
 
     def test_clean_source_metadata(self):
         """R1：JSON 元数据块清除。"""
@@ -505,7 +506,7 @@ class CleanTests(unittest.TestCase):
         out = clean_publish_markdown(md)
         self.assertIn("$\\mathrm{\\Delta}S$", out)   # 公式不做破坏性清洗
         self.assertIn("$E_{n}$", out)
-        self.assertIn("[^2]", out)          # R6 先于 R10，圈号已转脚注
+        self.assertIn("②", out)            # R6→R14：无定义的圈号回退成印刷体
         self.assertIn("100$", out)          # 美元金额原样保留
 
     def test_latex_unwrap_creates_pseudo_link(self):
@@ -630,8 +631,8 @@ class CrossPageMergeTests(unittest.TestCase):
 
 
 class CircledNoteTests(_NoStructLayers):
-    def test_circled_note_to_epub3_footnote(self):
-        """圈号→noteref+footnote，xhtml 含 xmlns:epub。"""
+    def test_circled_note_keeps_printed_circle(self):
+        """圈号无定义时保持印刷体 ①（R14），xhtml 含 xmlns:epub。"""
         with tempfile.TemporaryDirectory() as tmp:
             # 真实 LaTeX 圈号（反斜杠+t）；GLM 引擎页（v2 兜底按 ## 切章）
             md = "## 第一章 起\n\nI. " + r"$\textcircled{1}$供注释内容。后文。"
@@ -640,9 +641,8 @@ class CircledNoteTests(_NoStructLayers):
             p = save_epub_output(tmp, "圈号书", pages)
             files = _read_epub(p)
             joined = b"\n".join(files[n] for n in files if n.endswith(".xhtml")).decode("utf-8")
-            # 脚注引用或降级上标二选一（视 markdown 渲染而定）
-            has_footnote = ("noteref" in joined and "footnote" in joined) or ("<sup>" in joined)
-            self.assertTrue(has_footnote, "圈号应转成 noteref/footnote 或降级上标")
+            self.assertIn("①供注释内容", joined)
+            self.assertNotIn("textcircled", joined)
             self.assertIn("xmlns:epub", joined)
 
 

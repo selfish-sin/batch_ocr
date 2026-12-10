@@ -158,3 +158,59 @@ class TestHeadingTocInjection:
         out, outline = inject_heading_anchors_and_toc(src)
         # 不同标题各自成条，显示名与正文一致（不再被"升级"改写）
         assert [i["title"] for i in outline] == ["第一节 概述", "第一节 概述（续）"]
+
+
+class TestUndefinedFootnoteRefRevert:
+    """R14：没有定义的 [^N] 回退成印刷体圈码。
+
+    依据 2026-12-10 存量实测：583 本里 65443 处 [^N]、0 条定义行，
+    引用后的文本是正文续句而非注释——所以只回退、不抽定义。
+    """
+
+    def test_latex_circled_becomes_printed_circle(self):
+        out = clean_publish_markdown("I. $\\textcircled{1}$供注释。")
+        assert "①供注释" in out
+        assert "[^" not in out and "textcircled" not in out
+
+    def test_cip_page_markers_stay_as_printed(self):
+        # CIP 页 `I. ①内… II. ②睡…`：既不能被抽成注释，也不能留 [^1]
+        out = clean_publish_markdown(
+            "I. $\\textcircled{1}$内… II. $\\textcircled{2}$睡… III. $\\textcircled{1}$内科学－中医学院－教材")
+        assert "I. ①内… II. ②睡… III. ①内科学" in out
+        assert "[^" not in out
+
+    def test_body_ref_before_page_number_reverts(self):
+        # 参考书目引用：`[^7] ，第211页` —— 后面的逗号页码是正文，不是注释
+        out = clean_publish_markdown('（见“参考书目” $\\textcircled{7}$，第211页）。')
+        assert "（见“参考书目” ⑦，第211页）。" in out
+        assert "[^" not in out
+
+    def test_glossary_line_not_moved_to_end(self):
+        # 中医教材【词解】行首圈码是可见词条，回退后必须留在原位、不搬到章末
+        src = "【词解】\n\n[^1]头项强痛：强（jang，音降），拘紧不柔和。\n\n【提要】论太阳病提纲。\n"
+        out = clean_publish_markdown(src)
+        assert "①头项强痛：强（jang，音降），拘紧不柔和。" in out
+        assert out.index("①头项强痛") < out.index("【提要】")
+
+    def test_defined_ref_kept(self):
+        src = "正文引用[^1]，另一处[^2]。\n\n[^1]: 这是真注释。\n"
+        out = clean_publish_markdown(src)
+        assert "[^1]" in out and "[^1]: 这是真注释。" in out
+        assert "②" in out          # 无定义的 2 回退
+        assert "[^2]" not in out
+
+    def test_number_beyond_circled_charset_falls_back(self):
+        out = clean_publish_markdown("见 $\\textcircled{40}$ 处。")
+        assert "（40）" in out and "[^" not in out
+
+    def test_ref_inside_math_span_still_reverts(self):
+        # `[^1]` 的 `^1` 会被 R0 裸公式定界当上标，整段换成占位符；
+        # R14 必须在公式还原后补跑一次，否则留悬空引用（存量实测 3775 处）
+        out = clean_publish_markdown("设 $[^1]x$ 成立。")
+        assert "[^" not in out and "①" in out
+
+    def test_idempotent(self):
+        src = ("I. $\\textcircled{1}$内…\n\n【词解】\n\n[^2]恶寒：恶（wu，音悟），厌恶。\n\n"
+               "（见“参考书目” $\\textcircled{7}$，第211页）。\n")
+        once = clean_publish_markdown(src)
+        assert clean_publish_markdown(once) == once
