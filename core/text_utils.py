@@ -5,7 +5,7 @@
 v2 起（.zcode/plans/v2-refactor-final.md T10）：结构恢复（大纲抽取/标题提升/
 目录判定）已整体移入 core/generation/（LLM cascade + 质检门），本模块只保留
 无 LLM 依赖的基础件：words_to_markdown、inject_heading_anchors_and_toc、
-clean_publish_markdown（R1-R14）、is_toc_page_loose（宽松目录判定单点）、
+clean_publish_markdown（R1-R16）、is_toc_page_loose（宽松目录判定单点）、
 _merge_cross_page_paragraphs（跨页断句合并）。
 """
 
@@ -950,6 +950,27 @@ _LONE_PAGE_NUM_RE = re.compile(
 _CIRCLED_DIGITS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟"
 _FOOTNOTE_REF_RE = re.compile(r"\[\^(\d+)\]")
 _FOOTNOTE_DEF_RE = re.compile(r"(?m)^[\s\u3000]*\[\^(\d+)\]:")
+# R15 页眉页脚：跨页重复的书名/刊头/水印。
+# 判据（2026-12-10 存量 583 本实测）：4-40 字、非 Markdown 结构、出现次数 >
+# max(20, 行数×0.5%)、**中位间隔 ≥20 行**且 MAD/中位 ≤0.15。
+# 「中位间隔」把每 1-3 行重复一次的正文标签排除（`分析师：` gap=2、
+# `江苏社会科学` gap=3）；「间隔均匀」把按题型成簇出现的答案键排除
+# （`答案：C。` 658 次但 cv=0.7+）。实测命中 27 条 4609 行，全是书名/刊头/水印，
+# 零正文误伤；首现保留（多是真书名或章名）。
+_PAGE_HEADER_STRUCT_RE = re.compile(
+    r"^(?:[#>\-*|!<]|【|［|\[|[一二三四五六七八九十百]+[、.\u3000]"
+    r"|（[一二三四五六七八九十]+）|\([一二三四五六七八九十0-9]+\)"
+    r"|\d+[.、．]|[A-Z][.、])")
+# 装饰页码（`· 207 ·`，牛津法律理论词典 971 次）；`— 057 —` 已由 R8 处理
+_DECO_PAGE_NUM_RE = re.compile(r"^\s*[·•⋅—–-]\s*\d{1,4}\s*[·•⋅—–-]\s*$")
+# 行内连排页码：`以往·201·201·201·…`（同书 971 次，OCR 把页脚页码灌进正文）。
+# 连续 ≥3 个才动——单个 `·201·` 可能是正常的边注标记。
+_PAGE_NUM_RUN_RE = re.compile(r"(?:[·•⋅]+\s*\d{1,4}\s*){3,}[·•⋅]*")
+# R16 超长行重排。阈值取 2000 而非 500：500-2000 区间有 27918 行，抽样是
+# 学术书正常长段落（《1844年经济学哲学手稿》《知觉现象学》一段上千字），
+# 切开等于重排作者段落结构；>2000 只有 153 行、句号密度 80-1251，是 OCR 并段。
+_REFLOW_THRESHOLD = 2000
+_REFLOW_TARGET = 300
 # R9 伪链接：OCR 引注把「（见 p.159）」识别成 [text](p.159) 这类 markdown 链接，
 # 渲染成非法/死 URL（epubcheck RSC-020/RSC-007 实测）。去链接语法、保留文字。
 _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(([^)\n]{1,120})\)")
@@ -1315,6 +1336,111 @@ def revert_undefined_footnote_refs(md: str) -> str:
         md)
 
 
+def strip_repeated_page_headers(md: str) -> str:
+    """R15：删跨页重复的书名/刊头/水印行（保留首次出现）+ 装饰页码行。
+
+    只认「间隔均匀」的重复：真正的正文重复（答案键、字段标签）间隔杂乱，
+    会被 cv 阈值挡掉。整书行数 <500 时不做（单页清洗没有统计意义）。
+
+    注意：频次阈值随文档长度变化（0.5%），清洗变短后第二遍可能再删掉一批
+    页眉——方向永远是「多删页眉」，不会碰正文；实测 583 本只有 1 本在第二遍
+    触发（`PPT课件` 水印），第二遍后稳定。
+    """
+    if not md:
+        return md
+    md = _PAGE_NUM_RUN_RE.sub("", md)
+    lines = md.splitlines()
+    drop: set[int] = {
+        i for i, ln in enumerate(lines) if _DECO_PAGE_NUM_RE.match(ln.strip())}
+
+    total = sum(1 for ln in lines if ln.strip())
+    if total < 500:
+        return md if not drop else "\n".join(
+            ln for i, ln in enumerate(lines) if i not in drop)
+
+    threshold = max(20, int(total * 0.005))
+    positions: dict[str, list[int]] = {}
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if (4 <= len(s) <= 40
+                and not _PAGE_HEADER_STRUCT_RE.match(s)
+                and not _DECO_PAGE_NUM_RE.match(s)):
+            positions.setdefault(s, []).append(i)
+
+    for idx in positions.values():
+        if len(idx) <= threshold:
+            continue
+        gaps = [b - a for a, b in zip(idx, idx[1:])]
+        med = _median(gaps)
+        if med < 20:
+            continue
+        mad = _median([abs(g - med) for g in gaps])
+        if mad / med > 0.15:
+            continue
+        drop.update(idx[1:])          # 首现保留：多是真书名/章名
+
+    if not drop:
+        return md
+    return "\n".join(ln for i, ln in enumerate(lines) if i not in drop)
+
+
+def _split_sentences_by_target(text: str, target: int) -> list[str]:
+    """按句末标点切句，累积到 ≥target 字再落段（不是一句一段）。
+
+    单句超过 2000 字（OCR 把分号当逗号印、整段只有一个句号）时，
+    再按分号 `；/;` 细分，否则整段无法切开。
+    """
+    pieces = [p for p in re.split(r"(?<=[。！？!?])", text) if p]
+    expanded: list[str] = []
+    for piece in pieces:
+        if len(piece) > _REFLOW_THRESHOLD:
+            expanded.extend(q for q in re.split(r"(?<=[；;])", piece) if q)
+        else:
+            expanded.append(piece)
+
+    parts: list[str] = []
+    buf = ""
+    for piece in expanded:
+        buf += piece
+        if len(buf) >= target:
+            parts.append(buf)
+            buf = ""
+    if buf:
+        parts.append(buf)
+    return parts
+
+
+def reflow_long_paragraphs(md: str, *, threshold: int = _REFLOW_THRESHOLD,
+                           target: int = _REFLOW_TARGET) -> str:
+    """R16：把 OCR 并段的超长行按句号切回段落（存量最长 50764 字）。
+
+    只处理纯中文段落行：含表格管道 / 公式定界符 / Markdown 结构前缀的一律不动；
+    没有句末标点的（英文长段落）不动。切不动（单句就超长）也原样保留——幂等。
+    """
+    if not md:
+        return md
+    out: list[str] = []
+    changed = False
+    for line in md.splitlines():
+        s = line.strip()
+        if (len(s) <= threshold or "|" in s or "$" in s
+                or "\ue000" in s            # 公式已被占位符隔离，同样不动
+                or _PAGE_HEADER_STRUCT_RE.match(s)
+                or not re.search(r"[。！？!?]", s)):
+            out.append(line)
+            continue
+        parts = _split_sentences_by_target(s, target)
+        if len(parts) <= 1:
+            out.append(line)
+            continue
+        changed = True
+        for j, part in enumerate(parts):
+            if j:
+                out.append("")
+            out.append(part)
+    return "\n".join(out) if changed else md
+
+
 def clean_publish_markdown(md: str) -> str:
     """出版前清洗 OCR/MD 杂字。adapter 入库前 + 输出层兜底共用此函数。
 
@@ -1334,13 +1460,15 @@ def clean_publish_markdown(md: str) -> str:
       R7 删【接上页】/【接下页】
       R8 删孤立页码行
       R14 无定义的 [^N] 回退成印刷体圈码（`①`；有定义则保留为脚注引用）
+      R15 删跨页重复的书名/刊头/水印行 + 装饰页码（`· 207 ·`）
       R10 公式区间**外**的 LaTeX 残片清洗（解包会拼出新伪链接，故先于 R9）
       R0' 落定：R4/R10 去掉标签、展开 `^{x}` 后才暴露的公式补一次定界
       R9 伪链接去链接语法留文字（殿后兜 R10 的产物）
       R11 删控制字符
       R12 剥掉白名单外的裸尖括号残片（<d> <sein> 等 OCR 噪声）
       R13 删孤立空标题行（会渲染成空 <h1> 并劈开句子）
-      最后还原被保护的公式
+      R16 超长行（>2000 字）按句号切回段落（最后做，避免破坏表格/公式）
+      最后还原被保护的公式，R14 补跑一次
 
     幂等：多次调用结果一致（adapter 清一遍、输出层再清一遍不叠加副作用）。
     """
@@ -1416,6 +1544,9 @@ def clean_publish_markdown(md: str) -> str:
     # 放在 R10/R9 之前：`[^1]` 紧跟 `(...)` 时会被 R9 当伪链接，回退后就没这问题。
     s = revert_undefined_footnote_refs(s)
 
+    # R15 页眉页脚：跨页重复的书名/刊头/水印 + 装饰页码
+    s = strip_repeated_page_headers(s)
+
     # R10 LaTeX 残片：公式已在入口被隔离，这里只清「确认不是公式」的区间外残片
     s = _strip_latex_residue(s)
 
@@ -1444,6 +1575,9 @@ def clean_publish_markdown(md: str) -> str:
     # 原本被劈开的句子得以还原；漏网的（行首/行尾）再单独删一次
     s = _EMPTY_HEADING_BLOCK_RE.sub("\n", s)
     s = _EMPTY_HEADING_LINE_RE.sub("", s)
+
+    # R16 超长行重排：放最后，表格/公式/结构行都已排除
+    s = reflow_long_paragraphs(s)
 
     # 收尾：压掉清洗产生的连续空行（>2 连续空行压成 2）
     s = re.sub(r"\n{3,}", "\n\n", s)

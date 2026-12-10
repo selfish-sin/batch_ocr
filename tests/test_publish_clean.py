@@ -214,3 +214,90 @@ class TestUndefinedFootnoteRefRevert:
                "（见“参考书目” $\\textcircled{7}$，第211页）。\n")
         once = clean_publish_markdown(src)
         assert clean_publish_markdown(once) == once
+
+
+class TestRepeatedPageHeaders:
+    """R15：只删「间隔均匀」的跨页重复行，正文里的重复标签一律保留。"""
+
+    @staticmethod
+    def _book(header: str, blocks: int = 25, body: int = 40) -> str:
+        one = header + "\n\n" + "\n".join(f"正文段落{i}。" for i in range(body)) + "\n\n"
+        return one * blocks + "结尾段落。\n"
+
+    def test_uniform_running_header_kept_once(self):
+        out = clean_publish_markdown(self._book("某某书的完整书名"))
+        assert out.count("某某书的完整书名") == 1
+        assert out.count("正文段落0。") == 1
+
+    def test_clustered_answer_key_kept(self):
+        # 答案键按题型成簇出现，间隔杂乱 → 不能当页眉删
+        md = ("题目\n\n答案：C。\n\n" + "\n".join(f"解析{i}。" for i in range(10)) + "\n\n") * 30
+        out = clean_publish_markdown(md)
+        assert out.count("答案：C。") == 30
+
+    def test_short_gap_label_kept(self):
+        # 对话体「分析师：」每 2 行一次，不是页眉
+        md = ("分析师：\n\n受访者说了很长的一段话内容。\n\n" * 300)
+        out = clean_publish_markdown(md)
+        assert out.count("分析师：") == 300
+
+    def test_structural_heading_kept(self):
+        # 【诊断】这类字段标题重复上百次是教材结构，不能删
+        md = ("【诊断】\n\n" + "\n".join(f"正文{i}。" for i in range(30)) + "\n\n") * 30
+        out = clean_publish_markdown(md)
+        assert out.count("【诊断】") == 30
+
+    def test_decorative_page_number_removed(self):
+        out = clean_publish_markdown("正文。\n\n· 207 ·\n\n后文。\n")
+        assert "· 207 ·" not in out
+        assert "正文。" in out and "后文。" in out
+
+    def test_inline_page_number_run_removed(self):
+        # 牛津法律理论词典：OCR 把页脚页码灌进正文，`以往·201·201·…·201·后文`
+        out = clean_publish_markdown("正文以往" + "·201·" * 20 + "后文结束。")
+        assert "·201·" not in out
+        assert "正文以往后文结束。" in out
+
+    def test_short_document_untouched(self):
+        md = "某某书的完整书名\n\n正文一。\n\n某某书的完整书名\n\n正文二。\n"
+        out = clean_publish_markdown(md)
+        assert out.count("某某书的完整书名") == 2
+
+
+class TestReflowLongParagraphs:
+    """R16：>2000 字的 OCR 并段行按句号切回段落，表格/公式/英文段不动。"""
+
+    @staticmethod
+    def _long_line(sentences: int = 200) -> str:
+        return "".join(f"这是第{i}个句子内容。" for i in range(sentences))
+
+    def test_long_line_split_into_paragraphs(self):
+        out = clean_publish_markdown(self._long_line())
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        assert len(lines) > 1
+        assert max(len(ln) for ln in lines) < 2000
+        assert "这是第0个句子内容。" in out and "这是第199个句子内容。" in out
+
+    def test_table_line_untouched(self):
+        row = "| " + " | ".join(["单元格"] * 600) + " |"
+        out = clean_publish_markdown(row)
+        assert out.strip().count("\n") == 0
+
+    def test_formula_line_untouched(self):
+        line = "$x_1$ " + self._long_line()
+        out = clean_publish_markdown(line)
+        assert out.strip().count("\n") == 0
+
+    def test_english_long_paragraph_untouched(self):
+        line = "This is a long English paragraph " * 200
+        out = clean_publish_markdown(line)
+        assert out.strip().count("\n") == 0
+
+    def test_single_giant_sentence_untouched(self):
+        line = "无标点" * 2000
+        out = clean_publish_markdown(line)
+        assert out.strip() == line
+
+    def test_idempotent(self):
+        once = clean_publish_markdown(self._long_line())
+        assert clean_publish_markdown(once) == once
