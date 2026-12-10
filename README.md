@@ -1,13 +1,15 @@
 # batch_ocr
 
-把扫描件 / 可复制 PDF、图片批量转成 **Markdown / EPUB / TXT** 的单机 Windows 工具。
+把扫描件 / 可复制 PDF、图片批量转成 **Markdown / TXT** 的单机 Windows 工具。
 个人自用，不对外分发；功能状态与已知坑点以 [`CONTEXT.md`](./CONTEXT.md) 为准。
+EPUB 生成已于 2026-12-10 下线，改由外部 agent 基于 MD 制作精排版（MD 体例契约见
+[`docs/md-generation-paradigm.md`](./docs/md-generation-paradigm.md)）。
 
 ## 现在的流程
 
 ```text
 输入 → scanner → SQLite → 文本识别（MinerU 云主引擎，失败页回落本地链）
-                        → 文档生成（六阶段管线）→ output/books/{markdown,epub,txt}
+                        → 文档生成（六阶段管线）→ output/books/{markdown,txt}
 ```
 
 只有两段：`recognize`（文本识别）+ `output`（文档生成）。
@@ -22,8 +24,9 @@ AI 校订、翻译、术语表是 2026-07 的规划，**没有实现**，别按�
 - 兜底链：`xiaomi-ocr` → `rapid-ocr`（本地，免 Key；PaddleOCR 已于 2026-12-01 下线）。
 - 结构恢复：三层 LLM（`model_cards.json → struct_cards.layers`），只影响章节划分；
   不配也能出书，会标「需复核」。
-- 交付硬线：epubcheck 0 错 0 警、字数守恒 ≥95%、结构有依据、识别完整。
-  四条全绿才算 pass，否则标「需复核」但照常出书（失败页以引用块标注）。
+- 交付硬线：字数守恒 ≥95%、结构有依据、识别完整。
+  三条全绿才算 pass，否则标「需复核」但照常出书（失败页以引用块标注）。
+  内容质量分（`content_quality.tier`）只进报告，不参与交付判定。
 
 ## 启动
 
@@ -32,7 +35,7 @@ AI 校订、翻译、术语表是 2026-07 的规划，**没有实现**，别按�
 双击 start.vbs
 
 # CLI
-python main.py --input ./pdfs --output ./output --formats md,epub,txt
+python main.py --input ./pdfs --output ./output --formats md,txt
 ```
 
 GUI 用 `venv\Scripts\pythonw.exe`；CLI / 测试用 PATH 上的 `python`
@@ -48,7 +51,7 @@ GUI 用 `venv\Scripts\pythonw.exe`；CLI / 测试用 PATH 上的 `python`
 | GUI「模型」页 | 上面两处的可视化编辑；开始处理时会把当前选中的卡片显式传给子进程 |
 
 现行真正要用的 Key：`MINERU_API_KEY`（主引擎）、`SENSENOVA_API_KEY` /
-`STRUCT_LLM_*`（结构层与可选 AI 封面）。GLM / DeepSeek / Qwen-MT 是退役或规划项。
+`STRUCT_LLM_*`（结构层）。GLM / DeepSeek / Qwen-MT 是退役或规划项。
 
 **MinerU 多 Key 轮换**（2026-11-25）：`.env` 里写 `MINERU_API_KEYS=key1,key2,key3`（逗号分隔，
 `MINERU_API_KEY` 仍作兼容的第一把）。只在**鉴权失败 / 额度耗尽**（key 级故障）时自动换下一把；
@@ -66,7 +69,7 @@ MinerU，它们不参与决策，切回 `xiaomi-ocr` 等逐页卡即启用。**�
 | `--input/-i` | 文件或目录（必需；多路径用 `\|` 分隔，Windows 文件名允许分号故不用分号） |
 | `--output/-o` | 产物根目录（默认 `./output`） |
 | `--stages` | `recognize,output`（默认）；只想重新出书用 `output` |
-| `--formats` | `md` / `epub` / `txt` 任意组合（CLI 默认 `md`；GUI 默认三个都勾） |
+| `--formats` | `md` / `txt` 任意组合（CLI 默认 `md`；GUI 默认两个都勾） |
 | `--ocr-card` | 本次运行用的卡片 id（如 `mineru-ocr`、`xiaomi-ocr`） |
 | `--force-ocr` | 强制硬识别，跳过可复制文本层 |
 | `--force` | 忽略缓存 |
@@ -77,9 +80,8 @@ MinerU，它们不参与决策，切回 `xiaomi-ocr` 等逐页卡即启用。**�
 ```text
 output/
 ├── books/markdown/{name}.md      # 成品（同目录 images/ 是它引用的图，别单独移走）
-├── books/epub/{name}.epub        # 含自动封面
 ├── books/txt/{name}.txt
-├── assets/{images,covers,fonts}/ # 共享图库、封面缓存、字体
+├── assets/images/                # 共享图库（内容哈希命名）
 ├── batch_ocr.db                  # 状态库，不可删
 ├── logs/ usage/ structure_cache/ .output-ownership/
 └── quality_audit/                # 体检报告 books_audit.txt / .json

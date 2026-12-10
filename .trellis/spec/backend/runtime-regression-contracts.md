@@ -25,7 +25,7 @@
 - 重新进入识别或实际修复页时，output 标 pending；纯识别缓存命中保留已有 output 状态。即使只运行 recognize，下次 output 也必须生成新内容。
 - 使用 `Database` 写接口；不直接修改生产 DB 来验证这些规则。
 - CLI/GUI 的命名与发布共用 `core.output_identity.output_target`。普通名称被占用时追加规范化来源路径摘要；跨批次重跑保持同一名字。无归属旧成品不认作缓存、不覆盖。
-- 输出目录 `.output-ownership/index.json` 为归属索引；同来源生成使用 OS 文件锁，索引分配/发布使用目录锁。EPUB 先在临时目录生成，所选格式全部产出才发布；成品逐个原子替换，摘要索引最后更新。失败或中断后摘要不一致必重新生成。
+- 输出目录 `.output-ownership/index.json` 为归属索引；同来源生成使用 OS 文件锁，索引分配/发布使用目录锁。生成先落 staging 临时目录，所选格式全部产出才发布；成品逐个原子替换，摘要索引最后更新。失败或中断后摘要不一致必重新生成。
 
 ## 4. Validation & Error Matrix
 

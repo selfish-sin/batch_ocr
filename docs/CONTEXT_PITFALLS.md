@@ -1,6 +1,8 @@
 # OCR 与流水线坑点清单
 
 > 何时读：修改 OCR 路由、云端适配器、识别回退、质量门、文档生成或交付时；编号供 CONTEXT.md、测试和代码注释交叉引用。
+>
+> **2026-12-10 EPUB 下线说明**：坑点 5/6/10/30/38/46/47/53/83/86 等条目里关于 `epub_generator`/`epub_validator`/`cover`/epubcheck 的对策属于**历史记录**——这些模块已删除，交付门改为三绿（守恒/结构/识别）。其中清洗层（R3/R4/R12/R3.5 等）与公式隔离、图片引用收口、元数据抽取的教训仍然有效，读的时候只看这些仍然存活的部分；EPUB 渲染/校验/封面的具体做法仅作历史参考。
 
 ## 坑点表（都有回归用例锁定，改相关代码前先看测试）
 
@@ -130,7 +132,7 @@
 | 73 | **自动分发卡把计费/切块口径带错（2026-11-26 复核发现）** | `_document_ocr_pages` / `run_workflow` 原先用 `engine.engine_id` 与 `"paddle-cloud" in primary_id` 判计费与切块。auto 的 `engine_id` 是 `auto` → Paddle 的按页计费被讲成 MinerU 按份、100 页/块讲成 190，续跑提示、批次预览、额度说明全错（不报错，只是数字错）。现统一读 `active_engine_id` / `billing` / `chunk_pages`（`AutoDispatchEngine` 代理**首选后端**），日志/事件/状态行用 `res["engine"]`（`_used_tag`）。**教训：新增「不直接干活的编排/代理引擎」后，凡是靠 `engine_id` / `client` 判口径的代码都要复查一遍**——它们会静默落进 else 分支。顺带修掉既有 bug：paddle-cloud 走文档级时成功日志与 `ocr_degraded` 事件一直写死 `mineru`。 |
 | 74 | **书级分派池里放逐页卡 = 把整批钉在一个超时上（2026-11-26 实测：40 分钟零产出）** | 现象：`--auto-lanes 4` 把 4 本书分给 `xf-ocr / siliconflow-ocr / xiaomi-ocr / mineru-ocr`，40 分钟数据库零新增（3 次 90 秒快照全为 0），GUI 上像「只有 mineru 在跑」。py-spy 抓到两个线程停在 `SSLSocket.read`（`XFOCREngine.ocr_image` / `OpenAICompatOCREngine.ocr_image`）：请求已发出、服务端不回包，每页要等满 `request_timeout` 才失败。逐页卡进池的代价被 `_AUTO_SPEED_WEIGHT` 严重低估（当时写 2.5~3.0），且逐页引擎没有「整本放弃」的概念——一本 1070 页按 180s×3 次重试算要按天跑。修法：① 池只放文档级云端（`AUTO_POOL_ORDER` 只剩 `paddle-cloud → mineru-ocr`），逐页卡要进来必须改 config `lane_order`，权重按真实速度（现 5~6）；② 逐页云端单页超时收到 60s；③ 判「整批卡住」只看数据库页数增量与 py-spy 栈，**不要只看批次日志**——那本书的日志停在「mineru 云端解析开始」会让人误以为云端在干活（实际是文档级解析期间不落页，且其他 lane 的日志被静默）。★另：2026-12-01 晚已收口：`auto_dispatch.lane_order` 是 GUI、`--auto-lanes` 分派池与 auto 卡内部候选的**唯一生效源**；`document_order` 仅旧配置兼容，改 GUI 分发池会同时影响两者（坑点 90）。 |
 
-四绿 = pass：① epubcheck 0错0警 ② 守恒 ≥95% ③ structure_mode 有依据 ④ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。回归通过线（108 本）：epubcheck ≥106、结构 ≥104、守恒 ≥106、交付 ≥100。
+三绿 = pass（2026-12-10 起）：① 守恒 ≥95% ② structure_mode 有依据 ③ 识别完整（report.recognition 的 pending/error 均为 0——正文含「⚠️ 识别失败」块的不算成品；缺 recognition 键按 0 处理兼容裸报告）。任一不达标 = review（前端日志标红 + 需复核原因）。epubcheck 门已随 EPUB 下线移除（第①项原为「epubcheck 0错0警」）。回归通过线（108 本）：结构 ≥104、守恒 ≥106、交付 ≥100；`content_quality.tier` 只做分布统计、不设硬线。
 
 配套防线（假成品）：v2 无章可交（全页空白/被排除，report.chapters 空）时 render 只剩书名标题行——run_output 与 GUI「从缓存重输出」都拒写空壳并标 output error，不落 done。
 

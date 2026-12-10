@@ -152,31 +152,33 @@ python main.py --help
 
 > 依据 `research/md-format-redesign.md`。放在删除之后，因为阶段 A 验证要求"仅删除时 MD 逐字节一致"。
 
-- [ ] **front matter**：新增生成逻辑，数据源 `title_info` / `metadata` / `len(page_blocks)` / `len(chapters)` / `OUTPUT_RULES_VERSION`；抽不到写**空字符串**不写 `null`；YAML 手写序列化（值含 `:`/`"`/换行加引号），不引入 PyYAML。
-- [ ] **稳定章节 ID**：`ch-{i:03d}` / 章内 `ch-{i:03d}-{j:03d}`，替代中文 slug。
-- [ ] **页码锚点**：改 `_slice_md`（`assemble.py:185`）在每页首行前插 `<!-- page:{page_num} -->`。
-- [ ] **主 TOC 改为结构化生成**：由 `assembled["chapters"]` 直接生成，**不再扫描文本**；标题 `## 书签` → `## 目录`；加 `<!-- toc:begin -->`/`<!-- toc:end -->` 边界注释 + 显式序号。
-- [ ] **章内小节**：扫描逻辑限定章内（依赖 S1 已修的 4 个缺陷）。
-- [ ] **TOC 自检**：每条链接必须有对应 `<a id>`，不通过则不输出 TOC 段。
-- [ ] **语义约定**：图片 alt 必须非空；表格带表题行；脚注 `[^N]` + 章末定义。
-- [ ] **派生适配**：`strip_markdown` 跳过 front matter 与 HTML 注释；`pdf_generator.py` 书签改从结构化 chapters 取。
-- [ ] 补单测：front matter 合法性、TOC 条目数 == `<a id>` 数、孤儿锚点 = 0、页码覆盖范围、TXT 首行不是 `---`。
+- [x] **front matter**：`render.render_front_matter`，数据源 `title_info` / `metadata` / `len(page_blocks)` / `len(chapters)` / `OUTPUT_RULES_VERSION`；抽不到写**空字符串**不写 `null`；YAML 手写序列化（`\` `"` 换行转义），不引入 PyYAML。
+- [x] **稳定章节 ID**：`ch-{i:03d}` / 章内 `ch-{i:03d}-{j:03d}`，替代中文 slug（`heading_slug` 删除）。
+- [x] **页码锚点**：`assemble._with_page_marker` 在每页首行前插 `<!-- page:{page_num} -->`；`_content_chars`/`_PAGE_MARKER_RE` 把锚点字符剔除出守恒口径。
+- [x] **主 TOC 改为结构化生成**：由 `assembled["chapters"]` 直接生成，**不再扫描文本**；标题 `## 目录`；`<!-- toc:begin -->`/`<!-- toc:end -->` 边界注释 + 显式序号 + 4 空格缩进。
+- [x] **章内小节**：`anchor_chapter_sections(md, chapter_id)` 只扫章内，同名不去重（ID 天然唯一）。
+- [x] **TOC 自检**：`_toc_self_check` 每条链接必须有对应 `<a id>`，不通过则整段目录不输出（只留空边界注释）。
+- [ ] **语义约定（未做，转契约）**：图片 alt 非空 / 表格表题行 / 脚注 `[^N]` + 章末定义 —— 前两项现状由源数据决定（alt 来自图注/文件名），第三项的「章末定义提取」经测量否决（R14/R17 已取消），现只保证「无定义脚注回退圈码」。均写入 `docs/md-generation-paradigm.md` 作为对上游数据的约束，不在渲染层强制。
+- [x] **派生适配**：`strip_markdown` 跳过 front matter（`strip_front_matter`）与 HTML 注释。`pdf_generator.py` 无任何调用方（历史遗留），未动。
+- [x] 补单测：`TestStructuredToc` 7 例（front matter `yaml.safe_load` 合法、500 上限、每条链接有锚点、TXT 首行不是 `---` 等）。
+
+**实测（2026-12-10）**：全量 `pytest` 1314 passed；真实书《图表解中医备考丛书 中医内科学》重出：front matter 出版社/年份/ISBN 抽取正确、`author: ""`；3 章 + 1 小节；345 个页锚点、4 个 `ch-*` 锚点、4 条目录链接；守恒比 1.0019；overall pass。TXT 首行 `前言`，无 `---`/`<!--`。
 
 验证：
 ```bash
 python -m pytest tests/test_publish_clean.py tests/generation/ tests/test_output_identity.py -q
 python -m pytest -q -x
-# 抽 1 本重出到临时目录，人工核对 front matter / TOC / 页码锚点
 ```
-回滚点：本片单独 commit。
+回滚点：commit `fa22322`。
 
 ## S10 测试清理 + 文档回写 + 阶段 B 验收
 
-- [ ] 删 `tests/test_epub_generator.py`、`tests/generation/test_cover.py` EPUB 用例、`test_render_report.py::TestPackEpub`、`test_metadata.py::OpfMetadataTests` 等。
-- [ ] **把 `CleanTests` 中仍适用 MD 的清洗断言迁到 `test_publish_clean.py`**（不丢覆盖）。
-- [ ] 删根目录 `test_semantic.py` 或迁移其断言。
-- [ ] 更新 README / CONTEXT.md / `docs/CONTEXT_PITFALLS.md` / `docs/RESTORE.md` / `.trellis/spec/backend/runtime-regression-contracts.md`。
-- [ ] 新增 `docs/md-generation-paradigm.md`：R1-R16 顺序与幂等约束、front matter 字段契约、agent → EPUB3 映射表。
+- [x] 删 `tests/test_epub_generator.py`、`tests/generation/test_cover.py`、根 `test_semantic.py`；`test_render_report.py::TestPackEpub`、`test_metadata.py::OpfMetadataTests` 删除。
+- [x] **把 `CleanTests` 中仍适用 MD 的清洗断言迁到 `tests/test_publish_clean.py`**（23 passed，不丢覆盖）。
+- [x] 更新 README / CONTEXT.md / `docs/CONTEXT_PITFALLS.md`（交付门改三绿 + EPUB 历史条目说明）/ `docs/RESTORE.md`（删 epubcheck/Java/字体行）/ `.trellis/spec/backend/runtime-regression-contracts.md`（staging 表述去 EPUB）。`docs/CONTEXT_STATUS_HISTORY.md`、`docs/quality-audit-2026-10-07.md` 是历史快照，不改写。
+- [x] 新增 `docs/md-generation-paradigm.md`：R1-R16 顺序与幂等约束、front matter 字段契约、agent → EPUB3 映射表。
+- [x] 附带修：`scripts/health_report.py` 的 venv 依赖清单去掉已删依赖 `markdown`（否则体检误报缺依赖）。
+- 遗留：`docs/architecture.json` / `docs/batch_ocr-architecture.html` 是 archify 预渲染快照（12-08），仍画着 EPUB 节点，未重新生成——不影响运行与契约，下次用 archify 时一并重出。
 
 **阶段 B 验证（体例 + 质量效果）**：
 ```bash
@@ -203,8 +205,8 @@ print('sha256:', hashlib.sha256(''.join(f+str(os.path.getmtime(f)) for f in file
 PY
 # 4. 版本已递增
 grep -n "OUTPUT_RULES_VERSION = " core/output_identity.py
-# 5. TOC 幂等
-python -c "from core.text_utils import inject_heading_anchors_and_toc as f; a,_=f('## A\n\nx\n'); b,_=f(a); print('IDEMPOTENT:', a.strip()==b.strip())"
+# 5. 清洗幂等
+python -c "from core.text_utils import clean_publish_markdown as f; a=f('# A\n\nx\n'); b=f(a); print('IDEMPOTENT:', a.strip()==b.strip())"
 # 6. 体例自检（新生成样书）
 python - <<'PY'
 import re

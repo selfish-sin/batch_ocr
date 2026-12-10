@@ -1,0 +1,140 @@
+# MD 生成体例（agent 可消费的中间表示）
+
+> 2026-12-10 起，EPUB 生成已从本项目下线，改由外部 agent 基于 MD 制作精排版。
+> 本文件是 MD 的**格式契约**：人类可直接阅读，agent 可稳定解析并映射到 EPUB3。
+> 实现：`core/generation/render.py`、`core/generation/assemble.py`、`core/text_utils.py`。
+> 存量 583 本旧成品**不重出**，新体例只对新生成/主动重输出的书生效。
+
+## 一、文件骨架
+
+```markdown
+---
+title: "内科学"
+author: "潘涛，戴爱国 主编"
+contributor: ""
+publisher: "中国中医药出版社"
+year: "2021"
+isbn: "978-7-5132-6789-2"
+language: "zh-CN"
+pages: 407
+chapters: 24
+generator: "batch_ocr"
+rules_version: 8
+---
+
+## 目录
+
+<!-- toc:begin -->
+1. [前言](#ch-000)
+2. [第一篇 绪论](#ch-001)
+    1. [第一章 呼吸系统](#ch-001-001)
+3. [第二篇 循环系统](#ch-002)
+<!-- toc:end -->
+
+---
+
+<a id="ch-000"></a>
+## 前言
+
+<!-- page:1 -->
+正文段落……
+
+<!-- page:2 -->
+继续正文……
+
+<a id="ch-001"></a>
+# 第一篇 绪论
+
+<!-- page:18 -->
+……
+```
+
+## 二、front matter 字段契约
+
+| 字段 | 类型 | 来源 | 说明 |
+|---|---|---|---|
+| `title` | string | 书名归一（LLM + 规则） | 与输出文件名无关（文件名按源文件，归属稳定） |
+| `author` | string | 版权页 / LLM | 抽不到写 `""`，**不写 `null`** |
+| `contributor` | string | 版权页译者 | 同上 |
+| `publisher` / `year` / `isbn` | string | 版权页前 5 页 | 抽不到写 `""`，绝不猜 |
+| `language` | string | 固定 `zh-CN` | |
+| `pages` | int | 页块数 | |
+| `chapters` | int | 结构化章数 | |
+| `generator` | string | 固定 `batch_ocr` | |
+| `rules_version` | int | `OUTPUT_RULES_VERSION` | 清洗/渲染规则版本；变化即缓存失效 |
+
+序列化约束（`render_front_matter`）：字符串一律双引号并转义 `\` `"` 与换行；整数裸写；
+字段顺序固定为表中顺序。**不引入 PyYAML 依赖**，手写序列化，`yaml.safe_load` 可解析（有单测）。
+
+## 三、章节与锚点
+
+- 章 ID：`ch-{i:03d}`（按 `assembled["chapters"]` 顺序，i 从 0 起），锚点写作
+  `<a id="ch-000"></a>`，紧邻其后的章标题行。
+- 章内小节 ID：`ch-{i:03d}-{j:03d}`（j 从 1 起，按出现顺序）。同名小节不去重，各得唯一 ID。
+- 标题层级：`#`/`##`/`###` 由结构层 `level` 映射；前言/整本一章用 `##`。
+  正文里被识别为「正文句/页码噪声/目录头」的行保持原样，不加锚点、不进目录。
+- 页码锚点：`<!-- page:N -->` 插在每页正文之前（N = PDF 页码）。生成时渲染器忽略，
+  供 agent 生成 page-list / 校对定位；字数守恒已剔除锚点字符，不影响交付判定。
+
+## 四、目录
+
+- 位置固定：front matter 之后、正文之前；标题固定 `## 目录`。
+- 边界注释 `<!-- toc:begin -->` / `<!-- toc:end -->` 包住条目，整体提取或替换不靠猜缩进。
+- 条目格式：`{缩进}{序号}. [{标题}](#{锚点ID})`，缩进 4 空格/层，序号按层重新计数。
+- **由结构化 chapters + 章内小节直接生成**，不扫描全文；因此：
+  - 每条链接必有对应 `<a id>`（自检不过则整段目录不输出，只留空边界注释）；
+  - 目录显示名与正文标题逐字一致（不做「升级书名」改写）；
+  - 同名标题各得唯一 ID，不再出现孤儿锚点。
+- 条目上限 500：超出只截目录列表并附一行 `> 目录条目过多…` 提示，正文锚点照旧全加。
+
+## 五、语义元素 → EPUB3 映射
+
+| Markdown | EPUB3 |
+|---|---|
+| `#` / `##` / `###` | `<h1>`/`<h2>`/`<h3>` + nav 层级（按 `ch-*` 锚点） |
+| `[^N]` + 章末 `[^N]:` | `epub:type="noteref"` + `<aside epub:type="footnote">` |
+| `![alt](images/x.jpg)` | `<img>` + manifest；**alt 必须非空**（本项目的 alt 来自图注/文件名） |
+| `\| a \| b \|` 表格 | `<table>` + `<caption>`（表题行紧随表格上方） |
+| `> 引用` | `<blockquote>` |
+| `$...$` / `$$...$$` | MathML（LaTeX 原文保留，转换失败降级原文） |
+| `<!-- page:N -->` | page-list / 校对定位（渲染时忽略） |
+| front matter | OPF `dc:title/creator/contributor/publisher/date/identifier/language` |
+
+## 六、清洗规则顺序与幂等约束
+
+`clean_publish_markdown` 是**唯一清洗出口**（每章一次；adapter 入库前与输出层各跑一遍，
+结果必须一致）。顺序不可随意调整：
+
+| 规则 | 内容 | 顺序约束 |
+|---|---|---|
+| R1 | 删源文件元数据 JSON/英文说明 | 最先 |
+| R6 | `$\textcircled{N}$` → `[^N]` | 早于公式隔离 |
+| R0 | 公式定界 + `hold_math_spans` 整段隔离 | 早于 R3/R4/R12 |
+| R0b | HTML 注释（`<!-- page/toc -->`）整段隔离 | 早于 R4/R12，收尾还原 |
+| R2 | 删来源链接行 | |
+| R3 | 删图片死链占位；自有 `images/<sha>` 先摘出再放回 | 早于 R4 |
+| R3.5/R3.6 | HTML 表格 / `<fcel>` 方言 → markdown 表格 | 早于 R4/R12 |
+| R4 | 去块级/内联 HTML 标签留内容 | |
+| R5/R7/R8 | 目录点引线、接页标记、孤立页码 | |
+| R14 | 无定义的 `[^N]` 回退印刷体圈码 | R9 之前 + 收尾补跑 |
+| R15 | 跨页重复页眉/刊头/水印/装饰页码 | |
+| R10 | 公式区间外的 LaTeX 残片 | |
+| R0' | 补定界（标签去掉后暴露的公式） | |
+| R9 | 伪链接去语法留文字 | R10 之后 |
+| R11/R12/R13 | 控制字符、裸尖括号、空标题 | |
+| R16 | >2000 字超长行按句切段 | 最后 |
+
+**幂等**：`clean_publish_markdown(clean_publish_markdown(x)) == clean_publish_markdown(x)`。
+新增规则必须补幂等用例；`OUTPUT_RULES_VERSION` 变更会进输出指纹，触发缓存失效。
+
+## 七、TXT 派生
+
+`strip_markdown` 先去文首 front matter（只认 `---` + `key: value` + `---`）与 HTML 注释，
+再去标题/链接/图片/强调语法。**TXT 首行不能是 `---`**，也不出现页码/目录注释。
+
+## 八、已知限制
+
+- 目录上限 500 条：金融学等书的结构层产出 1600+ 个碎片章，截断只是止血；
+  根因在结构层（章内 `##` 被当章切），未在渲染层合并。
+- 存量 583 本旧 MD 仍是「`## 书签` + 中文 slug」体例，不重出；新体例只影响新产物。
+- `core/pdf_generator.py` 是历史遗留的独立文本 PDF 生成器（无调用方），未随本次体例改造。

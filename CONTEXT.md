@@ -1,4 +1,5 @@
 # batch_ocr CONTEXT
+> 当前状态（2026-12-10·删 EPUB + MD 体例重构）：EPUB 生成整体下线（外包给其他 agent 基于 MD 做精排版），`core/epub_generator.py`/`epub_validator.py`/`generation/cover.py` 删除，CLI/GUI/脚本/依赖/打包触点同步清理；删除安全性用「三本书重出 MD/TXT 逐字节一致」验证（阶段 A）。MD 定位改为「人类可读 + agent 可消费」的中间表示：文首 YAML front matter、稳定章节 ID `ch-NNN`、页锚点 `<!-- page:N -->`、`## 目录` 由结构化 chapters 直接生成（`<!-- toc:begin/end -->`，不再扫全文），清洗规则到 R16，交付门维持三绿。存量 583 本不重出。全量 pytest 1314 passed。任务 `.trellis/tasks/12-10-remove-epub-md-paradigm/`，体例契约见 `docs/md-generation-paradigm.md`。
 > 当前状态（2026-12-09·云知声模型与限额口径修正）：卡片 `U2-OCR` 不再硬归一到 `u2-flash`——12-09 零额度探针证明 `u2-ocr` 建任务已开通（`100002 data not found` 只是探针 file_id 无效），而 `u2-flash` 撞 `403/100110 五小时上限` 且被 `_classify` 按 HTTP 403 误判 `auth_error` 永久判死、移出自动分发池。`normalize_model()` 收敛到官方 `u2-ocr`（显式模型保留）、`DEFAULT_MODEL=u2-ocr`、`100110→quota_error`（1800s 冷却）。日志/DB 实证：754 页书第一块 JSON 与 MD 均只有 78/100 页，`12–33` 整段云端未识别（两次提交一致），非本地页映射问题。1 页真实 PDF 用 u2-ocr 端到端 Success、JSON/MD 正文齐全。提交 `5ff00d1`。`config.yaml` 里用户手工移除的 `lane_order` 未动，是否恢复由用户决定。
 > 当前状态（2026-12-08·全链路质量治理第一轮）：结构层加锚点分散度质检（坏缓存读取时复核，不升 `OUTLINE_RULES_VERSION`）、丛书总目页识别、小节规则提升并排除页眉/篇标题；清洗层支持嵌套 JSON 配平删除、PDF 附件页剔除、`\u` 转义不判 LaTeX、CIP 作者/译者提取与 `dc:contributor`；复核开关改单源 fail-closed、卡片原子写、报告过滤同串/非法 reason/重复；DB 清 222 页（78 幻觉 + 144 附件页）。《胡塞尔 第4卷》《温病学》重出通过（epubcheck 0 错 0 警），全量 pytest 1333 passed。C4 其余坏缓存书（44 本）重出与 C3 脚注推进中。
 > 当前状态（2026-12-08·卡片接口协议统一）：把「这张卡怎么调」从 `gui._do_test_connection` 的 id 硬编码提成单一事实源 `core.engine_lanes.card_api_protocol()`（`orchestrator/local/doc_async/openai_chat/layout_parsing/unknown`，判不出返回 `unknown`、**不再兜底 layout_parsing**）。连接测试按协议分派：PaddleOCR-VL 改用 `GET /jobs/<假id>` 验鉴权（404+11001=通、401=Key 错），SoMark 改用 `POST /usage` 表单 `api_key`（200+code=0 带剩余页数），两者零解析额度；`auto-ocr` 只列池内各卡协议/适配器状态（顺带暴露 xf-ocr 是逐页引擎、启动时被静默丢弃）。判分卡：`core.ocr_judge.resolve_judge_mode()` 按模型能力决定 jev/generic（Hy4-flash 不支持 `minicpm_ocr_jev` 扩展，实测 generic 才拿到 prob_yes），`_set_card_model` 切换模型时同步写 `extra.mode` 并在卡片行显示协议。整页复核卡从已删除的 step-5 改回 TokenRhythm `mimo-v2.6-flash`（MiniMax 也 402）。体检新增「卡片协议自洽」组（协议可判定/有适配器/Key 可解析/决策卡 mode 自洽/不引用已删结构层）。全量 pytest 1298 passed。
@@ -11,13 +12,13 @@
 
 ## 一分钟速览
 
-批量 PDF/图片 OCR → Markdown / EPUB / TXT。正式流程：`recognize` + `output`。
+批量 PDF/图片 OCR → Markdown / TXT。正式流程：`recognize` + `output`。
 
 ```text
 输入 -> scanner -> Database
               -> OCREngineRouter（主引擎 → 本地逐页链 xiaomi→rapid → 云端文档级 mineru）
               -> run_output -> core/generation/pipeline（六阶段）
-              -> output/{markdown,epub,txt}/{name}.{md,epub,txt}
+              -> output/books/{markdown,txt}/{name}.{md,txt}
 ```
 
 GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出」（强杀全部子进程树）；桌面通知只发必须人工处理的事件（见坑点 18）。批处理干净完成后：导入栏自动清空（有失败/跳过则保留）、弹「批次完成」结算页（重新处理 / 一键重试未成功 / 打开输出目录，见坑点 21）；结算内容定格为 `settlement_snapshot` 快照，操作按钮行「完成记录」可随时重开（弹窗被关掉/挡住也不丢）；主界面「批次完成效果」区左=用户清单、右=批次完成结果（计数/交付判定/需复核明细/未成功/MinerU 剩余额度，实时刷新）；用户清单每行显示实时页级进度、头部计数按已完成/失败/跳过/剩余分开统计。窗口收托盘期间跑完的批次也会先恢复主窗口再弹结算页（2026-08-24 改，原收托盘不弹窗）。
@@ -99,7 +100,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 
 
 
-`pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, txt, epub, report}` 是唯一入口（main.py `run_output` / GUI 缓存重输出 `_reoutput_one` / `save_markdown_output` / `save_txt_output` / `save_epub_output` / `save_epub_from_text|file` 全部走它——重输出多格式选中时**只 generate 一次**，md/txt/epub 从单次结果落盘；2026-09-05 优化，原逐格式各跑一次整管线）。
+`pipeline.generate(output_dir, filename, pages, GenerateOptions, progress_cb) -> {md, txt, report}` 是唯一入口（main.py `run_output` / GUI 缓存重输出 `_reoutput_one` / `save_markdown_output` / `save_txt_output` 全部走它——重输出多格式选中时**只 generate 一次**，md/txt 从单次结果落盘；2026-09-05 优化，原逐格式各跑一次整管线）。
 
 ```
 db 页记录
@@ -111,16 +112,16 @@ db 页记录
                    → 严格 JSON → 【确定性质检门】→ 不过门带反馈重试 ≤2 → 仍不过降级
  → ⑤ assemble    锚点切章（校验与切章共用 match_title_in_pages）+ 字数守恒 ≥95%
  → ⑥ render      clean_publish_markdown 唯一出出口（R3.5 云端 HTML 表格 / R3.6 本地 <fcel> 方言 → markdown 表格）
-                  → 图片收口 resolve_own_image_refs：缺文件的引用两侧同删（MD 不留死链 / EPUB 不留 RSC-007）
-                  → MD(TOC) + TXT(纯文本) + EPUB3 → epubcheck 0错0警
-                  → 【硬交付线】三绿=pass 成品（守恒/结构/识别完整；epubcheck 已随 EPUB 下线移除）；不达标标「需复核」
+                  → 图片收口 resolve_own_image_refs：缺文件的引用整条删（MD 不留死链）
+                  → MD（front matter + 结构化目录 + ch-NNN/页锚点）+ TXT(纯文本)
+                  → 【硬交付线】三绿=pass 成品（守恒/结构/识别完整）；不达标标「需复核」
 ```
 
 - **结构模式**（report.structure_mode）：`llm`（质检门过）/ `no_chapters`（合法性核查过）/ `glm_headings`（降级，GLM ## 标题切）/ `single_chapter`（无任何结构，标「需复核」）。
 - **兜底链（永远出书）**：LLM 全败 → GLM 页标题切章 → 整本一章；识别未完成页 → 「⚠️ 识别失败（页 N）」引用块 + 事件 `recognition_incomplete`。
 - **结构分析可见性**（2026-12-05）：④ 开始即发 `[STATUS] step=结构分析`；每层发 `[EVENT] llm_layer`（start/ok/timeout/fail/skip）进前端日志，超时事件明确写「硬切下一层」；GUI 心跳 240s 后每 60s 续报，并显示当前阶段与模型（不再停在 240s）。
 - **缓存**：outline 缓存 key = `sha256(file_path + 每页(page_num, content_hash))`——re-OCR 后自动失效，纯重输出命中（二次零 LLM 调用，C2 有回归锁）。**降级结果也缓存**（2026-08-27）：条目带 degraded/degradation/gate_forced 字段，`polish.DEGRADED_CACHE_TTL_SEC`(6h) 内复用零 LLM、过期当 miss 给恢复后的 LLM 重试，正常条目永久有效（`outline_cache_usable` 单点判定；tests/generation/test_degraded_cache.py 锁三态）。
-- **成品归属**（10-07）：CLI/GUI 共用 `core.output_identity.output_target`，来源规范化路径持久分配书名；占名时追加稳定摘要后缀。同来源生成与元数据写入受 OS 文件锁保护；EPUB 先暂存、选中格式全产出才发布。`output/.output-ownership/index.json` 记录来源、页指纹和各格式 SHA-256；output=done、指纹与成品均匹配才缓存。无归属旧成品保留，首次重生成另取名。索引损坏显式失败。
+- **成品归属**（10-07）：CLI/GUI 共用 `core.output_identity.output_target`，来源规范化路径持久分配书名；占名时追加稳定摘要后缀。同来源生成与元数据写入受 OS 文件锁保护；生成先落 staging 临时目录，选中格式产出后才发布。`output/.output-ownership/index.json` 记录来源、页指纹和各格式 SHA-256；output=done、指纹与成品均匹配才缓存。无归属旧成品保留，首次重生成另取名。索引损坏显式失败。
 - **report dict** 不默认落盘，质量信息走前端日志（GUI `[EVENT]` 协议 + 标红）；CLI `--save-report` 可选落盘。
 
 - **操作纪律（11-24 事故后固化）**：① **失败即停手**——云端解析卡住超过 12 分钟就切本地链（xiaomi-ocr），不再往云端塞新任务；官方**没有取消端点**（DELETE 实测 405/404），超时的僵尸任务只能等服务端回收，堆积会形成正反馈。② **探针按需 + 预算**——平时零云端请求，只在判定卡住时探 1 次，两次间隔 ≥30 分钟、每天 ≤6 次；固定频率探测在服务端拥堵时是净负担。③ **切换按人工执行**——批次看门狗是**个人临时脚本，不纳入项目**（2026-11-25 从仓库移除）；需切链时手工重启批次（DB 里已识别页不重复花额度）。④ **判卡住只看批次日志**（最后一条「MinerU 云端解析开始」之后没有完成标记），不看 DB 的 processing 行（跨批次陈旧状态会误报）。⑤ **归因三步**：同一 key 成功过 ⇒ key 没问题；换 key 同为 pending ⇒ 服务端；再考虑账号 / 配额 / 网络。详见坑点 59/60/61 与 docs/mineru_incident_2026-11-24.md。
@@ -135,7 +136,7 @@ db 页记录
 
 ### 切章与守恒（core/generation/assemble.py）
 
-- 锚点切章：章条目经 `match_title_in_pages`（与校验共用）找首个命中行；两行拆分标题（「第一章」+「绪论」）拼接再匹配；未命中条目内容归前章，**不造占位章**；首锚点前 → 前言章；`back_matter_start_hint` 须 ≥60% 页位才可信 + `_is_back_matter`（epub_generator 保留）命中点起 → 附录章。
+- 锚点切章：章条目经 `match_title_in_pages`（与校验共用）找首个命中行；两行拆分标题（「第一章」+「绪论」）拼接再匹配；未命中条目内容归前章，**不造占位章**；首锚点前 → 前言章；`back_matter_start_hint` 须 ≥60% 页位才可信 + `_is_back_matter`（text_utils 保留）命中点起 → 附录章。
 - 切片语义：下一章锚点页的 [0,锚点行) 归前一章（锚点在行 0 时整页属下一章）。
 - 守恒口径：分母 = 非错误、非空白、非目录页（宽松 ∪ LLM toc_pages）、非图表占位页的字符数；<95% 先把被跳过页追加进相邻章重算 → 仍不足尾章收编 → 仍 <95% 标「需复核」但照常出书。
 - 无 outline：GLM 页 level≤2 标题切章（norm 去重）；再无 → 整本一章。
@@ -144,8 +145,8 @@ db 页记录
 
 ### output 目录布局（产物根 = CLI/GUI 的 `--output`）
 
-- 成品：`books/markdown/{name}.md`（同目录 `images/` 是它引用的图片副本，移走即缺图）、`books/epub/{name}.epub`（含自动封面）、`books/txt/{name}.txt`；旧布局 `{markdown,epub,txt}/` 首次调用 `output_target()` 时自动迁移（同名不覆盖）
-- 资产：`assets/images`（内容哈希共享库，md/epub 的图源）、`assets/covers`（自动封面缓存）
+- 成品：`books/markdown/{name}.md`（同目录 `images/` 是它引用的图片副本，移走即缺图）、`books/txt/{name}.txt`；旧布局 `{markdown,epub,txt}/` 首次调用 `output_target()` 时自动迁移（同名不覆盖；历史 epub 目录只保留不再产出）
+- 资产：`assets/images`（内容哈希共享库，MD 的图源）
 - 状态：`batch_ocr.db`(+wal/shm，GUI/CLI 共用，**动之前先退出程序**)、`structure_cache/`(LLM 大纲缓存)、`usage/`(用量记账)、`.output-ownership/`(归属索引 + 每源一个 lock，锁靠 msvcrt 字节锁、占位文件可清)
 - 人工：`_custom/`（`校对版/` `纯净版/` `cleaned/` 手工整理稿）、`quality_audit/`（审计留档，docs 引用）
 - 可删：`__pycache__`、`.output-ownership/*.lock` 中 ≥7 天未动的；禁删：`markdown/images`（md 的图）、`assets/images`（导出源）、`batch_ocr.db`
@@ -161,21 +162,19 @@ db 页记录
 | `core/generation/evidence.py` | 前40页证据收集 + is_toc_page_loose（导入自 text_utils） |
 | `core/generation/assemble.py` | 锚点切章 + 守恒 + delivery_verdict（硬交付线） |
 | `core/generation/polish.py` | 逐页规整 + outline 缓存（compute_cache_key/load/save） |
-| `core/generation/render.py` | render_markdown + render_txt + pack_epub + epubcheck 硬验收（render_txt 直出纯文本，不经 TOC/锚点）。pack_epub 内嵌图片到 OEBPS/Images 并逐个写 manifest、章内引用改写 `../Images/`；**images_dir 必须显式传入**（交付在 staging 临时目录里渲染，靠 output_dir 推路径必然落空，坑点 47） |
-| `core/generation/cover.py` | 自动封面 generate_cover/find_sibling_cover（v2：三模板 + 8 配色 + 底行字数章数 + AI 背景与降级；折行禁则/孤字救援/字体链/缓存；改封面样式、字体、AI 增强或排查「为什么没封面」时读） |
+| `core/generation/render.py` | **MD 体例唯一出口**（2026-12-10 S9）：`render_markdown` 写 YAML front matter + `## 目录`（由结构化 chapters 生成，`<!-- toc:begin/end -->`）+ `ch-NNN`/章内 `ch-NNN-MMM` 锚点，自检「每条目录链接都有锚点」不过则不输出目录；`render_txt` 直出纯文本（strip_markdown 去 front matter/注释）。改 MD 体例、目录、锚点、元数据字段时读，契约见 `docs/md-generation-paradigm.md` |
 | `core/generation/title.py` | 书名归一 clean_book_title/is_sane_title/resolve_book_title（改书名清洗规则、LLM 书名采信口径、排查「书名还是脏的」时读） |
-| `core/text_utils.py` | words_to_markdown / clean_publish_markdown（**R1-R13 唯一清洗出口**；R3.5 `html_table_to_markdown`、R3.6 `xiaomi_table_to_markdown`、R3.5b/c 云端裸路径与占位标记）；**公式定界与保护**（2026-11-29，坑点 86）：入口 `delimit_bare_latex`（`\(..\)`/`\[..\]` 归一、裸残片包 `$`、清 `latex` 标记）→ `hold_math_spans`/`release_math_spans` 占位隔离（`\ue000N\ue001`），R10 的 `_strip_latex_residue` 只处理区间外；改清洗规则/公式消失/公式被包错时读；**自有图片引用**（`images/<sha>`，坑点 46）：R3 先摘引用占位再放回、`own_image_names`/`rewrite_own_image_refs`/`resolve_own_image_refs`（按资产目录收口，MD 与 EPUB 共用一份口径）/ inject_heading_anchors_and_toc / strip_markdown（TXT 去语法，纯文本输出专用）/ is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
+| `core/text_utils.py` | words_to_markdown / clean_publish_markdown（**R1-R16 唯一清洗出口**；R0b 结构注释 `<!-- page/toc -->` 整段隔离；R3.5 `html_table_to_markdown`、R3.6 `xiaomi_table_to_markdown`、R3.5b/c 云端裸路径与占位标记；R14 无定义脚注回退圈码、R15 页眉页脚、R16 超长行重排）；**公式定界与保护**（2026-11-29，坑点 86）：入口 `delimit_bare_latex`（`\(..\)`/`\[..\]` 归一、裸残片包 `$`、清 `latex` 标记）→ `hold_math_spans`/`release_math_spans` 占位隔离（`\ue000N\ue001`），R10 的 `_strip_latex_residue` 只处理区间外；改清洗规则/公式消失/公式被包错时读；**自有图片引用**（`images/<sha>`，坑点 46）：R3 先摘引用占位再放回、`own_image_names`/`rewrite_own_image_refs`/`resolve_own_image_refs`（按资产目录收口）/ anchor_chapter_sections（章内小节锚点 ch-NNN-MMM）/ strip_markdown（TXT 去语法，含 front matter/注释）/ is_toc_page_loose / _merge_cross_page_paragraphs（旧结构规则已删） |
+| `docs/md-generation-paradigm.md` | **MD 体例契约**（2026-12-10）：front matter 字段、`ch-NNN` 章节 ID、`<!-- page:N -->`、`## 目录` 边界注释、R1-R16 顺序与幂等约束、agent → EPUB3 映射表。改 MD 格式、给外部 agent 做精排版、写转换器时读 |
 | `core/output_manager.py` | save_markdown_output + _collect_page_blocks（页面收集不变量） |
 | `core/page_integrity.py` | **页完整性校验单一出口**（2026-11-25）：`check_page_integrity` 只读检测漏页（缺行/越界/重复/乱序）、未归位（本次成功页没落成 done）、假成功（done 空正文）、残留失败标记（done 仍挂 ocr_failed）；main 识别收尾自动清标记并告警、输出前预检与 GUI 重输出护栏共用。改「漏页判定」「去标记」时读，配套 `tests/test_page_integrity.py` |
 | `core/account_gate.py` | **账号级上传闸门**（2026-11-26）：按「引擎+账号」的进程级 `BoundedSemaphore`，容量默认 1 = 同一账号任意时刻只有一个任务在飞（提交→轮询→下载全程占位，同线程可重入）。排查「为什么还在同时上传多个文件」「串行上传失效」时第一个读这里；配套 `tests/test_mineru_api.py::AccountGateTests/AccountSerializationTests`、坑点 77 |
 | `core/engine_lanes.py` | **文档级上传窗口 / 书级暂停 / lane 基元**（2026-11-26）：`DocumentWindow(account)` 提供 `book()` 书级独占与 `map()` 块级 barrier/sliding 并发（块并发被 `account_gate` 的在飞上限封顶、书原子）；`PauseController` 管 `.pause_signal` 书边界暂停；`OutputPool` 出书解耦且暴露线程安全 `pending`（改出书并发/排队展示时读）；`read_engine_manifest/resolve_card_for/group_files_by_card` 支撑按书选模型。**卡片接口协议单一事实源（2026-12-08）**：`card_api_protocol(card)` 返回 `orchestrator/local/doc_async/openai_chat/layout_parsing/unknown`（显式 `extra.api_protocol` → 内置 id → 引擎绑定 → URL 形态），`url_host()` 供主机判定；判定不出必须 `unknown`，**禁止兜底 layout_parsing**。改上传并发、暂停语义、按书选模型、加新引擎/新卡片协议时读，配套 `tests/test_engine_lanes.py`、`tests/test_card_protocol.py` |
-| `core/runtime_paths.py` | **冻结态/源码态路径单一出口**（2026-12-05）：`is_frozen()` / `resource_root()`（`_MEIPASS`：prompts、图标、epubcheck、默认模板）/ `writable_root()`（EXE 同目录：`.env`、config、model_cards、output、信号文件）/ `default_output_dir()` / `ensure_runtime_files()`（首次运行只复制默认模板，已存在文件绝不覆盖）。源码态两者都等于项目根，行为不变；改打包路径、排查「EXE 读不到 Key/配置」时读，配套 `tests/test_runtime_paths.py` |
+| `core/runtime_paths.py` | **冻结态/源码态路径单一出口**（2026-12-05）：`is_frozen()` / `resource_root()`（`_MEIPASS`：prompts、图标、默认模板）/ `writable_root()`（EXE 同目录：`.env`、config、model_cards、output、信号文件）/ `default_output_dir()` / `ensure_runtime_files()`（首次运行只复制默认模板，已存在文件绝不覆盖）。源码态两者都等于项目根，行为不变；改打包路径、排查「EXE 读不到 Key/配置」时读，配套 `tests/test_runtime_paths.py` |
 | `scripts/package_release.py` | **独立项目文件夹打包入口**（2026-12-05）：把开发版源码复制到 `D:\projects\安装包构建\BatchOCR-v2026.12.05\src`（排除 `.env`/`output`/`vendor`/`tests` 等），再在该副本内跑 PyInstaller，最后打顶层为 `BatchOCR-v2026.12.05\` 的 zip；开发版只读、不搬不删。改打包流程、重建 Release 资产时读 |
 | `core/auto_dispatch.py` + `main.py` | 自动云端分派、已提交任务状态和识别回退（改自动分发/云端重试时读；`auto_dispatch.lane_order` 为生效源、`document_order` 仅旧配置兼容；提交账本写入/收口/2.4 恢复：`_make_submission_sink` / `_finalize_submission_records` / `_recover_cloud_submissions`；坑点 75/76/90） |
 | `docs/CONTEXT_PITFALLS.md` | OCR 路由、云端提交、质量门和生成/交付的历史问题与回归约束（改这些路径前读） |
 | `core/output_identity.py` | OutputTarget/output_target：CLI/GUI 成品归属、命名、锁、暂存发布及指纹缓存（改同名输出、缓存/并发生成/重输出时读）。**改清洗/渲染规则必须 +1 `OUTPUT_RULES_VERSION`**（进指纹，否则规则修了已有书重输出仍报「已跳过」，见坑点 43）。★`_file_lock` 用 `_open_lock_handle` 打开锁文件，对 Windows 瞬时 EACCES 短重试（workers>1 并发出书必现，坑点 87） |
-| `core/epub_generator.py` | 渲染打包段：_chapter_to_xhtml / _build_opf / _build_nav / _extract_sections / _wrap_poetry / _annotate_semantic_blocks / _CSS / save_epub_output|from_text|from_file（v2 均走 pipeline）。**公式渲染**（2026-11-29，坑点 86）：markdown 之前 `hold_math_spans`、之后 `_math_to_mathml`（`latex2mathml` 转换 + `_repair_mathml_children` 修补 3.81 的非法子元素 + 裸 `&` 转义；失败降级 `span.math-raw`），`_build_opf` 按 `_md_has_math` 写 `properties="mathml"`；`_XhtmlBalancer._ALLOWED` 必须同时含 XHTML 与全部 MathML 元素 |
-| `core/epub_validator.py` | validate_epub：epubcheck 0错0警硬验收（ASCII 临时副本校验） |
 | `core/mineru_api.py` | MinerU 云客户端：ZIP→`_parse_zip_with_images`（图块落 `![](images/<sha>)`、只取被引用的图）、`_store_images`（按内容哈希落 `<out>/assets/images/`，共享库、认魔数拒坏图）；file-urls/batch 上传→轮询→ZIP→content_list 按页切分（≤200 页/块）；多块**并行**上传/轮询（`MinerUClient(max_concurrent)`，adapter 接线默认 2，2026-09-05——大书整本文档级不再串行叠加等待）。**公式取值口径**（2026-11-29，坑点 86）：`_NON_TEXT_KEYS` 剔除 `text_format`/`path`/`latex`/`equation` 等结构字段，`_walk_text` 遇 `latex` 字段输出 `$..$`、块级 equation 去 `$` 后再套 `$$`（防 `$$$`）；改 MinerU 解析/排查「公式没定界符或粘着 latex 字样」时读 |
 | `core/mineru_cloud_adapter.py` | MinerUCloudEngine：文档级引擎（document_level），usage 按文档一条（extra.batch_pages） |
 | `core/unisound_async_adapter.py` | **云知声异步文档解析**（2026-12-01；2026-12-03 修页映射；2026-12-09 改官方 model）：上传→建任务→轮询→按页回填；`normalize_base_url` 去尾段 `/v1`、`normalize_model` 把 U2-OCR 权益名归一为官方 `u2-ocr`（显式其他模型原样保留）、`_CODE_TO_TYPE` 含 `100110→quota_error`（5 小时上限走 1800s 冷却而非永久判死）、`endpoint_urls` 给 GUI 探针与适配器统一带 `/v1` 的 URL。**`pages_from_json()` 递归遍历 JSON 所有节点**：真实结果的 `page_number` 大量藏在 `content[i]` 内层（100 页只有 7 个顶层块），只遍历顶层会把 526 页解析成 82 页（坑点 93）；无页码节点继承祖先页码、同 id 段落去重。改云知声端点/模型/页映射或排查「云端 Success 但页少/100105/100301」时读，配套 `tests/test_unisound_async.py` |
@@ -203,11 +202,11 @@ db 页记录
 | `scripts/audit_books.py` | 存量成品离线体检：只读扫 `output/books/markdown/*.md`，输出 review/warn 两级可 grep 清单到 `output/quality_audit/`（排查「这本能信吗」、改重复/残留判据时读；配套 `tests/test_audit_books.py`）。**11-10 起 DB 只读富化**：需复核书标「源文件缺失」（识别未完成/重复类没源就修不了，18 本 ⚠️ 书只有 1 本源在盘）、报告末尾附「未完成书清单」（非 done 或有 pending/error 页，含源在盘标记，源缺失的排前面） |
 | `scripts/health_report.py` | **项目健康度自检**（11-18）：只读、默认零网络、报告脱敏落 `output/quality_audit/health_<stamp>.md`；七组检查（解释器/Key/配置死键/**卡片协议自洽**/引擎资产/GPU/数据）+ `--probe` 免费鉴权探活（MinerU `/api/v4/quota`、结构层与决策卡 `/models`，**不消耗解析额度**）；死键清单把坑点 36 编码成可执行检查。**卡片协议自洽（2026-12-08）**：`check_card_protocols` 逐卡查协议可判定/有适配器/Key 可解析（顶层→`extra.api_key_env`→内置映射 `_CARD_KEY_ENVS`），决策卡查 jev-generic 自洽、是否还引用已删除结构层；`--probe` 再核对卡片模型是否仍在端点 `/models` 清单。换机器恢复、排查「Key 为什么没用」、改体检判据时读，配套 `tests/test_health_report.py` |
 | `core/quality_scan.py` | **成品内容质量判据单一出口**（11-18）：`scan_markdown` / `classify` / `quality_tier`，交付侧（pipeline 写 `report["content_quality"]`，**不进 delivery_verdict**）与 `scripts/audit_books.py` 共用；改判据只改这里，配套 `tests/test_quality_scan.py` |
-| `core/generation/metadata.py` | **版权页元数据**（11-18）：前 5 页抽作者/出版社/年份/ISBN，抽不到留空绝不猜；接进 `_build_opf` 的 dc:publisher/dc:date（`OUTPUT_RULES_VERSION` 4→5）。改 EPUB 元数据时读，配套 `tests/test_metadata.py` |
+| `core/generation/metadata.py` | **版权页元数据**（11-18）：前 5 页抽作者/出版社/年份/ISBN，抽不到留空绝不猜；进 MD front matter 与 `report["metadata"]`（2026-12-10 起不再写 OPF）。改元数据抽取口径时读，配套 `tests/test_metadata.py` |
 | `core/prompts.py` + `prompts/` | **提示词资产**（11-18）：`xiaomi_ocr`（直接生成正文）与 `structure_system` 两组 v1；首行版本头 `<!-- version:N｜日期｜说明 -->`；加载失败抛 `PromptAssetError`，调用方降级兜底、体检报失败；`scripts/prompt_eval.py` 只做快照 diff（**不做效果评估**） |
-| `scripts/search_books.py` | **成品全文检索**（11-18）：FTS5 trigram，≥3 字走索引、2 字回退 LIKE，索引落 `output/.search/index.db`；本机 385 本/80145 段。另 `docs/RESTORE.md` 是换机恢复清单（vendor/epubcheck/字体/.env/output 均不在 git） |
+| `scripts/search_books.py` | **成品全文检索**（11-18）：FTS5 trigram，≥3 字走索引、2 字回退 LIKE，索引落 `output/.search/index.db`；本机 385 本/80145 段。另 `docs/RESTORE.md` 是换机恢复清单（vendor/.env/output 均不在 git） |
 | `scripts/latex_delim_backfill.py` | **存量 LaTeX 定界符回填**（2026-11-29，坑点 86）：零额度零 LLM，对 mineru 页调 `delimit_bare_latex` 补 `$..$` 并清 `latex` 标记，`ocr_text`/`ocr_md_text` 同值写；默认 dry-run，`--apply` 才写库（自动备份 `output/batch_ocr.backup_before_latex_backfill.db`）。改公式回填规则、排查「老书公式还是残骸」时读 |
-| `scripts/reoutput_books.py` | **存量成品从缓存重输出修复**（11-10）：选 audit 报告里重渲染可修的书 → 归档旧副本（可恢复搬移+MANIFEST）→ `main.run_output(force=True)` 重生成。零 OCR 额度零 LLM（源 PDF 不在盘也能跑，见坑点 56）。`--dry-run`（默认）只看计划；`--include-error` 带出 error 可恢复书；`--include-repeats` 带出重复块书（坑点 57 修复后）；`--formats` 默认 md,txt,epub。跑完必须重跑 audit_books 复验 |
+| `scripts/reoutput_books.py` | **存量成品从缓存重输出修复**（11-10）：选 audit 报告里重渲染可修的书 → 归档旧副本（可恢复搬移+MANIFEST）→ `main.run_output(force=True)` 重生成。零 OCR 额度零 LLM（源 PDF 不在盘也能跑，见坑点 56）。`--dry-run`（默认）只看计划；`--include-error` 带出 error 可恢复书；`--include-repeats` 带出重复块书（坑点 57 修复后）；`--formats` 默认 md,txt。跑完必须重跑 audit_books 复验 |
 | `scripts/verify.ps1` | 一条命令验收：F821 唯一阻断项 + venv 依赖 + 混合行尾 + pytest 全量，显式固定两套解释器；`-Quick` 跳过 pytest（改完代码跑它） |
 | `.gitattributes` + `.env.example` | 行尾口径（坑点 28）与现行 API Key 键名模板（换机器/重装时照着填，值只进 `.env`） |
 | `main.estimate_batch_plan` / `main.format_batch_preview` | 批次前预览的纯估算与**单一文案出口**（改份数口径、切块书目展示时读；配套 `tests/test_batch_preflight.py`） |
@@ -225,18 +224,17 @@ db 页记录
   - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。
 - **引擎路由配置**（`config.yaml`；**唯一读取/写入出口 `core/ocr_chains.py`**，GUI 在「模型配置 → 引擎链管理」四页签里改，CLI 与体检复用同一解析）：`ocr.engines.fallback_order` 控制救援链顺序（默认 `somark-ocr→xiaomi-ocr→rapid-ocr`，卡片 id；SoMark 是文档级前置替代、不进 router 逐页链；**残留的 `glm` 短键仍会归一化后按「未构建成功」跳过**，老配置不必手改）；`ocr.engines.xiaomi.{enabled,preheat}` 控制本地 Xiaomi-OCR-0（preheat=false 则批次开始不预热，按需拉起）；`ocr.circuit_breaker.{failure_threshold, cooldown_seconds, max_cooldown_seconds}` 控制熔断（默认 5 次 / 30s 起步，反复熔断冷却翻倍封顶 300s）；`ocr.document_fallback_wait_seconds`（默认 120s）控制主引擎冷却/熔断时等待恢复的上限；`ocr.auto_dispatch.lane_order` 控制**自动分发**的云端顺位（默认四家，GUI 可编辑；`document_order` / 卡片 `extra.document_order` 仅旧配置兼容）；`ocr.engines.mineru.{fallback,pending_abort_seconds,max_inflight}` 控制**文档级兜底链与账号串行**（顺位只剩 mineru；pending 超限直接抛 timeout 交下一档，0=关闭止损；`max_inflight` 默认 1 = 同一账号同时只跑一个上传任务）；`ocr.quality_gate.enabled`（默认 true）控制 OCR 质量门——任一引擎输出被 `assess_ocr_quality` 判乱码即转失败走兜底（**纯文本分支全引擎生效**，含 paddle/rapid 主引擎与兜底各层、MinerU 回填页；带图截断检测按 `_TRUNCATION_GATE_ENGINES`（glm/xiaomi/hunyuan）判定；坑点 23，可关）。`ocr.judge`（可选，缺键=关）：`enabled`（默认 false）/ `sample_rate`（0.05）/ `max_blocks_per_book`（20）只由代码读取，本任务未写进 config.yaml；开启后只抽查有 bbox 的逐页 OCR 成功块。MinerU 日额度多处可见（**2026-10-08 起按「份文件」口径，单点常量 `gui.MINERU_DAILY_FILE_CAP=5000`，聚合用 `Database.get_mineru_daily_files`（COUNT 当日 mineru 提交数）**）：GUI 用量页右上角「今日 MinerU：N / 5,000 份」（已用视角）+ 结算页/主界面批次完成面板「MinerU 今日剩余：N / 5,000 份」（剩余视角 `mineru_quota_text(remaining=True)`，2026-08-28 加）+ 运行日志里 run_workflow 开始时的 `[额度]` 行与完成后的资源消耗汇总行（用户口径：写日志+结果页展示即可，不做更多专属 UI）。★旧方法 `get_mineru_daily_pages`（SUM `extra.batch_pages` = 页数）保留但**不再用于额度展示**——它统计的是「这份文件多少页」，不是计费单位，据此展示会与后台严重不符。★`GET /api/v4/quota` 的 `user_left_quota: 0` 是**付费余额**、免费用户恒为 0，**不能用来判断 MinerU 能否使用**。
-- **默认输出格式**（gui.py 主界面与重输出面板的 `out_*_var`/`ro_*_var`）：默认勾选 **MD + TXT + EPUB**（**2026-10-10 起 EPUB 恢复默认勾选**——原先因「章节遇畸形 XHTML 整章降级为纯文本」默认关闭（见坑点 30），表格 thead 嵌套修复（坑点 38）后做过语料级复核：58/58 本 epubcheck 0 错 0 警，与 MD/TXT 并列产出；不需要时手动取消）。CLI `--formats` 默认仍是 md。
+- **默认输出格式**（gui.py 主界面与重输出面板的 `out_*_var`/`ro_*_var`）：默认勾选 **MD + TXT**（EPUB 生成已于 2026-12-10 下线，勾选框与 `HAS_EPUB_LIB` 一并移除）。CLI `--formats` 默认仍是 md。
 - **GUI 行为**（`config.yaml` 的 `gui:` 段，gui.py `_load_gui_config` 读取，缺字段用内置默认）：`tray.{enabled, close_to_tray}`（默认开）——关窗=收进托盘后台继续，真正退出走托盘菜单「退出」；`notifications.{enabled, min_interval_seconds}`（默认开，同类 10s 限流）——通知口径见坑点 18。
 - **OCR 精度**（`model_cards.json` 卡片 `extra`，GUI 模型配置页工作槽位正下方「OCR 精度」区，**模型通用**——自动作用于当前选中的 OCR 引擎卡片）：`render_dpi`（0/缺失 = 引擎内置默认；>0 显式覆盖，`main._inject_card_precision` 注入引擎实例，`OCREngineRouter.get_recommended_dpi` 优先读它——GLM/Hunyuan/Paddle/Rapid 全部适用）；`image_quality`（90~98，JPEG 质量，默认 95）与 `image_format`（`"png"` = 强制无损，体积约 3~5 倍）——仅对送图引擎 GLM / Hunyuan 生效（本地 Paddle/Rapid 直接读原图，MinerU 上传 PDF 原件，均不适用）。改完下一批次生效；卡片池副标题会显示覆盖摘要（`150 DPI · 无损 PNG`）。区里「自检送图规格」按钮零 API 调用：本机把样张（导入清单第一个文件第 1 页）按「当前设置 vs 引擎默认」各渲染+编码一次，列出像素/送图体积对照——参数生效点（fitz 渲染、PIL 编码）全在本机，对照差异即生效证据；注意混合 PDF 会把 OCR 页 DPI 压到 ≤144、已缓存页不重渲染（须勾「已有结果也重新识别」/「强制走 OCR」）。
-- **封面 AI 背景**（可选，**2026-11-27 起默认关**）：开关单点定义在 `config.yaml output.cover.ai`，由 `core.generation.cover.cover_ai_enabled()` 读取；GUI「输出与并发 → 产出」栏「AI 封面背景（默认关）」勾选即写回该键（`_save_cover_ai_enabled`，只改那一行保留注释），GUI 子进程与 CLI 共用同一份配置；`BATCH_OCR_COVER_AI=1/0` 是临时覆盖（测试/命令行），优先级高于 config。关掉即退回程序化三模板；`SENSENOVA_API_KEY` 只存 `.env`（`load_env()` 读取，进 git 的只有键名）；字体可用 `BATCH_OCR_COVER_FONT` / `_BOLD` 覆盖（默认 `output/assets/fonts/LXGWWenKai-Regular.ttf`，本机资产、`output/` 已 gitignore）。**测试默认关 AI**（`tests/conftest.py`），否则本机 `.env` 有 Key 会让单测真调生图接口。
 - 向后兼容：缺字段不崩（C10 有测试）。
 
 ## CLI
 
 ```powershell
 python main.py --input ./pdfs --output ./output
-python main.py --input ./pdfs --output ./output --formats md,epub
-python main.py --input ./pdfs --output ./output --formats md,epub,txt
+python main.py --input ./pdfs --output ./output --formats md
+python main.py --input ./pdfs --output ./output --formats md,txt
 python main.py --input ./pdfs --output ./output --ocr-card auto   # 自动分发（云端主导，默认槽位）
 python main.py --input ./pdfs --output ./output --ocr-card paddleocr
 python main.py --input ./pdfs --output ./output --file-engines ./output/logs/.engine_map_main.json  # 按书选模型
@@ -265,7 +263,7 @@ python scripts\reoutput_books.py --dry-run --include-repeats    # 加重复块�
 python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归档目录 output/_custom/archive_reoutput_<stamp>/）
 ```
 
-`--formats`：`md`（默认）/ `epub` / `txt`，任意组合逗号分隔（如 `md,epub,txt`，CLI 已校验非法值）。输出：`output/books/markdown/{name}.md`、`output/books/epub/{name}.epub`、`output/books/txt/{name}.txt`（旧布局由 `output_identity.migrate_legacy_layout` 自动迁移）。
+`--formats`：`md`（默认）/ `txt`，任意组合逗号分隔（如 `md,txt`，CLI 已校验非法值）。输出：`output/books/markdown/{name}.md`、`output/books/txt/{name}.txt`（旧布局由 `output_identity.migrate_legacy_layout` 自动迁移）。
 `--stages`：`recognize,output`（默认），可只跑 output。`--force` 忽略缓存；`--force-ocr` 强制硬识别（只对文本识别环节有效）。`--stages output --force` = 只重出文档、复用已有识别结果（不传 `--force` 会命中输出缓存直接 skipped，等于空跑）。报告落盘当前由 `GenerateOptions.save_report_path` 控制，CLI 没有 `--save-report` 参数。
 `--file-engines`：按书选模型 manifest（见上文「按书选模型」）；不传＝整批同一张卡，行为与旧版一致。`--auto-lanes [N]`：按书把文件分给 N 个不同引擎并行（默认 4，0/不传＝关闭；池来源为 `auto_dispatch.lane_order`，GUI 可勾选/排序；显式 manifest/行级选择仍优先，缺 Key/冷却的卡不进池）。`--pause-granularity`：目前仅 `book`（一本书全部块落库后才停）。GUI 用户清单行级下拉 + 「本批模型」自动生成该 manifest 并追加参数；续跑时 manifest 丢失则回退 `files.ocr_card`。`--auto-lanes` 与 `--file-engines` 同时传：清单里显式指定的书走清单，其余自动分配。
 
@@ -275,7 +273,7 @@ python scripts\reoutput_books.py --apply --include-repeats      # 真跑（归�
 
 ## 回归（scripts/regress_v2.py）
 
-`python scripts/regress_v2.py`（全量 ~14min；`--sample N` 快速验证；`--skip-baseline`）。输出 `output/regression/{epub,reports,cache,summary.json}`。第 6 轮（2026-08-17）全达线：epubcheck 108/108、结构 104/108、守恒 108/108、交付 107/108、缓存确定性/no_chapters 防漏/无 LLM 基线全绿。4 本结构不可用均为物理极限（章头不在 OCR 文本，质检门拒绝幻觉锚点是正确行为）。
+`python scripts/regress_v2.py`（全量 ~14min；`--sample N` 快速验证；`--skip-baseline`）。输出 `output/regression/{md,txt,reports,cache,summary.json}`。第 6 轮（2026-08-17）全达线：epubcheck 108/108、结构 104/108、守恒 108/108、交付 107/108、缓存确定性/no_chapters 防漏/无 LLM 基线全绿（2026-12-10 起 epubcheck 阈值移除，`content_quality.tier` 只做分布统计不设硬线）。4 本结构不可用均为物理极限（章头不在 OCR 文本，质检门拒绝幻觉锚点是正确行为）。
 
 ## 数据库约定
 
