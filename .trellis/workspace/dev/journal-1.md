@@ -38,3 +38,36 @@
 ### Next Steps
 
 - None - task complete
+
+
+## Session 2: TeleOCR 双账号 Key 池
+
+**Date**: 2026-12-13
+**Task**: TeleOCR 双账号 Key 池
+**Branch**: `master`
+
+### Summary
+
+单Key改双账号池：TELEOCR_API_KEYS逗号分隔额度叠加约10000页，owner_key绑定Pull轮询，auth/quota按实际Key判死切换、全池耗尽才冷却，次日复活；保持1QPS串行；三处Key映射池优先。两把Key只写.env(gitignore)。全量1375 passed，本次diff无sk-明文。提交869111f+e83c37e
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `869111f` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
