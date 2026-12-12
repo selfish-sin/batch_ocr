@@ -53,6 +53,7 @@ def test_build_paddleocr_vl_and_somark_from_env(monkeypatch):
 
 def test_build_teleocr_parse_from_env(monkeypatch):
     """TeleOCR-Parse 手动卡：Key 只进 .env，1 QPS 由适配器 limiter 落实。"""
+    monkeypatch.delenv("TELEOCR_API_KEYS", raising=False)
     monkeypatch.setenv("TELEOCR_API_KEY", "tele-key")
     engines = build_extra_engines({"teleocr": {"enabled": True}})
     eng = engines["teleocr-parse"]
@@ -64,8 +65,21 @@ def test_build_teleocr_parse_from_env(monkeypatch):
     assert eng.per_page_supported is False
 
 
+def test_build_teleocr_parse_from_key_pool(monkeypatch):
+    """池优先：TELEOCR_API_KEYS 逗号拆分进 client.api_keys，仍共用一把 limiter。"""
+    monkeypatch.setenv("TELEOCR_API_KEYS", "tk1,tk2")
+    monkeypatch.setenv("TELEOCR_API_KEY", "tk-single")
+    engines = build_extra_engines({"teleocr": {"enabled": True}})
+    eng = engines["teleocr-parse"]
+    assert eng.client.api_keys == ["tk1", "tk2"]
+    assert eng.client.api_key == "tk1"
+    assert eng.client.limiter.interval == pytest.approx(1.0)
+    assert eng.available is True
+
+
 def test_teleocr_skipped_without_key(monkeypatch):
     monkeypatch.delenv("TELEOCR_API_KEY", raising=False)
+    monkeypatch.delenv("TELEOCR_API_KEYS", raising=False)
     assert "teleocr-parse" not in build_extra_engines(
         {"teleocr": {"enabled": True}})
 

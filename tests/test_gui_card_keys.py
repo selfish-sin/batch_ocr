@@ -43,11 +43,24 @@ def test_env_names_from_static_map_and_card_declaration():
     assert f._card_env_names({"id": "paddleocr-vl-1.6"}) == (
         "PADDLE_AISTUDIO_TOKEN",)
     assert f._card_env_names({"id": "somark-ocr"}) == ("SOMARK_API_KEY",)
-    # TeleOCR 卡只声明 extra.api_key_env，GUI 保存 Key 必须写进同一个变量
+    # TeleOCR 双 Key 池：GUI 保存 Key 走池优先，单 Key 变量作兜底；
+    # 静态映射优先于卡片 extra.api_key_env，否则界面改 Key 会被池覆盖。
     assert f._card_env_names({"id": "teleocr-parse", "extra": {
-        "api_key_env": "TELEOCR_API_KEY"}}) == ("TELEOCR_API_KEY",)
+        "api_key_env": "TELEOCR_API_KEY"}}) == (
+        "TELEOCR_API_KEYS", "TELEOCR_API_KEY")
     # 都没有 → 空
     assert f._card_env_names({"id": "custom_2"}) == ()
+
+
+def test_pool_cards_expose_pool_and_fallback_env():
+    """池卡能被 _pool_env_for_card 识别，_card_key_env_name 仍写单 Key 兜底。"""
+    f = _Fake()
+    for cid, pool in (("mineru-ocr", "MINERU_API_KEYS"),
+                      ("teleocr-parse", "TELEOCR_API_KEYS")):
+        card = {"id": cid}
+        assert f._pool_env_for_card(card) == pool
+        assert f._pool_fallback_env(card) == pool.replace("_KEYS", "_KEY")
+        assert f._card_key_env_name(card) == pool.replace("_KEYS", "_KEY")
 
 
 def test_single_key_var_never_returns_pool_var():

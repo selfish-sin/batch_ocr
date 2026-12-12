@@ -7681,6 +7681,19 @@ class BatchOCRGUI:
                 _set_env("MINERU_API_KEYS", ",".join([new_key] + rest))
             _set_env("MINERU_API_KEY", new_key)
 
+        # TeleOCR 云卡（2026-12-13 双 Key 池）：与 MinerU 同口径——池存在时
+        # 界面改的 Key 必须落到池第一位，否则 TELEOCR_API_KEYS 会覆盖掉这次修改。
+        teleocr_card = next((c for c in self.cards.get("visual_cards", [])
+                             if c.get("id") == "teleocr-parse"), None)
+        if teleocr_card and teleocr_card.get("api_key"):
+            new_key = teleocr_card.get("api_key", "").strip()
+            pooled = self._env_value("TELEOCR_API_KEYS")
+            if pooled:
+                rest = [k.strip() for k in pooled.split(",")
+                        if k.strip() and k.strip() != new_key]
+                _set_env("TELEOCR_API_KEYS", ",".join([new_key] + rest))
+            _set_env("TELEOCR_API_KEY", new_key)
+
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(env_lines) + "\n")
 
@@ -7695,9 +7708,10 @@ class BatchOCRGUI:
         return [c["id"] for c in self.cards.get("visual_cards", [])]
 
     # 卡片 id → .env 变量名（Key 只存 .env，卡片 api_key 留空时凭此判定"已配置"）
-    # 值为元组时按顺序取第一个非空：MinerU 现在池（MINERU_API_KEYS）优先于单 key
+    # 值为元组时按顺序取第一个非空：池卡（MinerU / TeleOCR）池变量优先于单 key
     _ENV_KEY_FOR_CARD = {
         "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+        "teleocr-parse": ("TELEOCR_API_KEYS", "TELEOCR_API_KEY"),
         "xf-ocr": ("XF_MAAS_API_KEY",),
         # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读 env，
         # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
@@ -7799,7 +7813,7 @@ class BatchOCRGUI:
                            ", ".join(sorted(set(moved))))
 
     def _pool_env_for_card(self, card):
-        """卡片支持 Key 池时返回池变量名，否则空串（目前只有 MinerU）。"""
+        """卡片支持 Key 池时返回池变量名，否则空串（MinerU / TeleOCR）。"""
         for name in self._card_env_names(card):
             if name.endswith("_KEYS"):
                 return name

@@ -20,7 +20,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import requests
@@ -49,14 +49,16 @@ _ERROR_CODES = frozenset({10202, 10203, 10304, 10903})
 
 
 class TeleOCRError(Exception):
-    """带 ``error_type`` 的结构化异常；``code``/``status_code`` 供排障。"""
+    """带 ``error_type`` 的结构化异常；``code``/``status_code``/``used_key`` 供排障。"""
 
     def __init__(self, error_type: str, message: str, code: int | None = None,
-                 status_code: int | None = None):
+                 status_code: int | None = None, used_key: str | None = None):
         super().__init__(message or error_type)
         self.error_type = error_type or "unknown"
         self.code = code
         self.status_code = status_code
+        # 真正发起这次请求的 Key：Key 池按「实际失败的那把」判死，不用当前索引猜。
+        self.used_key = used_key
 
 
 def _classify(code: int | None, status: int, message: str) -> str:
@@ -213,14 +215,36 @@ def pages_from_result(result: dict, chunk_pages: List[int]) -> Tuple[Dict[int, s
 
 
 class TeleOCRClient:
-    """1 QPS 限流的 Pull 客户端：提交 + 轮询共用同一把 limiter。"""
+    """1 QPS 限流的 Pull 客户端：提交 + 轮询共用同一把 limiter。
 
-    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL,
+    Key 池（2026-12-13）：显式 `api_keys` > `TELEOCR_API_KEYS`(逗号分隔)
+    > 单把 `api_key` / `api_key_env`。并发模型不变——全局仍只有一把 limiter，
+    两把 Key 串行共用，不叠加 QPS。任务属提交账号，轮询必须绑定 owner key。
+    """
+
+    def __init__(self, api_key: str = "", base_url: str = DEFAULT_BASE_URL,
                  request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
                  task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  poll_interval: float = DEFAULT_POLL_INTERVAL,
-                 qps: float = DEFAULT_QPS, cancel_check=None):
-        self.api_key = (api_key or "").strip()
+                 qps: float = DEFAULT_QPS, cancel_check=None,
+                 api_keys: Optional[List[str]] = None,
+                 api_key_env: str = "TELEOCR_API_KEY"):
+        # 优先级：显式 api_keys > TELEOCR_API_KEYS（逗号分隔） > 单把兼容。
+        pool = self._dedup([k for k in (api_keys or []) if isinstance(k, str)])
+        if not pool:
+            pool = self._dedup((os.getenv("TELEOCR_API_KEYS") or "").split(","))
+        if not pool:
+            single = (api_key or os.getenv(api_key_env) or "").strip()
+            pool = [single] if single else []
+        self.api_keys: List[str] = pool
+        self._key_index = 0
+        # 本次进程内已判定不可用的 key（鉴权失败/额度耗尽）——通常不再回头用；
+        # 唯一例外是全池额度耗尽的长冷却到期后由引擎 revive_dead_keys() 放行新一轮。
+        self._dead_keys: set = set()
+        # 判死/切 key 会在多块提交时被多个线程触发，用可重入锁保护索引与归属表。
+        self._key_lock = threading.RLock()
+        # requestId → 提交时用的 Key（Pull 任务属于提交账号，换 Key 查不到）。
+        self._owner_keys: Dict[str, str] = {}
         self.base_url = normalize_base_url(base_url)
         self.request_timeout = max(10.0, float(request_timeout or DEFAULT_REQUEST_TIMEOUT))
         self.task_timeout = max(30.0, float(task_timeout or DEFAULT_TASK_TIMEOUT))
@@ -228,6 +252,18 @@ class TeleOCRClient:
         self.cancel_check = cancel_check
         self.limiter = RateLimiter(qpm=max(1.0, float(qps or DEFAULT_QPS) * 60.0),
                                    max_concurrent=1)
+
+    @staticmethod
+    def _dedup(keys: Iterable[str]) -> List[str]:
+        """去空/去首尾空白/去重、保序（同一把 Key 不该在池里占两个槽位）。"""
+        seen: set = set()
+        out: List[str] = []
+        for raw in keys:
+            k = str(raw or "").strip()
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out
 
     @property
     def submit_url(self) -> str:
@@ -237,9 +273,107 @@ class TeleOCRClient:
     def query_url(self) -> str:
         return f"{self.base_url}{QUERY_PATH}"
 
-    def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self.api_key}",
+    @property
+    def api_key(self) -> str:
+        """当前这把 key（保持旧接口，调用方无需改）。"""
+        if not self.api_keys:
+            return ""
+        with self._key_lock:
+            return self.api_keys[self._key_index % len(self.api_keys)]
+
+    @property
+    def available(self) -> bool:
+        """池里是否还有没被判死的 key。"""
+        with self._key_lock:
+            return any(i not in self._dead_keys for i in range(len(self.api_keys)))
+
+    @property
+    def key_fingerprint(self) -> str:
+        """当前 key 的指纹（只露前缀，绝不打印完整 key）。"""
+        return self._fingerprint_key(self.api_key)
+
+    @staticmethod
+    def _fingerprint_key(key: str) -> str:
+        """任意一把 key 的指纹（只露前缀，绝不打印完整 key）。"""
+        return (key[:8] + "…") if key else "(none)"
+
+    def _fingerprint_of(self, idx: int) -> str:
+        if not self.api_keys:
+            return "(none)"
+        return self._fingerprint_key(self.api_keys[idx % len(self.api_keys)])
+
+    def _rotate_key(self, reason: str) -> bool:
+        """切到下一把可用 key；只在 key 级故障（auth/quota）时调用。
+
+        服务端整体停摆（timeout/server_error/rate_limited）换 key 没意义，
+        还可能白烧另一家额度。池里没有别的可用 key 时返回 False。
+        """
+        with self._key_lock:
+            n = len(self.api_keys)
+            if n <= 1:
+                return False
+            cur = self._key_index % n
+            for step in range(1, n):
+                idx = (cur + step) % n
+                if idx in self._dead_keys:
+                    continue
+                self._key_index = idx
+                logger.warning("TeleOCR 换 key：%s → %s（原因：%s）",
+                               self._fingerprint_of(cur), self._fingerprint_of(idx), reason)
+                return True
+            return False
+
+    def _mark_key_dead(self, reason: str, key: str | None = None) -> bool:
+        """把**实际失败的那把**判死并尝试切换；返回池里是否还有可用 key。
+
+        key: 该次请求真正用的那把。并发下不能用「当前索引」猜，否则会把别的
+        调用刚换上的好 key 误判死；找不到时退回当前 key。
+        """
+        with self._key_lock:
+            if not self.api_keys:
+                return False
+            target = key if key in self.api_keys else self.api_key
+            idx = self.api_keys.index(target)
+            self._dead_keys.add(idx)
+            logger.warning("TeleOCR key 判死：%s（原因：%s）",
+                           self._fingerprint_of(idx), reason)
+            self._rotate_key(reason)
+            return self.available
+
+    def revive_dead_keys(self) -> None:
+        """全池额度耗尽的长冷却到期后重新放行 Key（额度按自然日重置）。
+
+        只由引擎在 `_mark_failure("quota_error")` 设过次日零点冷却、且该冷却
+        已过期时调用；鉴权失败走引擎 fatal 闸，不会到这里。仅在**全池判死**
+        时生效：新的一天若只死了一把，不能被 `available` 的重复检查复活。
+        """
+        with self._key_lock:
+            if not self.api_keys or len(self._dead_keys) < len(self.api_keys):
+                return
+            self._dead_keys.clear()
+            self._key_index = 0  # 新的一天从池首位重新开始
+
+    def _headers(self, key: str | None = None) -> dict:
+        used = key if key is not None else self.api_key
+        return {"Authorization": f"Bearer {used}",
                 "Content-Type": "application/json"}
+
+    def owner_key_of(self, request_id: str) -> str:
+        """轮询该任务该用的 Key：提交时绑定的 owner，没有才用当前。"""
+        with self._key_lock:
+            return self._owner_keys.get(str(request_id)) or self.api_key
+
+    def recovery_owner_key(self, request_id: str) -> str:
+        """重启恢复用：无归属记录时回退第一把并告警（恢复旁路不判死 key）。"""
+        with self._key_lock:
+            owner = self._owner_keys.get(str(request_id))
+            if owner:
+                return owner
+            first = self.api_keys[0] if self.api_keys else ""
+            if first:
+                logger.warning("TeleOCR 恢复任务 %s 无归属 Key，回退第一把 %s",
+                               request_id, self._fingerprint_key(first))
+            return first
 
     def _check_cancel(self) -> None:
         if self.cancel_check is None:
@@ -252,12 +386,14 @@ class TeleOCRClient:
         except Exception as exc:  # noqa: BLE001 — 探针异常记日志，不吞掉
             logger.warning("TeleOCR 取消探针异常：%s", exc)
 
-    def _post(self, url: str, payload: dict, what: str) -> dict:
+    def _post(self, url: str, payload: dict, what: str,
+              key: str | None = None) -> dict:
+        used = key if key is not None else self.api_key
         self.limiter.acquire()
         try:
             try:
                 resp = requests.post(
-                    url, headers=self._headers(), json=payload,
+                    url, headers=self._headers(used), json=payload,
                     timeout=self.request_timeout,
                     proxies={"http": None, "https": None})
             except requests.Timeout as exc:
@@ -271,12 +407,13 @@ class TeleOCRClient:
             _raise_payload(data, what, resp.status_code)
         return data
 
-    def _get(self, request_id: str, what: str) -> dict:
+    def _get(self, request_id: str, what: str, key: str | None = None) -> dict:
+        used = key if key is not None else self.owner_key_of(request_id)
         self.limiter.acquire()
         try:
             try:
                 resp = requests.get(
-                    self.query_url, headers=self._headers(),
+                    self.query_url, headers=self._headers(used),
                     params={"requestId": request_id},
                     timeout=self.request_timeout,
                     proxies={"http": None, "https": None})
@@ -308,15 +445,30 @@ class TeleOCRClient:
         }
         if needed_pages is not None:
             payload["needed_pages"] = [int(p) for p in needed_pages]
-        data = self._post(self.submit_url, payload, "提交 TeleOCR 任务")
+        # 取一次 Key 贯穿本次 POST：提交与判死必须针对同一把（owner 绑定）。
+        used_key = self.api_key
+        try:
+            data = self._post(self.submit_url, payload, "提交 TeleOCR 任务", key=used_key)
+        except TeleOCRError as exc:
+            exc.used_key = used_key
+            raise
         request_id = (data.get("requestId") or data.get("request_id")
                       or (data.get("data") or {}).get("requestId"))
         if not request_id:
-            raise TeleOCRError("invalid_response", "提交成功但没有 requestId")
-        return str(request_id)
+            raise TeleOCRError("invalid_response", "提交成功但没有 requestId",
+                               used_key=used_key)
+        request_id = str(request_id)
+        with self._key_lock:
+            self._owner_keys[request_id] = used_key
+        return request_id
 
-    def query(self, request_id: str) -> dict:
-        return self._get(request_id, "查询 TeleOCR 结果")
+    def query(self, request_id: str, owner_key: str | None = None) -> dict:
+        used = owner_key or self.owner_key_of(request_id)
+        try:
+            return self._get(request_id, "查询 TeleOCR 结果", key=used)
+        except TeleOCRError as exc:
+            exc.used_key = used
+            raise
 
     @staticmethod
     def _is_done(payload: dict) -> bool:
@@ -327,12 +479,16 @@ class TeleOCRClient:
             return True
         return flag is True or str(flag).strip().lower() in ("1", "true")
 
-    def wait_async(self, request_id: str) -> dict:
-        """Pull 轮询到完成；每次请求前检查取消探针。"""
+    def wait_async(self, request_id: str, owner_key: str | None = None) -> dict:
+        """Pull 轮询到完成；每次请求前检查取消探针。
+
+        owner_key: 提交该任务的 Key。给定时全程固定用它——任务属于提交账号，
+        换 Key 只会查到别人的池子，永远等不到结果。恢复旁路由调用方传入回退 Key。
+        """
         deadline = time.monotonic() + self.task_timeout
         while True:
             self._check_cancel()
-            payload = self.query(request_id)
+            payload = self.query(request_id, owner_key=owner_key)
             if self._is_done(payload):
                 return payload
             if time.monotonic() >= deadline:
@@ -357,12 +513,13 @@ class TeleOCRParseEngine:
                  request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
                  task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  poll_interval: float = DEFAULT_POLL_INTERVAL,
-                 qps: float = DEFAULT_QPS, cancel_check=None):
-        self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
+                 qps: float = DEFAULT_QPS, cancel_check=None,
+                 api_keys: Optional[List[str]] = None):
         self.api_key_env = api_key_env
         self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
         self.client = TeleOCRClient(
-            api_key=self.api_key, base_url=base_url,
+            api_key=api_key, api_keys=api_keys, api_key_env=api_key_env,
+            base_url=base_url,
             request_timeout=request_timeout, task_timeout=task_timeout,
             poll_interval=poll_interval, qps=qps, cancel_check=cancel_check)
         self._usage_log: list[dict] = []
@@ -372,9 +529,21 @@ class TeleOCRParseEngine:
         self.submission_sink = None
 
     @property
+    def api_key(self) -> str:
+        """当前 key（兼容旧调用方；权威在 client 的 Key 池）。"""
+        return self.client.api_key
+
+    @property
     def available(self) -> bool:
-        return bool(self.api_key) and not self._fatal_error \
-            and time.time() >= self._cooldown_until
+        # 池里还有活 Key 才能继续；引擎自身的 fatal/cooldown 是另一道闸。
+        if self._fatal_error or time.time() < self._cooldown_until:
+            return False
+        # 单把/全池额度耗尽后长冷却到次日零点：额度按自然日重置，进程内判死
+        # 的 Key 必须在新的一天重新放行，否则长跑批次从此永久停摆（12-13
+        # 单把版本在冷却到期后是可恢复的，池化不能把这个行为弄丢）。
+        if self._cooldown_until > 0:
+            self.client.revive_dead_keys()
+        return self.client.available
 
     def _api_key_present(self) -> bool:
         return bool(self.api_key)
@@ -386,15 +555,34 @@ class TeleOCRParseEngine:
             return "missing_api_key"
         return "cooldown"
 
-    def _mark_failure(self, error_type: str) -> None:
+    def _mark_failure(self, error_type: str, key: str | None = None,
+                      key_switched: bool = False) -> None:
+        """引擎级冷却与 Key 级切换解耦。
+
+        key_switched=True 表示这是 key 级故障且池里还有活 Key（已切走）：
+        此时**不**把整个引擎判死/冷却，否则第二把 Key 根本没机会用。
+        只有全池耗尽（key_switched=False）才走原 fatal/quota 冷却。
+        """
+        if key_switched:
+            fp = self.client._fingerprint_key(key) if key else "(none)"
+            logger.warning("TeleOCR key 级故障（%s，%s）已切换到可用 Key，引擎继续",
+                           error_type, fp)
+            self._push_usage({
+                "engine": self.engine_id, "model": "document-parse",
+                "stage": "recognize", "elapsed_sec": 0.0,
+                "prompt_tokens": None, "completion_tokens": None,
+                "total_tokens": None, "status": "warning",
+                "error_type": error_type, "page_num": None,
+                "extra": {"reason": "key_switched", "key": fp}})
+            return
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
         elif error_type == "quota_error":
-            # 免费 5000 页按自然日重置：当日停手，次日零点自动恢复（同 SoMark）。
+            # 免费额度按自然日重置：全池耗尽才当日停手、次日零点自动恢复。
             self._cooldown_until = max(
                 self._cooldown_until,
                 time.time() + _seconds_until_next_local_midnight())
-            logger.warning("TeleOCR 今日额度已耗尽，今日不再调用，明日自动恢复")
+            logger.warning("TeleOCR 所有 Key 今日额度已耗尽，今日不再调用，明日自动恢复")
         elif error_type in ("rate_limited", "server_error", "network_error", "timeout"):
             self._cooldown_until = time.time() + 60.0
         # cancelled / bad_request 不冷却：前者是用户操作，后者是单块问题。
@@ -468,7 +656,9 @@ class TeleOCRParseEngine:
             return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
                     "error_type": "bad_request"}
         try:
-            final = self.client.wait_async(submission_id)
+            # 任务属于提交账号：有归属就用归属 Key，无归属（重启）回退第一把并告警。
+            owner = self.client.recovery_owner_key(submission_id)
+            final = self.client.wait_async(submission_id, owner_key=owner)
             pages, errors = pages_from_result(final, list(page_nums))
             return {"ok": bool(pages), "pages": pages, "errors": errors,
                     "engine": self.engine_id, "submission_ids": [submission_id],
@@ -567,15 +757,26 @@ class TeleOCRParseEngine:
             except TeleOCRError as exc:
                 for pn in chunk_pages:
                     errors[pn] = f"{exc.error_type}: {exc}"
-                self._mark_failure(exc.error_type)
+                # 只有 key 级故障才判死「实际失败的那把」并尝试切换；
+                # rate_limited/timeout/server_error/network_error 不切 Key。
+                used_key = exc.used_key or self.client.api_key
+                key_switched = False
+                if exc.error_type in ("auth_error", "quota_error"):
+                    key_switched = self.client._mark_key_dead(exc.error_type, used_key)
+                self._mark_failure(exc.error_type, key=used_key,
+                                   key_switched=key_switched)
                 self._push_usage({
                     "engine": self.engine_id, "model": "document-parse",
                     "stage": "recognize", "elapsed_sec": time.time() - t0,
                     "prompt_tokens": None, "completion_tokens": None,
                     "total_tokens": None, "status": "error",
                     "error_type": exc.error_type, "page_num": None,
-                    "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
-                if exc.error_type in ("auth_error", "quota_error", "cancelled"):
+                    "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0,
+                              "key": self.client._fingerprint_key(used_key)}})
+                # 已切到可用 Key 时不要 break：后续块用新 Key 继续跑。
+                # 当前块照记 error（已部分提交/计费，不静默重试）。
+                if exc.error_type in ("auth_error", "quota_error", "cancelled") \
+                        and not key_switched:
                     for rest in chunks[idx + 1:]:
                         for pn in rest:
                             errors.setdefault(pn, f"{exc.error_type}: {exc}")

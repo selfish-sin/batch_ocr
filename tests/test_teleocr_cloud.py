@@ -208,17 +208,48 @@ def test_pull_polling_waits_until_done(monkeypatch):
 # ── 引擎契约 ────────────────────────────────────────────────────
 
 class _FakeClient:
-    def __init__(self, result=None, error=None):
+    """满足引擎契约的最小假客户端（Key 池相关接口与经济客户端同形）。"""
+
+    def __init__(self, result=None, error=None, api_key="k", api_keys=None):
         self.result = result if result is not None else _done(
             [_page(0, "甲"), _page(1, "乙")])
         self.error = error
         self.calls = []
+        self.api_keys = list(api_keys or [api_key])
+        self._key_index = 0
+        self._dead_keys = set()
+        self._mark_dead_calls = []
+
+    @property
+    def api_key(self):
+        return self.api_keys[self._key_index % len(self.api_keys)]
+
+    @property
+    def available(self):
+        return any(i not in self._dead_keys for i in range(len(self.api_keys)))
+
+    @staticmethod
+    def _fingerprint_key(key):
+        return (key[:8] + "…") if key else "(none)"
+
+    def recovery_owner_key(self, request_id):
+        return self.api_keys[0] if self.api_keys else ""
+
+    def _mark_key_dead(self, reason, key=None):
+        self._mark_dead_calls.append((reason, key))
+        target = key if key in self.api_keys else self.api_key
+        self._dead_keys.add(self.api_keys.index(target))
+        for i in range(len(self.api_keys)):
+            if i not in self._dead_keys:
+                self._key_index = i
+                break
+        return self.available
 
     def submit(self, image_base64, needed_pages=None, seqid=None):
         self.calls.append(("submit", needed_pages, len(image_base64)))
         return "req-1"
 
-    def wait_async(self, request_id):
+    def wait_async(self, request_id, owner_key=None):
         if self.error:
             raise self.error
         return self.result
@@ -350,3 +381,201 @@ def test_recover_submission_maps_pages_and_never_raises():
     assert failed["ok"] is False
     assert failed["error_type"] == "server_error"
     assert engine.available is True  # 恢复失败不打死引擎
+
+
+# ── 双账号 Key 池（额度叠加 + 故障切换，全局仍 1 QPS 串行）──────
+
+def test_pool_priority_explicit_env_then_single(monkeypatch):
+    """显式 api_keys > TELEOCR_API_KEYS > 单把 api_key/env。"""
+    monkeypatch.setenv("TELEOCR_API_KEYS", "env1,env2")
+    monkeypatch.setenv("TELEOCR_API_KEY", "single-env")
+    monkeypatch.setenv("TELE_CUSTOM_ENV", "custom-single")
+
+    explicit = TeleOCRClient(api_key="explicit", api_keys=["k1", "k2"],
+                             api_key_env="TELE_CUSTOM_ENV")
+    assert explicit.api_keys == ["k1", "k2"]
+
+    from_env = TeleOCRClient(api_key="single", api_key_env="TELE_CUSTOM_ENV")
+    assert from_env.api_keys == ["env1", "env2"]
+
+    monkeypatch.delenv("TELEOCR_API_KEYS")
+    from_single = TeleOCRClient(api_key="", api_key_env="TELE_CUSTOM_ENV")
+    assert from_single.api_keys == ["custom-single"]
+
+
+def test_pool_comma_split_strip_dedupe(monkeypatch):
+    monkeypatch.setenv("TELEOCR_API_KEYS", " k1 , k2 ,, k1 ,")
+    client = TeleOCRClient(api_key_env="NO_SUCH_TELE_ENV")
+    assert client.api_keys == ["k1", "k2"]
+
+
+def test_rotate_skips_dead_key():
+    client = TeleOCRClient(api_keys=["k1", "k2", "k3"])
+    assert client.api_key == "k1"
+    client._dead_keys.add(1)  # k2 已死
+    assert client._rotate_key("quota_error") is True
+    assert client.api_key == "k3"  # 跳过 k2 落到 k3
+    assert client.available is True
+
+
+def test_mark_key_dead_by_actual_key_not_current_index():
+    """当前是 k3 但真正失败的是 k1：必须按 k1 判死，不能误伤当前索引。"""
+    client = TeleOCRClient(api_keys=["k1", "k2", "k3"])
+    client._key_index = 2
+    assert client._mark_key_dead("auth_error", "k1") is True
+    assert 0 in client._dead_keys
+    assert 2 not in client._dead_keys
+    assert client.api_key == "k2"  # 从 k3 往后找：k1 已死 → k2
+
+
+def test_key_fingerprint_never_leaks_full_key(caplog):
+    full = "abcdefgh1234567890"
+    client = TeleOCRClient(api_keys=[full, "k2"])
+    assert client.key_fingerprint == "abcdefgh…"
+    assert full not in client.key_fingerprint
+    assert client._fingerprint_key(full) == "abcdefgh…"
+    assert full not in client._fingerprint_key(full)
+    with caplog.at_level("WARNING", logger="core.teleocr_cloud"):
+        client._mark_key_dead("quota_error", full)
+    assert full not in caplog.text  # 日志只露前缀，绝不泄露明文 Key
+
+
+def test_owner_key_binding_survives_rotation():
+    """submit 用 k1；即便索引被推进到 k2，query 仍用 k1（任务属提交账号）。"""
+    client = TeleOCRClient(api_keys=["k1", "k2"], base_url="http://tele.test/aipaas")
+    with patch("core.teleocr_cloud.requests.post",
+               return_value=_Resp({"code": 10000, "flag": 1,
+                                   "requestId": "req-a"})) as post:
+        rid = client.submit("b64")
+    assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer k1"
+
+    assert client._mark_key_dead("quota_error", "k1") is True
+    assert client.api_key == "k2"
+    with patch("core.teleocr_cloud.requests.get", return_value=_Resp(_done())) as get:
+        client.wait_async(rid)
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer k1"
+
+
+def test_recovery_without_owner_falls_back_to_first_key(caplog):
+    """重启后无归属记录：回退第一把并 WARN，不按当前索引猜。"""
+    client = TeleOCRClient(api_keys=["k1", "k2"], base_url="http://tele.test/aipaas")
+    client._key_index = 1  # 当前是 k2，但恢复必须回退第一把 k1
+    with caplog.at_level("WARNING", logger="core.teleocr_cloud"):
+        owner = client.recovery_owner_key("req-old")
+    assert owner == "k1"
+    assert "无归属" in caplog.text
+
+    with patch("core.teleocr_cloud.requests.get", return_value=_Resp(_done())) as get:
+        client.wait_async("req-old", owner_key=owner)
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer k1"
+
+
+def test_single_key_compat_and_exhaustion(monkeypatch):
+    monkeypatch.delenv("TELEOCR_API_KEYS", raising=False)
+    client = TeleOCRClient("only-one", api_key_env="NO_SUCH_TELE_ENV")
+    assert client.api_keys == ["only-one"]
+    assert client.available is True
+    assert client._mark_key_dead("quota_error", "only-one") is False
+    assert client.available is False  # 单把判死即无可用的 Key
+
+
+def test_engine_quota_switch_continues_with_next_key(monkeypatch, tmp_path):
+    """第一把 quota → 切第二把、当前块照记 error、后续块用新 Key 跑完。"""
+    chunk = tmp_path / "chunk.pdf"
+    chunk.write_bytes(b"%PDF-1.4 fake")
+    monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf",
+                        lambda path, pages: str(chunk))
+    monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
+
+    engine = TeleOCRParseEngine(api_keys=["k1", "k2"],
+                                base_url="http://tele.test/aipaas",
+                                chunk_pages=1, poll_interval=0, qps=100)
+    assert engine.available is True
+    quota = _Resp({"code": 10903, "message": "免费额度已用完"})
+    ok_submit = _Resp({"code": 10000, "flag": 1, "requestId": "req-2"})
+    done = _Resp(_done([_page(0, "第二把的内容")]))
+    with patch("core.teleocr_cloud.requests.post",
+               side_effect=[quota, ok_submit]) as post, \
+            patch("core.teleocr_cloud.requests.get", return_value=done) as get:
+        res = engine.ocr_document("book.pdf", [11, 12])
+
+    assert post.call_count == 2  # 没 break，第二块继续提交
+    assert post.call_args_list[0].kwargs["headers"]["Authorization"] == "Bearer k1"
+    assert post.call_args_list[1].kwargs["headers"]["Authorization"] == "Bearer k2"
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer k2"
+    assert res["ok"] is True
+    assert res["pages"] == {12: "第二把的内容"}
+    assert "quota_error" in res["errors"][11]  # 失败块诚实记错
+    assert engine.available is True
+    assert engine.client.api_key == "k2"
+    assert not engine._fatal_error and engine._cooldown_until == 0
+
+
+def test_engine_cooldown_only_when_pool_exhausted(monkeypatch):
+    """一把坏、另一把活 → 不冷却；全池耗尽才冷却到次日零点。"""
+    clock = _Clock()
+    monkeypatch.setattr("core.teleocr_cloud.time", clock)
+    engine = TeleOCRParseEngine(api_keys=["k1", "k2"])
+
+    # key_switched=True：池里还有活 Key，引擎不判死不冷却。
+    engine._mark_failure("quota_error", key="k1", key_switched=True)
+    assert engine.available is True
+    assert engine._cooldown_until == 0
+
+    # key_switched=False：全池耗尽，按原逻辑冷却到次日零点。
+    engine._mark_failure("quota_error", key="k2", key_switched=False)
+    assert engine.available is False
+    clock.now += 24 * 3600 + 60
+    assert engine.available is True
+
+
+def test_pool_exhaustion_marks_engine_unavailable():
+    client = TeleOCRClient(api_keys=["k1", "k2"])
+    assert client._mark_key_dead("quota_error", "k1") is True
+    assert client.available is True
+    assert client._mark_key_dead("quota_error", "k2") is False
+    assert client.available is False
+    engine = TeleOCRParseEngine(api_keys=["k1", "k2"])
+    engine.client = client
+    assert engine.available is False
+
+
+def test_exhausted_pool_recovers_after_cooldown_and_keeps_new_failures(monkeypatch):
+    """全池耗尽冷却到期后复活 Key；新的一天只死一把时不能被反复检查复活。"""
+    clock = _Clock()
+    monkeypatch.setattr("core.teleocr_cloud.time", clock)
+    engine = TeleOCRParseEngine(api_keys=["k1", "k2"])
+    assert engine.client._mark_key_dead("quota_error", "k1") is True
+    assert engine.client._mark_key_dead("quota_error", "k2") is False
+    engine._mark_failure("quota_error", key="k2", key_switched=False)
+    assert engine.available is False
+    clock.now += 24 * 3600 + 60
+    assert engine.available is True
+    assert engine.client.api_keys == ["k1", "k2"]
+    assert engine.client.api_key == "k1"
+
+    # 新的一天 k1 又耗尽、切到 k2；反复查 available 不能把 k1 复活。
+    assert engine.client._mark_key_dead("quota_error", "k1") is True
+    assert engine.client.api_key == "k2"
+    assert engine.available is True
+    assert 0 in engine.client._dead_keys
+
+
+def test_rate_limited_does_not_switch_key(monkeypatch, tmp_path):
+    """rate_limited/timeout/server_error 不切 Key（服务端问题换 Key 无意义）。"""
+    chunk = tmp_path / "chunk.pdf"
+    chunk.write_bytes(b"%PDF-1.4 fake")
+    monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf",
+                        lambda path, pages: str(chunk))
+    monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
+
+    engine = TeleOCRParseEngine(api_keys=["k1", "k2"],
+                                base_url="http://tele.test/aipaas",
+                                chunk_pages=1, poll_interval=0, qps=100)
+    limited = _Resp({"code": 10000, "message": "too many requests"}, status=429)
+    with patch("core.teleocr_cloud.requests.post", return_value=limited):
+        res = engine.ocr_document("book.pdf", [11])
+    assert res["ok"] is False
+    assert "rate_limited" in res["errors"][11]
+    assert engine.client.api_key == "k1"  # 没切
+    assert engine.client.available is True

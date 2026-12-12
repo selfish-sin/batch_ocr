@@ -818,7 +818,7 @@ _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
     "somark-ocr": ("SOMARK_API_KEY",),
-    "teleocr-parse": ("TELEOCR_API_KEY",),
+    "teleocr-parse": ("TELEOCR_API_KEYS", "TELEOCR_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
     "deepseek-ocr": ("SILICONFLOW_EVAL_KEY",),

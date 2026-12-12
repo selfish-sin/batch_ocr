@@ -666,17 +666,25 @@ def check_prompts(ctx: Ctx) -> list[Item]:
 # 顺序即优先级：Key 池变量优先于单 Key。
 _CARD_KEY_ENVS = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
+    "teleocr-parse": ("TELEOCR_API_KEYS", "TELEOCR_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
 }
 
 
 def _card_key_env_names(card: dict) -> list[str]:
-    """卡片对应的 .env 变量名（顶层 → extra → 内置映射）。"""
+    """卡片对应的 .env 变量名（内置映射优先 → 卡片声明）。
+
+    与 GUI `_card_env_names` 同口径：池卡（MinerU / TeleOCR）的卡片
+    `api_key_env` 仍指向单把 env（旧配置兼容），但运行期优先读池变量
+    `*_API_KEYS`。若先取卡片声明，只配了池的用户会被体检误报「Key 未配置」。
+    未登记的自定义卡仍按顶层 → extra 的声明解析。
+    """
+    builtin = _CARD_KEY_ENVS.get(str(card.get("id") or "").strip())
+    if builtin:
+        return list(builtin)
     extra = card.get("extra") or {}
     name = str(card.get("api_key_env") or extra.get("api_key_env") or "").strip()
-    if name:
-        return [name]
-    return list(_CARD_KEY_ENVS.get(str(card.get("id") or "").strip(), ()))
+    return [name] if name else []
 
 
 def check_card_protocols(ctx: Ctx) -> list[Item]:

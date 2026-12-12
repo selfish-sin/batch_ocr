@@ -636,6 +636,9 @@ def test_teleocr_registered_as_manual_doc_async_card():
     assert not auto_card_ready("teleocr-parse", cards, env={})
     assert auto_card_ready("teleocr-parse", cards,
                            env={"TELEOCR_API_KEY": "k"})
+    # 双 Key 池变量同样算「已配置」（池优先，与 MinerU 同口径）。
+    assert auto_card_ready("teleocr-parse", cards,
+                           env={"TELEOCR_API_KEYS": "k1,k2"})
 
 
 if __name__ == "__main__":

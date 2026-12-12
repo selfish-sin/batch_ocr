@@ -133,6 +133,29 @@ class ConfigAuditTests(unittest.TestCase):
 
 
 class KeyAuditTests(unittest.TestCase):
+    def test_pool_cards_map_to_pool_then_single_env(self):
+        """体检能识别 MinerU/TeleOCR 的池变量（池优先、单 Key 兜底）。"""
+        for cid in ("mineru-ocr", "teleocr-parse"):
+            names = hr._CARD_KEY_ENVS[cid]
+            self.assertEqual(names[1], names[0].replace("_KEYS", "_KEY"))
+            card = {"id": cid}
+            self.assertEqual(hr._card_key_env_names(card), list(names))
+
+    def test_pool_config_recognized_for_card_declaring_single_env(self):
+        """真实 teleocr 卡的 extra.api_key_env 指单把；只配池也不能误报缺 Key。"""
+        card = {"id": "teleocr-parse", "name": "TeleOCR-Parse", "api_key": "",
+                "extra": {"api_key_env": "TELEOCR_API_KEY", "api_protocol": "doc_async"}}
+        self.assertEqual(hr._card_key_env_names(card),
+                         ["TELEOCR_API_KEYS", "TELEOCR_API_KEY"])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root / "model_cards.json", _cards(visual_cards=[card]))
+            items = hr.check_card_protocols(hr.Ctx(root=root, output_dir=root / "out",
+                                                   env={"TELEOCR_API_KEYS": "k1,k2"}))
+        protocol_items = [i for i in items if i.name.startswith("卡片协议")]
+        self.assertEqual(len(protocol_items), 1)
+        self.assertEqual(protocol_items[0].status, hr.OK)
+
     def test_plaintext_key_is_fail(self):
         cards = _cards(struct_cards={"layers": [
             {"name": "L1", "base_url": "https://x/v1", "model": "m",

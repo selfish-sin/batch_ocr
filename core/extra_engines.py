@@ -225,14 +225,18 @@ def build_extra_engines(cfg: Dict[str, Any],
     tele_cfg = engines_cfg.get("teleocr") or {}
     if isinstance(tele_cfg, dict) and tele_cfg and tele_cfg.get("enabled", True):
         env_name = str(tele_cfg.get("api_key_env") or "TELEOCR_API_KEY")
+        # Key 池优先：TELEOCR_API_KEYS（逗号分隔）→ 单把 env 兼容。
+        pool = [k.strip() for k in (os.getenv("TELEOCR_API_KEYS") or "").split(",")
+                if k.strip()]
         api_key = (os.getenv(env_name) or "").strip()
-        if not api_key:
-            logger.info("TeleOCR-Parse 未配置 %s，跳过", env_name)
+        if not pool and not api_key:
+            logger.info("TeleOCR-Parse 未配置 TELEOCR_API_KEYS/%s，跳过", env_name)
         else:
             ov = _card_override(cards, "teleocr-parse")
             try:
                 out["teleocr-parse"] = TeleOCRParseEngine(
                     api_key=api_key,
+                    api_keys=pool,
                     api_key_env=env_name,
                     base_url=ov.get("base_url") or tele_cfg.get("base_url") or _TELE_BASE,
                     chunk_pages=int(tele_cfg.get("chunk_pages", 100) or 100),
