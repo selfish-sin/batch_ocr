@@ -15,6 +15,15 @@ from core.teleocr_cloud import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_teleocr_env(monkeypatch):
+    """隔离真实 .env：全量跑时其它测试 import gui/main 会触发 load_env()，
+    把 TELEOCR_API_KEYS/KEY 注入 os.environ，导致池优先于用例里的假 Key。
+    默认清空；需要测池的用例再用 monkeypatch.setenv 显式设置。"""
+    monkeypatch.delenv("TELEOCR_API_KEYS", raising=False)
+    monkeypatch.delenv("TELEOCR_API_KEY", raising=False)
+
+
 class _Resp:
     def __init__(self, payload=None, status=200, text=""):
         self.status_code = status
@@ -159,6 +168,8 @@ def test_submit_payload_uses_pull_and_zero_based_pages():
     assert body["return_mode"] == 1
     assert body["image_type"] == 1
     assert body["needed_pages"] == [0, 1]
+    # 实测 2026-12-13：True 会把表格返回成 `&lt;table&gt;` 字面串，交付 MD 无法渲染。
+    assert body["html_escape"] is False
     assert 1 <= len(body["seqid"]) <= 32
     assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer k"
 

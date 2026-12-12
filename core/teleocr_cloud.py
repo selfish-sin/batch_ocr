@@ -441,7 +441,11 @@ class TeleOCRClient:
             "image": image_base64,
             "image_type": 1,
             "return_mode": 1,
-            "html_escape": True,
+            # 必须关闭 HTML 转义（官方默认 True）。实测 2026-12-13：
+            # True 时表格返回 `&lt;table&gt;...` 字面串、正文 `<`/`&` 全被转义，
+            # 交付到 Markdown 就不是表格而是转义文本；其它文档级引擎
+            # （MinerU/SoMark）取的也是原始 HTML。表格 HTML 由我们直接落 MD。
+            "html_escape": False,
         }
         if needed_pages is not None:
             payload["needed_pages"] = [int(p) for p in needed_pages]
