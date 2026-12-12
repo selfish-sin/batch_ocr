@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/index.md", "reason": "后端层质量检查清单"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "核对 error_type 分类与禁止裸抛"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "核对测试覆盖与验收门"}
+{"file": ".trellis/tasks/12-13-teleocr-provider/research/teleocr-parse-api.md", "reason": "核对接口契约实现是否符合官方文档"}

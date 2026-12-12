@@ -1,0 +1,4 @@
+{"file": ".trellis/tasks/12-13-teleocr-provider/research/teleocr-parse-api.md", "reason": "TeleOCR-Parse 官方接口契约：端点/Pull 流程/状态码/页号 0 基/结果结构，适配器实现依据"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端层开发前检查清单与质量门，编码前必读"}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "error_type 分类与禁止裸抛异常的约定，适配器错误契约依据"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "测试与质量验收要求"}
