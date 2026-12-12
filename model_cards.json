@@ -201,6 +201,14 @@
   "struct_cards": {
     "layers": [
       {
+        "base_url": "https://note3-prev-api.askdiandian.com/v1",
+        "api_key": "",
+        "model": "dots3-note-prev",
+        "enabled": true,
+        "name": "小红书",
+        "api_key_env": "STRUCT_LLM_KEY_DEFAULT"
+      },
+      {
         "base_url": "https://opencsg.com/aigateway/v1",
         "api_key": "",
         "model": "deepseek-v4.1-flash-1017",
