@@ -27,6 +27,9 @@ XF = _card(id="xf-ocr", model_id="xoppaddleocrv16",
            extra={"base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"})
 UNISOUND = _card(id="custom_1796122902", model_id="U2-OCR",
                  base_url="https://maas-api.unisound.com/v1")
+TELEOCR = _card(id="teleocr-parse", model_id="8000400022",
+                base_url="https://api-maas.teleai.com.cn/aipaas",
+                extra={"api_protocol": "doc_async"})
 
 
 @pytest.mark.parametrize("card,kind", [
@@ -53,6 +56,15 @@ def test_paddle_never_gets_layout_parsing():
 def test_somark_never_gets_layout_parsing():
     _kind, endpoint, _note = gui.card_probe_plan(SOMARK)
     assert endpoint == "https://somark.cn/api/v1"
+
+
+def test_teleocr_doc_async_is_not_layout_parsing():
+    """星辰 MaaS 没有同步 layout_parsing 探针，判成 doc_async 后明确提示即可。"""
+    from core.engine_lanes import card_api_protocol
+    assert card_api_protocol(TELEOCR) == "doc_async"
+    kind, _endpoint, note = gui.card_probe_plan(TELEOCR)
+    assert kind != "layout_parsing"
+    assert "文档级" in note
 
 
 def test_openai_chat_endpoint_completed():

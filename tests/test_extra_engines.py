@@ -51,6 +51,25 @@ def test_build_paddleocr_vl_and_somark_from_env(monkeypatch):
     assert engines["somark"].available is True
 
 
+def test_build_teleocr_parse_from_env(monkeypatch):
+    """TeleOCR-Parse 手动卡：Key 只进 .env，1 QPS 由适配器 limiter 落实。"""
+    monkeypatch.setenv("TELEOCR_API_KEY", "tele-key")
+    engines = build_extra_engines({"teleocr": {"enabled": True}})
+    eng = engines["teleocr-parse"]
+    assert eng.engine_id == "teleocr-parse"
+    assert eng.available is True
+    assert eng.client.api_key == "tele-key"
+    assert eng.client.limiter.interval == pytest.approx(1.0)
+    assert eng.document_level is True
+    assert eng.per_page_supported is False
+
+
+def test_teleocr_skipped_without_key(monkeypatch):
+    monkeypatch.delenv("TELEOCR_API_KEY", raising=False)
+    assert "teleocr-parse" not in build_extra_engines(
+        {"teleocr": {"enabled": True}})
+
+
 def test_new_document_engines_skip_without_keys(monkeypatch):
     monkeypatch.delenv("PADDLE_AISTUDIO_TOKEN", raising=False)
     monkeypatch.delenv("SOMARK_API_KEY", raising=False)

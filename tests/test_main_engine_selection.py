@@ -99,6 +99,23 @@ class MainEngineSelectionTests(unittest.TestCase):
         self.assertEqual(router.primary_engine_id, "xiaomi")
         self.assertIn("migrated", meta["config_source"])
 
+    @patch("main.PaddleOCREngine", StubEngine)
+    @patch("main.XiaomiOCREngine", StubEngine)
+    @patch("main.RapidOCREngine", StubEngine)
+    def test_teleocr_card_enters_engine_map(self):
+        """build_extra_engines 产物按卡片 id 注册，TeleOCR 才能当主引擎。"""
+        fake = StubDocEngine()
+        fake.engine_id = "teleocr-parse"
+        fake.take_usage = lambda: []
+        cards = self.cards({"id": "teleocr-parse", "extra": {
+            "api_protocol": "doc_async"}})
+        with patch("core.extra_engines.build_extra_engines",
+                   return_value={"teleocr-parse": fake}):
+            router, _meta = main._create_ocr_router(
+                {"teleocr": {"enabled": True}}, cards)
+        self.assertIs(router.primary, fake)
+        self.assertEqual(router.primary_engine_id, "teleocr-parse")
+
     @patch("main.PaddleOCREngine")
     @patch("main.RapidOCREngine")
     def test_invalid_explicit_card_is_rejected(self, rapid_engine, paddle_engine):

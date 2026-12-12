@@ -7,13 +7,14 @@ import threading
 import time
 import unittest
 
-from core.engine_lanes import (ADAPTER_CARDS, AUTO_LANE_PAGE_CAP, AUTO_POOL_ORDER,
+from core.engine_lanes import (ADAPTER_CARDS, ADAPTER_ENGINES, AUTO_LANE_PAGE_CAP,
+                               AUTO_POOL_ORDER,
                                AutoBookQueue, DocumentWindow,
                                OutputPool, PauseController, WindowRegistry,
                                WindowStopped, assign_books_to_engines,
                                auto_card_ready, auto_lane_page_cap,
-                               auto_pool_cards, card_engine_id, card_has_adapter,
-                               group_files_by_card,
+                               auto_pool_cards, card_api_protocol, card_engine_id,
+                               card_has_adapter, group_files_by_card,
                                norm_file_key, primary_card_problem,
                                read_engine_manifest, read_engine_manifest_ex,
                                ready_auto_pool, resolve_card_for)
@@ -621,6 +622,20 @@ class OutputPoolTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pool.submit(lambda: 1)
         self.assertEqual(pool.pending, 0)
+
+
+def test_teleocr_registered_as_manual_doc_async_card():
+    """TeleOCR-Parse 可手动选、可探测，但明确不进默认自动池。"""
+    assert "teleocr-parse" in ADAPTER_CARDS
+    assert "teleocr-parse" in ADAPTER_ENGINES
+    assert "teleocr-parse" not in AUTO_POOL_ORDER
+    card = {"id": "teleocr-parse", "extra": {"api_protocol": "doc_async"}}
+    assert card_api_protocol(card) == "doc_async"
+    assert card_has_adapter("teleocr-parse")
+    cards = {"visual_cards": [card]}
+    assert not auto_card_ready("teleocr-parse", cards, env={})
+    assert auto_card_ready("teleocr-parse", cards,
+                           env={"TELEOCR_API_KEY": "k"})
 
 
 if __name__ == "__main__":

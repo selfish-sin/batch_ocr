@@ -16,12 +16,13 @@ from unittest.mock import MagicMock
 import main
 from core.paddleocr_vl_cloud import PaddleVLEngine
 from core.somark_cloud import SoMarkEngine
+from core.teleocr_cloud import TeleOCRParseEngine
 from core.unisound_async_adapter import UnisoundAsyncEngine
 
 
 def _struct_engines():
     return [SoMarkEngine(api_key="k"), PaddleVLEngine(token="t"),
-            UnisoundAsyncEngine(api_key="k")]
+            UnisoundAsyncEngine(api_key="k"), TeleOCRParseEngine(api_key="k")]
 
 
 def _fake_image(td):
@@ -60,7 +61,8 @@ class TestLedgerInterfaceCoverage(unittest.TestCase):
         router.early_document_fallbacks = []
         router.document_fallbacks = _struct_engines()
         ids = {e.engine_id for e in main._submission_engines(router)}
-        self.assertEqual(ids, {"somark", "paddleocr-vl", "unisound"})
+        self.assertEqual(ids, {"somark", "paddleocr-vl", "unisound",
+                               "teleocr-parse"})
 
 
 class TestSinkCarriesPageOrder(_TempMixin, unittest.TestCase):

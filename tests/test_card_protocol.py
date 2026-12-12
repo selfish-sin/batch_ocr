@@ -13,7 +13,7 @@ def _card(**kw):
     return dict(kw)
 
 
-# 与 model_cards.json 现状一致的 8 张视觉卡
+# 与 model_cards.json 现状一致的 9 张视觉卡
 BUILTIN_CARDS = [
     (_card(id="auto-ocr", type="visual", builtin=True), "orchestrator"),
     (_card(id="xiaomi-ocr", is_local=True), "local"),
@@ -24,6 +24,8 @@ BUILTIN_CARDS = [
     (_card(id="paddleocr-vl-1.6",
            base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"), "doc_async"),
     (_card(id="somark-ocr", base_url="https://somark.cn/api/v1"), "doc_async"),
+    (_card(id="teleocr-parse", base_url="https://api-maas.teleai.com.cn/aipaas"),
+     "doc_async"),
     (_card(id="custom_1796122902", base_url="https://maas-api.unisound.com/v1"), "doc_async"),
 ]
 
@@ -63,6 +65,9 @@ def test_custom_card_inferred_by_host():
     assert card_api_protocol(_card(id="custom_2", base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs")) == "doc_async"
     assert card_api_protocol(_card(id="custom_3", base_url="https://api.example.com/v1/chat/completions")) == "openai_chat"
     assert card_api_protocol(_card(id="custom_4", extra={"base_url": "https://api.example.com/v1"})) == "unknown"
+    # 自建卡指向星辰 MaaS 时按主机判成 doc_async，不能落回 layout_parsing
+    assert card_api_protocol(_card(
+        id="custom_tele", base_url="https://api-maas.teleai.com.cn/aipaas")) == "doc_async"
 
 
 def test_local_flag_beats_everything_except_explicit():

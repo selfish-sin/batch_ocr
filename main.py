@@ -3559,6 +3559,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             "paddleocr-vl": "paddleocr-vl-1.6",
             "somark": "somark-ocr",
             "unisound": "u2-ocr",
+            "teleocr-parse": "teleocr-parse",  # engine_id 与卡片 id 同名
         }
         for _eid, _eng in (build_extra_engines(
                 ocr_eng_cfg, cancel_check=_skip_requested,

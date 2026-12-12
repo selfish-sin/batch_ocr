@@ -91,6 +91,19 @@ ocr:
       poll_interval: 4
       async_over_bytes: 104857600
       qps: 4
+    # ── 天翼星辰 TeleOCR-Parse（8000400022，文档级异步 Pull）──
+    # 手动选卡：不写进 auto_dispatch.lane_order = 不进默认自动池；用户需要时
+    # 在 GUI「引擎链管理」显式加入。Key 只认 .env 的 TELEOCR_API_KEY。
+    # ★官方硬限流 1 QPS：提交与轮询共用同一 limiter（qpm=60/max_concurrent=1）。
+    teleocr:
+      enabled: true
+      api_key_env: TELEOCR_API_KEY
+      base_url: "https://api-maas.teleai.com.cn/aipaas"
+      qps: 1
+      chunk_pages: 100              # 编码后 ≤10MB；高清扫描页要调小
+      poll_interval: 1.0
+      task_timeout: 1200
+      request_timeout: 120
     xiaomi:
       enabled: true                  # 本地 Xiaomi-OCR-0（llama.cpp 常驻服务，无需 key；首用自动拉起 llama-server）
       preheat: true                  # 批次开始前后台预热（冷启动 ~3~12s 藏进主引擎前几页）

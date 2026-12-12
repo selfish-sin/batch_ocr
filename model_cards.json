@@ -119,6 +119,25 @@
       "base_url": "https://somark.cn/api/v1"
     },
     {
+      "id": "teleocr-parse",
+      "name": "TeleOCR-Parse（天翼星辰 / 文档级）",
+      "provider": "天翼AI 星辰 MaaS",
+      "type": "visual",
+      "model_id": "8000400022",
+      "base_url": "https://api-maas.teleai.com.cn/aipaas",
+      "api_key": "",
+      "builtin": true,
+      "note": "手动选卡 · 1 QPS 硬限流 · 免费 5000 页 · Pull 异步解析；Key 只存 .env(TELEOCR_API_KEY)，不进默认自动池",
+      "extra": {
+        "base_url": "https://api-maas.teleai.com.cn/aipaas",
+        "api_key_env": "TELEOCR_API_KEY",
+        "chunk_pages": 100,
+        "qpm": 60,
+        "max_concurrent": 1,
+        "api_protocol": "doc_async"
+      }
+    },
+    {
       "id": "custom_1796122902",
       "name": "云知声",
       "provider": "云知声",

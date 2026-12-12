@@ -27,6 +27,7 @@ from core.paddleocr_vl_cloud import (
     PaddleVLEngine,
 )
 from core.somark_cloud import DEFAULT_BASE_URL as _SM_BASE, SoMarkEngine
+from core.teleocr_cloud import DEFAULT_BASE_URL as _TELE_BASE, TeleOCRParseEngine
 from core.unisound_async_adapter import DEFAULT_BASE_URL as _US_BASE
 from core.unisound_async_adapter import DEFAULT_MODEL as _US_MODEL
 from core.unisound_async_adapter import UnisoundAsyncEngine, normalize_model
@@ -218,6 +219,33 @@ def build_extra_engines(cfg: Dict[str, Any],
                 )
             except Exception as exc:
                 logger.error("SoMark 构建失败: %s", exc, exc_info=True)
+
+    # ── 天翼星辰 TeleOCR-Parse（文档级异步 Pull，手动选卡）──
+    # 1 QPS 是官方硬约束：qps 只从 config 读，卡片 qpm 不参与放宽。
+    tele_cfg = engines_cfg.get("teleocr") or {}
+    if isinstance(tele_cfg, dict) and tele_cfg and tele_cfg.get("enabled", True):
+        env_name = str(tele_cfg.get("api_key_env") or "TELEOCR_API_KEY")
+        api_key = (os.getenv(env_name) or "").strip()
+        if not api_key:
+            logger.info("TeleOCR-Parse 未配置 %s，跳过", env_name)
+        else:
+            ov = _card_override(cards, "teleocr-parse")
+            try:
+                out["teleocr-parse"] = TeleOCRParseEngine(
+                    api_key=api_key,
+                    api_key_env=env_name,
+                    base_url=ov.get("base_url") or tele_cfg.get("base_url") or _TELE_BASE,
+                    chunk_pages=int(tele_cfg.get("chunk_pages", 100) or 100),
+                    request_timeout=float(
+                        ov.get("request_timeout")
+                        or tele_cfg.get("request_timeout", 120) or 120),
+                    task_timeout=float(tele_cfg.get("task_timeout", 1200) or 1200),
+                    poll_interval=float(tele_cfg.get("poll_interval", 1.0) or 1.0),
+                    qps=float(tele_cfg.get("qps", 1) or 1),
+                    cancel_check=cancel_check,
+                )
+            except Exception as exc:
+                logger.error("TeleOCR-Parse 构建失败: %s", exc, exc_info=True)
 
     # ── 云知声异步文档解析（u2-ocr，文档级）──
     # 链路：上传 → 建任务 → 轮询 → 取 json（按页回填）。卡片写 U2-OCR 是权益名，

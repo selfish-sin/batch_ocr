@@ -43,6 +43,9 @@ def test_env_names_from_static_map_and_card_declaration():
     assert f._card_env_names({"id": "paddleocr-vl-1.6"}) == (
         "PADDLE_AISTUDIO_TOKEN",)
     assert f._card_env_names({"id": "somark-ocr"}) == ("SOMARK_API_KEY",)
+    # TeleOCR 卡只声明 extra.api_key_env，GUI 保存 Key 必须写进同一个变量
+    assert f._card_env_names({"id": "teleocr-parse", "extra": {
+        "api_key_env": "TELEOCR_API_KEY"}}) == ("TELEOCR_API_KEY",)
     # 都没有 → 空
     assert f._card_env_names({"id": "custom_2"}) == ()
 

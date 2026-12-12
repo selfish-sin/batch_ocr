@@ -517,6 +517,8 @@ AUTO_DOCUMENT_CARDS = (
     "paddleocr-vl-1.6", "paddleocr-vl",
     "somark-ocr", "somark",
     "u2-ocr", "unisound",
+    # TeleOCR-Parse：可显式写进 lane_order，但不在默认 AUTO_POOL_ORDER。
+    "teleocr-parse",
 )
 
 # 有真实适配器的卡片 id = main._create_ocr_router 的 engine_map 里会出现的键。
@@ -530,6 +532,7 @@ ADAPTER_CARDS = frozenset({
     "u2-ocr",                    # 云知声异步文档解析（unisound，官方 model u2-ocr）
     "paddleocr-vl-1.6",          # 飞桨 AI Studio 文档级（手动选卡）
     "somark-ocr",                # SoMark 文档级（手动选卡）
+    "teleocr-parse",             # 天翼星辰 TeleOCR-Parse（手动选卡，不进默认池）
     "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
     "xiaomi-ocr", "paddleocr", "rapid-ocr",      # 本地
 })
@@ -538,7 +541,7 @@ ADAPTER_CARDS = frozenset({
 # 卡片 id 是用户本机的 ``custom_<ts>``，不能进上面那张静态卡片表。
 ADAPTER_ENGINES = frozenset({
     "auto", "mineru", "unisound", "xf-ocr", "modelbest", "deepseek",
-    "paddleocr-vl", "somark", "xiaomi", "paddleocr", "rapid",
+    "paddleocr-vl", "somark", "teleocr-parse", "xiaomi", "paddleocr", "rapid",
 })
 
 
@@ -620,12 +623,16 @@ _BUILTIN_PROTOCOLS = {
     "unisound": "doc_async",
     "paddleocr-vl-1.6": "doc_async",
     "somark-ocr": "doc_async",
+    "teleocr-parse": "doc_async",
     "xf-ocr": "openai_chat",
     "deepseek-ocr": "openai_chat",
 }
 
 # 这些主机的自建卡默认按「异步文档任务」对待：同步 layout_parsing 一定 404/405。
-_DOC_ASYNC_HOSTS = frozenset({"paddleocr.aistudio-app.com", "somark.cn", "mineru.net"})
+_DOC_ASYNC_HOSTS = frozenset({
+    "paddleocr.aistudio-app.com", "somark.cn", "mineru.net",
+    "api-maas.teleai.com.cn",
+})
 
 
 def url_host(url: Any) -> str:
@@ -811,6 +818,7 @@ _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
     "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
     "somark-ocr": ("SOMARK_API_KEY",),
+    "teleocr-parse": ("TELEOCR_API_KEY",),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
     "deepseek-ocr": ("SILICONFLOW_EVAL_KEY",),
