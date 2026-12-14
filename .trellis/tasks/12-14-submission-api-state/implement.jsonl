@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"实现提交账本和 API registry 时遵循 SQLite WAL、_exec 锁与 migration 约定。"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"本任务修订 API 和 OCR 的错误传播与 error_type 规范。"}
+{"file":".trellis/spec/backend/runtime-regression-contracts.md","reason":"核对 main.py 文档级/逐页 fallback 的现存运行契约。"}
+

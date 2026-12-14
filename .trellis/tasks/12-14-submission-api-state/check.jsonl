@@ -1,0 +1,4 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"复核 SQLite WAL、线程锁、迁移、快照读取是否符合后端数据库规范。"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"复核实际 OCR/API 错误契约与更新后的规范一致。"}
+{"file":".trellis/spec/backend/runtime-regression-contracts.md","reason":"复核云端 fallback 和逐页救援是否保持已记录运行契约。"}
+

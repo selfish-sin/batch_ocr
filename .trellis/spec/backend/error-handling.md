@@ -1,176 +1,94 @@
 # Error Handling
 
-> Error types, fallback chains, and propagation in batch_ocr.
+> 本文件描述**当前代码里真实存在**的错误契约。引擎/编排层一律用 dict +
+> `error_type`，API 统一用 `{detail, error_type}`；不存在 `ErrorInfo` dataclass、
+> `job_events` 表或前端 `UIState<'error'>` 层。
 
 ---
 
-## Overview
+## 1. 分层契约
 
-Errors in batch_ocr are modeled as an `ErrorInfo` dataclass (see `design.md` section 10). Every error carries an `error_type`, a human-readable `message`, `retryable` flag, and `fallback_possible` metadata. All errors are recorded as `job_events` for observability.
+| 层 | 返回/抛出 | 谁负责定性 |
+|----|----------|-----------|
+| OCR / AI 适配器（`core/*_cloud.py`、`core/*_api.py`） | `dict`，含 `ok` / `pages` / `errors` / `error_type`；或带 `error_type` 属性的异常 | 适配器按响应码/任务状态分类，`core/task_errors.py::classify_task_failure` 是轮询失败的单一归类出口 |
+| 编排层（`core/auto_dispatch.py`、`main.py`） | 汇总 dict：新增 `page_engines`、`submission_ids`、`submitted`、`tried` | 不发明新类型；透传引擎类型，未分类异常映射 `internal_error` |
+| 持久化 | `pages.error_msg`、`logs`、`usage_calls.error_type`、`ocr_submissions.status/meta_json`、`api_jobs.error/error_type` | 旁路记账失败不能吞掉识别结果；写失败必须让调用方看得见 |
+| FastAPI（`server.py`） | HTTP 状态码 + `{"detail": ..., "error_type": ...}` | 保留原有 status/detail，只补稳定的 `error_type` |
 
----
+常见引擎 `error_type`：`missing_api_key`、`cooldown`、`quota_error`、`auth_error`、
+`network_error`、`timeout`、`server_error`、`sensitive_content`、`empty_result`、
+`task_failed`、`cancelled`、`document_fallback_needed`、`ledger_error`、
+`submission_pending`、`internal_error`。判断一律取 `split(":", 1)[0]`，因为历史
+代码会把原因拼在冒号后面（如 `timeout: poll timed out`）。
 
-## Error Type Taxonomy
+## 2. 分层落地规则
 
-| Error Type | Meaning | Retryable | Fallback | Source |
-|------------|---------|-----------|----------|--------|
-| `missing_api_key` | API Key not configured | No | Yes (next engine) | adapter init |
-| `cooldown` | 429 rate limit cooling | Yes (30s) | Yes (next engine) | GLM OCR adapter |
-| `network_error` | Connection/timeout failure | Yes (3x) | Yes (next engine) | adapter API call |
-| `timeout` | Request exceeded timeout | Yes | Yes (next engine) | adapter API call |
-| `server_error` | 5xx server error | Yes (3x) | Yes (next engine) | adapter API call |
-| `sensitive_content` | Content moderation block | No | Yes (local engine) | GLM OCR adapter |
-| `empty_result` | OCR returned no text | Yes | Yes (next engine) | adapter post-process |
-| `validation_error` | Invalid input parameters | No | No | app/service |
-| `state_error` | Illegal state transition | No | No | app/orchestrator |
-| `internal_error` | Unexpected exception | No | No | any layer |
+- **不裸抛**：适配器把远端失败变成带 `error_type` 的 dict/异常，router 走兜底。
+  唯一例外是Database 写失败：`core.database.Database.record_submission` 返回
+  `False` 并记日志，上游 sink 必须检查返回值并阻止本次远端 POST。
+- **不静默吞错**：`except: return []` 式的兜底禁止新增；记账旁路失败要落日志或
+  稳定的 `ledger_error`，不能把「账本坏了」伪装成「云端没接单」。
+- **取消优先**：`main._is_cancelled` 同时看顶层 `error_type` 和逐页 `errors`；
+  取消一旦命中就停止后续云端/逐页尝试，`submission_state` 不得伪装成 unknown。
+- **已写页不覆盖**：多家接手时只提交尚缺页，`page_engines` 记录按页真实引擎。
 
-### ErrorInfo Model
+## 3. 云端提交账本（免费云端兜底）
 
-```python
-@dataclass
-class ErrorInfo:
-    error_type: str                    # from taxonomy above
-    message: str                       # human-readable description
-    retryable: bool                    # can be retried?
-    retry_after: Optional[float]       # suggested wait (seconds)
-    fallback_possible: bool            # has fallback engine?
-    fallback_engine: Optional[str]     # fallback engine name
+`ocr_submissions` 的状态语义：
 
-    def to_event_payload(self) -> dict:
-        return {
-            "error_type": self.error_type,
-            "message": self.message,
-            "retryable": self.retryable,
-            "fallback_possible": self.fallback_possible,
-            "fallback_engine": self.fallback_engine,
-        }
+| status | 含义 | 可取回 | 抑制同家重叠页 |
+|--------|------|--------|----------------|
+| `unknown` | 发 POST 前预留，或结果未知/轮询耗尽 | 否（无 ID 更是无从取回） | 是 |
+| `submitted` | 已拿到远端 ID，结果未回 | 是（有 ID、租约过期） | 是 |
+| `resolved` / `lost` / `cancelled` | 终态 | 否 | 否（可重新预留） |
+
+- TeleOCR 在 POST **之前**通过 sink 原子预留页并写 unknown；拿到 requestId 后
+  同 key 升级 submitted。POST 超时/响应丢包不把记录改写成 lost。
+- 轮询次数耗尽保留 unknown 并停止自动轮询；远端明确拒绝才收口 lost。
+- 首家 unknown/partial 不阻止后续已配置云端接手缺页；同一 provider 的未决页
+  由 `get_unreserved_submission_pages` + `reserve_submission_attempt` 跨进程抑制。
+- 本地 attempt key 只关联本机账本行，**不是远端幂等键**；不要声称能阻止远端重复计费。
+
+## 4. FastAPI 错误契约
+
+`server.py` 的 `ApiError(HTTPException)` 携带 `error_type`；全局异常处理器保留
+原 status 与 detail（类型不变），补顶层 `error_type`。
+
+| HTTP | error_type | 触发 |
+|------|------------|------|
+| 400 | `input_not_found` | POST 输入路径不存在 |
+| 422 | `validation_error` | FastAPI 请求校验（detail 是原始 errors 列表） |
+| 404 | `job_not_found` / `result_not_found` / `result_file_missing` | 任务不存在 / 无产物 / 索引越界或文件丢失 |
+| 409 | `job_not_completed` / `job_interrupted` / `idempotency_conflict` | 结果未就绪 / 重启遗留 / 同 key 不同请求 |
+| 503 | `executor_unavailable` / `registry_unavailable` / `service_lease_lost` | 执行器/目录不可用 / 租约丢失 |
+| 500 | `internal_error` | 未分类服务端异常 |
+
+worker 异常优先保留已知 `error_type`；`FileNotFoundError → input_not_found`、
+`PermissionError → permission_denied`、`TimeoutError → timeout`、其余
+`internal_error`。`GET /api/jobs/{id}` 返回 `error` 与 `error_type`；
+`completed` 只表示 workflow 结束，文件级成功/失败由 `stats` 表达。
+
+## 5. 文档级兜底链
+
+逐页顺序由 `ocr.engines.fallback_order` 配置；文档级引擎不进逐页链。
+
+```
+PDF 文本层 → 主引擎（卡片选择）
+  ├─ 成功 → 按页写库（page_engines 记真实引擎）
+  └─ 缺页 → auto 内部后续候选 / document_fallbacks 只处理尚缺页
+              └─ 仍缺 → 逐页本地链 → 空白终判 / 标记 error
 ```
 
----
+云 OCR 免费后不再按 `_DOC_FALLBACK_MIN_PAGES` 门槛跳过文档级兜底；取消是停止
+边界。主引擎冷却/熔断时 `document_fallback_needed` 让逐页循环 fail-fast。
 
-## Fallback Chain
+## 6. 常见错误做法
 
-The OCR pipeline follows a priority-based fallback chain. Per-page engine order is configured by `ocr.engines.fallback_order` (default `glm-ocr → paddleocr → rapid-ocr`, card ids; the primary card is skipped; document-level engines never enter the chain):
-
-```
-PDF Text Layer (priority 0, no API key)
-  ├── available → extract directly, skip OCR
-  └── not available (scan) →
-        │
-        Primary engine (card-selected: GLM / VLM / PaddleOCR / RapidOCR / MinerU document-level)
-        ├── success → return OcrResult
-        ├── failure/empty →
-        │     fallback chain in configured order (default VLM → GLM → PaddleOCR → RapidOCR)
-        │     ├── success → return OcrResult (carries fallback_from / fallback_error_type)
-        │     └── all fail → page marked error → blank 0.98 复判 / text-layer fallback
-        └── circuit breaker: after `failure_threshold` consecutive failures (default 5) →
-             skip primary for `cooldown_seconds` (default 30s), then half-open probe once:
-             success resets, failure re-opens immediately
-```
-
-**Rule**: Every page MUST produce at least one artifact (even RapidOCR empty result has an artifact with empty text).
-
-**Document-level fallback** (`ocr.engines.mineru.fallback`, default `true`): when a `document_fallback` (MinerU cloud) is configured, a primary-engine page failure (e.g. GLM 断页漏页) makes the router return the `document_fallback_needed` marker instead of trying paddle/rapid. `run_recognize` then (1) rescues the failed pages in one batch via `ocr_document` — and the pre-loop hook routes the whole book to MinerU first when the primary is unhealthy (`available=False` or breaker open) — then (2) remaining pages are finally rescued page-by-page through `ocr_fallback_only` (paddle→rapid). Non-breaker failures keep their retry budget; breaker-open markers are not retried.
-
----
-
-## Error Propagation
-
-### Within a Layer
-
-```python
-# Adapter raises typed exceptions
-class OcrError(Exception):
-    def __init__(self, error_info: ErrorInfo):
-        self.error_info = error_info
-        super().__init__(error_info.message)
-
-# Orchestrator catches and records events
-try:
-    result = await adapter.ocr_image(image)
-except OcrError as e:
-    event = JobEvent(
-        type="page_ocr_error",
-        payload=e.error_info.to_event_payload()
-    )
-    db.add_event(event)
-```
-
-### Cross-Layer Boundaries
-
-| Boundary | Error Format | Action |
-|----------|-------------|--------|
-| Adapter → Orchestrator | `ErrorInfo` + typed exception | Catch → record event → fallback/retry |
-| Orchestrator → Service | Status update in `job_stages` + `job_events` | Service queries current state |
-| Service → Web API | JSON error response with `error_type` | HTTP status code + body |
-| Web API → Frontend | `UIState<'error'>` with `ErrorInfo` | Show error UI + retry button |
-
-### API Error Responses
-
-```json
-{
-  "error": {
-    "type": "validation_error",
-    "message": "input_path does not exist",
-    "retryable": false,
-    "details": {}
-  }
-}
-```
-
----
-
-## Error Recording in Events
-
-Every page-level error generates a `job_event`:
-
-| Event Type | When | Payload Includes |
-|------------|------|-----------------|
-| `page_ocr_error` | OCR engine failed for a page | file_id, page_num, error_type, fallback_engine |
-| `page_ocr_fallback` | Engine fallback triggered | from_engine, to_engine, reason |
-| `stage_error` | Entire stage failed | stage, error_msg, attempts |
-| `job_cancelled` | User cancelled job | user_initiated (true/false) |
-
-## Scenario: MinerU Cloud Document-Level Fallback
-
-### 1. Scope / Trigger
-
-- Trigger: `ocr.engines.mineru.fallback: true` and the primary engine is unhealthy — `available=False` (e.g. GLM 429 cooldown) or the circuit breaker is open.
-- MinerU Cloud (`MinerUCloudEngine`) is document-level: the whole PDF is uploaded/parsed and pages are written back as Markdown; it never joins the per-page fallback chain (primary or document-level fallback only).
-
-### 2. Signatures
-
-- Adapter: `MinerUCloudEngine.ocr_document(filepath, page_nums) -> Dict`; `document_level=True`.
-- Router: `OCREngineRouter(..., document_fallback=mineru_engine)`; `primary_ok` = primary available AND breaker closed.
-- Marker: breaker open + document_fallback configured → `ocr_image` returns `error_type="document_fallback_needed"` (local fallbacks skipped).
-
-### 3. Contracts
-
-- With the breaker open, the per-page loop skips local fallbacks; `_ocr_worker` treats `document_fallback_needed` as fail-fast (no retry).
-- `run_recognize` pre-loop hook: primary unhealthy → whole book goes through `_document_ocr_pages` first (zero wasted page attempts).
-- `run_recognize` post-loop rescue: remaining `error_pages` are re-submitted to `ocr_document` in one batch.
-- Empty Markdown pages are left to per-page engines (blank 0.98 final verdict); written pages are recorded as `engine="mineru"`.
-
-### 4. Validation & Error Matrix
-
-- MinerU errors (`auth_error` / `task_failed` / rate-limit / network) → page falls to per-page engines; breaker open + no doc fallback → page marked error (visible failure, no silent slow crawl).
-- No `MINERU_API_KEY` → engine not constructed; primary falls to paddle; no error.
-
-### 5. Good/Base/Bad Cases
-
-- Good: GLM 429 cooldown → whole book via MinerU, missing pages to paddle, all pages done.
-- Base: primary healthy → MinerU document fallback never engaged.
-- Bad: GLM and MinerU both down → pages marked error instead of silently retrying.
-
----
-
-## Common Mistakes
-
-| Mistake | Description | Correct |
-|---------|-------------|---------|
-| Bare exceptions | `except:` without specific type | Use `except OcrError as e` |
-| Silent fallback | Switch engine without event | Always emit fallback event |
-| Retry forever | No retry limit for transient errors | Max 3 retries per engine per page |
-| Error in event payload | API key in error message | Strip secrets before storing |
-| Overwrite original | AI correction replaces raw text | Correction is a suggestion; raw is immutable |
+| 错误 | 正确 |
+|------|------|
+| 把 `unknown` 当「远端未接单」并重传 | 保留账本、换其他 provider 接缺页 |
+| 账本写失败仍发 POST | `ledger_error` 阻止请求 |
+| 用 `res.engine` 给所有页落库 | 用 `page_engines` 按页归属 |
+| 把 job 标 failed 来掩盖文件级失败 | job completed + stats 表达 |
+| 旧世代 worker 覆盖新世代状态 | generation + 预期 status 条件更新 |
+| 在错误消息里写 API Key | 只记指纹（`_fingerprint_key`） |
