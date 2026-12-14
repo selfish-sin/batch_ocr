@@ -42,8 +42,21 @@
 | `submitted` | 已拿到远端 ID，结果未回 | 是（有 ID、租约过期） | 是 |
 | `resolved` / `lost` / `cancelled` | 终态 | 否 | 否（可重新预留） |
 
-- TeleOCR 在 POST **之前**通过 sink 原子预留页并写 unknown；拿到 requestId 后
-  同 key 升级 submitted。POST 超时/响应丢包不把记录改写成 lost。
+- **四家云适配器**（TeleOCR / MinerU / SoMark / PaddleOCR-VL / Unisound）都在
+  POST **之前**通过 sink 原子预留页并写 unknown；拿到任务 ID 后同 key 升级
+  submitted。POST 超时/响应丢包不把记录改写成 lost。
+- 提交确定性失败（`bad_request` / `auth_error` / `quota_error` / `missing_api_key`
+  / `invalid_response` / `task_not_found`）收口 `lost` 释放页预留；瞬时失败
+  （`timeout` / `network_error` / `rate_limited` / `server_error`）保持 `unknown`。
+  适配器必须在 POST 前把 attempt 记录放进 `submission_records` 并写入
+  `error_type`，否则 `_finalize_submission_records` 收口不到。
+- sink 返回 `ok=False` → `ledger_error`，**不得发请求**；`pages` 与整块不一致
+  （同家未决页覆盖）→ 整块跳过并记 `submission_pending`；只预留到部分页时用
+  `abandon=True` 把刚写的行收口 lost，不留无主抑制行。
+- 同步引擎（SoMark `parse_sync`）无 task_id，结果由适配器标 `final=True`：
+  全页返回 → `resolved`，缺页 → `lost`。
+- 一个 attempt key 贯穿适配器内层重试（MinerU 3 次重试同一 key）；同 key 续报
+  复用原行（页取并集），换 key 的重叠仍整块拒绝。
 - 轮询次数耗尽保留 unknown 并停止自动轮询；远端明确拒绝才收口 lost。
 - 首家 unknown/partial 不阻止后续已配置云端接手缺页；同一 provider 的未决页
   由 `get_unreserved_submission_pages` + `reserve_submission_attempt` 跨进程抑制。
@@ -67,6 +80,11 @@ worker 异常优先保留已知 `error_type`；`FileNotFoundError → input_not_
 `PermissionError → permission_denied`、`TimeoutError → timeout`、其余
 `internal_error`。`GET /api/jobs/{id}` 返回 `error` 与 `error_type`；
 `completed` 只表示 workflow 结束，文件级成功/失败由 `stats` 表达。
+
+租约判定要求 owner/generation 匹配且 `expires_at > now`（与 `api_renew_lease`
+同口径）。租约丢失/过期时 worker 捕获 `_LeaseLost`，以 `generation` +
+`expected_statuses` 条件把本世代 job 收口为 `interrupted`（被后继世代接管时
+影响零行）；心跳续租异常只记日志并在下周期重试，不得让线程静默退出。
 
 ## 5. 文档级兜底链
 
