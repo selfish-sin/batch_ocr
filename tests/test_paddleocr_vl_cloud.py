@@ -51,7 +51,8 @@ def test_engine_retries_retryable_server_failure():
     engine.client = FakeClient(fail_times=2)
     ids: list[str] = []
     with patch("core.paddleocr_vl_cloud.time.sleep") as sleep:
-        got, attempts = engine._parse_one("book.pdf", [1, 2], None, ids, [])
+        got, attempts, gate = engine._parse_one("book.pdf", [1, 2], None, ids, [])
+    assert gate is None
     assert got == {1: "第一页正文", 2: "第二页正文"}
     assert attempts == 3
     assert sleep.call_count == 2
@@ -77,7 +78,7 @@ def test_ocr_document_chunks_25_pages_and_maps_original_numbers(monkeypatch):
 
     def fake_parse(path, chunk_pages, assets_dir, submission_ids=None, records=None):
         seen.append(list(chunk_pages))
-        return ({pn: f"text-{pn}" for pn in chunk_pages}, 1)
+        return ({pn: f"text-{pn}" for pn in chunk_pages}, 1, None)
 
     monkeypatch.setattr(engine, "_parse_one", fake_parse)
     monkeypatch.setattr("core.paddleocr_vl_cloud._build_chunk_pdf",
@@ -119,3 +120,49 @@ def test_pages_from_jsonl_downloads_images(tmp_path):
     files = list((Path(tmp_path) / "images").iterdir())
     assert len(files) == 1
     assert files[0].read_bytes().startswith(b"\xff\xd8\xff")
+
+
+def test_ledger_failure_blocks_submit():
+    """账本预留失败：一个请求都不发，页错误带 ledger_error。"""
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient()
+    engine.submission_sink = lambda rec, heartbeat=False: {
+        "ok": False, "error_type": "ledger_error", "pages": []}
+    got, attempts, gate = engine._parse_one("book.pdf", [1, 2], None)
+    assert got == {} and attempts == 0
+    assert set(gate or {}) == {1, 2}
+    assert "ledger_error" in (gate or {})[1]
+    assert engine.client.submits == []
+
+
+def test_same_engine_pending_pages_skip_chunk():
+    """同家未决提交覆盖本块：不发请求，错误为 submission_pending。"""
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient()
+    engine.submission_sink = lambda rec, heartbeat=False: {
+        "ok": True, "pages": []}
+    got, attempts, gate = engine._parse_one("book.pdf", [1, 2], None)
+    assert got == {} and attempts == 0
+    assert "submission_pending" in (gate or {})[1]
+    assert engine.client.submits == []
+
+
+def test_partial_reservation_abandons_chunk():
+    """只预留到部分页：本块整块跳过，并用 abandon 释放刚写的预留。"""
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient()
+    seen = []
+
+    def _sink(rec, heartbeat=False):
+        seen.append(dict(rec))
+        if rec.get("abandon"):
+            return {"ok": True, "pages": []}
+        rec["pages"] = [1]
+        return {"ok": True, "pages": [1]}
+
+    engine.submission_sink = _sink
+    got, attempts, gate = engine._parse_one("book.pdf", [1, 2], None)
+    assert got == {} and attempts == 0
+    assert "submission_pending" in (gate or {})[1]
+    assert any(r.get("abandon") for r in seen)
+    assert engine.client.submits == []

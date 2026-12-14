@@ -367,6 +367,36 @@ class SoMarkEngine:
                     "error": str(exc),
                     "error_type": getattr(exc, "error_type", "unknown")}
 
+    def _reserve_chunk(self, chunk_pages: List[int]):
+        """发请求前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
+
+        与 TeleOCR 同形：账本是提交边界，预留失败或同家未决页覆盖时绝不发请求。
+        返回 None 的旧式回调没有预留协议，保持原来的「只事后上报」行为。
+        """
+        rec = {"engine": self.engine_id, "pages": list(chunk_pages)}
+        sink = self.submission_sink
+        if sink is None:
+            return list(chunk_pages), "", rec, False
+        try:
+            out = sink(rec)
+        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
+            logger.warning("SoMark 提交账本预留失败，禁止上传: %s", exc, exc_info=True)
+            return [], "ledger_error", rec, False
+        if not isinstance(out, dict):
+            return list(chunk_pages), "", rec, False
+        if not out.get("ok", True):
+            return [], str(out.get("error_type") or "ledger_error"), rec, False
+        return [int(p) for p in (out.get("pages") or [])], "", rec, True
+
+    def _abandon_submission(self, rec: dict) -> None:
+        """整块放弃：把本次刚预留的行收口为 lost（该块不会上传）。"""
+        payload = dict(rec)
+        payload["abandon"] = True
+        try:
+            self.submission_sink(payload)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001 — 旁路记账
+            logger.warning("SoMark 提交账本放弃回写失败", exc_info=True)
+
     def _parse_one(self, path: str, chunk_pages: List[int],
                    submission_ids: List[str] | None = None,
                    records: List[dict] | None = None) -> Tuple[Dict[int, str], Dict[int, str], bool]:
@@ -376,6 +406,17 @@ class SoMarkEngine:
         实例属性，两本书并发时会被互相清空/覆盖，导致「提交了但上层以为没提交」
         从而换第二家云端（双倍计费）。
         """
+        allowed, ledger_error, rec, two_phase = self._reserve_chunk(chunk_pages)
+        wanted = sorted({int(p) for p in chunk_pages})
+        if ledger_error or allowed != wanted:
+            if allowed and not ledger_error:
+                self._abandon_submission(rec)  # 只预留到部分页，本块不上传
+            msg = (f"{ledger_error}: 提交账本不可用，未向云端发送"
+                   if ledger_error
+                   else "submission_pending: 同家未决提交已覆盖，跳过重复提交")
+            return {}, {int(p): msg for p in chunk_pages}, False
+        if records is not None:
+            records.append(rec)
         result = None
         charged = False
         use_async = bool(self.async_over_bytes
@@ -383,11 +424,13 @@ class SoMarkEngine:
         if not use_async:
             try:
                 result = self.client.parse_sync(path)
-                # 同步解析已经消耗一次按份计费；它没有 task_id 可恢复，但必须让
-                # 上层知道「这本已经提交过」，否则缺口页会被再传给第二家云端。
+                # 同步解析已经消耗一次按份计费；它没有 task_id 可恢复，但结果就是
+                # 终局：全部页回来算 resolved，缺页释放预留（final=True）。
                 charged = True
+                rec["final"] = True
             except SoMarkError as exc:
                 if exc.error_type not in ("timeout", "network_error"):
+                    rec["error_type"] = exc.error_type
                     raise
                 use_async = True
         if use_async:
@@ -395,15 +438,12 @@ class SoMarkEngine:
             charged = True
             if submission_ids is not None:
                 submission_ids.append(task_id)
-            rec = {"submission_id": task_id, "engine": self.engine_id,
-                   "pages": list(chunk_pages)}
-            if self.submission_sink is not None:
+            rec["submission_id"] = task_id
+            if two_phase and self.submission_sink is not None:
                 try:
-                    self.submission_sink(rec)
-                except Exception:  # noqa: BLE001 — 账本失败不影响识别
+                    self.submission_sink(rec)  # 同一 attempt key 升级为 submitted
+                except Exception:  # noqa: BLE001 — 远端已接单，账本故障不影响识别
                     logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
-            if records is not None:
-                records.append(rec)
             final = self.client.wait_async(task_id)
             result = final.get("result") or {}
         pages, errors = pages_from_result(result or {}, chunk_pages)

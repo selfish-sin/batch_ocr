@@ -453,31 +453,74 @@ class UnisoundAsyncEngine:
                     "error": str(exc),
                     "error_type": getattr(exc, "error_type", "unknown")}
 
+    def _reserve_chunk(self, chunk_pages: List[int]):
+        """发请求前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
+
+        与 TeleOCR 同形：账本是提交边界，预留失败或同家未决页覆盖时绝不发请求。
+        """
+        rec = {"engine": "unisound", "model": self.model,
+               "pages": list(chunk_pages)}
+        sink = self.submission_sink
+        if sink is None:
+            return list(chunk_pages), "", rec, False
+        try:
+            out = sink(rec)
+        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
+            logger.warning("Unisound 提交账本预留失败，禁止上传: %s",
+                           exc, exc_info=True)
+            return [], "ledger_error", rec, False
+        if not isinstance(out, dict):
+            return list(chunk_pages), "", rec, False
+        if not out.get("ok", True):
+            return [], str(out.get("error_type") or "ledger_error"), rec, False
+        return [int(p) for p in (out.get("pages") or [])], "", rec, True
+
+    def _abandon_submission(self, rec: dict) -> None:
+        """整块放弃：把本次刚预留的行收口为 lost（该块不会上传）。"""
+        payload = dict(rec)
+        payload["abandon"] = True
+        try:
+            self.submission_sink(payload)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001 — 旁路记账
+            logger.warning("Unisound 提交账本放弃回写失败", exc_info=True)
+
     def _parse_one(self, path: str, chunk_pages: List[int],
                    submission_ids: List[str] | None = None,
-                   records: List[dict] | None = None) -> Tuple[Dict[int, str], dict]:
-        file_id = self.client.upload_file(path)
-        task_id = self.client.create_task(file_id)
-        # per-call 局部列表：旧写法用实例属性，并发书会互相清空
-        if submission_ids is not None:
-            submission_ids.append(task_id)
-        rec = {"submission_id": task_id, "engine": "unisound",
-               "file_id": file_id, "model": self.model,
-               # pages 必须落账：恢复时按它把云端页序映射回原书页号
-               "pages": list(chunk_pages)}
-        if self.submission_sink is not None:
-            try:
-                self.submission_sink(rec)
-            except Exception:  # noqa: BLE001 — 账本失败不影响识别
-                logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+                   records: List[dict] | None = None
+                   ) -> Tuple[Dict[int, str], dict, Dict[int, str] | None]:
+        allowed, ledger_error, rec, two_phase = self._reserve_chunk(chunk_pages)
+        wanted = sorted({int(p) for p in chunk_pages})
+        if ledger_error or allowed != wanted:
+            if allowed and not ledger_error:
+                self._abandon_submission(rec)  # 只预留到部分页，本块不上传
+            msg = (f"{ledger_error}: 提交账本不可用，未向云端发送"
+                   if ledger_error
+                   else "submission_pending: 同家未决提交已覆盖，跳过重复提交")
+            return {}, {}, {int(p): msg for p in chunk_pages}
         if records is not None:
             records.append(rec)
-        final = self.client.wait(task_id)
-        url = final.get("json_file_url") or (final.get("task") or {}).get("json_file_url")
-        if not url:
-            raise UnisoundApiError("invalid_response", "任务成功但没有 json_file_url")
-        payload = self.client.fetch_json(url)
-        return pages_from_json(payload), final
+        try:
+            file_id = self.client.upload_file(path)
+            task_id = self.client.create_task(file_id)
+            # per-call 局部列表：旧写法用实例属性，并发书会互相清空
+            if submission_ids is not None:
+                submission_ids.append(task_id)
+            rec["file_id"] = file_id
+            rec["submission_id"] = task_id
+            if two_phase and self.submission_sink is not None:
+                try:
+                    self.submission_sink(rec)  # 同一 attempt key 升级为 submitted
+                except Exception:  # noqa: BLE001 — 远端已接单，不影响识别
+                    logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+            final = self.client.wait(task_id)
+            url = final.get("json_file_url") or (final.get("task") or {}).get("json_file_url")
+            if not url:
+                raise UnisoundApiError("invalid_response", "任务成功但没有 json_file_url")
+            payload = self.client.fetch_json(url)
+            return pages_from_json(payload), final, None
+        except Exception as exc:  # noqa: BLE001 — 类型供上层按 error_type 收口
+            rec["error_type"] = getattr(exc, "error_type", "unknown")
+            raise
 
     def ocr_document(self, filepath: str, page_nums: List[int],
                      assets_dir: str | None = None) -> Dict:
@@ -513,8 +556,11 @@ class UnisoundAsyncEngine:
                 if not is_image:
                     path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
                 try:
-                    chunk_texts, final = self._parse_one(
+                    chunk_texts, final, gate_errors = self._parse_one(
                         path, chunk_pages, submission_ids, records)
+                    if gate_errors:
+                        errors.update(gate_errors)
+                        continue
                     mapped = self._map_pages(chunk_pages, chunk_texts)
                     pages.update(mapped)
                     got = len(mapped)

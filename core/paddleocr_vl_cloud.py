@@ -370,10 +370,51 @@ class PaddleVLEngine:
         for i in range(0, len(page_nums), self.chunk_pages):
             yield page_nums[i:i + self.chunk_pages]
 
+    def _reserve_chunk(self, chunk_pages: List[int]):
+        """发请求前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
+
+        与 TeleOCR 同形：账本是提交边界，预留失败或同家未决页覆盖时绝不发请求。
+        """
+        rec = {"engine": self.engine_id, "pages": list(chunk_pages)}
+        sink = self.submission_sink
+        if sink is None:
+            return list(chunk_pages), "", rec, False
+        try:
+            out = sink(rec)
+        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
+            logger.warning("PaddleOCR-VL 提交账本预留失败，禁止上传: %s",
+                           exc, exc_info=True)
+            return [], "ledger_error", rec, False
+        if not isinstance(out, dict):
+            return list(chunk_pages), "", rec, False
+        if not out.get("ok", True):
+            return [], str(out.get("error_type") or "ledger_error"), rec, False
+        return [int(p) for p in (out.get("pages") or [])], "", rec, True
+
+    def _abandon_submission(self, rec: dict) -> None:
+        """整块放弃：把本次刚预留的行收口为 lost（该块不会上传）。"""
+        payload = dict(rec)
+        payload["abandon"] = True
+        try:
+            self.submission_sink(payload)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001 — 旁路记账
+            logger.warning("PaddleOCR-VL 提交账本放弃回写失败", exc_info=True)
+
     def _parse_one(self, path: str, chunk_pages: List[int],
                    assets_dir: str | None,
                    submission_ids: List[str] | None = None,
-                   records: List[dict] | None = None) -> Tuple[Dict[int, str], int]:
+                   records: List[dict] | None = None) -> Tuple[Dict[int, str], int, Dict[int, str] | None]:
+        allowed, ledger_error, rec, two_phase = self._reserve_chunk(chunk_pages)
+        wanted = sorted({int(p) for p in chunk_pages})
+        if ledger_error or allowed != wanted:
+            if allowed and not ledger_error:
+                self._abandon_submission(rec)  # 只预留到部分页，本块不上传
+            msg = (f"{ledger_error}: 提交账本不可用，未向云端发送"
+                   if ledger_error
+                   else "submission_pending: 同家未决提交已覆盖，跳过重复提交")
+            return {}, 0, {int(p): msg for p in chunk_pages}
+        if records is not None:
+            records.append(rec)
         attempts = 0
         while True:
             attempts += 1
@@ -382,15 +423,12 @@ class PaddleVLEngine:
                 # per-call 局部列表：旧写法用实例属性，并发书会互相清空
                 if submission_ids is not None:
                     submission_ids.append(job_id)
-                rec = {"submission_id": job_id, "engine": self.engine_id,
-                       "pages": list(chunk_pages)}
-                if self.submission_sink is not None:
+                rec["submission_id"] = job_id
+                if two_phase and self.submission_sink is not None:
                     try:
-                        self.submission_sink(rec)
-                    except Exception:  # noqa: BLE001 — 账本失败不影响识别
+                        self.submission_sink(rec)  # 同一 attempt key 升级为 submitted
+                    except Exception:  # noqa: BLE001 — 远端已接单，不影响识别
                         logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
-                if records is not None:
-                    records.append(rec)
                 final = self.client.wait(job_id)
                 url = ((final.get("resultUrl") or {}).get("jsonUrl")
                        or final.get("jsonUrl") or final.get("result_url"))
@@ -400,8 +438,9 @@ class PaddleVLEngine:
                 text = self.client.download_jsonl(url)
                 return pages_from_jsonl(
                     text, chunk_pages, assets_dir=assets_dir,
-                    timeout=self.client.request_timeout), attempts
+                    timeout=self.client.request_timeout), attempts, None
             except PaddleVLError as exc:
+                rec["error_type"] = exc.error_type
                 if (exc.retryable
                         and attempts <= self.client.max_retries):
                     delay = _RETRY_BACKOFF_SEC[
@@ -444,8 +483,11 @@ class PaddleVLEngine:
             if not is_image:
                 path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
             try:
-                got, attempts = self._parse_one(
+                got, attempts, gate_errors = self._parse_one(
                     path, chunk_pages, assets_dir, submission_ids, records)
+                if gate_errors:
+                    errors.update(gate_errors)
+                    continue
                 for pn, text in got.items():
                     if text:
                         pages[pn] = text

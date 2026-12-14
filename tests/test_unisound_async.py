@@ -224,3 +224,26 @@ def test_five_hour_quota_limit_is_not_auth_error():
     eng._mark_failure("quota_error")
     assert eng.available is False
     assert eng._fatal_error is None          # 限时冷却，不是永久判死
+
+
+def test_ledger_failure_blocks_upload():
+    """账本预留失败：一个请求都不发，页错误带 ledger_error。"""
+    client = FakeClient([[_block(1, "不应被调用")]])
+    eng = _engine(client)
+    eng.submission_sink = lambda rec, heartbeat=False: {
+        "ok": False, "error_type": "ledger_error", "pages": []}
+    res = eng.ocr_document("book.pdf", [1])
+    assert res["ok"] is False
+    assert client.uploads == []
+    assert "ledger_error" in res["errors"][1]
+
+
+def test_same_engine_pending_pages_skip_chunk():
+    """同家未决提交覆盖本块：不发请求，错误为 submission_pending。"""
+    client = FakeClient([[_block(1, "不应被调用")]])
+    eng = _engine(client)
+    eng.submission_sink = lambda rec, heartbeat=False: {"ok": True, "pages": []}
+    res = eng.ocr_document("book.pdf", [1])
+    assert res["ok"] is False
+    assert client.uploads == []
+    assert "submission_pending" in res["errors"][1]

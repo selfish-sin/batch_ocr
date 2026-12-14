@@ -196,3 +196,67 @@ def test_auth_is_still_permanent_fatal(monkeypatch):
     assert engine.available is False
     clock.now += 48 * 3600
     assert engine.available is False
+
+
+def test_ledger_failure_blocks_upload(monkeypatch):
+    """账本预留失败：同步/异步都不发请求，页错误带 ledger_error。"""
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.client = FakeClient(sync_result=_result([{"page_num": 0, "blocks": [
+        {"idx": 0, "type": "text", "content": "不应被调用"}]}]))
+    engine.submission_sink = lambda rec, heartbeat=False: {
+        "ok": False, "error_type": "ledger_error", "pages": []}
+    monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
+                        lambda path, pages: "tmp")
+    monkeypatch.setattr("core.somark_cloud._safe_remove", lambda path: None)
+
+    res = engine.ocr_document("book.pdf", [1])
+
+    assert res["ok"] is False
+    assert res["pages"] == {}
+    assert "ledger_error" in res["errors"][1]
+    assert res["submission_records"] == []
+
+
+def test_same_engine_pending_pages_skip_chunk(monkeypatch):
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.client = FakeClient(sync_result=_result([{"page_num": 0, "blocks": [
+        {"idx": 0, "type": "text", "content": "不应被调用"}]}]))
+    engine.submission_sink = lambda rec, heartbeat=False: {"ok": True, "pages": []}
+    monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
+                        lambda path, pages: "tmp")
+    monkeypatch.setattr("core.somark_cloud._safe_remove", lambda path: None)
+
+    res = engine.ocr_document("book.pdf", [1, 2])
+
+    assert res["ok"] is False
+    assert res["pages"] == {}
+    assert "submission_pending" in res["errors"][1]
+    assert res["submission_records"] == []
+
+
+def test_sync_success_marks_record_final(monkeypatch):
+    """同步路径没有 task_id，但结果就是终局：账本记录带 final 供上层收口。"""
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.client = FakeClient(sync_result=_result([{"page_num": 0, "blocks": [
+        {"idx": 0, "type": "text", "content": "同步正文"}]}]))
+    seen = []
+
+    def _sink(rec, heartbeat=False):
+        seen.append(dict(rec))
+        return {"ok": True, "pages": list(rec["pages"])}
+
+    engine.submission_sink = _sink
+    monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
+                        lambda path, pages: "tmp")
+    monkeypatch.setattr("core.somark_cloud._safe_remove", lambda path: None)
+
+    res = engine.ocr_document("book.pdf", [5])
+
+    assert res["pages"] == {5: "同步正文"}
+    assert seen and seen[0]["pages"] == [5]
+    rec = res["submission_records"][0]
+    assert rec["final"] is True
+    assert not rec.get("submission_id")
