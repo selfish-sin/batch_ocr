@@ -120,15 +120,35 @@ def _open_lock_handle(path: Path):
             time.sleep(0.05)
 
 
+def _init_lock_marker(handle) -> None:
+    """确保锁文件至少 1 字节（msvcrt.locking 需要可锁区间）。
+
+    Windows 上 `write`/`flush` 与 `open` 一样会偶发共享冲突 EACCES（实测
+    `test_same_batch_names_remain_stable_in_later_single_batch` 在基线代码上
+    约 1/24 次复现，栈停在 `handle.flush()`）。只重试 open 不够，这里补同样
+    的短重试；已有内容就直接返回，不覆盖其他进程写的字节。
+    """
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell():
+                return
+            handle.write(b"0")
+            handle.flush()
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     """OS locks also serialize threads and release automatically on process exit."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _open_lock_handle(path) as handle:
-        handle.seek(0, os.SEEK_END)
-        if not handle.tell():
-            handle.write(b"0")
-            handle.flush()
+        _init_lock_marker(handle)
         if os.name == "nt":
             import msvcrt
             deadline = time.monotonic() + 600
