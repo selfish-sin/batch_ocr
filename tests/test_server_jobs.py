@@ -266,3 +266,49 @@ def test_worker_exception_maps_to_stable_error_type(api_env, tmp_path, monkeypat
         assert data["status"] == "failed"
         assert data["error_type"] == "input_not_found"
         assert "OCR 输入文件被删了" in data["error"]
+
+
+def test_expired_lease_interrupts_running_job(api_env, tmp_path, monkeypatch):
+    """租约过期且无后继实例：worker 自己把 job 收口为 interrupted，不停在 running。"""
+    src = tmp_path / "book.pdf"
+    src.write_bytes(b"%PDF-1.4")
+    with TestClient(server.create_app()) as c1:
+        state = c1.app.state
+
+        def _slow(db, ocr, files, output_dir, **kwargs):
+            # 模拟执行中途租约过期（心跳已停止续租）
+            cur = state.registry._exec(
+                "UPDATE api_service_leases SET expires_at=? WHERE resource=?",
+                (time.time() - 5, server.LEASE_RESOURCE))
+            cur.close()
+            md = Path(output_dir) / "book.md"
+            md.write_text("# x", encoding="utf-8")
+            return [{"output": {"md": str(md)}}]
+
+        monkeypatch.setattr(server, "run_workflow", _slow)
+        monkeypatch.setattr(state.registry, "api_renew_lease", lambda *a, **k: False)
+        job_id = _make_job(c1, src).json()["job_id"]
+        data = _wait(c1, job_id, want="interrupted")
+        assert data["status"] == "interrupted"
+        assert data["error_type"] == "job_interrupted"
+
+
+def test_heartbeat_survives_renew_exception(api_env, tmp_path, monkeypatch):
+    """续租抛一次异常不能杀死心跳线程，否则长任务会静默丢租约。"""
+    src = tmp_path / "book.pdf"
+    src.write_bytes(b"%PDF-1.4")
+    calls = []
+    with TestClient(server.create_app()) as c1:
+        original = c1.app.state.registry.api_renew_lease
+
+        def _flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("database is locked")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(c1.app.state.registry, "api_renew_lease", _flaky)
+        job_id = _make_job(c1, src).json()["job_id"]
+        assert _wait(c1, job_id)["status"] == "completed"
+        time.sleep(0.06)  # 给心跳几个周期
+    assert len(calls) >= 2, "续租异常后心跳必须继续运行"

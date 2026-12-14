@@ -18,9 +18,11 @@ registry 文件，靠租约 generation 保证只有一个实例持有/恢复任�
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +54,8 @@ LEASE_RESOURCE = "batch-ocr-api"
 LEASE_TTL_SEC = 120.0
 _LEASE_HEARTBEAT_SEC = 30.0
 _MAX_WORKERS = 2
+
+logger = logging.getLogger("batch_ocr.api")
 
 _JOB_STATUSES = ("pending", "running", "completed", "failed", "interrupted")
 
@@ -108,7 +112,7 @@ def _status_error_type(status: int) -> str:
 
 
 class _LeaseLost(Exception):
-    """租约丢失：停止新的 OCR 工作，不写 failed（由新世代收口）。"""
+    """租约丢失：停止新的 OCR 工作，job 由本世代 fencing 收口为 interrupted。"""
 
 
 class _LeasePause:
@@ -127,10 +131,11 @@ def _registry(state) -> Database:
 
 
 def _lease_ok(state) -> bool:
+    """本实例当下是否仍持有有效租约（owner/generation/未过期三者都对）。"""
     row = state.registry.api_lease_status(LEASE_RESOURCE) or {}
     return (row.get("owner_id") == state.owner_id
             and int(row.get("generation") or 0) == int(state.generation)
-            and float(row.get("expires_at") or 0) > 0)
+            and float(row.get("expires_at") or 0) > time.time())
 
 
 def create_app() -> FastAPI:
@@ -163,9 +168,17 @@ def create_app() -> FastAPI:
 
         def _heartbeat():
             while not stop_heartbeat.wait(_LEASE_HEARTBEAT_SEC):
-                if not registry.api_renew_lease(LEASE_RESOURCE, owner_id,
-                                                state.generation, LEASE_TTL_SEC):
+                try:
+                    renewed = registry.api_renew_lease(
+                        LEASE_RESOURCE, owner_id, state.generation, LEASE_TTL_SEC)
+                except Exception as exc:  # noqa: BLE001 — 单次续租失败不该杀死心跳
+                    # 线程若静默退出，租约到期后本实例还在接任务（只靠 _lease_ok
+                    # 兜底），日志里也看不到原因。下个周期重试即可。
+                    logger.warning("服务租约续租异常（下个周期重试）: %s", exc)
+                    continue
+                if not renewed:
                     state.accepting = False
+                    logger.warning("服务租约已丢失（owner/generation 不再匹配）")
                     break
 
         hb = threading.Thread(target=_heartbeat, name="api-lease-heartbeat", daemon=True)
@@ -361,7 +374,13 @@ def _run_job(job_id: str, body: JobCreate, state) -> None:
                    "failed": len(files) - len(md_files)},
             finished_at=datetime.now(timezone.utc).isoformat())
     except _LeaseLost:
-        # 新世代已把本 job 收口为 interrupted；旧 generation 的写会被 fencing 拒绝
+        # 租约丢失：本世代仍是当前世代（仅过期/心跳失败）时自己收口，避免 job
+        # 永远停在 running；已被后继世代接管则 fencing 影响零行，由它 sweep 收口。
+        registry.api_update_job(
+            job_id, "interrupted", generation=generation,
+            expected_statuses=("pending", "running"),
+            error="服务租约已丢失，任务中断", error_type="job_interrupted",
+            finished_at=datetime.now(timezone.utc).isoformat())
         return
     except Exception as exc:
         registry.api_update_job(
