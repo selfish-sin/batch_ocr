@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"复核账本状态写入、条件更新（fencing）与锁区间是否符合数据库规范。"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"复核实际错误类型与文档化契约一致，且没有静默吞错。"}
+{"file":".trellis/spec/backend/runtime-regression-contracts.md","reason":"复核适配器门禁没有破坏重试、取消与逐页兜底契约。"}
