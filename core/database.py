@@ -1035,8 +1035,12 @@ class Database:
             logger.warning("提交账本写入失败（不影响识别）: %s", e)
             return False
 
-    def _pending_submission_pages(self, file_id, engine, pages) -> set:
+    def _pending_submission_pages(self, file_id, engine, pages,
+                                  exclude_key: str = None) -> set:
         """同 file+engine 未决提交（unknown/submitted）覆盖了哪些页。
+
+        ``exclude_key`` 排除指定 attempt：同一个 key 的重试不算"别人在跑"，
+        否则一次瞬时失败后的原地重试会被自己的预写行挡住。
 
         调用方必须持 `self._lock`：预留路径要保证「读未决页 + 写预留」在同一
         连接锁区间内完成，否则两个线程各自读到干净状态，双双发出重叠上传。
@@ -1044,11 +1048,13 @@ class Database:
         wanted = {int(p) for p in (pages or [])}
         if not wanted:
             return set()
-        rows = self.conn.execute(
-            "SELECT pages_json FROM ocr_submissions"
-            " WHERE file_id=? AND engine=? AND status IN ('unknown','submitted')",
-            (file_id, str(engine or "")),
-        ).fetchall()
+        sql = ("SELECT pages_json FROM ocr_submissions"
+               " WHERE file_id=? AND engine=? AND status IN ('unknown','submitted')")
+        params: list = [file_id, str(engine or "")]
+        if exclude_key:
+            sql += " AND COALESCE(idempotency_key, '') <> ?"
+            params.append(str(exclude_key))
+        rows = self.conn.execute(sql, tuple(params)).fetchall()
         blocked = set()
         for row in rows:
             try:
@@ -1057,25 +1063,30 @@ class Database:
                 continue  # 坏行不阻断：宁可少抑制，也不要因一行脏数据整本停摆
         return wanted & blocked
 
-    def get_unreserved_submission_pages(self, file_id, engine, pages) -> list:
+    def get_unreserved_submission_pages(self, file_id, engine, pages,
+                                        exclude_key: str = None) -> list:
         """本次请求的页里，还有哪些没被同家未决提交占用的（升序）。
 
         只抑制**同一 provider** 的重叠页：别家 unknown 不挡这家（免费云端允许
-        首家结果未知时换下一家接手尚缺页）。读失败会抛异常，由调用方按
-        `ledger_error` 处理——静默返回 [] 会让整本书被当成「已经提交过」。
+        首家结果未知时换下一家接手尚缺页）。``exclude_key`` 用于同一 attempt
+        的重复上报（原地重试），避免被自己的预写行挡住。
+        读失败会抛异常，由调用方按 `ledger_error` 处理——静默返回 [] 会让整本
+        书被当成「已经提交过」。
         """
         wanted = sorted({int(p) for p in (pages or [])})
         if not wanted:
             return []
         with self._lock:
-            blocked = self._pending_submission_pages(file_id, engine, wanted)
+            blocked = self._pending_submission_pages(file_id, engine, wanted,
+                                                     exclude_key)
         return [p for p in wanted if p not in blocked]
 
     def reserve_submission_attempt(self, record: dict) -> list:
         """发 POST 前原子预留本块的页，并落一条 unknown 记录（提交账本预写）。
 
         语义（与设计一致、比「只截可用页」更保守）：
-        - 只有本次请求的**全部**页都没有被同家未决提交占用，才写入预留行；
+        - 同一个 idempotency_key 重复预留（原地重试）→ 复用原行，页取并集；
+        - 只有本次请求的**全部**页都没有被同家其它未决提交占用，才写入预留行；
         - 任何一页重叠 → 返回 []，不写行（调用方应先用
           `get_unreserved_submission_pages` 过滤后再预留）；
         - 冲突判定与写入在同一个 `BEGIN IMMEDIATE` 事务里完成，跨进程只有一个赢家。
@@ -1095,7 +1106,27 @@ class Database:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                if self._pending_submission_pages(file_id, engine, pages):
+                cur = self.conn.execute(
+                    "SELECT pages_json FROM ocr_submissions WHERE idempotency_key=?",
+                    (key,))
+                own = cur.fetchone()
+                cur.close()
+                if own is not None:
+                    # 同一 attempt 续报（原地重试）：保留既有页并集，刷新 owner
+                    try:
+                        merged = sorted(set(json.loads(own[0] or "[]")) | set(pages))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        merged = list(pages)
+                    self.conn.execute(
+                        "UPDATE ocr_submissions SET page_start=?, page_end=?,"
+                        " pages_json=?, owner=?, lease_until=NULL, updated_at=?"
+                        " WHERE idempotency_key=?",
+                        (merged[0], merged[-1], json.dumps(merged),
+                         record.get("owner"), now, key))
+                    self.conn.execute("COMMIT")
+                    return merged
+                if self._pending_submission_pages(file_id, engine, pages,
+                                                  exclude_key=key):
                     self.conn.execute("ROLLBACK")
                     return []
                 self.conn.execute(

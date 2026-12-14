@@ -765,21 +765,29 @@ class MinerUClient:
     def submission_records_this_call(self, records: List[Dict]) -> None:
         self._submission_local.records = records
 
-    def _notify_submission(self, record: Dict, heartbeat: bool = False) -> None:
-        """把提交记录/心跳交给上层（记账失败绝不影响识别）。"""
+    def _notify_submission(self, record: Dict, heartbeat: bool = False):
+        """把提交记录/心跳交给上层，返回 sink 的预留结果（记账失败不影响识别）。
+
+        sink 返回 dict 时是两阶段预留协议：`ok=False` 表示账本不可用，调用方
+        不得发请求；`pages` 与整块不一致表示同家未决提交已覆盖部分页。
+        旧式回调返回 None，保持原行为。
+        """
         sink = self.submission_sink
         if not callable(sink) or not record:
-            return
+            return None
         try:
-            sink(record, heartbeat)
+            return sink(record, heartbeat)
         except Exception as e:  # noqa: BLE001 — 旁路记账
             logger.warning("提交账本回调失败（不影响识别）: %s", e)
+            return None
 
-    def _begin_submission(self, chunk: List[int]) -> Dict:
-        """登记一次「建任务请求即将发出」，返回该次提交记录。
+    def _begin_submission(self, chunk: List[int]):
+        """登记一次「建任务请求即将发出」，返回 ``(rec, gate)``。
 
         必须在发请求**之前**调用：响应丢包时云端任务已经建出来并扣了额度，
         本地却拿不到 batch_id——先落记录，上层才知道该去远端取，而不是再传一次。
+        gate 是账本 sink 的返回：阻断（ok=False / pages 与整块不一致）时
+        rec 不进 records——该块根本没提交，写一条 unknown 只会永久抑制同家页。
         """
         rec = {
             "engine": "mineru",
@@ -788,14 +796,25 @@ class MinerUClient:
             "submitted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "error_type": None,
         }
+        gate = self._notify_submission(rec)
+        blocked = (isinstance(gate, dict)
+                   and (not gate.get("ok", True)
+                        or len(gate.get("pages") or ()) != len(chunk)))
+        if blocked:
+            return rec, gate
         with self._submission_lock:
             self.submit_attempts_this_call += 1
             records = self.submission_records_this_call
             records.append(rec)
             # 多块并行时各线程的 thread-local 指向同一个 list（与 ids 同款）
             self.submission_records_this_call = records
-        self._notify_submission(rec)
-        return rec
+        return rec, None
+
+    def _abandon_submission(self, rec: Dict) -> None:
+        """整块放弃：把本次刚预留的页收口为 lost（块不会上传）。"""
+        payload = dict(rec)
+        payload["abandon"] = True
+        self._notify_submission(payload)
 
     def parse_pdf(self, pdf_path: str, page_nums: List[int],
                   assets_dir: str | None = None) -> Tuple[Dict[int, str], Dict[int, str]]:
@@ -957,6 +976,20 @@ class MinerUClient:
             data_id = hashlib.sha1(name.encode("utf-8")).hexdigest()[:16]
             last_err = None
             label = f"块 {chunk[0]}-{chunk[-1]}（{len(chunk)} 页）"
+            # 账本预留按「块」而不是按「内层重试」：同一个 attempt key 贯穿
+            # 三次重试，失败续报不会把自己的预写行当成别的提交挡住。
+            rec, gate = self._begin_submission(chunk)
+            # 账本门禁：写不进去／同家未决页覆盖本块 → 一个字节都不上传。
+            # 整块跳过（不把块切成子集）：块页序是恢复映射的依据。
+            if gate is not None and not gate.get("ok", True):
+                raise MinerUApiError(
+                    "提交账本不可用，未向云端提交", "ledger_error")
+            if gate is not None and len(gate.get("pages") or ()) != len(chunk):
+                if gate.get("pages"):
+                    self._abandon_submission(rec)
+                raise MinerUApiError(
+                    "submission_pending: 同家未决提交已覆盖该块，"
+                    "跳过重复提交", "submission_pending")
             for attempt in range(3):
                 retry_delay = 0.0
                 # ★账号闸门：提交 → 轮询 → 下载 全程占位。
@@ -965,9 +998,6 @@ class MinerUClient:
                 # 退避 sleep 放在闸门外：等 2/4/6 秒不该把别的书一起堵住。
                 with hold_account("mineru", self.account, self.max_inflight,
                                   label=label):
-                    # 先记「尝试」再发请求：响应丢包时云端任务已经建出来了，
-                    # 只是 batch_id 拿不到——那种情况也绝不能当作「没提交」
-                    rec = self._begin_submission(chunk)
                     try:
                         return self._submit_and_fetch(
                             rec, chunk, name, data_id, tmp_path, assets_dir)
@@ -979,7 +1009,8 @@ class MinerUClient:
                         self._notify_submission(rec)
                         if e.error_type in ("auth_error", "missing_api_key",
                                             "bad_request", "invalid_response",
-                                            "task_not_found", "cancelled"):
+                                            "task_not_found", "cancelled",
+                                            "ledger_error", "submission_pending"):
                             raise  # 永久性错误/用户中断，重试无意义
                         if e.error_type == "task_failed" and not _is_transient_task_failure(e):
                             raise  # 云端确定性失败（如文件损坏），重试无意义
@@ -993,6 +1024,8 @@ class MinerUClient:
                             # 大块上传被掐断/写超时：原地再等一轮同体积超时没意义。
                             # 切半把单次传输时长砍半（2026-10-10 方剂学实测：两半各
                             # ~180MB 各等 ~5.4 分钟后整块判死，160 页全退逐页慢爬）
+                            # 本块预留作废：两半会各自重新预留覆盖同样的页。
+                            self._abandon_submission(rec)
                             return self._split_extract(
                                 pdf_path, chunk, "上传失败（链路中断/写超时）")
                         # 瞬时故障（云端抖动/"try again later"/429/5xx…）：

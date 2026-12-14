@@ -863,6 +863,8 @@ def _make_submission_sink(db, fid, engine_tag):
          `ok=False` 表示账本不可用，**绝不能发请求**；`pages=[]` 表示同家已有
          未决提交覆盖这些页，调用方应跳过（或只提交返回的子集）。
       2. 拿到任务 ID 后用同一个 rec 再调一次 → 同一行升级为 submitted。
+    整块放弃：rec 带 `abandon=True` 且没有 submission_id → 把本阶段刚预留的行
+    收口为 lost（该块不会上传），避免留下无主的 unknown 抑制行。
     返回 None 的旧式旁路回调保持兼容：调用方自己把 submission_id 写回 rec，
     不再二次调用（避免同一回调收到两条记录）。
 
@@ -878,6 +880,11 @@ def _make_submission_sink(db, fid, engine_tag):
             ok = db.heartbeat_submission(key, owner=owner,
                                          lease_sec=_SUBMISSION_LEASE_SEC)
             return {"ok": bool(ok), "error_type": None if ok else "ledger_error"}
+        if rec.get("abandon"):
+            # 整块放弃：预留行由本阶段创建、从未上传，收口 lost 释放页
+            ok = db.finish_submission_by_key(key, "lost")
+            return {"ok": bool(ok), "error_type": None if ok else "ledger_error",
+                    "pages": []}
         pages = [int(p) for p in (rec.get("pages") or [])]
         sid = str(rec.get("submission_id") or "")
         engine = str(rec.get("engine") or engine_tag)
@@ -885,7 +892,8 @@ def _make_submission_sink(db, fid, engine_tag):
             if not sid:
                 # 发请求前：先问哪些页没被同家未决 attempt 占用，再原子预留。
                 # 两步都失败时抛给下面的 ledger_error 分支，禁止 POST。
-                free = db.get_unreserved_submission_pages(fid, engine, pages)
+                free = db.get_unreserved_submission_pages(fid, engine, pages,
+                                                          exclude_key=key)
                 claimed = (db.reserve_submission_attempt({
                     "idempotency_key": key, "file_id": fid, "engine": engine,
                     "pages": free, "owner": owner,

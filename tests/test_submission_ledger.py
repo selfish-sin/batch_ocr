@@ -40,6 +40,18 @@ class SubmissionLedgerDbTests(unittest.TestCase):
         self.db.add_file(os.path.join(self.tmp, "book.pdf"), 3)
         self.fid = self.db.get_file_by_path(os.path.join(self.tmp, "book.pdf"))["id"]
 
+    def test_same_key_can_reserve_again_for_retry(self):
+        """同一个 attempt 的原地重试不被自己的预写行挡住；换 key 仍然互斥。"""
+        self.assertEqual(self.db.reserve_submission_attempt(
+            _rec(file_id=self.fid, key="k1", sid="")), [1, 2, 3])
+        self.assertEqual(self.db.reserve_submission_attempt(
+            _rec(file_id=self.fid, key="k1", sid="")), [1, 2, 3])
+        self.assertEqual(len(self.db.list_submissions(file_id=self.fid)), 1)
+        self.assertEqual(self.db.get_unreserved_submission_pages(
+            self.fid, "mineru", [1], exclude_key="k1"), [1])
+        self.assertEqual(self.db.reserve_submission_attempt(
+            _rec(file_id=self.fid, key="k2", sid="")), [])
+
     def test_final_record_without_remote_id_is_terminal(self):
         """同步引擎（无 task_id）结果终局：缺页释放为 lost，全页 resolved。"""
         self.db.record_submission(_rec(file_id=self.fid, key="k1", sid=""))

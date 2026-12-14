@@ -1396,5 +1396,70 @@ class AccountGateTests(unittest.TestCase):
             self.assertEqual(got, [1])
 
 
+class SubmissionLedgerGateTests(unittest.TestCase):
+    """账本预留门禁：写不进去/同家未决页都必须在上传之前挡住。"""
+
+    def _client(self, gate):
+        c = MinerUClient(api_key=API_KEY)
+        c.submission_sink = lambda rec, heartbeat=False: gate
+        c._session = MagicMock()
+        return c
+
+    def _chunk_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        chunk = tmp / "chunk.pdf"
+        chunk.write_bytes(b"%PDF-1.4 fake chunk")
+        return tmp, chunk
+
+    def test_ledger_failure_blocks_chunk_before_upload(self):
+        tmp, chunk = self._chunk_file()
+        c = self._client({"ok": False, "error_type": "ledger_error"})
+        with patch("core.mineru_api._build_chunk_pdf", return_value=str(chunk)):
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk(str(tmp / "book.pdf"), [1])
+        self.assertEqual(ctx.exception.error_type, "ledger_error")
+        c._session.post.assert_not_called()
+        self.assertEqual(c.submit_attempts_this_call, 0)
+        self.assertEqual(c.submission_records_this_call, [])
+
+    def test_same_engine_pending_pages_skip_chunk_without_retry(self):
+        tmp, chunk = self._chunk_file()
+        c = self._client({"ok": True, "pages": []})
+        with patch("core.mineru_api._build_chunk_pdf", return_value=str(chunk)):
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk(str(tmp / "book.pdf"), [1, 2])
+        self.assertEqual(ctx.exception.error_type, "submission_pending")
+        c._session.post.assert_not_called()
+        self.assertEqual(c.submit_attempts_this_call, 0)
+
+    def test_partial_reservation_abandons_chunk(self):
+        tmp, chunk = self._chunk_file()
+        seen = []
+
+        def _sink(rec, heartbeat=False):
+            seen.append(dict(rec))
+            if rec.get("abandon"):
+                return {"ok": True, "pages": []}
+            rec["pages"] = [1]
+            return {"ok": True, "pages": [1]}
+
+        c = MinerUClient(api_key=API_KEY)
+        c.submission_sink = _sink
+        c._session = MagicMock()
+        with patch("core.mineru_api._build_chunk_pdf", return_value=str(chunk)):
+            with self.assertRaises(MinerUApiError) as ctx:
+                c._extract_chunk(str(tmp / "book.pdf"), [1, 2])
+        self.assertEqual(ctx.exception.error_type, "submission_pending")
+        self.assertTrue(any(r.get("abandon") for r in seen))
+        c._session.post.assert_not_called()
+
+    def test_records_only_after_gate_passes(self):
+        c = self._client({"ok": True, "pages": [1, 2]})
+        rec, gate = c._begin_submission([1, 2])
+        self.assertIsNone(gate)
+        self.assertEqual(len(c.submission_records_this_call), 1)
+        self.assertEqual(c.submission_records_this_call[0]["pages"], [1, 2])
+
+
 if __name__ == "__main__":
     unittest.main()
