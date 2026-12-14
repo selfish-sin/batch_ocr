@@ -17,9 +17,10 @@
      兜住，不再靠多挂一家云端来对冲。
 3. **不可用/冷却中/额度用尽直接跳过**：各引擎自己维护 ``available`` 与
    ``cooldown_until``（quota 冷却到次日零点），编排层不复制这套状态机。
-4. **只有「0 产出」才换下一家**：整本重传第二家 = 双倍计费，部分成功
-   （有页回来、少数页缺）绝不换人——缺口页交本地逐页链最便宜。
-5. **用户取消不换人**：``cancelled`` 直接返回，避免继续提交云端任务。
+4. **缺页才换下一家**：云 OCR 免费，首家结果未知或只回部分页时，后续已配置
+   的文档级云端只接手尚缺页（已回页不重传、不覆盖）；提交账本与 submission ID
+   保留，同家未决页由账本抑制重提。
+5. **用户取消不换人**：``cancelled`` 立即停止后续云端尝试。
 6. 全部失败返回空 ``pages``，让 run_recognize 的逐页循环接管（不静默丢页）。
 
 线程安全：文档级引擎本身要求书级串行（``requires_single_worker=True``），
@@ -169,74 +170,116 @@ class AutoDispatchEngine:
 
     def ocr_document(self, filepath: str, page_nums: list[int],
                      assets_dir: Optional[str] = None) -> Dict[str, Any]:
-        """按顺序把本书交给云端文档级引擎；0 产出才换下一家。
+        """按候选顺序提交**尚缺页**，逐家聚合结果，不因 partial/submitted 提前收手。
 
-        返回与文档级适配器同形：``{ok, pages, errors, engine}``，其中 ``engine``
-        是**真实**引擎名（落库/统计不能记成 auto）。全部失败时 pages 为空、
-        errors 为空（缺页统计交给上层按「未返回」口径讲），逐页链接管。
+        返回与文档级适配器同形并补充 ``page_engines``（按页归属真实引擎）与
+        ``submission_ids``（跨家保留，供恢复/告警口径）。``engine`` 是最后回页的
+        真实引擎名（落库/统计不能记成 auto）；取消时是本家引擎名。
         """
         wanted = sorted({int(p) for p in (page_nums or [])})
         if not wanted:
-            return {"ok": True, "pages": {}, "errors": {}, "engine": self.engine_id}
+            return {"ok": True, "pages": {}, "errors": {}, "engine": self.engine_id,
+                    "page_engines": {}, "submission_ids": [], "submitted": False,
+                    "tried": [], "submission_records": []}
 
+        self._last_engine_id = ""
+        remaining = set(wanted)
+        pages: Dict[int, Any] = {}
+        page_engines: Dict[int, str] = {}
+        errors: Dict[int, str] = {}
+        submission_ids: List[str] = []
+        submission_records: List[dict] = []
+        submitted = False
         tried: List[str] = []
+        tried_engines: List[Any] = []
         last_error_type = ""
+        cancelled = False
+
         for eid, engine in self._docs:
+            if not remaining:
+                break
             idle = self._idle_reason(engine)
             if idle:
                 logger.info("自动分发：跳过 %s（%s）", eid, idle)
                 continue
-            logger.info("自动分发：本书 %d 页 → %s（%s）", len(wanted), eid, filepath)
+            target = sorted(remaining)
+            logger.info("自动分发：本书 %d 页 → %s（%s）", len(target), eid, filepath)
+            tried.append(eid)
+            tried_engines.append(engine)
             try:
-                res = engine.ocr_document(filepath, wanted, assets_dir=assets_dir) or {}
+                res = engine.ocr_document(filepath, target, assets_dir=assets_dir) or {}
             except Exception as exc:  # noqa: BLE001 — 单家异常不连坐，换下一家
                 logger.error("自动分发：%s 异常，改用下一家: %s", eid, exc, exc_info=True)
                 res = {"ok": False, "pages": {}, "errors": {}, "engine": eid,
                        "error": str(exc), "error_type": "internal_error"}
-            pages = res.get("pages") or {}
             etype = self._error_type_of(res)
             last_error_type = etype or last_error_type
-            if pages:
-                # 部分成功也交给它：再传第二家 = 整本双倍计费，缺口页走本地链更便宜
-                self._last_engine_id = eid
-                res["engine"] = eid
-                if tried:
-                    logger.warning("自动分发：%s 未产出，已由 %s 接手", "/".join(tried), eid)
-                return res
-            if etype == "cancelled":
-                logger.info("自动分发：用户已取消（%s），不再尝试其他引擎", eid)
-                self._last_engine_id = ""
-                res["engine"] = eid
-                return res
-            raw_submission_ids = res.get("submission_ids")
-            if isinstance(raw_submission_ids, (list, tuple, set)):
-                submission_ids = list(raw_submission_ids)
+            raw_ids = res.get("submission_ids")
+            if isinstance(raw_ids, (list, tuple, set)):
+                ids = [str(x) for x in raw_ids if x]
             else:
-                submission_ids = [raw_submission_ids] if raw_submission_ids else []
-            if res.get("submitted") is True or submission_ids:
-                self._last_engine_id = ""
-                res.update(ok=False, engine=eid, submitted=True,
-                           submission_ids=submission_ids,
-                           submission_state="submitted_result_unknown")
-                logger.warning("自动分发：%s 已提交但结果未取得，停止自动换家，避免重复计费", eid)
-                return res
-            tried.append(eid)
-            logger.warning("自动分发：%s 未产出任何页（%s），尝试下一家",
-                           eid, etype or "empty")
+                ids = [str(raw_ids)] if raw_ids else []
+            for sid in ids:
+                if sid not in submission_ids:
+                    submission_ids.append(sid)
+            if res.get("submitted") is True or ids or res.get("submission_records"):
+                submitted = True
+            for rec in (res.get("submission_records") or []):
+                if isinstance(rec, dict):
+                    submission_records.append(rec)
 
-        self._last_engine_id = ""
-        detail = "all_unavailable" if not tried else f"no_pages:{last_error_type or 'unknown'}"
-        if self._docs:
-            logger.warning("自动分发：本书未拿到任何页（%s），缺页交本地逐页链", detail)
-        return {
-            "ok": False,
-            "pages": {},
-            "errors": {},
-            "engine": self.engine_id,
-            "error": f"auto_dispatch_exhausted: {detail}",
-            "error_type": last_error_type or "unknown",
+            got = {int(p): text for p, text in (res.get("pages") or {}).items()
+                   if int(p) in remaining}
+            if got:
+                pages.update(got)
+                for pn in got:
+                    page_engines[pn] = eid
+                    remaining.discard(pn)
+                    errors.pop(pn, None)  # 后来补齐的页不再背旧的失败原因
+                self._last_engine_id = eid
+                logger.info("自动分发：%s 回页 %d，尚缺 %d 页",
+                            eid, len(got), len(remaining))
+            # 仍缺的页保留最新一次失败原因，供上层日志/降级提示使用
+            for pn, msg in (res.get("errors") or {}).items():
+                try:
+                    pn = int(pn)
+                except (TypeError, ValueError):
+                    continue
+                if pn in remaining:
+                    errors[pn] = str(msg)
+
+            if etype == "cancelled":
+                cancelled = True
+                logger.info("自动分发：用户已取消（%s），停止后续云端尝试", eid)
+                break
+
+        result: Dict[str, Any] = {
+            "ok": bool(pages),
+            "pages": pages,
+            "errors": errors,
+            "engine": self._last_engine_id or self.engine_id,
+            "page_engines": page_engines,
+            "submission_ids": submission_ids,
+            "submission_records": submission_records,
+            "submitted": submitted or bool(submission_ids),
             "tried": tried,
+            # 实例引用供上层按对象去重：替身/多卡可能共用 engine_id，
+            # 只按字符串跳过会让 2.7 把同一家再传一遍。不序列化、不入账本。
+            "tried_engines": tried_engines,
         }
+        if cancelled:
+            # 取消是本家发出的：engine 记本家名，告警才能带出 submission ID
+            result["engine"] = tried[-1] if tried else self.engine_id
+            result["cancelled"] = True
+            result["error_type"] = "cancelled"
+        elif not pages:
+            detail = "all_unavailable" if not tried else (
+                f"no_pages:{last_error_type or 'unknown'}")
+            if self._docs:
+                logger.warning("自动分发：本书未拿到任何页（%s），缺页交后续链路", detail)
+            result["error"] = f"auto_dispatch_exhausted: {detail}"
+            result["error_type"] = last_error_type or "unknown"
+        return result
 
     # ---------- 记账 ----------
 

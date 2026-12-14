@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 
+import main
+from core.database import Database
 from core.teleocr_cloud import (
     MAX_IMAGE_BYTES,
     TeleOCRClient,
@@ -299,6 +301,77 @@ def test_ocr_document_maps_pages_and_records_submission(monkeypatch, tmp_path):
                      "pages": [11, 12]}]
     assert engine.client.calls[0][1] == [0, 1]  # needed_pages 块内 0 基
     assert engine.take_usage()[0]["status"] == "ok"
+
+
+def test_submit_timeout_keeps_preposted_unknown_ledger_row(monkeypatch, tmp_path):
+    chunk = tmp_path / "chunk.pdf"
+    chunk.write_bytes(b"%PDF-1.4 fake chunk")
+    db = Database(str(tmp_path / "batch.db"))
+    db.add_file(str(tmp_path / "book.pdf"), 1)
+    file_id = db.get_file_by_path(str(tmp_path / "book.pdf"))["id"]
+
+    class _AcceptedThenTimeout:
+        available = True
+        api_key = "k"
+
+        def __init__(self):
+            self.rows_at_post = None
+
+        @staticmethod
+        def _fingerprint_key(key):
+            return (key[:8] + "…") if key else "(none)"
+
+        def submit(self, image_base64, needed_pages=None, seqid=None):
+            self.rows_at_post = db.list_submissions(file_id=file_id)
+            raise TeleOCRError("timeout", "response timed out after acceptance")
+
+    engine = TeleOCRParseEngine(api_key="k")
+    client = _AcceptedThenTimeout()
+    engine.client = client
+    engine.set_submission_sink(main._make_submission_sink(
+        db, file_id, "teleocr-parse"))
+    monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf",
+                        lambda path, pages: str(chunk))
+    monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
+
+    result = engine.ocr_document("book.pdf", [1])
+
+    assert client.rows_at_post is not None
+    assert len(client.rows_at_post) == 1
+    assert client.rows_at_post[0]["status"] == "unknown"
+    assert client.rows_at_post[0]["submission_id"] is None
+    assert result["pages"] == {}
+    assert db.get_recoverable_submissions(file_id) == []
+    assert db.list_submissions(file_id=file_id)[0]["status"] == "unknown"
+    db.close()
+
+
+def test_ledger_reservation_failure_stops_before_remote_post(monkeypatch, tmp_path):
+    chunk = tmp_path / "chunk.pdf"
+    chunk.write_bytes(b"%PDF-1.4 fake chunk")
+
+    class _NeverPost:
+        available = True
+        calls = 0
+
+        def submit(self, image_base64, needed_pages=None, seqid=None):
+            self.calls += 1
+            return "unexpected-request-id"
+
+    client = _NeverPost()
+    engine = TeleOCRParseEngine(api_key="k")
+    engine.client = client
+    engine.set_submission_sink(lambda rec: {
+        "ok": False, "error_type": "ledger_error", "pages": []})
+    monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf",
+                        lambda path, pages: str(chunk))
+    monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
+
+    result = engine.ocr_document("book.pdf", [1])
+
+    assert client.calls == 0
+    assert result["pages"] == {}
+    assert "ledger_error" in result["errors"][1]
 
 
 def test_empty_document_result_marks_all_pages(monkeypatch, tmp_path):

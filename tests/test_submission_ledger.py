@@ -7,8 +7,10 @@
 """
 import os
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import main
@@ -84,6 +86,41 @@ class SubmissionLedgerDbTests(unittest.TestCase):
         self.assertEqual(row["poll_attempts"], 0)
         self.assertEqual(row["owner"], "a")
         self.assertGreater(row["lease_until"], time.time())
+
+    def test_unknown_without_remote_id_is_suppression_only(self):
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid=""))
+
+        self.assertEqual(self.db.get_recoverable_submissions(self.fid), [])
+        self.assertEqual(self.db.get_unreserved_submission_pages(
+            self.fid, "mineru", [1, 2, 3]), [])
+
+    def test_overlapping_reservation_is_rejected_and_free_pages_remain_available(self):
+        self.assertEqual(self.db.reserve_submission_attempt(_rec(
+            file_id=self.fid, key="k1", sid="")), [1, 2, 3])
+
+        self.assertEqual(self.db.get_unreserved_submission_pages(
+            self.fid, "mineru", [2, 3, 4]), [4])
+        self.assertEqual(self.db.reserve_submission_attempt(_rec(
+            file_id=self.fid, key="k2", pages=(3, 4), sid="")), [])
+        self.assertEqual(self.db.reserve_submission_attempt(_rec(
+            file_id=self.fid, key="k3", pages=(4,), sid="")), [4])
+
+    def test_two_connections_cannot_reserve_the_same_pages(self):
+        db2 = Database(self.db.db_path)
+        self.addCleanup(db2.close)
+        gate = threading.Barrier(2)
+
+        def reserve(db, key):
+            gate.wait(timeout=5)
+            return db.reserve_submission_attempt(_rec(
+                file_id=self.fid, key=key, sid=""))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda pair: reserve(*pair),
+                                    [(self.db, "k1"), (db2, "k2")]))
+
+        self.assertEqual(sorted(len(pages) for pages in results), [0, 3])
+        self.assertEqual(len(self.db.list_submissions(file_id=self.fid)), 1)
 
 
 class FetchSubmissionTests(unittest.TestCase):
@@ -282,7 +319,8 @@ class CloudRecoveryTests(unittest.TestCase):
         engine = LedgerDocEngine(recover_pages={1: "x", 2: "y"})
         self._recover(engine)
         self.assertEqual(engine.recover_calls, [])
-        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "lost")
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "unknown")
+        self.assertEqual(self.db.get_recoverable_submissions(self.fid), [])
 
     def test_live_lease_is_not_stolen(self):
         self._pending(lease_until=time.time() + 600)

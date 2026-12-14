@@ -90,7 +90,7 @@ class DispatchOrderTests(unittest.TestCase):
         self.assertEqual(len(second.calls), 1)
         self.assertEqual(eng.last_engine_id, "backup-ocr")
 
-    def test_submitted_empty_result_does_not_switch_and_marks_unknown(self):
+    def test_submitted_empty_result_switches_and_preserves_unknown_submission(self):
         first = FakeDocEngine(
             "mineru", error_type="timeout", submitted=True,
             submission_ids=["job-123"])
@@ -99,15 +99,15 @@ class DispatchOrderTests(unittest.TestCase):
 
         res = eng.ocr_document("book.pdf", [3])
 
-        self.assertEqual(second.calls, [], "do not upload to the next engine")
-        self.assertEqual(res["engine"], "mineru")
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["pages"], {})
-        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(second.calls[0][1], [3])
+        self.assertEqual(res["engine"], "backup-ocr")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pages"], {3: "c"})
         self.assertEqual(res["submission_ids"], ["job-123"])
-        self.assertEqual(eng.last_engine_id, "")
+        self.assertEqual(res["page_engines"], {3: "backup-ocr"})
+        self.assertEqual(eng.last_engine_id, "backup-ocr")
 
-    def test_submission_ids_alone_protects_against_switch(self):
+    def test_submission_ids_alone_do_not_protect_against_switch(self):
         first = FakeDocEngine(
             "mineru", error_type="network_error",
             submission_ids=["job-456"])
@@ -116,19 +116,19 @@ class DispatchOrderTests(unittest.TestCase):
 
         res = eng.ocr_document("book.pdf", [1])
 
-        self.assertEqual(second.calls, [])
-        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(second.calls[0][1], [1])
+        self.assertEqual(res["pages"], {1: "b"})
         self.assertEqual(res["submission_ids"], ["job-456"])
 
-    def test_submitted_without_id_still_protects_against_switch(self):
+    def test_submitted_without_id_still_switches_provider(self):
         first = FakeDocEngine("mineru", error_type="timeout", submitted=True)
         second = FakeDocEngine("backup-ocr", pages={1: "b"})
         eng = AutoDispatchEngine([("mineru", first), ("backup-ocr", second)])
 
         res = eng.ocr_document("book.pdf", [1])
 
-        self.assertEqual(second.calls, [])
-        self.assertEqual(res["submission_state"], "submitted_result_unknown")
+        self.assertEqual(second.calls[0][1], [1])
+        self.assertEqual(res["pages"], {1: "b"})
         self.assertEqual(res["submission_ids"], [])
 
     def test_explicitly_not_submitted_empty_result_still_switches(self):
@@ -141,8 +141,8 @@ class DispatchOrderTests(unittest.TestCase):
         self.assertEqual(res["engine"], "backup-ocr")
         self.assertEqual(len(second.calls), 1)
 
-    def test_partial_success_does_not_switch(self):
-        """有页回来就交给它：缺口页走本地链，比整本重传第二家便宜。"""
+    def test_partial_success_switches_only_missing_pages(self):
+        """首家部分成功后，下一家只收到尚缺页，结果按页归属引擎。"""
         first = FakeDocEngine(
             "mineru", pages={1: "a"}, errors={2: "timeout: 单块超时"})
         second = FakeDocEngine("backup-ocr", pages={2: "b"})
@@ -150,9 +150,10 @@ class DispatchOrderTests(unittest.TestCase):
 
         res = eng.ocr_document("book.pdf", [1, 2])
 
-        self.assertEqual(res["engine"], "mineru")
-        self.assertEqual(res["pages"], {1: "a"})
-        self.assertEqual(second.calls, [], "部分成功换人 = 整本双倍计费")
+        self.assertEqual(res["engine"], "backup-ocr")
+        self.assertEqual(res["pages"], {1: "a", 2: "b"})
+        self.assertEqual(second.calls[0][1], [2])
+        self.assertEqual(res["page_engines"], {1: "mineru", 2: "backup-ocr"})
 
     def test_unavailable_engine_is_skipped(self):
         first = FakeDocEngine("mineru", pages={1: "a"}, available=False)

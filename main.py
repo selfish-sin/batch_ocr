@@ -855,41 +855,69 @@ def _worker_owner() -> str:
 
 
 def _make_submission_sink(db, fid, engine_tag):
-    """生成提交账本落库回调（客户端在**发请求之前**调用）。
+    """生成提交账本回调，供云端适配器在**发请求之前**预留/落账。
 
-    heartbeat=True 只刷新 last_polled_at / 租约，不新增记录也不改状态。
-    全程包在 try 里：账本坏了最多丢一条审计，绝不能连坐识别。
+    两阶段协议（返回 dict 即表示支持）：
+      1. 发请求前调用，rec 里没有 submission_id → 原子预留未决页并写 unknown；
+         返回 `{"ok": bool, "pages": [...], "error_type": ...}`。
+         `ok=False` 表示账本不可用，**绝不能发请求**；`pages=[]` 表示同家已有
+         未决提交覆盖这些页，调用方应跳过（或只提交返回的子集）。
+      2. 拿到任务 ID 后用同一个 rec 再调一次 → 同一行升级为 submitted。
+    返回 None 的旧式旁路回调保持兼容：调用方自己把 submission_id 写回 rec，
+    不再二次调用（避免同一回调收到两条记录）。
+
+    heartbeat=True 只刷新 last_polled_at / 租约，不改状态、不加轮询次数。
     """
     owner = _worker_owner()
 
     def _sink(record, heartbeat=False):
+        rec = record if isinstance(record, dict) else {}
+        key = str(rec.get("ledger_key") or "") or uuid.uuid4().hex
+        rec["ledger_key"] = key
+        if heartbeat:
+            ok = db.heartbeat_submission(key, owner=owner,
+                                         lease_sec=_SUBMISSION_LEASE_SEC)
+            return {"ok": bool(ok), "error_type": None if ok else "ledger_error"}
+        pages = [int(p) for p in (rec.get("pages") or [])]
+        sid = str(rec.get("submission_id") or "")
+        engine = str(rec.get("engine") or engine_tag)
         try:
-            rec = record if isinstance(record, dict) else {}
-            key = rec.get("ledger_key") or uuid.uuid4().hex
-            rec["ledger_key"] = key
-            if heartbeat:
-                db.heartbeat_submission(key, owner=owner,
-                                        lease_sec=_SUBMISSION_LEASE_SEC)
-                return
-            pages = [int(p) for p in (rec.get("pages") or [])]
-            sid = str(rec.get("submission_id") or "")
-            # 云端文档级按份计费：一次提交 = 1 份；没拿到任务 ID 不记额度
-            billed = 1 if sid else 0
-            db.record_submission({
+            if not sid:
+                # 发请求前：先问哪些页没被同家未决 attempt 占用，再原子预留。
+                # 两步都失败时抛给下面的 ledger_error 分支，禁止 POST。
+                free = db.get_unreserved_submission_pages(fid, engine, pages)
+                claimed = (db.reserve_submission_attempt({
+                    "idempotency_key": key, "file_id": fid, "engine": engine,
+                    "pages": free, "owner": owner,
+                    "meta": {"error_type": rec.get("error_type")},
+                }) if free else [])
+                if not claimed:
+                    return {"ok": True, "pages": [], "error_type": None,
+                            "reason": "pages_already_pending"}
+                rec["pages"] = list(claimed)
+                return {"ok": True, "pages": list(claimed), "error_type": None}
+            # 拿到 ID 后更新同一行；写入失败必须让调用方看得见
+            ok = db.record_submission({
                 "submission_id": sid,
                 "file_id": fid,
-                "engine": str(rec.get("engine") or engine_tag),
+                "engine": engine,
                 "pages": pages,
                 "submitted_at": rec.get("submitted_at"),
-                "status": "submitted" if sid else "unknown",
-                "billing_units": billed,
+                "status": "submitted",
+                "billing_units": 1,  # 云端文档级按份计费：一次提交 = 1 份
                 "idempotency_key": key,
                 "owner": owner,
                 "lease_until": time.time() + _SUBMISSION_LEASE_SEC,
                 "meta": {"error_type": rec.get("error_type")},
             })
-        except Exception as e:  # noqa: BLE001 — 旁路记账
-            logger.warning("提交账本落库失败（不影响识别）: %s", e)
+            if not ok:
+                logger.warning("提交账本升级失败（key=%s）：远端任务 %s 可能仍挂着",
+                               key, sid)
+                return {"ok": False, "error_type": "ledger_error", "pages": pages}
+            return {"ok": True, "error_type": None, "pages": pages}
+        except Exception as e:  # noqa: BLE001 — 账本故障转成稳定错误类型给调用方
+            logger.warning("提交账本落库失败（禁止本次远端提交）: %s", e)
+            return {"ok": False, "error_type": "ledger_error", "pages": []}
 
     return _sink
 
@@ -953,17 +981,21 @@ def _submission_engines(ocr) -> list:
     return out
 
 
-def _write_document_pages(db, fid, pages, pnums, results_by_page, engine_tag):
+def _write_document_pages(db, fid, pages, pnums, results_by_page, engine_tag,
+                          page_engines=None):
     """把文档级云端返回的页写库（空页/质检不过的页留给逐页兜底）。
 
-    返回已写入页码集合。文档级主链路与「恢复已提交任务」共用同一套写入口径：
-    走两条路各写一遍，质检门/引擎名迟早会分叉。
+    ``page_engines`` 是 auto 编排层给出的「按页真实引擎」；多接手时同一批结果
+    可能来自不同云端，整批用 res.engine 会把先前的页错记到最后一家名下。
+    返回已写入页码集合。文档级主链路与「恢复已提交任务」共用同一套写入口径。
     """
     written: set = set()
+    page_engines = page_engines or {}
     for pn in sorted(pnums):
         md = (pages.get(pn) or "").strip()
         if not md:
             continue  # 空页/失败页留给逐页兜底
+        pn_engine = str(page_engines.get(pn) or engine_tag)
         # 质量门（坑点23 同款保守判据，纯文本分支——MinerU 无页面图可判截断）：
         # 补漏救出的多是难点页，坏页以 0.95 置信度混进生成管线比失败更糟；
         # 不合格页不落库，留给逐页兜底链（paddle→rapid）重试
@@ -973,10 +1005,10 @@ def _write_document_pages(db, fid, pages, pnums, results_by_page, engine_tag):
                            engine_tag, pn, reason)
             continue
         db.update_page_ocr(fid, pn, "done", text=md, md_text=md,
-                           confidence=0.95, engine=engine_tag, words=[],
+                           confidence=0.95, engine=pn_engine, words=[],
                            error_msg=None)
         results_by_page[pn] = {"page_num": pn, "text": md, "ok": True,
-                               "engine": engine_tag}
+                               "engine": pn_engine}
         db.increment_processed(fid)
         written.add(pn)
     return written
@@ -1017,9 +1049,10 @@ def _recover_cloud_submissions(db, ocr, fid, pnums, results_by_page, total_pages
             continue
         attempts = int(row.get("poll_attempts") or 0)
         if attempts >= _SUBMISSION_MAX_POLLS:
-            logger.warning("%s 云端提交 %s 已取回 %d 次仍无结果，停止重试",
+            logger.warning("%s 云端提交 %s 已取回 %d 次仍无结果，停止重试；"
+                           "账本保留 unknown（远端可能仍在跑，同家页不重提）",
                            filename, sid, attempts)
-            db.finish_submission(row["id"], "lost")
+            db.finish_submission(row["id"], "unknown")
             continue
         if not db.claim_submission(row["id"], owner, _SUBMISSION_LEASE_SEC):
             continue  # 别的进程/lane 正在轮询，不双重拉取
@@ -1049,10 +1082,16 @@ def _recover_cloud_submissions(db, ocr, fid, pnums, results_by_page, total_pages
                                  "task_failed", "not_found"))
         if returned:
             db.finish_submission(row["id"], "resolved", poll_attempts_inc=1)
-        elif terminal or attempts + 1 >= _SUBMISSION_MAX_POLLS:
-            logger.warning("%s 云端提交 %s 取回失败（%s），不再重试",
+        elif terminal:
+            # 远端明确拒绝了这次任务（任务被删/参数错）：可以收口释放页预留
+            logger.warning("%s 云端提交 %s 被远端拒绝（%s），收口为 lost",
                            filename, sid, etype or "no_result")
             db.finish_submission(row["id"], "lost", poll_attempts_inc=1)
+        elif attempts + 1 >= _SUBMISSION_MAX_POLLS:
+            # 轮询次数用尽 ≠ 远端没接单：保留 unknown，只停止自动轮询。
+            logger.warning("%s 云端提交 %s 取回 %d 次仍无结果，保留 unknown",
+                           filename, sid, attempts + 1)
+            db.finish_submission(row["id"], "unknown", poll_attempts_inc=1)
         else:
             db.finish_submission(row["id"], "submitted", poll_attempts_inc=1)
         if written:
@@ -1159,7 +1198,8 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     _used_tag = str(res.get("engine") or _eng_tag)
     pages = res.get("pages") or {}
     errors = res.get("errors") or {}
-    written = _write_document_pages(db, fid, pages, pnums, results_by_page, _used_tag)
+    written = _write_document_pages(db, fid, pages, pnums, results_by_page, _used_tag,
+                                    page_engines=res.get("page_engines"))
 
     if errors:
         # 页号压缩 + 按原因归并：444 页 empty 曾把一整本页号全打出来（4000+ 字符），
@@ -1218,21 +1258,20 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
     return pnums, used_engine
 
 
-# 文档级主引擎失败后，剩余页数达到这个量就换下一家文档级云端，而不是丢本地逐页。
-# 50 页 ≈ 本地 2~3 分钟；再少就本地补（省云端额度），再多云端明显更划算。
+# 兼容旧 config 字段 document_fallback_min_pages：云 OCR 免费后文档级兜底不再
+# 按页数门槛跳过（空缺页集合才不试），该值仅保留给诊断/旧配置读取。
 _DOC_FALLBACK_MIN_PAGES = 50
 
 
 def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, used_engine,
-                        output_dir=None, outcome=None):
-    """文档级主引擎整本/大量页未出结果时，按兜底链换下一家**文档级**云端。
+                        output_dir=None, outcome=None, tried_engines=None):
+    """文档级主引擎留下缺页时，按兜底链让后续**已配置且可用的文档级云端**接手。
 
-    保守策略：先换云端，不立刻把几百页丢给本地逐页（375 页 ≈ 17 分钟）。
-    只传剩余未完成页，不重复计费；任一引擎产出就停，剩余页再回逐页链。
+    云 OCR 免费：首家 unknown/partial 不再阻止换家；每家只拿到当时尚缺的页，
+    已写入的页不会被覆盖。取消是唯一停止边界。
     返回 (剩余 pnums, 生效引擎名, 本次已试过的引擎 id 列表)——后者要传给
-    _rescue_with_document_fallback，避免同一家被试两遍（MinerU pending 时
-    一次就要等满探测上限，白等两轮非常致命）。
+    _rescue_with_document_fallback，避免同一家被试两遍。
     """
     tried: list[str] = []
     # 文档级主引擎缺结果时，先试「小米前文档替代」（SoMark），再试后置 MinerU；
@@ -1244,12 +1283,14 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
              and e is not getattr(ocr, "primary", None)]
     if not pnums or not chain:
         return pnums, used_engine, tried
-    before = len(pnums)
     for engine in chain:
         if not pnums:
             break
         eid = getattr(engine, "engine_id", "document")
         tried.append(eid)
+        if tried_engines is not None and not any(
+                engine is seen for seen in tried_engines):
+            tried_engines.append(engine)
         attempt_outcome = {}
         logger.warning("文档级主引擎未出结果，改试兜底 %s（剩 %d 页）",
                        eid, len(pnums))
@@ -1261,10 +1302,9 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
         if outcome is not None:
             outcome.clear()
             outcome.update(attempt_outcome)
-        if _document_result_uncertain(attempt_outcome) or _is_cancelled(attempt_outcome):
+        if _is_cancelled(attempt_outcome):
+            # 用户取消后不能再向任何云端提交后续块
             tried.extend(getattr(item, "engine_id", "document") for item in chain)
-            break
-        if len(pnums) < before:
             break
     return pnums, used_engine, tried
 
@@ -1272,13 +1312,14 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
 def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_by_page,
                                    render_dpi, total_pages, filename, used_engine,
                                    output_dir=None, skip_ids=(), outcome=None,
-                                   chain=None, phase="本地链未救回"):
+                                   chain=None, phase="本地链未救回", skip_engines=()):
     """按顺序把失败页交文档级云端链救援。
 
     默认链是后置 MinerU（2026-11-25 重构，用户要求 MinerU 后排）；传入
     chain/phase 可复用同一套救援逻辑做「小米前云端替代」（SoMark）。链上每个
     引擎各自 try：一个不可用/失败不影响下一个，救回的页立即从待救援集合剔除。
-    skip_ids：本次已经整本试过的引擎（_try_document_chain 返回值），跳过。
+    skip_ids：本次已经试过的引擎 id；skip_engines：同一批试过的引擎实例
+    （多卡/替身可能共用 engine_id，按实例再去重一次）。
     返回 (剩余 error_pages, 生效引擎名)。被救页保留在 page_errs 作审计。
     """
     if not error_pages:
@@ -1289,7 +1330,8 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
         if not error_pages:
             break
         eid = getattr(engine, "engine_id", "document")
-        if eid in (skip_ids or ()):
+        if eid in (skip_ids or ()) or any(
+                engine is seen for seen in (skip_engines or ())):
             logger.info("文档级兜底 %s 本次已试过，跳过（不重复上传）", eid)
             continue
         if not getattr(engine, "available", False):
@@ -1307,7 +1349,7 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
         if outcome is not None:
             outcome.clear()
             outcome.update(attempt_outcome)
-        if _document_result_uncertain(attempt_outcome) or _is_cancelled(attempt_outcome):
+        if _is_cancelled(attempt_outcome):
             break
         if rescued:
             used_engine = eid
@@ -1610,6 +1652,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
             # 本次整本试过的文档级引擎：2.5/2.6 记录，2.7 兜底救援跳过它们，
             # 否则同一家会被上传两遍（MinerU pending 一次就等满探测上限）。
             _tried_doc: list[str] = []
+            _tried_doc_engines: list = []  # 按实例去重（替身可能共用 engine_id）
             _doc_outcome: dict = {}
             if ocr_needed:
                 if reprocess:
@@ -1640,48 +1683,46 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
 
                 # ── 2.5) 文档级引擎（MinerU 云）：整文档解析，成功页直接落库 ──
                 if pnums and getattr(ocr, "document_level", False) and ocr.primary_available:
-                    _before = len(pnums)
                     pnums, used_engine = _apply_document_pages(
                         db, ocr.primary, fid, filepath, pnums, results_by_page,
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
                         output_dir=output_dir, outcome=_doc_outcome,
                     )
+                    # auto 编排层内部已按配置顺序走遍候选，外部 document_fallbacks
+                    # 不必重复；只有用户取消才在这里彻底停手。
                     _stop_doc_chain = (
                         getattr(ocr.primary, "engine_id", "") == "auto"
-                        or _document_submission_made(_doc_outcome)
                         or _is_cancelled(_doc_outcome))
-                    if _stop_doc_chain:
-                        # 只把**实际提交过**的那家记入已试名单：整条链全塞进去会
-                        # 让 2.7 的 early 链（如 SoMark）连没试过的机会都没有。
-                        _used_engine_id = str(_doc_outcome.get("engine") or "")
-                        if _used_engine_id and _used_engine_id not in _tried_doc:
-                            _tried_doc.append(_used_engine_id)
+                    # 记住本次真正提交过的云端：2.7 的再救援不能向同一家重提。
+                    for _eid in (list(_doc_outcome.get("tried") or [])
+                                 + [str(_doc_outcome.get("engine") or "")]):
+                        if _eid and _eid not in _tried_doc:
+                            _tried_doc.append(_eid)
+                    for _seen in (list(_doc_outcome.get("tried_engines") or [])
+                                  or [ocr.primary]):
+                        if not any(_seen is x for x in _tried_doc_engines):
+                            _tried_doc_engines.append(_seen)
                     if _is_cancelled(_doc_outcome):
                         skip_flag["skip"] = True
                         pnums.clear()
-                    elif (_document_submission_made(_doc_outcome) and pnums
-                            and len(pnums) >= max(1, _DOC_FALLBACK_MIN_PAGES)):
-                        # 已提交云端 → 缺口页只走本地链，不再换第二家。这行必须写：
-                        # 用户能感知的只是「这本突然变慢」，静默换挡与 2026-10-10
-                        # 方剂学（160 页全退逐页、用户以为卡死）是同一类事故。
-                        _msg = (f"云端已提交，剩余 {len(pnums)} 页不再换第二家文档云"
-                                f"（避免重复计费），缺口页交本地逐页链")
-                        logger.warning("%s: %s", filename, _msg)
-                        db.add_log(fid, "WARN", _msg)
-                    # 保守策略：整本 0 产出、或剩下一大批页，先换下一家文档级
-                    # 云端，不要立刻丢给本地逐页链（2026-11-26：375 页全 500 →
-                    # 直接 xiaomi 逐页要 17 分钟，用户以为卡死）。
-                    if (not _stop_doc_chain and _DOC_FALLBACK_MIN_PAGES > 0 and pnums
-                            and (len(pnums) == _before
-                                 or len(pnums) >= _DOC_FALLBACK_MIN_PAGES)):
+                    elif pnums and _document_submission_made(_doc_outcome):
+                        # 云 OCR 免费：已提交但没取全的页由后续已配置云端接手，
+                        # 不再因为「有 submission ID」把缺口全丢给本地逐页链。
+                        logger.info("%s: 云端已提交，剩余 %d 页由后续文档级云端接手",
+                                    filename, len(pnums))
+                    if not _stop_doc_chain and pnums:
                         _chain_outcome = {}
-                        pnums, used_engine, _tried_doc = _try_document_chain(
+                        pnums, used_engine, _chain_tried = _try_document_chain(
                             db, ocr, fid, filepath, pnums, results_by_page,
                             render_dpi=render_dpi, total_pages=total_pages,
                             filename=filename, used_engine=used_engine,
                             output_dir=output_dir, outcome=_chain_outcome,
+                            tried_engines=_tried_doc_engines,
                         )
+                        for _eid in _chain_tried:
+                            if _eid not in _tried_doc:
+                                _tried_doc.append(_eid)
                         if _is_cancelled(_chain_outcome):
                             skip_flag["skip"] = True
                             pnums.clear()
@@ -1702,6 +1743,8 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 continue
                             _doc_eid = getattr(_doc_engine, "engine_id", "document")
                             _tried_doc.append(_doc_eid)
+                            if not any(_doc_engine is x for x in _tried_doc_engines):
+                                _tried_doc_engines.append(_doc_engine)
                             logger.warning("主引擎 %s 无逐页接口且不可用，整本改走 %s",
                                            ocr.primary_engine_id, _doc_eid)
                             pnums, used_engine = _apply_document_pages(
@@ -1710,14 +1753,12 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 filename=filename, used_engine=used_engine,
                                 output_dir=output_dir, outcome=_doc_outcome,
                             )
-                            if (_document_result_uncertain(_doc_outcome)
-                                    or _is_cancelled(_doc_outcome)):
+                            if _is_cancelled(_doc_outcome):
                                 _tried_doc.extend(
-                                    getattr(engine, "engine_id", "document")
-                                    for engine in ocr.document_fallbacks)
-                                if _is_cancelled(_doc_outcome):
-                                    skip_flag["skip"] = True
-                                    pnums.clear()
+                                    getattr(doc_engine, "engine_id", "document")
+                                    for doc_engine in ocr.document_fallbacks)
+                                skip_flag["skip"] = True
+                                pnums.clear()
                                 break
 
                 rendered_pages = set()
@@ -2009,14 +2050,11 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             db.increment_processed(fid)
 
             # ── 2.7) 文档级救援：SoMark（小米前）→ 小米/rapid → MinerU（后置）──
-            # 本书已向云端提交过（哪怕只回来一部分）就不再换第二家：远端可能仍在
-            # 跑并计费，缺口页只交本地逐页链。2.5 的 _stop_doc_chain 只拦住了
-            # 「换下一家文档云」那条路，2.7 的救援链此前完全不看这个边界。
-            _doc_submitted_this_book = _document_submission_made(_doc_outcome)
+            # 云 OCR 免费：本书此前提交过云端不再阻止 2.7 用**其他**已配置云端
+            # 救援缺页；_tried_doc 保证同一家不重复提交，取消则由 skip_flag 停手。
             _early_doc_chain = list(getattr(ocr, "early_document_fallbacks", None) or [])
             _post_doc_chain = list(getattr(ocr, "document_fallbacks", None) or [])
             if (not skip_flag["skip"] and error_pages
-                    and not _doc_submitted_this_book
                     and (_early_doc_chain or _post_doc_chain)):
                 # 主引擎冷却/熔断恢复中：先等恢复、用主引擎重试失败页（省云端额度）
                 if _wait_for_primary_recovery(ocr):
@@ -2031,6 +2069,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
                         output_dir=output_dir, skip_ids=_tried_doc,
+                        skip_engines=_tried_doc_engines,
                         outcome=_early_outcome, chain=_early_doc_chain,
                         phase="小米前云端替代",
                     )
@@ -2043,6 +2082,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         render_dpi=render_dpi, total_pages=total_pages,
                         filename=filename, used_engine=used_engine,
                         output_dir=output_dir, skip_ids=_tried_doc,
+                        skip_engines=_tried_doc_engines,
                         outcome=_rescue_outcome,
                     )
                     if _is_cancelled(_rescue_outcome):

@@ -105,8 +105,8 @@ class DocumentOcrBranchTests(unittest.TestCase):
         self.assertEqual(self.db.get_file_by_id(fid)["status"], "done")
         self.assertEqual(stats["errors"], [])
 
-    def test_submitted_unknown_result_does_not_retry_document_fallbacks(self):
-        """未知提交状态须穿过 auto、整本兜底和逐页补漏边界。"""
+    def test_auto_unknown_continues_to_next_provider_and_does_not_repeat_it(self):
+        """auto 的未知提交可换家，主流程跳过 auto 已试过的 provider。"""
         first = FakeDocEngine({
             "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
             "error_type": "timeout", "submitted": True,
@@ -126,14 +126,12 @@ class DocumentOcrBranchTests(unittest.TestCase):
             _fid, stats = self._run_recognize(router)
 
         self.assertEqual(len(first.ocr_document_calls), 1)
-        self.assertEqual(second.ocr_document_calls, [])
-        self.assertEqual(stats["errors"], [1, 2, 3])
-        self.assertTrue(any(
-            "submitted_result_unknown" in c.kwargs.get("reason", "")
-            for c in emit.call_args_list
-        ))
+        self.assertEqual(len(second.ocr_document_calls), 1)
+        self.assertEqual(second.ocr_document_calls[0][1], [1, 2, 3])
+        self.assertEqual(stats["errors"], [2, 3])
+        self.assertEqual(self.db.get_page(_fid, 1)["ocr_engine"], "backup-ocr")
 
-    def test_direct_submitted_unknown_result_stops_document_fallback(self):
+    def test_direct_submitted_unknown_result_continues_document_fallback(self):
         primary = FakeDocEngine({
             "ok": False, "pages": {}, "errors": {}, "engine": "mineru",
             "error_type": "timeout", "submitted": True,
@@ -154,13 +152,11 @@ class DocumentOcrBranchTests(unittest.TestCase):
             fid, _stats = self._run_recognize(router)
 
         self.assertEqual(len(primary.ocr_document_calls), 1)
-        self.assertEqual(fallback.ocr_document_calls, [])
-        self.assertTrue(any(
-            "submitted_result_unknown" in call.kwargs.get("reason", "")
-            for call in emit.call_args_list
-        ))
+        self.assertEqual(len(fallback.ocr_document_calls), 1)
+        self.assertEqual(fallback.ocr_document_calls[0][1], [1, 2, 3])
+        self.assertEqual(self.db.get_page(fid, 1)["ocr_engine"], "backup-ocr")
 
-    def test_partial_submitted_document_result_does_not_switch_cloud_provider(self):
+    def test_partial_submitted_document_result_switches_only_missing_pages(self):
         primary = FakeDocEngine({
             "ok": False, "pages": {1: "primary-page"},
             "errors": {2: "timeout: poll timed out", 3: "timeout: poll timed out"},
@@ -178,13 +174,12 @@ class DocumentOcrBranchTests(unittest.TestCase):
             fallback_engines=[], document_fallback=[fallback],
         )
 
-        with patch("main._DOC_FALLBACK_MIN_PAGES", 1), \
-             patch("main._emit_event"):
+        with patch("main._emit_event"):
             self._run_recognize(router)
 
         self.assertEqual(len(primary.ocr_document_calls), 1)
-        self.assertEqual(fallback.ocr_document_calls, [],
-                         "unresolved pages from an accepted job must not be uploaded to another cloud")
+        self.assertEqual(len(fallback.ocr_document_calls), 1)
+        self.assertEqual(fallback.ocr_document_calls[0][1], [2, 3])
 
     def test_cancelled_submitted_task_is_reported_as_cancelled_not_unknown(self):
         first = FakeDocEngine({

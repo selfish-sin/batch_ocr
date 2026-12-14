@@ -673,13 +673,39 @@ class TeleOCRParseEngine:
                     "error": str(exc),
                     "error_type": getattr(exc, "error_type", "unknown")}
 
+    def _reserve_chunk(self, chunk_pages: List[int]):
+        """发 POST 前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
+
+        账本是提交边界：预留失败（写库异常）必须阻止 POST；返回空页表示同家
+        已有未决提交覆盖这些页，调用方跳过本块或只提交返回的子集。
+        返回 None 的旧式回调没有预留协议，保持原来的「只事后上报」行为。
+        """
+        rec = {"engine": self.engine_id, "pages": list(chunk_pages)}
+        sink = self.submission_sink
+        if sink is None:
+            return list(chunk_pages), "", rec, False
+        try:
+            out = sink(rec)
+        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
+            logger.warning("TeleOCR 提交账本预留失败，禁止上传: %s", exc, exc_info=True)
+            return [], "ledger_error", rec, False
+        if not isinstance(out, dict):
+            return list(chunk_pages), "", rec, False
+        if not out.get("ok", True):
+            return [], str(out.get("error_type") or "ledger_error"), rec, False
+        return [int(p) for p in (out.get("pages") or [])], "", rec, True
+
     def _parse_one(self, path: str, chunk_pages: List[int],
                    submission_ids: List[str] | None = None,
-                   records: List[dict] | None = None) -> Tuple[Dict[int, str], Dict[int, str], bool]:
+                   records: List[dict] | None = None,
+                   ledger_rec: dict | None = None,
+                   two_phase: bool = False) -> Tuple[Dict[int, str], Dict[int, str], bool]:
         """提交一块并取回。返回 (页文本, 页错误, 是否已计费)。
 
         ids/records 由调用方按次传入：实例属性会被并发书互相清空，导致
         「提交了却被当成没提交」→ 上层换第二家云端，双倍计费。
+        账本在 POST **之前**已由 `_reserve_chunk` 预留；这里只把拿到的 requestId
+        回写同一条记录（两阶段协议），保证响应丢包时仍留有 unknown。
         """
         try:
             with open(path, "rb") as fh:
@@ -697,13 +723,16 @@ class TeleOCRParseEngine:
                                         needed_pages=list(range(len(chunk_pages))))
         if submission_ids is not None:
             submission_ids.append(request_id)
-        rec = {"submission_id": request_id, "engine": self.engine_id,
-               "pages": list(chunk_pages)}
-        if self.submission_sink is not None:
+        rec = ledger_rec if isinstance(ledger_rec, dict) else {}
+        rec.setdefault("engine", self.engine_id)
+        rec.setdefault("pages", list(chunk_pages))
+        rec["submission_id"] = request_id
+        if two_phase and self.submission_sink is not None:
             try:
-                self.submission_sink(rec)
-            except Exception:  # noqa: BLE001 — 账本失败不阻断识别
-                logger.warning("TeleOCR 提交账本写入失败（不影响识别）", exc_info=True)
+                self.submission_sink(rec)  # 同一 attempt key 升级为 submitted
+            except Exception:  # noqa: BLE001 — 远端已接单，账本故障不能吞掉结果
+                logger.warning("TeleOCR 提交账本回写失败（远端任务 %s）", request_id,
+                               exc_info=True)
         if records is not None:
             records.append(rec)
         final = self.client.wait_async(request_id)
@@ -736,12 +765,33 @@ class TeleOCRParseEngine:
         if not chunks:
             chunks = [[1]]
         for idx, chunk_pages in enumerate(chunks):
+            # POST 前先预留：账本写失败禁止请求；同家未决页只提交仍可用的子集。
+            allowed, ledger_error, ledger_rec, two_phase = self._reserve_chunk(
+                chunk_pages)
+            if ledger_error:
+                for pn in chunk_pages:
+                    errors[pn] = f"{ledger_error}: 提交账本不可用，未向云端发送"
+                self._push_usage({
+                    "engine": self.engine_id, "model": "document-parse",
+                    "stage": "recognize", "elapsed_sec": time.time() - t0,
+                    "prompt_tokens": None, "completion_tokens": None,
+                    "total_tokens": None, "status": "error",
+                    "error_type": ledger_error, "page_num": None,
+                    "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
+                continue
+            if not allowed:
+                for pn in chunk_pages:
+                    errors.setdefault(
+                        pn, "submission_pending: 同家未决提交已覆盖，跳过重复提交")
+                continue
+            chunk_pages = allowed
             path, is_temp = filepath, False
             if not is_image:
                 path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
             try:
                 got, chunk_errors, charged = self._parse_one(
-                    path, chunk_pages, submission_ids, records)
+                    path, chunk_pages, submission_ids, records,
+                    ledger_rec=ledger_rec, two_phase=two_phase)
                 charged_any = charged_any or charged
                 pages.update(got)
                 errors.update(chunk_errors)
