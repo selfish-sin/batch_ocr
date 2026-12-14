@@ -87,7 +87,8 @@ class TestSinkCarriesPageOrder(_TempMixin, unittest.TestCase):
         """同步解析没有 task_id，但确实消耗了一次按份计费。
 
         旧行为 submitted=False 会让上层以为「没提交」，把缺口页再传给第二家
-        云端（双倍计费）。
+        云端（双倍计费）。现在同步路径也先预写账本，结果标 final=True 供
+        _finalize_submission_records 收口（全页 resolved / 缺页 lost）。
         """
         eng = SoMarkEngine(api_key="k", async_over_bytes=10**9)
         eng.client = MagicMock()
@@ -97,7 +98,10 @@ class TestSinkCarriesPageOrder(_TempMixin, unittest.TestCase):
         res = eng.ocr_document(self.img, [1, 2])
         self.assertTrue(res["submitted"])
         self.assertEqual(res["submission_ids"], [])
-        self.assertEqual(seen, [])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["pages"], [1])
+        self.assertTrue(seen[0]["final"])
+        self.assertNotIn("submission_id", seen[0])
 
     def test_unisound_records_pages(self):
         eng = UnisoundAsyncEngine(api_key="k")
