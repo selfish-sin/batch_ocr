@@ -1,21 +1,28 @@
 """Batch OCR FastAPI 薄壳服务 — 将 CLI 工具暴露为异步任务 API。
 
-启动：cd D:\projects\batch_ocr && python server.py
+启动：cd D:\\projects\\batch_ocr && python server.py
 端口：8003（与 codexx plugin JSON 一致）
 
 端点：
-  GET  /api/health          → 健康检查
-  POST /api/jobs            → 提交 OCR 任务
-  GET  /api/jobs/{job_id}   → 查询任务状态
-  GET  /api/jobs/{job_id}/result → 获取 Markdown 产物
+  GET  /api/health                     → 健康检查（租约丢失返回 503）
+  POST /api/jobs                       → 提交 OCR 任务（可选 Idempotency-Key）
+  GET  /api/jobs/{job_id}              → 查询任务状态（SQLite 快照）
+  GET  /api/jobs/{job_id}/result       → 获取 Markdown 产物
+
+job 元数据存在 ``output/api_jobs/api_jobs.db``，每本书的业务数据在
+``output/api_jobs/{job_id}/batch_ocr.db``。服务重启不重跑 OCR：旧世代的
+pending/running 收口为 interrupted，产物和记录保留。多个 app 实例共享同一
+registry 文件，靠租约 generation 保证只有一个实例持有/恢复任务。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
-import uuid
 import threading
+import uuid
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,9 +33,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from core.env_loader import load_env
 load_env()
@@ -37,17 +46,14 @@ from core.database import Database
 from core.scanner import scan_directory
 from main import _load_config, _load_model_cards, _create_ocr_router, run_workflow
 
-app = FastAPI(title="Batch OCR Service", version="0.1.0")
-
-# ------------------------------------------------------------------
-# 任务存储（内存，重启丢失；生产可换 SQLite）
-# ------------------------------------------------------------------
-
-_jobs: dict[str, dict[str, Any]] = {}
-_lock = threading.Lock()
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ocr-job")
-
 OUTPUT_ROOT = ROOT / "output" / "api_jobs"
+REGISTRY_DB = "api_jobs.db"
+LEASE_RESOURCE = "batch-ocr-api"
+LEASE_TTL_SEC = 120.0
+_LEASE_HEARTBEAT_SEC = 30.0
+_MAX_WORKERS = 2
+
+_JOB_STATUSES = ("pending", "running", "completed", "failed", "interrupted")
 
 
 class JobCreate(BaseModel):
@@ -64,77 +70,232 @@ class JobResponse(BaseModel):
     job_id: str
     status: str
     message: str = ""
+    error_type: str | None = None
 
 
-# ------------------------------------------------------------------
-# 端点
-# ------------------------------------------------------------------
+class ApiError(HTTPException):
+    """带稳定 error_type 的 HTTP 错误；detail/status_code 保持旧口径。"""
+
+    def __init__(self, status_code: int, detail: Any, error_type: str,
+                 headers: dict | None = None):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.error_type = error_type
 
 
-@app.get("/api/health")
-def health():
-    return {"status": "ok", "service": "batch-ocr", "time": datetime.now(timezone.utc).isoformat()}
+def _error_type_of(exc: BaseException) -> str:
+    """worker 异常 → 稳定的 error_type（项目引擎 dict 自带类型优先）。"""
+    known = str(getattr(exc, "error_type", "") or "").split(":", 1)[0].strip()
+    if known:
+        return known
+    if isinstance(exc, FileNotFoundError):
+        return "input_not_found"
+    if isinstance(exc, PermissionError):
+        return "permission_denied"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "internal_error"
 
 
-@app.post("/api/jobs", response_model=JobResponse, status_code=201)
-def create_job(body: JobCreate):
-    input_path = Path(body.input_path).resolve()
-    if not input_path.exists():
-        raise HTTPException(status_code=400, detail=f"输入路径不存在：{body.input_path}")
-
-    job_id = f"ocr-{uuid.uuid4().hex[:12]}"
-    job_dir = OUTPUT_ROOT / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    job: dict[str, Any] = {
-        "job_id": job_id,
-        "status": "pending",
-        "input_path": str(input_path),
-        "engine": body.engine,
-        "output_dir": str(job_dir),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "result_files": [],
-        "error": None,
-        "stats": {},
-    }
-    with _lock:
-        _jobs[job_id] = job
-
-    _executor.submit(_run_job, job_id, body)
-    return JobResponse(job_id=job_id, status="pending", message="任务已提交")
-
-
-@app.get("/api/jobs/{job_id}")
-def get_job(job_id: str):
-    with _lock:
-        job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="任务不存在")
+def _status_error_type(status: int) -> str:
     return {
-        "job_id": job["job_id"],
-        "status": job["status"],
-        "error": job["error"],
-        "stats": job["stats"],
-        "result_files": job["result_files"],
-        "created_at": job["created_at"],
-    }
+        400: "input_not_found",
+        404: "job_not_found",
+        409: "job_not_completed",
+        422: "validation_error",
+        500: "internal_error",
+        503: "registry_unavailable",
+    }.get(status, "internal_error")
 
 
-@app.get("/api/jobs/{job_id}/result")
-def get_result(job_id: str, index: int = 0):
-    with _lock:
-        job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    if job["status"] != "completed":
-        raise HTTPException(status_code=409, detail=f"任务尚未完成（当前：{job['status']}）")
-    files = job["result_files"]
-    if not files or index >= len(files):
-        raise HTTPException(status_code=404, detail="无产物文件")
-    path = Path(files[index])
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="产物文件已丢失")
-    return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/markdown")
+class _LeaseLost(Exception):
+    """租约丢失：停止新的 OCR 工作，不写 failed（由新世代收口）。"""
+
+
+class _LeasePause:
+    """传给 run_workflow 的书边界探针：租约一丢就不再开始下一本。"""
+
+    def __init__(self, state):
+        self.state = state
+
+    def wait_if_paused(self, file=None, stop_probe=None):
+        if not _lease_ok(self.state):
+            raise _LeaseLost("服务租约已丢失，停止新的 OCR 提交")
+
+
+def _registry(state) -> Database:
+    return state.registry
+
+
+def _lease_ok(state) -> bool:
+    row = state.registry.api_lease_status(LEASE_RESOURCE) or {}
+    return (row.get("owner_id") == state.owner_id
+            and int(row.get("generation") or 0) == int(state.generation)
+            and float(row.get("expires_at") or 0) > 0)
+
+
+def create_app() -> FastAPI:
+    """app 工厂：每个实例独享 registry 连接、executor、owner 与心跳线程。"""
+    app = FastAPI(title="Batch OCR Service", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(instance: FastAPI):
+        OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+        registry = Database(str(OUTPUT_ROOT / REGISTRY_DB))
+        executor = ThreadPoolExecutor(max_workers=_MAX_WORKERS,
+                                      thread_name_prefix="ocr-job")
+        owner_id = uuid.uuid4().hex
+        lease = registry.api_acquire_lease(LEASE_RESOURCE, owner_id, LEASE_TTL_SEC)
+        if lease is None:
+            # 第二个实例不得碰任何 active job，直接启动失败
+            executor.shutdown(wait=False)
+            registry.close()
+            raise RuntimeError("API 服务租约已被另一实例持有")
+        state = instance.state
+        state.registry = registry
+        state.executor = executor
+        state.owner_id = owner_id
+        state.generation = int(lease["generation"])
+        state.accepting = True
+        # 只有拿到新 generation 之后才收口旧任务，避免误伤本实例新建的 job
+        state.registry.api_interrupt_stale_jobs(state.generation)
+
+        stop_heartbeat = threading.Event()
+
+        def _heartbeat():
+            while not stop_heartbeat.wait(_LEASE_HEARTBEAT_SEC):
+                if not registry.api_renew_lease(LEASE_RESOURCE, owner_id,
+                                                state.generation, LEASE_TTL_SEC):
+                    state.accepting = False
+                    break
+
+        hb = threading.Thread(target=_heartbeat, name="api-lease-heartbeat", daemon=True)
+        hb.start()
+        try:
+            yield
+        finally:
+            # 顺序：停止接新任务 → drain executor（心跳继续）→ 停心跳 → 释放租约 → 关库
+            state.accepting = False
+            executor.shutdown(wait=True)
+            stop_heartbeat.set()
+            hb.join(timeout=2.0)
+            registry.api_release_lease(LEASE_RESOURCE, owner_id, state.generation)
+            registry.close()
+
+    app.router.lifespan_context = lifespan
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(_request: Request, exc: StarletteHTTPException):
+        etype = getattr(exc, "error_type", None) or _status_error_type(exc.status_code)
+        return JSONResponse(status_code=exc.status_code,
+                            content={"detail": exc.detail, "error_type": etype},
+                            headers=getattr(exc, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(_request: Request, exc: RequestValidationError):
+        # 保留 FastAPI 原始 detail（列表），只补 error_type
+        return JSONResponse(status_code=422,
+                            content={"detail": json.loads(json.dumps(
+                                exc.errors(), default=str)),
+                                     "error_type": "validation_error"})
+
+    @app.exception_handler(Exception)
+    async def _internal_error(_request: Request, exc: Exception):
+        return JSONResponse(status_code=500,
+                            content={"detail": str(exc), "error_type": "internal_error"})
+
+    @app.get("/api/health")
+    def health(request: Request):
+        if not _lease_ok(request.app.state):
+            raise ApiError(503, "服务租约已丢失", "service_lease_lost")
+        return {"status": "ok", "service": "batch-ocr",
+                "time": datetime.now(timezone.utc).isoformat()}
+
+    @app.post("/api/jobs", response_model=JobResponse, status_code=201)
+    def create_job(body: JobCreate, request: Request,
+                   idempotency_key: str | None = Header(default=None,
+                                                        alias="Idempotency-Key")):
+        state = request.app.state
+        if not state.accepting or not _lease_ok(state):
+            raise ApiError(503, "服务租约已丢失，停止接收新任务", "service_lease_lost")
+        input_path = Path(body.input_path).resolve()
+        if not input_path.exists():
+            raise ApiError(400, f"输入路径不存在：{body.input_path}", "input_not_found")
+
+        fingerprint = json.dumps(body.model_dump(), sort_keys=True, ensure_ascii=False)
+        job_id = f"ocr-{uuid.uuid4().hex[:12]}"
+        job_dir = OUTPUT_ROOT / job_id
+        outcome, job = _registry(state).api_create_job(
+            job_id, status="pending", input_path=str(input_path), engine=body.engine,
+            options=body.model_dump(), output_dir=str(job_dir),
+            generation=state.generation, idempotency_key=idempotency_key,
+            fingerprint=fingerprint,
+        )
+        if outcome == "conflict":
+            raise ApiError(409, "相同 Idempotency-Key 对应不同请求", "idempotency_conflict")
+        if outcome == "existing":
+            return JobResponse(job_id=job["job_id"], status=job["status"],
+                               message="幂等重放：复用已有任务",
+                               error_type=job.get("error_type"))
+        try:
+            job_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _registry(state).api_update_job(
+                job_id, "failed", generation=state.generation,
+                error=str(exc), error_type="registry_unavailable")
+            raise ApiError(503, f"无法创建任务输出目录：{exc}",
+                           "registry_unavailable") from exc
+        try:
+            state.executor.submit(_run_job, job_id, body, state)
+        except RuntimeError as exc:
+            _registry(state).api_update_job(
+                job_id, "failed", generation=state.generation,
+                error=str(exc), error_type="executor_unavailable")
+            raise ApiError(503, f"任务执行器不可用：{exc}",
+                           "executor_unavailable") from exc
+        return JobResponse(job_id=job_id, status="pending", message="任务已提交")
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str, request: Request):
+        job = _registry(request.app.state).api_get_job(job_id)
+        if not job:
+            raise ApiError(404, "任务不存在", "job_not_found")
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "error": job.get("error"),
+            "error_type": (job.get("error_type")
+                           or ("job_interrupted" if job["status"] == "interrupted"
+                               else None)),
+            "stats": job.get("stats") or {},
+            "result_files": job.get("result_files") or [],
+            "created_at": job.get("created_at"),
+        }
+
+    @app.get("/api/jobs/{job_id}/result")
+    def get_result(job_id: str, request: Request, index: int = Query(0, ge=0)):
+        job = _registry(request.app.state).api_get_job(job_id)
+        if not job:
+            raise ApiError(404, "任务不存在", "job_not_found")
+        if job["status"] != "completed":
+            etype = ("job_interrupted" if job["status"] == "interrupted"
+                     else "job_not_completed")
+            raise ApiError(409, f"任务尚未完成（当前：{job['status']}）", etype)
+        files = job.get("result_files") or []
+        if not files:
+            raise ApiError(404, "无产物文件", "result_not_found")
+        if index >= len(files):
+            raise ApiError(404, "无产物文件", "result_file_missing")
+        path = Path(files[index])
+        if not path.is_file():
+            raise ApiError(404, "产物文件已丢失", "result_file_missing")
+        return PlainTextResponse(path.read_text(encoding="utf-8"),
+                                 media_type="text/markdown")
+
+    return app
+
+
+# uvicorn 入口仍用模块级 app；测试请用 create_app() 拿独立实例（独立租约/executor）
+app = create_app()
 
 
 # ------------------------------------------------------------------
@@ -142,10 +303,17 @@ def get_result(job_id: str, index: int = 0):
 # ------------------------------------------------------------------
 
 
-def _run_job(job_id: str, body: JobCreate) -> None:
-    with _lock:
-        _jobs[job_id]["status"] = "running"
+def _run_job(job_id: str, body: JobCreate, state) -> None:
+    registry = state.registry
+    generation = int(state.generation)
+    now = datetime.now(timezone.utc).isoformat()
+    if not registry.api_update_job(job_id, "running", generation=generation,
+                                   expected_statuses=("pending",), started_at=now):
+        return  # 租约换代/任务已被收口：旧 worker 无权改写
+    db = None
     try:
+        if not _lease_ok(state):
+            raise _LeaseLost("服务租约已丢失")
         cfg = _load_config()
         cards = _load_model_cards()
         ocr_cfg = cfg.get("ocr", {}) or {}
@@ -153,53 +321,61 @@ def _run_job(job_id: str, body: JobCreate) -> None:
         ocr, _ = _create_ocr_router(
             ocr_eng_cfg, cards, requested_card_id=body.engine,
             circuit_breaker_cfg=ocr_cfg.get("circuit_breaker", {}) or {},
-            document_fallback_wait_seconds=ocr_cfg.get("document_fallback_wait_seconds", 120.0),
+            document_fallback_wait_seconds=ocr_cfg.get(
+                "document_fallback_wait_seconds", 120.0),
         )
 
+        if not _lease_ok(state):
+            raise _LeaseLost("服务租约已丢失")
         input_path = Path(body.input_path)
-        if input_path.is_dir():
-            files = scan_directory(str(input_path))
-        else:
-            files = [str(input_path)]
-
+        files = (scan_directory(str(input_path)) if input_path.is_dir()
+                 else [str(input_path)])
         if not files:
             raise ValueError("未找到可处理的文件")
 
-        output_dir = _jobs[job_id]["output_dir"]
+        job = registry.api_get_job(job_id) or {}
+        output_dir = job.get("output_dir") or str(OUTPUT_ROOT / job_id)
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
         db = Database(str(Path(output_dir) / "batch_ocr.db"))
-
         results = run_workflow(
             db, ocr, files, output_dir=output_dir,
             stages=["recognize", "output"],
             force=body.force, workers=body.workers,
             max_retries=body.max_retries, force_ocr=body.force_ocr,
+            pause=_LeasePause(state),
         )
-        db.close()
+        if not _lease_ok(state):
+            raise _LeaseLost("服务租约已丢失")
 
-        # 收集产物
+        # completed 只表示 workflow 跑完；单本成功/失败由 stats 表达，不伪造整体 failed
         md_files = []
-        for r in results:
-            md_path = r.get("output", {}).get("md")
+        for result in results:
+            md_path = (result or {}).get("output", {}).get("md")
             if md_path and Path(md_path).is_file():
                 md_files.append(str(Path(md_path).resolve()))
-
-        with _lock:
-            _jobs[job_id]["status"] = "completed"
-            _jobs[job_id]["result_files"] = md_files
-            _jobs[job_id]["stats"] = {
-                "total": len(files),
-                "success": len(md_files),
-                "failed": len(files) - len(md_files),
-            }
+        registry.api_update_job(
+            job_id, "completed", generation=generation,
+            expected_statuses=("running",),
+            result_files=md_files,
+            stats={"total": len(files), "success": len(md_files),
+                   "failed": len(files) - len(md_files)},
+            finished_at=datetime.now(timezone.utc).isoformat())
+    except _LeaseLost:
+        # 新世代已把本 job 收口为 interrupted；旧 generation 的写会被 fencing 拒绝
+        return
     except Exception as exc:
-        with _lock:
-            _jobs[job_id]["status"] = "failed"
-            _jobs[job_id]["error"] = str(exc)
+        registry.api_update_job(
+            job_id, "failed", generation=generation,
+            expected_statuses=("running",),
+            error=str(exc), error_type=_error_type_of(exc),
+            finished_at=datetime.now(timezone.utc).isoformat())
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 — 收尾不能覆盖主结果
+                pass
 
-
-# ------------------------------------------------------------------
-# 入口
-# ------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
