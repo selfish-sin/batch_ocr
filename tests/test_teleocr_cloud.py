@@ -346,6 +346,47 @@ def test_submit_timeout_keeps_preposted_unknown_ledger_row(monkeypatch, tmp_path
     db.close()
 
 
+def test_submit_permanent_failure_releases_ledger_pages(monkeypatch, tmp_path):
+    """submit 确定性失败（远端没建任务）→ 收口 lost，同家这些页可再次预留。"""
+    chunk = tmp_path / "chunk.pdf"
+    chunk.write_bytes(b"%PDF-1.4 fake chunk")
+    db = Database(str(tmp_path / "batch.db"))
+    db.add_file(str(tmp_path / "book.pdf"), 1)
+    file_id = db.get_file_by_path(str(tmp_path / "book.pdf"))["id"]
+
+    class _RejectedBeforeTask:
+        available = True
+        api_key = "k"
+        calls = 0
+
+        @staticmethod
+        def _fingerprint_key(key):
+            return (key[:8] + "…") if key else "(none)"
+
+        def submit(self, image_base64, needed_pages=None, seqid=None):
+            self.calls += 1
+            raise TeleOCRError("bad_request", "请求参数被拒绝")
+
+    engine = TeleOCRParseEngine(api_key="k")
+    client = _RejectedBeforeTask()
+    engine.client = client
+    engine.set_submission_sink(main._make_submission_sink(
+        db, file_id, "teleocr-parse"))
+    monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf",
+                        lambda path, pages: str(chunk))
+    monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
+
+    result = engine.ocr_document("book.pdf", [1])
+    main._finalize_submission_records(db, result)
+
+    assert client.calls == 1
+    assert result["pages"] == {}
+    assert db.list_submissions(file_id=file_id)[0]["status"] == "lost"
+    assert db.get_unreserved_submission_pages(
+        file_id, "teleocr-parse", [1]) == [1]
+    db.close()
+
+
 def test_ledger_reservation_failure_stops_before_remote_post(monkeypatch, tmp_path):
     chunk = tmp_path / "chunk.pdf"
     chunk.write_bytes(b"%PDF-1.4 fake chunk")

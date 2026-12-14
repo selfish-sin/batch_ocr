@@ -40,6 +40,28 @@ class SubmissionLedgerDbTests(unittest.TestCase):
         self.db.add_file(os.path.join(self.tmp, "book.pdf"), 3)
         self.fid = self.db.get_file_by_path(os.path.join(self.tmp, "book.pdf"))["id"]
 
+    def test_final_record_without_remote_id_is_terminal(self):
+        """同步引擎（无 task_id）结果终局：缺页释放为 lost，全页 resolved。"""
+        self.db.record_submission(_rec(file_id=self.fid, key="k1", sid=""))
+        main._finalize_submission_records(self.db, {
+            "submission_records": [{"ledger_key": "k1", "pages": [1, 2, 3],
+                                    "final": True}],
+            "pages": {1: "a"},
+        })
+        self.assertEqual(self.db.list_submissions(file_id=self.fid)[0]["status"], "lost")
+        self.assertEqual(self.db.get_unreserved_submission_pages(
+            self.fid, "mineru", [1, 2, 3]), [1, 2, 3])
+
+        self.db.record_submission(_rec(file_id=self.fid, key="k2", sid=""))
+        main._finalize_submission_records(self.db, {
+            "submission_records": [{"ledger_key": "k2", "pages": [4],
+                                    "final": True}],
+            "pages": {4: "b"},
+        })
+        rows = {r["idempotency_key"]: r["status"]
+                for r in self.db.list_submissions(file_id=self.fid)}
+        self.assertEqual(rows["k2"], "resolved")
+
     def test_same_key_updates_instead_of_duplicating(self):
         """先「尝试已发出」后「拿到任务 ID」是两次上报，必须落到同一行。"""
         self.assertTrue(self.db.record_submission(_rec(file_id=self.fid, key="k1", sid="")))

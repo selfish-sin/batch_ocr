@@ -704,8 +704,9 @@ class TeleOCRParseEngine:
 
         ids/records 由调用方按次传入：实例属性会被并发书互相清空，导致
         「提交了却被当成没提交」→ 上层换第二家云端，双倍计费。
-        账本在 POST **之前**已由 `_reserve_chunk` 预留；这里只把拿到的 requestId
-        回写同一条记录（两阶段协议），保证响应丢包时仍留有 unknown。
+        账本在 POST **之前**已由 `_reserve_chunk` 预留；这里先登记 rec、再发请求，
+        拿到 requestId 后回写同一条记录（两阶段协议），保证响应丢包时仍留有 unknown，
+        提交失败时也能按 error_type 收口。
         """
         try:
             with open(path, "rb") as fh:
@@ -719,13 +720,17 @@ class TeleOCRParseEngine:
                 f"编码后 {len(image_b64) / 1024 / 1024:.1f}MB 超过 TeleOCR 10MB 上限；"
                 "请调小 chunk_pages 或降低扫描分辨率")
         # 每次提交的是「只含本块页」的临时 PDF，故页号从 0 起。
+        # 先登记 rec 再发请求：submit 抛错（bad_request/auth_error 等确定性失败）
+        # 时同一对象已在 records 里，上层才能按 error_type 收口为 lost 并释放页预留。
+        rec = ledger_rec if isinstance(ledger_rec, dict) else {}
+        rec.setdefault("engine", self.engine_id)
+        rec.setdefault("pages", list(chunk_pages))
+        if records is not None:
+            records.append(rec)
         request_id = self.client.submit(image_b64,
                                         needed_pages=list(range(len(chunk_pages))))
         if submission_ids is not None:
             submission_ids.append(request_id)
-        rec = ledger_rec if isinstance(ledger_rec, dict) else {}
-        rec.setdefault("engine", self.engine_id)
-        rec.setdefault("pages", list(chunk_pages))
         rec["submission_id"] = request_id
         if two_phase and self.submission_sink is not None:
             try:
@@ -733,8 +738,6 @@ class TeleOCRParseEngine:
             except Exception:  # noqa: BLE001 — 远端已接单，账本故障不能吞掉结果
                 logger.warning("TeleOCR 提交账本回写失败（远端任务 %s）", request_id,
                                exc_info=True)
-        if records is not None:
-            records.append(rec)
         final = self.client.wait_async(request_id)
         pages, errors = pages_from_result(final, chunk_pages)
         return pages, errors, True
@@ -809,6 +812,9 @@ class TeleOCRParseEngine:
                               "ok_pages": len(got),
                               "error_pages": len(chunk_pages) - len(got)}})
             except TeleOCRError as exc:
+                # 同一 rec 已进 records：把类型带给 _finalize_submission_records，
+                # 确定性失败收口为 lost 释放页预留，瞬时失败保留 unknown。
+                ledger_rec["error_type"] = exc.error_type
                 for pn in chunk_pages:
                     errors[pn] = f"{exc.error_type}: {exc}"
                 # 只有 key 级故障才判死「实际失败的那把」并尝试切换；

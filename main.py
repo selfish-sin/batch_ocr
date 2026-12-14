@@ -926,8 +926,11 @@ def _finalize_submission_records(db, res):
     """文档级调用返回后按真实结果收口账本。
 
     - 本块所有页都在返回页里 → resolved（结果已取回）；
+    - 适配器声明 ``final=True``（同步引擎，本次结果就是终局）→ 缺页 lost，
+      远端不会再返回缺失页，必须释放页预留；
     - 有任务 ID 但没拿到结果 → 保持 submitted，下次运行先按 ID 取（不重传）；
     - 没有 ID 且是确定性失败 → lost（远端不可能有可回取的任务）；
+    - 其余无 ID 情况 → unknown（响应可能丢包），同家重叠页继续抑制；
     - 用户取消 → cancelled（远端可能仍在跑，但用户已明确不要结果）。
     """
     records = res.get("submission_records") or []
@@ -947,6 +950,9 @@ def _finalize_submission_records(db, res):
             status = "cancelled"
         elif rec_pages and all(p in pages for p in rec_pages):
             status = "resolved"
+        elif rec.get("final"):
+            # 同步引擎没有任务 ID 可回取：这一次返回就是最终结果，缺页释放
+            status = "lost"
         elif sid:
             status = "submitted"
         else:
