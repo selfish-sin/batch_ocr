@@ -16,6 +16,9 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
+# 可选字段的「没传」哨兵：api_update_job 要能区分「不改」和「显式清空」
+_API_UNSET = object()
+
 
 class Database:
     """SQLite数据库管理器（线程安全）"""
@@ -23,12 +26,16 @@ class Database:
     def __init__(self, db_path="batch_ocr.db"):
         self.db_path = db_path
         # isolation_level=None → 自动提交，无事务冲突
+        # cached_statements=0：连接跨线程共享时 CPython 的语句缓存会让不同线程
+        # 复用同一条预备语句，偶发读不到刚提交的行/InterfaceError（实测）。
         self.conn = sqlite3.connect(db_path, check_same_thread=False,
-                                     isolation_level=None)
+                                     isolation_level=None, cached_statements=0)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
-        self._exec("PRAGMA journal_mode=WAL")
-        self._exec("PRAGMA busy_timeout=5000")
+        # PRAGMA 的游标必须关掉：留着会把连接钉在建库时的 WAL 快照上，
+        # 之后本连接读不到任何后来提交的租约/job（脏读般的假「不存在」）。
+        self._exec("PRAGMA journal_mode=WAL").close()
+        self._exec("PRAGMA busy_timeout=5000").close()
         self._create_tables()
         # 迁移在 __init__ 跑一次：先补列，再按补齐后的列建索引
         # （索引写在 executescript 里会因老库缺列当场炸，迁移都没机会跑）
@@ -169,6 +176,45 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_judge_scores_file
                 ON ocr_judge_scores(file_id);
+
+            -- ── API job 中央注册表 ──
+            -- 与每本书的 batch_ocr.db 分开：HTTP 服务重启后仍要能查到 job 状态，
+            -- 且多个 app 实例要靠同一份 SQLite 抢租约（generation fencing）。
+            CREATE TABLE IF NOT EXISTS api_jobs (
+                job_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                input_path TEXT NOT NULL,
+                engine TEXT,
+                options_json TEXT,
+                output_dir TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT,
+                error TEXT,
+                error_type TEXT,
+                result_files TEXT,
+                stats TEXT,
+                lease_generation INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT,
+                fingerprint TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_jobs_status ON api_jobs(status);
+
+            CREATE TABLE IF NOT EXISTS api_idempotency (
+                idempotency_key TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS api_service_leases (
+                resource TEXT PRIMARY KEY,
+                owner_id TEXT,
+                generation INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL,
+                updated_at TEXT
+            );
         """)
         # 迁移在 __init__ 里统一跑（_create_tables 内不重复调用）：
         # 必须在锁外——_migrate_tables 内部走 _exec 会再取同一把锁
@@ -208,6 +254,25 @@ class Database:
                 "cli_args": "TEXT",
                 "stages": "TEXT",
             },
+            # 中央 job 表的列演进：老库缺列时补，CREATE TABLE IF NOT EXISTS 不动旧数据
+            "api_jobs": {
+                "started_at": "TEXT",
+                "finished_at": "TEXT",
+                "error_type": "TEXT",
+                "result_files": "TEXT",
+                "stats": "TEXT",
+                "lease_generation": "INTEGER NOT NULL DEFAULT 0",
+                "idempotency_key": "TEXT",
+                "fingerprint": "TEXT",
+                "options_json": "TEXT",
+                "output_dir": "TEXT",
+                "engine": "TEXT",
+            },
+            "api_service_leases": {
+                "generation": "INTEGER NOT NULL DEFAULT 0",
+                "expires_at": "REAL",
+                "owner_id": "TEXT",
+            },
         }
 
         for table, columns in migrations.items():
@@ -238,7 +303,9 @@ class Database:
             for index_name, column in specs:
                 if column not in existing:
                     continue
-                self._exec(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table}({column})")
+                self._exec(
+                    f"CREATE INDEX IF NOT EXISTS {index_name} ON {table}({column})"
+                ).close()
 
     # ===== 环节状态管理 =====
 
@@ -968,6 +1035,94 @@ class Database:
             logger.warning("提交账本写入失败（不影响识别）: %s", e)
             return False
 
+    def _pending_submission_pages(self, file_id, engine, pages) -> set:
+        """同 file+engine 未决提交（unknown/submitted）覆盖了哪些页。
+
+        调用方必须持 `self._lock`：预留路径要保证「读未决页 + 写预留」在同一
+        连接锁区间内完成，否则两个线程各自读到干净状态，双双发出重叠上传。
+        """
+        wanted = {int(p) for p in (pages or [])}
+        if not wanted:
+            return set()
+        rows = self.conn.execute(
+            "SELECT pages_json FROM ocr_submissions"
+            " WHERE file_id=? AND engine=? AND status IN ('unknown','submitted')",
+            (file_id, str(engine or "")),
+        ).fetchall()
+        blocked = set()
+        for row in rows:
+            try:
+                blocked.update(int(p) for p in json.loads(row[0] or "[]"))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue  # 坏行不阻断：宁可少抑制，也不要因一行脏数据整本停摆
+        return wanted & blocked
+
+    def get_unreserved_submission_pages(self, file_id, engine, pages) -> list:
+        """本次请求的页里，还有哪些没被同家未决提交占用的（升序）。
+
+        只抑制**同一 provider** 的重叠页：别家 unknown 不挡这家（免费云端允许
+        首家结果未知时换下一家接手尚缺页）。读失败会抛异常，由调用方按
+        `ledger_error` 处理——静默返回 [] 会让整本书被当成「已经提交过」。
+        """
+        wanted = sorted({int(p) for p in (pages or [])})
+        if not wanted:
+            return []
+        with self._lock:
+            blocked = self._pending_submission_pages(file_id, engine, wanted)
+        return [p for p in wanted if p not in blocked]
+
+    def reserve_submission_attempt(self, record: dict) -> list:
+        """发 POST 前原子预留本块的页，并落一条 unknown 记录（提交账本预写）。
+
+        语义（与设计一致、比「只截可用页」更保守）：
+        - 只有本次请求的**全部**页都没有被同家未决提交占用，才写入预留行；
+        - 任何一页重叠 → 返回 []，不写行（调用方应先用
+          `get_unreserved_submission_pages` 过滤后再预留）；
+        - 冲突判定与写入在同一个 `BEGIN IMMEDIATE` 事务里完成，跨进程只有一个赢家。
+
+        返回实际预留到的页列表；失败（锁超时/写库异常）向上抛，由 sink 归类为
+        `ledger_error` 并阻止本次远端提交。
+        """
+        key = str(record.get("idempotency_key") or "").strip()
+        if not key:
+            return []
+        pages = sorted({int(p) for p in (record.get("pages") or [])})
+        if not pages:
+            return []
+        file_id = record.get("file_id")
+        engine = str(record.get("engine") or "unknown")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._pending_submission_pages(file_id, engine, pages):
+                    self.conn.execute("ROLLBACK")
+                    return []
+                self.conn.execute(
+                    "INSERT INTO ocr_submissions"
+                    " (submission_id, file_id, engine, page_start, page_end,"
+                    "  pages_json, submitted_at, status, last_polled_at,"
+                    "  billing_units, idempotency_key, owner, lease_until,"
+                    "  meta_json, updated_at)"
+                    " VALUES (NULL, ?, ?, ?, ?, ?, ?, 'unknown', ?, 0, ?, ?, NULL,"
+                    "         ?, ?)",
+                    (file_id, engine, pages[0], pages[-1], json.dumps(pages),
+                     str(record.get("submitted_at") or now), now, key,
+                     record.get("owner"),
+                     json.dumps(record.get("meta") or {}, ensure_ascii=False),
+                     now),
+                )
+                self.conn.execute("COMMIT")
+            except BaseException:
+                # 事务里抛异常必须显式回滚：本连接是 autocommit 模式，残留事务会
+                # 让后续每一条写入都报 "cannot start a transaction within a transaction"
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return pages
+
     def heartbeat_submission(self, key: str, owner: str = None,
                              lease_sec: float = 900.0) -> bool:
         """长任务心跳：只刷新 last_polled_at / 租约，不改状态、不加轮询次数。
@@ -992,14 +1147,20 @@ class Database:
             return False
 
     def get_recoverable_submissions(self, file_id: int) -> list:
-        """取本书「已提交但结果没取回」的记录（租约未过期的不算，避免重复轮询）。
+        """取本书「已提交、有远端 ID、但结果没取回」的记录。
 
+        只认 `status='submitted'` 且有 submission_id 的行：
+        - 无 ID 的 unknown 是「可能已接单」的抑制标记，没有 ID 就无从回取，
+          不能拿来轮询（更不能当失败收口）；
+        - 轮询次数耗尽的行会被降级成 unknown，同样不再自动轮询。
+        租约未过期的行也不算（别的进程正在盯，避免重复拉取）。
         返回 dict 列表，pages 已从 pages_json 解成 int 列表。
         """
         try:
             rows = self._exec(
                 "SELECT * FROM ocr_submissions"
-                " WHERE file_id=? AND status IN ('submitted','unknown')"
+                " WHERE file_id=? AND status='submitted'"
+                "   AND COALESCE(submission_id, '') <> ''"
                 "   AND COALESCE(lease_until, 0) < ?"
                 " ORDER BY id",
                 (file_id, time.time()),
@@ -1049,14 +1210,19 @@ class Database:
             return False
 
     def finish_submission_by_key(self, key: str, status: str) -> bool:
-        """按 idempotency_key 收口（调用返回后按结果回写用）。"""
+        """按 idempotency_key 收口（调用返回后按结果回写用）。
+
+        已收口的行（resolved/lost/cancelled）不再被后续上报改写：一次提交可能
+        分几块上报，后一块的 unknown 不该把前一行的终态冲掉。
+        """
         if not key:
             return False
         try:
             self._exec(
                 "UPDATE ocr_submissions SET status=?, poll_attempts=poll_attempts+1,"
                 " last_polled_at=?, lease_until=NULL, owner=NULL, updated_at=?"
-                " WHERE idempotency_key=?",
+                " WHERE idempotency_key=?"
+                "   AND status NOT IN ('resolved','lost','cancelled')",
                 (str(status), datetime.now().isoformat(timespec="seconds"),
                  datetime.now().isoformat(timespec="seconds"), key))
             return True
@@ -1140,6 +1306,223 @@ class Database:
             "SELECT COUNT(*) FROM pages WHERE ocr_status='done'"
         ).fetchone()[0]
         return stats
+
+    # ===== API job 中央注册表 =====
+    # HTTP 层的 job 元数据与每本书自己的 batch_ocr.db 分开存放。所有读写走
+    # Database 的连接锁；跨进程抢租约/建 job 额外用 BEGIN IMMEDIATE 拿写锁，
+    # 保证「检查幂等键 + 插入」是单一原子操作。
+
+    @staticmethod
+    def _api_job_dict(row) -> dict:
+        if row is None:
+            return None
+        item = dict(row)
+        for field, fallback in (("result_files", []), ("stats", {}),
+                                ("options_json", {})):
+            try:
+                item[field] = json.loads(item.get(field) or
+                                         ("[]" if field == "result_files" else "{}"))
+            except (json.JSONDecodeError, TypeError):
+                item[field] = fallback
+        return item
+
+    def api_get_job(self, job_id: str) -> dict | None:
+        cur = self._exec("SELECT * FROM api_jobs WHERE job_id=?", (str(job_id),))
+        row = cur.fetchone()
+        cur.close()  # 游标留着会让本连接停在旧 WAL 快照上，读不到刚提交的租约/job
+        return self._api_job_dict(row)
+
+    def api_create_job(self, job_id: str, *, status: str, input_path: str,
+                       engine: str | None, options: dict, output_dir: str,
+                       generation: int, idempotency_key: str | None = None,
+                       fingerprint: str | None = None):
+        """创建 pending job；可选幂等键 → ('created'|'existing'|'conflict', job)。
+
+        只有唯一键 INSERT 的胜者才会返回 'created'，调用方据此决定是否提交
+        executor（并发重放只执行一次 OCR）。同 key 不同 fingerprint → conflict，
+        不改变任何已有记录。不带 key 时保持旧语义（每次 POST 都新建 job）。
+        """
+        key = str(idempotency_key or "").strip() or None
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if key:
+                    cur = self.conn.execute(
+                        "SELECT job_id, fingerprint FROM api_idempotency"
+                        " WHERE idempotency_key=?", (key,))
+                    row = cur.fetchone()
+                    cur.close()
+                    if row is not None:
+                        if str(row["fingerprint"] or "") != str(fingerprint or ""):
+                            self.conn.execute("COMMIT")
+                            return "conflict", None
+                        self.conn.execute("COMMIT")
+                        cur2 = self.conn.execute(
+                            "SELECT * FROM api_jobs WHERE job_id=?",
+                            (row["job_id"],))
+                        existing = cur2.fetchone()
+                        cur2.close()
+                        return "existing", self._api_job_dict(existing)
+                    self.conn.execute(
+                        "INSERT INTO api_idempotency"
+                        " (idempotency_key, fingerprint, job_id, created_at)"
+                        " VALUES (?, ?, ?, ?)", (key, str(fingerprint or ""),
+                                                job_id, now))
+                self.conn.execute(
+                    "INSERT INTO api_jobs"
+                    " (job_id, status, input_path, engine, options_json, output_dir,"
+                    "  created_at, updated_at, lease_generation, idempotency_key,"
+                    "  fingerprint, result_files, stats)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '{}')",
+                    (job_id, str(status), str(input_path), engine,
+                     json.dumps(options or {}, ensure_ascii=False, sort_keys=True),
+                     output_dir, now, now, int(generation), key,
+                     str(fingerprint or "")))
+                self.conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return "created", self.api_get_job(job_id)
+
+    def api_update_job(self, job_id: str, status: str, *, generation=None,
+                       expected_statuses=None, error=_API_UNSET,
+                       error_type=_API_UNSET, result_files=None, stats=None,
+                       started_at=None, finished_at=None) -> bool:
+        """条件更新 job 状态/结果；返回是否真的改到行。
+
+        generation 与 expected_statuses 是 fencing 条件：旧 worker 的迟到心跳/
+        completed/failed 在租约换代后必须影响零行，不能覆盖 interrupted。
+        """
+        sets = ["status=?", "updated_at=?"]
+        params: list = [str(status), datetime.now().isoformat(timespec="seconds")]
+        if error is not _API_UNSET:
+            sets.append("error=?")
+            params.append(error)
+        if error_type is not _API_UNSET:
+            sets.append("error_type=?")
+            params.append(error_type)
+        if result_files is not None:
+            sets.append("result_files=?")
+            params.append(json.dumps(result_files, ensure_ascii=False))
+        if stats is not None:
+            sets.append("stats=?")
+            params.append(json.dumps(stats, ensure_ascii=False))
+        if started_at is not None:
+            sets.append("started_at=?")
+            params.append(started_at)
+        if finished_at is not None:
+            sets.append("finished_at=?")
+            params.append(finished_at)
+        sql = "UPDATE api_jobs SET " + ", ".join(sets) + " WHERE job_id=?"
+        params.append(str(job_id))
+        if generation is not None:
+            sql += " AND lease_generation=?"
+            params.append(int(generation))
+        if expected_statuses:
+            sql += " AND status IN (" + ",".join("?" for _ in expected_statuses) + ")"
+            params.extend(str(s) for s in expected_statuses)
+        with self._lock:
+            cur = self.conn.execute(sql, tuple(params))
+            changed = getattr(cur, "rowcount", 0) > 0
+            cur.close()
+            return changed
+
+    def api_interrupt_stale_jobs(self, generation: int) -> int:
+        """新 generation 接管后，把旧世代遗留的 pending/running 收口为 interrupted。
+
+        不自动重跑 OCR：产物与 job 记录都保留，只是状态不再假装「还在跑」。
+        """
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE api_jobs SET status='interrupted', error_type='job_interrupted',"
+                " lease_generation=?, error=?, finished_at=?, updated_at=?"
+                " WHERE COALESCE(lease_generation, 0) < ?"
+                "   AND status IN ('pending', 'running')",
+                (int(generation), "服务重启，未自动重跑 OCR", now, now,
+                 int(generation)))
+            changed = max(0, getattr(cur, "rowcount", 0))
+            cur.close()
+            return changed
+
+    def api_acquire_lease(self, resource: str, owner_id: str,
+                          ttl_sec: float) -> dict | None:
+        """原子抢租约；已有活租约时返回 None，成功则 generation 递增。"""
+        now = time.time()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    "SELECT owner_id, generation, expires_at FROM api_service_leases"
+                    " WHERE resource=?", (resource,))
+                row = cur.fetchone()
+                cur.close()
+                if row is not None and row["owner_id"] \
+                        and float(row["expires_at"] or 0) > now \
+                        and row["owner_id"] != owner_id:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                generation = int(row["generation"] or 0) + 1 if row else 1
+                expires = now + float(ttl_sec)
+                if row is None:
+                    self.conn.execute(
+                        "INSERT INTO api_service_leases"
+                        " (resource, owner_id, generation, expires_at, updated_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (resource, owner_id, generation, expires, now_iso))
+                else:
+                    self.conn.execute(
+                        "UPDATE api_service_leases SET owner_id=?, generation=?,"
+                        " expires_at=?, updated_at=? WHERE resource=?",
+                        (owner_id, generation, expires, now_iso, resource))
+                self.conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return {"resource": resource, "owner_id": owner_id,
+                "generation": generation, "expires_at": expires}
+
+    def api_renew_lease(self, resource: str, owner_id: str, generation: int,
+                        ttl_sec: float) -> bool:
+        """续租要求 owner/generation 都匹配，且租约还没过期。"""
+        now = time.time()
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE api_service_leases SET expires_at=?, updated_at=?"
+                " WHERE resource=? AND owner_id=? AND generation=? AND expires_at > ?",
+                (now + float(ttl_sec),
+                 datetime.now().isoformat(timespec="seconds"),
+                 resource, str(owner_id), int(generation), now))
+            changed = getattr(cur, "rowcount", 0) > 0
+            cur.close()
+            return changed
+
+    def api_release_lease(self, resource: str, owner_id: str,
+                          generation: int) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE api_service_leases SET owner_id=NULL, expires_at=NULL,"
+                " updated_at=? WHERE resource=? AND owner_id=? AND generation=?",
+                (datetime.now().isoformat(timespec="seconds"), resource,
+                 str(owner_id), int(generation)))
+            changed = getattr(cur, "rowcount", 0) > 0
+            cur.close()
+            return changed
+
+    def api_lease_status(self, resource: str) -> dict | None:
+        cur = self._exec("SELECT * FROM api_service_leases WHERE resource=?",
+                         (resource,))
+        row = cur.fetchone()
+        cur.close()
+        return dict(row) if row else None
 
     def close(self):
         """关闭连接"""
