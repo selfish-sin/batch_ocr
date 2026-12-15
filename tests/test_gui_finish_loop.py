@@ -208,11 +208,14 @@ def test_notice_dialog_is_single_ok_not_yes_no(monkeypatch):
 
     monkeypatch.setattr(gui, "messagebox", _Box)
     app = make_app(started=False)
-    app.root = _Root(immediate=True)
+    # root.after 不立即执行：主线程调用若还走 after + Event.wait 会直接卡住
+    app.root = _Root(immediate=False)
 
     assert app._ask_main_thread("已有批次在运行", "msg", kind="warning") is None
     assert calls == [("warning", "已有批次在运行", "msg")]
+    assert app.root.calls == []
 
     calls.clear()
     assert app._ask_main_thread("识别未完整", "msg") is True
     assert calls == [("yesnocancel", "识别未完整", "msg")]
+    assert app.root.calls == []

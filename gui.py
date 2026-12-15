@@ -4721,7 +4721,7 @@ class BatchOCRGUI:
         if self.output_var_stage.get(): stages.append("output")
         if not stages:
             self.root.after(0, lambda: messagebox.showerror("错误", "请至少选择一个环节"))
-            self.root.after(0, lambda: self._finish(""))
+            self.root.after(0, lambda: self._finish("启动失败"))
             return
 
         # 产出格式只在「文档生成」环节有意义：该环节没勾就根本不收集，
@@ -4751,7 +4751,7 @@ class BatchOCRGUI:
                                           allow_row_cards=True)
         except ValueError as exc:
             self.root.after(0, lambda msg=str(exc): messagebox.showerror("模型配置错误", msg))
-            self.root.after(0, lambda: self._finish(""))
+            self.root.after(0, lambda: self._finish("启动失败"))
             return
 
         # ── F6：输出前识别未完整汇总（一次弹全批，不逐书打扰）──
@@ -5598,6 +5598,12 @@ class BatchOCRGUI:
             finally:
                 done.set()
 
+        if threading.current_thread() is threading.main_thread():
+            # 已在主线程（如 start() 的批次冲突分支）：直接弹。走 root.after +
+            # Event.wait 会把主线程自己堵住（after 回调要等 mainloop 才跑），
+            # 白等满 timeout 才返回，界面看起来就是卡死。
+            _show()
+            return result["v"]
         self.root.after(0, _show)
         done.wait(timeout=timeout)
         return result["v"]
