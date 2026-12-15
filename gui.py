@@ -3092,6 +3092,12 @@ class BatchOCRGUI:
                 self._update_status(f"已加入队列 {added} 个文件")
             return
 
+        # 本轮尝试还没真正拉起子进程：_finish 的自动续跑只认「跑过一轮并结束」
+        # 的批次。启动前就被挡下/取消的（已有批次在跑 / 配置错 / 识别未完整
+        # 取消）清单行还全是 pending，旧逻辑据此自动重入 start() → 同一个弹窗
+        # 无限复弹、日志反复刷新（2026-12-15 实测）。
+        self._batch_started = False
+
         # ── 首次启动 ──
         if not self.input_var.get():
             messagebox.showerror("错误", "请先导入文件"); return
@@ -3165,7 +3171,7 @@ class BatchOCRGUI:
                 msg = (f"本次清单与运行中的批次「{overlap}」有交集（同一输出目录）。\n"
                        "同一本书被两个进程同时处理会重复上传、重复计费，已取消。")
             self._append_log("⚠ " + msg.replace("\n", " ") + "\n", "warning")
-            self._ask_main_thread("批次冲突，未启动", msg)
+            self._ask_main_thread("批次冲突，未启动", msg, kind="warning")
             return
 
         # 注册到「批次」面板：主批次也是多批次里的一行，进度/停止与其他批一致。
@@ -3391,10 +3397,18 @@ class BatchOCRGUI:
         # 检查队列中是否还有 pending 文件 → 自动续跑
         # 只续跑「运行中加入队列」的文件（不在本批次 _batch_paths 中的），
         # 批次内文件已发给子进程，即使 GUI 状态仍为 pending 也不重复处理。
+        # 且必须「这一轮真的拉起过子进程并已退出」：启动前被挡下/取消的尝试
+        # 没有 _batch_paths，_task_items 里全是初始 pending 行，旧逻辑会把它们
+        # 当队列文件无限重入 start()（弹窗每 ~0.5s 复弹一次、日志反复清空重刷）。
         batch = getattr(self, "_batch_paths", set())
-        pending = [v["path"] for v in self._task_items.values()
-                   if v["status"] == "pending"
-                   and os.path.normpath(v["path"]) not in batch]
+        launched = bool(getattr(self, "_batch_started", False))
+        ran_to_end = (msg == "处理完成" or msg == "完成"
+                      or str(msg or "").startswith("异常退出"))
+        pending = [
+            v["path"] for v in self._task_items.values()
+            if v["status"] == "pending"
+            and os.path.normpath(v["path"]) not in batch
+        ] if (launched and ran_to_end) else []
         if pending and "停止" not in msg:
             self.input_var.set("|".join(pending))
             self._auto_continue = True
@@ -4816,7 +4830,7 @@ class BatchOCRGUI:
                    "同时跑两个会重复上传同一本书、争抢额度、互相把记录标成中断。\n"
                    "请等它起来后再操作。")
             self._append_log("另一个窗口正在启动同目录批次，本次已取消。\n", "warning")
-            self._ask_main_thread("正在启动", msg)
+            self._ask_main_thread("正在启动", msg, kind="warning")
             self.root.after(0, lambda: self._finish("已取消"))
             return
         try:
@@ -4829,7 +4843,7 @@ class BatchOCRGUI:
                        "同时跑两个会争抢 MinerU 额度、互相把运行记录标成「中断」，\n"
                        "还会重复上传同一本书。请等它结束，或换一个输出目录。")
                 self._append_log("已有批次在同一输出目录运行，本次启动已取消。\n", "warning")
-                self._ask_main_thread("已有批次在运行", msg)
+                self._ask_main_thread("已有批次在运行", msg, kind="warning")
                 self.root.after(0, lambda: self._finish("已取消"))
                 guard = unlock(guard)
                 return
@@ -4837,6 +4851,9 @@ class BatchOCRGUI:
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace", env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # 子进程确实拉起来了：之后无论是正常跑完还是异常退出，_finish
+            # 才允许对「运行中追加进队列」的文件做自动续跑
+            self._batch_started = True
             # 等子进程真正占住批次互斥体再放闸：否则另一个窗口紧接着探测
             # 仍会看到「空闲」，刚修好的竞态又回来了。
             _deadline = time.time() + 3.0
@@ -5551,7 +5568,12 @@ class BatchOCRGUI:
         self._notify("batch_failed", "批次异常", msg)
 
     def _ask_main_thread(self, title, message, kind="yesnocancel", timeout=300):
-        """工作线程里同步弹窗：主线程执行 messagebox，Event 等结果。"""
+        """工作线程里同步弹窗：主线程执行 messagebox，Event 等结果。
+
+        kind：``yesnocancel``/``yesno`` 返回用户选择；``warning``/``error``/``info``
+        只是告知（单个「确定」），返回 None。告知类消息不要套成是非题——调用方
+        并不消费答案，弹出「是/否」只会让用户以为点了能解决。
+        """
         result = {"v": None}
         done = threading.Event()
 
@@ -5565,8 +5587,14 @@ class BatchOCRGUI:
                     self._restore_window()
                 if kind == "yesnocancel":
                     result["v"] = messagebox.askyesnocancel(title, message)
-                else:
+                elif kind == "yesno":
                     result["v"] = messagebox.askyesno(title, message)
+                elif kind == "error":
+                    messagebox.showerror(title, message)
+                elif kind == "info":
+                    messagebox.showinfo(title, message)
+                else:
+                    messagebox.showwarning(title, message)
             finally:
                 done.set()
 
