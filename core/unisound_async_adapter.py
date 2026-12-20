@@ -299,14 +299,19 @@ def pages_from_json(payload) -> Dict[int, str]:
         pn = _page_of(node) or inherited_pn
         node_id = str(node.get("id") or "").strip()
         branch = seen_in_branch
-        if isinstance(node.get("content"), str) and pn > 0:
-            text = node["content"].strip()
-            # sentenceList 是同一段落的句子切分；id 相同视为同一段，避免重复
-            if text and (not node_id or node_id not in branch):
+        raw_content = node.get("content")
+        has_text = isinstance(raw_content, str) and bool(raw_content.strip())
+        if has_text and pn > 0:
+            text = raw_content.strip()
+            if not node_id or node_id not in branch:
                 pages.setdefault(pn, []).append(text)
                 if node_id:
                     branch = branch | {node_id}
-        for key in ("content", "children", "sentenceList"):
+        # sentenceList 是同一段落的句子切分；已有整段 content 时不能再把分句当新段落
+        # 追加，否则「整段 + 逐句副本」都进页文本（分句各不相同，fromkeys 去不掉）。
+        keys = ("content", "children") if has_text else (
+            "content", "children", "sentenceList")
+        for key in keys:
             child = node.get(key)
             if child is not None:
                 _walk(child, pn, branch)

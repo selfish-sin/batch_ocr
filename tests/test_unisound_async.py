@@ -96,6 +96,40 @@ def test_pages_from_json_reads_page_numbers_nested_in_content():
     assert pages[4] == "第四页正文"          # 无页码内层节点继承祖先页码
 
 
+def test_pages_from_json_does_not_duplicate_paragraph_via_sentence_list():
+    """真实云端 JSON：段落节点 content 是整段，sentenceList 是逐句切分。
+
+    旧实现把整段和每个分句都追加进页文本；分句互不相同，dict.fromkeys
+    去不掉，成书出现「整段 + 逐句副本」。这里锁死：有整段 content 时
+    不再把 sentenceList 分句当新段落收集。
+    """
+    paragraph = "第一句。第二句。第三句。"
+    payload = [
+        {"page_number": 7, "content": [
+            {"type": "paragraph", "content": paragraph, "id": "p7",
+             "sentenceList": [
+                 {"content": "第一句。"},
+                 {"content": "第二句。"},
+                 {"content": "第三句。"},
+             ]},
+        ]},
+    ]
+    pages = ua.pages_from_json(payload)
+    assert pages == {7: paragraph}
+
+
+def test_pages_from_json_sentence_list_fallback_without_paragraph_content():
+    """节点没有整段 content（缺失/空白）时，sentenceList 仍作兜底收集。"""
+    payload = [
+        {"page_number": 3, "content": [
+            {"type": "paragraph", "content": "  ",
+             "sentenceList": [{"content": "分句一"}, {"content": "分句二"}]},
+        ]},
+    ]
+    pages = ua.pages_from_json(payload)
+    assert pages == {3: "分句一\n\n分句二"}
+
+
 def test_ocr_document_maps_chunk_pages_back_to_book_pages():
     # 4 页、每块 2 页：云端每块都从 page_number=1 开始
     client = FakeClient([[_block(1, "A"), _block(2, "B")],
