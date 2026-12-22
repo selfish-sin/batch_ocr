@@ -875,6 +875,8 @@ def _worker_owner() -> str:
 # 并发注入会串 file_id。按实例串行化「注入 → ocr_document → 恢复」区间。
 _SUBMISSION_SINK_ENGINE_LOCKS: dict = {}
 _SUBMISSION_SINK_LOCK_GUARD = threading.Lock()
+# 不可 weakref 的引擎无法按实例登记，回退为全局串行，绝不退化成「每次新建锁」
+_SUBMISSION_SINK_FALLBACK_LOCK = threading.Lock()
 
 
 def _engine_sink_lock(engine):
@@ -886,7 +888,7 @@ def _engine_sink_lock(engine):
         try:
             ref = weakref.ref(engine)
         except TypeError:
-            return threading.Lock()
+            return _SUBMISSION_SINK_FALLBACK_LOCK
         lock = threading.Lock()
         _SUBMISSION_SINK_ENGINE_LOCKS[key] = (lock, ref)
         return lock

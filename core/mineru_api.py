@@ -611,8 +611,9 @@ class ThreadLocalSinkMixin:
     def _sink_local(self):
         local = self.__dict__.get("_sink_local_obj")
         if local is None:
-            local = threading.local()
-            self.__dict__["_sink_local_obj"] = local
+            # 首次访问可能并发：setdefault 原子返回同一个 threading.local，
+            # 避免两线程各建一份、后建者覆盖前者导致已注入的 sink 丢失。
+            local = self.__dict__.setdefault("_sink_local_obj", threading.local())
         return local
 
     @property

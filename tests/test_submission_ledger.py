@@ -481,5 +481,43 @@ def test_thread_local_sink_isolates_shared_engine_instances():
     assert seen == {"book-1": "book-1", "book-2": "book-2"}
 
 
+def test_thread_local_sink_lazy_init_is_atomic(monkeypatch):
+    """首次并发访问只能保留一份 threading.local，避免先注入的 sink 被覆盖丢失。"""
+    import core.mineru_api as ma
+
+    real_local = threading.local
+    barrier = threading.Barrier(2)
+
+    def slow_local():
+        barrier.wait(timeout=2)
+        return real_local()
+
+    monkeypatch.setattr(ma.threading, "local", slow_local)
+
+    class SharedEngine(ma.ThreadLocalSinkMixin):
+        pass
+
+    eng = SharedEngine()
+    seen_ids = []
+
+    def worker():
+        seen_ids.append(id(eng._sink_local))
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert len(seen_ids) == 2 and len(set(seen_ids)) == 1
+    assert set(seen_ids) == {id(eng._sink_local)}
+
+
+def test_engine_sink_lock_is_shared_for_non_weakrefable_engine():
+    """不可 weakref 的引擎不能每次新建锁（那样等于零互斥），应回退到同一把锁。"""
+    class SlotEngine:
+        __slots__ = ()
+
+    eng = SlotEngine()
+    assert main._engine_sink_lock(eng) is main._engine_sink_lock(eng)
+
+
 if __name__ == "__main__":
     unittest.main()
