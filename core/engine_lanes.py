@@ -850,7 +850,7 @@ def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
         return True
     names = list(_AUTO_CARD_KEY_ENV.get(cid) or ())
     # 自建卡（或用户改过变量名的卡）把 Key 变量名写在卡片 api_key_env：
-    # 与静态映射一起判断；两边都没有的一律按不可用，避免白占一条 lane。
+    # 与静态映射一起判断；实际是否可用最终仍由构建器/探测层把关。
     card_env = str(card.get("api_key_env")
                    or (card.get("extra") or {}).get("api_key_env") or "").strip()
     if card_env and card_env not in names:

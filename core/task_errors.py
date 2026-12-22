@@ -20,7 +20,8 @@ _RATE_LIMIT_MARKERS = (
     "rate limit", "rate-limit", "too many requests",
     "请求过于频繁", "限流",
 )
-# 状态码 429 必须独立成词：裸子串会把含 429 的任务号/页号误判成限流
+# 状态码 429 必须独立成词：裸子串会把含 429 的任务号/页号误判成限流；
+# \b 视 CJK 为词字符，中文紧邻的「429错误」不算命中，属保守取舍
 _RATE_LIMIT_CODE_RE = re.compile(r"\b429\b")
 # 额度/计费类：命中后走「到次日零点」或 30 分钟冷却，不再反复打
 _QUOTA_MARKERS = (

@@ -352,8 +352,8 @@ def create_app() -> FastAPI:
             logger.warning("无法创建任务输出目录: %s", exc)
             raise ApiError(503, "无法创建任务输出目录",
                            "registry_unavailable") from exc
+        _mark_job_active(state, job_id)
         try:
-            _mark_job_active(state, job_id)
             future = state.executor.submit(_run_job, job_id, body, state)
             future.add_done_callback(
                 lambda f, jid=job_id: _log_future_error(jid, f))
@@ -365,6 +365,10 @@ def create_app() -> FastAPI:
                 error="任务执行器不可用", error_type="executor_unavailable")
             raise ApiError(503, "任务执行器不可用",
                            "executor_unavailable") from exc
+        except BaseException:
+            # 其它提交异常同样要摘掉活跃标记，否则该 job 会被看门狗永久跳过
+            _mark_job_done(state, job_id)
+            raise
         return JobResponse(job_id=job_id, status="pending", message="任务已提交")
 
     @app.get("/api/jobs/{job_id}")

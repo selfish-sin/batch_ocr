@@ -399,7 +399,14 @@ def test_watchdog_skips_in_process_active_jobs(api_env, tmp_path):
         assert resp.status_code == 201
         active_id = resp.json()["job_id"]
         assert _wait(c, active_id)["status"] == "completed"
-        assert active_id not in c.app.state.active_jobs
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with c.app.state.jobs_lock:
+                if active_id not in c.app.state.active_jobs:
+                    break
+            time.sleep(0.01)
+        with c.app.state.jobs_lock:
+            assert active_id not in c.app.state.active_jobs
 
         reg = c.app.state.registry
         gen = c.app.state.generation
@@ -409,13 +416,13 @@ def test_watchdog_skips_in_process_active_jobs(api_env, tmp_path):
                 output_dir=str(api_env / jid), generation=gen)
             reg.api_update_job(jid, "running", generation=gen,
                                expected_statuses=("pending",))
+        # 先登记活跃再回填旧时间戳，避免后台心跳看门狗提前把 ocr-active 收口
+        with c.app.state.jobs_lock:
+            c.app.state.active_jobs.add("ocr-active")
         old = (datetime.now() - timedelta(seconds=server._JOB_WATCHDOG_SEC + 60))
         for jid in ("ocr-active", "ocr-quiet"):
             reg.conn.execute("UPDATE api_jobs SET created_at=? WHERE job_id=?",
                              (old.isoformat(timespec="seconds"), jid))
-        # 模拟 ocr-active 仍在本进程 worker 里跑（尚未收口）
-        with c.app.state.jobs_lock:
-            c.app.state.active_jobs.add("ocr-active")
         c.app.state._watchdog()
         assert c.get("/api/jobs/ocr-active").json()["status"] == "running"
         assert c.get("/api/jobs/ocr-quiet").json()["status"] == "interrupted"
