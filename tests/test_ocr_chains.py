@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 from core.ocr_chains import (
     DEFAULT_FALLBACK_ORDER,
+    ENABLED_ENGINE_KEYS,
+    RECOVERABLE_SUBMISSION_ENGINES,
     ChainConfig,
     ChainPolicy,
     load_chain_config,
@@ -222,6 +224,14 @@ class TestOcrChains(unittest.TestCase):
         self.assertEqual(json.loads(cards.read_text(encoding="utf-8")),
                          {"visual_cards": []})
         self.assertTrue(os.path.exists(self.cfg_path))
+
+
+def test_cloud_engine_whitelists_cover_teleocr():
+    """恢复白名单与 enabled 写回白名单覆盖现行五家云，不再漏 teleocr-parse。"""
+    assert "teleocr-parse" in RECOVERABLE_SUBMISSION_ENGINES
+    assert {"mineru", "somark", "paddleocr-vl", "unisound", "teleocr-parse"} <= \
+        RECOVERABLE_SUBMISSION_ENGINES
+    assert {"teleocr", "unisound", "xf"} <= set(ENABLED_ENGINE_KEYS)
 
 
 if __name__ == "__main__":

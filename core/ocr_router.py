@@ -1006,7 +1006,7 @@ class OCREngineRouter:
                     fallback_from=failed_engine, fallback_error_type=error_type,
                 )
             if fallback_result.get("text") and not fallback_result.get("error"):
-                fb_gate = self._gate_text_quality(fallback_id, fallback_result["text"], None)
+                fb_gate = self._gate_text_quality(fallback_id, fallback_result["text"], image)
                 if fb_gate is None:
                     return fallback_result
                 logger.warning(

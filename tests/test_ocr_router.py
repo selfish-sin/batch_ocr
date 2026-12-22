@@ -1,5 +1,6 @@
 import time
 import unittest
+from unittest.mock import patch
 
 from core.ocr_router import OCREngineRouter
 
@@ -772,6 +773,23 @@ class OCREngineRouterTests(unittest.TestCase):
 
         self.assertEqual(result["engine"], "rapid")
         self.assertEqual(result["fallback_from"], "paddleocr")
+
+    def test_fallback_only_passes_image_to_quality_gate(self):
+        """补漏兜底链必须把 image 传给质量门，否则带图截断检测被绕过。"""
+        primary = FakeEngine({"text": "glm ok", "confidence": 0.9})
+        paddle = FakeEngine({"text": "paddle 正文内容足够长能通过门槛检查", "confidence": 0.9})
+        router = OCREngineRouter(
+            rapid_engine=None,
+            primary_engine=primary,
+            primary_engine_id="glm",
+            fallback_engines=[("paddleocr", paddle)],
+        )
+        sentinel_image = object()
+        seen = []
+        with patch.object(router, "_gate_text_quality",
+                          side_effect=lambda eid, text, image: seen.append(image) or None):
+            router.ocr_fallback_only(sentinel_image)
+        self.assertEqual(seen, [sentinel_image])
 
     def test_truncation_detection_stays_glm_only(self):
         """带图截断检测只对 GLM 生效：paddle 主引擎短文本+正文密度图不判截断。"""

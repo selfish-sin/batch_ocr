@@ -1,7 +1,7 @@
 """批量 OCR 处理系统 — OCR 识别与 Markdown 输出。"""
 
 import hashlib
-import os, sys, time, logging, argparse, json as _json, threading, uuid, re
+import os, sys, time, logging, argparse, json as _json, threading, uuid, re, weakref
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from typing import Any
@@ -854,7 +854,28 @@ def _worker_owner() -> str:
     return f"{host}:{os.getpid()}"
 
 
-def _make_submission_sink(db, fid, engine_tag):
+# 同一引擎实例可能被多个 lane 的 router 共享（shared_engines）；sink 是实例属性，
+# 并发注入会串 file_id。按实例串行化「注入 → ocr_document → 恢复」区间。
+_SUBMISSION_SINK_ENGINE_LOCKS: dict = {}
+_SUBMISSION_SINK_LOCK_GUARD = threading.Lock()
+
+
+def _engine_sink_lock(engine):
+    key = id(engine)
+    with _SUBMISSION_SINK_LOCK_GUARD:
+        entry = _SUBMISSION_SINK_ENGINE_LOCKS.get(key)
+        if entry is not None and entry[1]() is engine:
+            return entry[0]
+        try:
+            ref = weakref.ref(engine)
+        except TypeError:
+            return threading.Lock()
+        lock = threading.Lock()
+        _SUBMISSION_SINK_ENGINE_LOCKS[key] = (lock, ref)
+        return lock
+
+
+def _make_submission_sink(db, fid, engine_tag, tracker=None):
     """生成提交账本回调，供云端适配器在**发请求之前**预留/落账。
 
     两阶段协议（返回 dict 即表示支持）：
@@ -903,6 +924,8 @@ def _make_submission_sink(db, fid, engine_tag):
                     return {"ok": True, "pages": [], "error_type": None,
                             "reason": "pages_already_pending"}
                 rec["pages"] = list(claimed)
+                if tracker is not None:
+                    tracker["claimed"][key] = list(claimed)
                 return {"ok": True, "pages": list(claimed), "error_type": None}
             # 拿到 ID 后更新同一行；写入失败必须让调用方看得见
             ok = db.record_submission({
@@ -922,6 +945,8 @@ def _make_submission_sink(db, fid, engine_tag):
                 logger.warning("提交账本升级失败（key=%s）：远端任务 %s 可能仍挂着",
                                key, sid)
                 return {"ok": False, "error_type": "ledger_error", "pages": pages}
+            if tracker is not None:
+                tracker["claimed"][key] = list(pages)
             return {"ok": True, "error_type": None, "pages": pages}
         except Exception as e:  # noqa: BLE001 — 账本故障转成稳定错误类型给调用方
             logger.warning("提交账本落库失败（禁止本次远端提交）: %s", e)
@@ -1174,24 +1199,49 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     assets_dir = os.path.join(output_dir, "assets") if output_dir else None
     # 提交账本：先注入落库回调，云端**发请求之前**就会落一条记录——
     # 进程被杀时上层仍知道「远端可能有任务」，否则重跑只能重传（双倍计费）
-    _sink = _make_submission_sink(db, fid, _eng_tag)
+    _sink_tracker = {"claimed": {}}
+    _sink = _make_submission_sink(db, fid, _eng_tag, tracker=_sink_tracker)
     _set_sink = getattr(engine, "set_submission_sink", None)
-    if callable(_set_sink):
-        try:
-            _set_sink(_sink)
-        except Exception as e:  # noqa: BLE001 — 旁路记账
-            logger.warning("注入提交账本失败（不影响识别）: %s", e)
+    _old_sink = getattr(engine, "submission_sink", None)
     res = None
-    try:
-        res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
-    except Exception as exc:  # noqa: BLE001 — 适配器异常降级为整本失败
-        # 此前这里没有 try：SoMark/Paddle/Unisound 里未包装的异常（如图片下载
-        # OSError）会一路穿到 run_recognize 的 except，整本 fatal、不再走文档兜底
-        # 与逐页救援。这里把它降级成「本家整本失败」，后续链照常接管。
-        logger.exception("%s 文档级解析未捕获异常，降级为整本失败", _eng_tag)
-        res = {"ok": False, "pages": {}, "engine": _eng_tag,
-               "errors": {pn: f"internal_error: {exc}" for pn in pnums},
-               "error_type": "internal_error", "error": str(exc)}
+    with _engine_sink_lock(engine):
+        if callable(_set_sink):
+            try:
+                _set_sink(_sink)
+            except Exception as e:  # noqa: BLE001 — 旁路记账
+                logger.warning("注入提交账本失败（不影响识别）: %s", e)
+        try:
+            res = engine.ocr_document(filepath, sorted(pnums), assets_dir=assets_dir)
+        except Exception as exc:  # noqa: BLE001 — 适配器异常降级为整本失败
+            # 此前这里没有 try：SoMark/Paddle/Unisound 里未包装的异常（如图片下载
+            # OSError）会一路穿到 run_recognize 的 except，整本 fatal、不再走文档兜底
+            # 与逐页救援。这里把它降级成「本家整本失败」，后续链照常接管。
+            logger.exception("%s 文档级解析未捕获异常，降级为整本失败", _eng_tag)
+            res = {"ok": False, "pages": {}, "engine": _eng_tag,
+                   "errors": {pn: f"internal_error: {exc}" for pn in pnums},
+                   "error_type": "internal_error", "error": str(exc)}
+        finally:
+            # 同实例串行跑下一本书时必须换回自己的 sink，避免串 file_id
+            if callable(_set_sink):
+                try:
+                    _set_sink(_old_sink)
+                except Exception:  # noqa: BLE001 — 旁路记账
+                    logger.warning("恢复提交账本回调失败", exc_info=True)
+    # 异常穿出 ocr_document 时适配器来不及回传 submission_records：
+    # 把本次调用已预留但未在 res 中出现的行补进 records，交给统一收口，
+    # 避免 unknown 行无人收口导致同家页永久 submission_pending。
+    _finalized_keys = {
+        str(r.get("ledger_key") or "") for r in (res.get("submission_records") or [])
+        if isinstance(r, dict)
+    }
+    _orphan_records = [
+        {"ledger_key": k, "pages": list(p), "engine": _eng_tag,
+         "error_type": "internal_error"}
+        for k, p in _sink_tracker["claimed"].items()
+        if k not in _finalized_keys
+    ]
+    if _orphan_records:
+        res.setdefault("submission_records", []).extend(_orphan_records)
     # 返回后按真实结果收口（取回→resolved；有 ID 无结果→留给下次先取结果）
     try:
         _finalize_submission_records(db, res)

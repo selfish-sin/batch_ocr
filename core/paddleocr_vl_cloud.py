@@ -28,6 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import requests
 
 from core.mineru_api import _build_chunk_pdf, _looks_like_image, _safe_remove
+from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
@@ -329,6 +330,13 @@ class PaddleVLEngine:
     def _mark_failure(self, error_type: str):
         if error_type in ("auth_error", "missing_api_key"):
             self._fatal_error = error_type
+        elif error_type == "quota_error":
+            # 与 TeleOCR / SoMark 同口径：额度按自然日重置，今日停手、明日零点恢复，
+            # 不能只当 60s 瞬时错误反复上传撞同一额度。
+            self._cooldown_until = max(
+                self._cooldown_until,
+                time.time() + _seconds_until_next_local_midnight())
+            logger.warning("PaddleOCR-VL 今日额度已耗尽，今日不再调用，明日自动恢复")
         elif error_type in ("rate_limited", "server_error", "network_error", "timeout"):
             self._cooldown_until = time.time() + 60.0
 

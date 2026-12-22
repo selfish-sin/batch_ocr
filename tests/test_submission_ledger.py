@@ -425,5 +425,41 @@ class RecognizeRecoveryIntegrationTests(unittest.TestCase):
                          "resolved")
 
 
+def test_document_ocr_exception_finalizes_reserved_rows_and_restores_sink():
+    """适配器异常穿出时补收口已预留行，并恢复原 sink（防跨书串 file_id）。"""
+    tmp = tempfile.mkdtemp()
+    db = Database(os.path.join(tmp, "t.db"))
+    book = os.path.join(tmp, "book.pdf")
+    db.add_file(book, 2)
+    fid = db.get_file_by_path(book)["id"]
+
+    class BoomEngine:
+        engine_id = "boom-cloud"
+
+        def __init__(self):
+            self.submission_sink = None
+
+        def set_submission_sink(self, sink):
+            self.submission_sink = sink
+
+        def ocr_document(self, filepath, page_nums, assets_dir=None):
+            self.submission_sink({"pages": list(page_nums)})
+            raise OSError("network died")
+
+        def take_usage(self):
+            return []
+
+    eng = BoomEngine()
+    original = object()
+    eng.submission_sink = original
+    with patch("main._status"):
+        main._document_ocr_pages(db, eng, fid, book, [1, 2], {}, 150, 2, "book.pdf")
+
+    assert eng.submission_sink is original
+    rows = db.list_submissions(file_id=fid)
+    assert len(rows) == 1 and rows[0]["status"] == "unknown"
+    assert db.get_unreserved_submission_pages(fid, "boom-cloud", [1, 2]) == []
+
+
 if __name__ == "__main__":
     unittest.main()

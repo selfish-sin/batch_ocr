@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -94,6 +95,14 @@ def test_ocr_document_chunks_25_pages_and_maps_original_numbers(monkeypatch):
     assert res["pages"][1] == "text-1"
     assert res["pages"][30] == "text-30"
     assert res["ok"] is True
+
+
+def test_quota_error_cools_until_next_midnight():
+    """额度耗尽当日停手（对齐 TeleOCR / SoMark），不是 60s 瞬时重试。"""
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine._mark_failure("quota_error")
+    assert engine.available is False
+    assert engine._cooldown_until - time.time() > 60.0
 
 
 def test_ocr_document_without_token_is_unavailable():
