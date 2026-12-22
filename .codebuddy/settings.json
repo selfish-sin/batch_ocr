@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python .codebuddy/hooks/session-start.py",
+            "command": "cd \"D:/projects/batch_ocr\" && python \"D:/projects/batch_ocr/.codebuddy/hooks/session-start.py\"",
             "timeout": 30
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python .codebuddy/hooks/session-start.py",
+            "command": "cd \"D:/projects/batch_ocr\" && python \"D:/projects/batch_ocr/.codebuddy/hooks/session-start.py\"",
             "timeout": 30
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python .codebuddy/hooks/session-start.py",
+            "command": "cd \"D:/projects/batch_ocr\" && python \"D:/projects/batch_ocr/.codebuddy/hooks/session-start.py\"",
             "timeout": 30
           }
         ]
@@ -38,19 +38,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python .codebuddy/hooks/inject-subagent-context.py",
+            "command": "cd \"D:/projects/batch_ocr\" && python \"D:/projects/batch_ocr/.codebuddy/hooks/inject-subagent-context.py\"",
             "timeout": 30
           }
         ]
-      },
-
+      }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "python .codebuddy/hooks/inject-workflow-state.py",
+            "command": "cd \"D:/projects/batch_ocr\" && python \"D:/projects/batch_ocr/.codebuddy/hooks/inject-workflow-state.py\"",
             "timeout": 15
           }
         ]
