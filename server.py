@@ -94,6 +94,17 @@ def _safe_update_job(registry, job_id: str, status: str, **kwargs) -> bool:
         return False
 
 
+def _mark_job_active(state, job_id: str) -> None:
+    """登记本进程在管（排队/运行中）的 job，看门狗据此跳过未悬挂任务。"""
+    with state.jobs_lock:
+        state.active_jobs.add(job_id)
+
+
+def _mark_job_done(state, job_id: str) -> None:
+    with state.jobs_lock:
+        state.active_jobs.discard(job_id)
+
+
 class JobCreate(BaseModel):
     """提交 OCR 任务请求体。"""
     input_path: str = Field(..., max_length=4096)  # 文件或目录路径
@@ -210,6 +221,8 @@ def create_app() -> FastAPI:
         state.owner_id = owner_id
         state.generation = int(lease["generation"])
         state.accepting = True
+        state.jobs_lock = threading.Lock()
+        state.active_jobs = set()
         # 只有拿到新 generation 之后才收口旧任务，避免误伤本实例新建的 job
         state.registry.api_interrupt_stale_jobs(state.generation)
 
@@ -219,7 +232,12 @@ def create_app() -> FastAPI:
         def _watchdog():
             cutoff = (datetime.now()
                       - timedelta(seconds=_JOB_WATCHDOG_SEC)).isoformat(timespec="seconds")
+            with state.jobs_lock:
+                active = set(state.active_jobs)
             for jid in registry.api_stalled_jobs(state.generation, cutoff):
+                # 本进程仍在排队/运行的长任务不算悬挂，不能被看门狗误杀
+                if jid in active:
+                    continue
                 logger.warning("看门狗收口悬挂任务 %s", jid)
                 _safe_update_job(
                     registry, jid, "interrupted", generation=state.generation,
@@ -335,10 +353,12 @@ def create_app() -> FastAPI:
             raise ApiError(503, "无法创建任务输出目录",
                            "registry_unavailable") from exc
         try:
+            _mark_job_active(state, job_id)
             future = state.executor.submit(_run_job, job_id, body, state)
             future.add_done_callback(
                 lambda f, jid=job_id: _log_future_error(jid, f))
         except RuntimeError as exc:
+            _mark_job_done(state, job_id)
             logger.warning("任务执行器不可用: %s", exc)
             _registry(state).api_update_job(
                 job_id, "failed", generation=state.generation,
@@ -486,6 +506,7 @@ def _run_job(job_id: str, body: JobCreate, state) -> None:
             error=str(exc), error_type=_error_type_of(exc),
             finished_at=datetime.now(timezone.utc).isoformat())
     finally:
+        _mark_job_done(state, job_id)
         if db is not None:
             try:
                 db.close()

@@ -387,3 +387,35 @@ def test_watchdog_interrupts_stalled_job(api_env):
         job = c.get("/api/jobs/ocr-stalled").json()
         assert job["status"] == "interrupted"
         assert job["error_type"] == "job_interrupted"
+
+
+def test_watchdog_skips_in_process_active_jobs(api_env, tmp_path):
+    """本进程仍在排队/运行的长任务不得被看门狗误杀为 interrupted。"""
+    src = tmp_path / "book.pdf"
+    src.write_bytes(b"%PDF-1.4")
+    with TestClient(server.create_app()) as c:
+        # 正常任务跑完后从活跃集合移除
+        resp = _make_job(c, src)
+        assert resp.status_code == 201
+        active_id = resp.json()["job_id"]
+        assert _wait(c, active_id)["status"] == "completed"
+        assert active_id not in c.app.state.active_jobs
+
+        reg = c.app.state.registry
+        gen = c.app.state.generation
+        for jid in ("ocr-active", "ocr-quiet"):
+            reg.api_create_job(
+                jid, status="pending", input_path="x", engine=None, options={},
+                output_dir=str(api_env / jid), generation=gen)
+            reg.api_update_job(jid, "running", generation=gen,
+                               expected_statuses=("pending",))
+        old = (datetime.now() - timedelta(seconds=server._JOB_WATCHDOG_SEC + 60))
+        for jid in ("ocr-active", "ocr-quiet"):
+            reg.conn.execute("UPDATE api_jobs SET created_at=? WHERE job_id=?",
+                             (old.isoformat(timespec="seconds"), jid))
+        # 模拟 ocr-active 仍在本进程 worker 里跑（尚未收口）
+        with c.app.state.jobs_lock:
+            c.app.state.active_jobs.add("ocr-active")
+        c.app.state._watchdog()
+        assert c.get("/api/jobs/ocr-active").json()["status"] == "running"
+        assert c.get("/api/jobs/ocr-quiet").json()["status"] == "interrupted"
