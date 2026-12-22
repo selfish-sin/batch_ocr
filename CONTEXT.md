@@ -65,7 +65,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
 - **pending 硬放弃**：`mineru.pending_abort_seconds` 默认 300s。连续拿不到 running/首页进度就直接抛 `timeout` 交下一档——排队不会因多等而变快。旧行为是干等满 `task_timeout`（1200s），实测两批 pending 12+ 分钟后进程直接消失。
 - **只接本地链的漏**：文档级引擎不再接"主引擎一失败"的页，只有本地 `xiaomi→rapid` 全败才轮到云端。
 - **账号级串行（2026-11-26）**：`core/account_gate.py` 按「引擎+账号」建进程级信号量，容量 = 界面「同时上传」（`--cloud-inflight`，默认 2；1 = 严格一收一出）。一个任务「上传→等结果→下载落盘」全程占位；所有书/所有块/所有线程共用同一把闸。MinerU、讯飞、PaddleOCR-VL、SoMark 等云卡都已接入——这才是「会不会同时传多个文件」的唯一决定项（详见坑点 77）。
-- **云书级并行（2026-12-01 晚；2026-12-09 单一出口）**：`ocr.engines.auto_dispatch.lane_order` 默认 `mineru-ocr → paddleocr-vl-1.6 → somark-ocr → xf-ocr`（GUI「引擎链管理」可勾选/排序，实际生效值以当前 `config.yaml` 为准——用户可显式改成别的顺序；`document_order` 仅旧配置兼容；ModelBest 0 页、DeepSeek 复读，均已退出自动池且不再补回）；**池构建是「探测 max_lanes+1 个候选、补满 max_lanes 家即停」**；选 auto-ocr 且池内 ≥2 家时走 `main.run_auto_lanes`，每条 lane 一次一本、跑完一本领下一本（`AutoBookQueue`），>300 页的书**优先**给文档级云、只剩大书时逐页 lane 兜底领。界面「同时跑几本书」= lane 条数（`--auto-lanes`），「同时上传」= 每家云在飞任务数。
+- **云书级并行（2026-12-01 晚；2026-12-09 单一出口）**：`ocr.engines.auto_dispatch.lane_order` 的顺序与成员由 GUI「引擎链管理」维护，**以当前 `config.yaml` 为唯一事实源**（不在文档写死默认池，避免随卡片调整漂移；`document_order` 仅旧配置兼容；ModelBest 0 页、DeepSeek 复读，均已退出自动池且不再补回）；**池构建是「探测 max_lanes+1 个候选、补满 max_lanes 家即停」**；选 auto-ocr 且池内 ≥2 家时走 `main.run_auto_lanes`，每条 lane 一次一本、跑完一本领下一本（`AutoBookQueue`），>300 页的书**优先**给文档级云、只剩大书时逐页 lane 兜底领。界面「同时跑几本书」= lane 条数（`--auto-lanes`），「同时上传」= 每家云在飞任务数。
 - **MinerU 补漏只吃漏页额度**：fitz `doc.select` 只把漏页抽成临时 PDF 上传，漏 5 页花 5 页额度。
 - **任务归属 key（2026-12-01 事故）**：KEY 池可能是多账号混编，batch 属于创建它的账号。轮询必须钉住提交 key（`_poll_batch(owner_key=...)`），归属 key 出 key 级错误只判死它、不换 key 继续查；响应 `code=-60012` 是「任务不属于本 key」，按 `task_not_found` 立即失败，别当 `state=unknown` 干等；**空 body 的 403 按 `rate_limited` 处理**（MinerU 鉴权/额度错误会带 JSON），不能判死 key。恢复取回先 `_resolve_batch_key` 探测归属 key。详见坑点 92。
 
@@ -82,7 +82,7 @@ GUI 关窗收进系统托盘（后台继续），退出走托盘菜单「退出�
   - 单个用户一天最多上传 **5000 个文件**，其中 **html 文件最多 100 个**。
   - 获取任务结果（单任务 / 批量结果**共用一个频控**）：**1000 次/分钟**。
   - 官方保留「根据系统负载动态调整限流策略」的权利；**超出限制的请求将被系统拒绝**。
-  - 对照本项目实际用量：workers=1 一本一本处理，每本按 190 页/份切块，**2026-11-26 起账号闸门默认容量 1（同一账号同时只跑一个任务）** → 提交峰值**远低于 50 份/分钟**（442 本批次全天只提交 41 份）；轮询侧 _poll_batch 2s→10s 退避、单账号同时 1 个任务 → **远低于 1000 次/分钟**；本项目只喂 PDF/图片，**不涉 html**，不受 100 个/天约束。客户端自查日额度在 config.yaml 的 ocr.engines.mineru.daily_file_cap（5000，按提交份数计）。
+  - 对照本项目实际用量：workers=1 一本一本处理，每本按 190 页/份切块，**账号闸门默认容量 2（`config.yaml:22 max_inflight`，2026-11-26 用户确认；1 = 严格一收一出）** → 提交峰值**远低于 50 份/分钟**（442 本批次全天只提交 41 份）；轮询侧 _poll_batch 2s→10s 退避、单账号同时 1 个任务 → **远低于 1000 次/分钟**；本项目只喂 PDF/图片，**不涉 html**，不受 100 个/天约束。客户端自查日额度在 config.yaml 的 ocr.engines.mineru.daily_file_cap（5000，按提交份数计）。
   - ★**2026-11-24 全线 pending 事故**：旧 MINERU_API_KEY 下所有任务「上传成功但 state 恒为 pending」，每本白等 1200s 任务级超时；换新 key 后同一 1 页探针 **10 秒内 done** → **是 key/账号层面的问题，不是服务端故障**。排查这类「全线 pending」先换 key 验，别先判服务端（判定手法：POST file-urls/batch → PUT 预签名链接 → GET extract-results/batch/{batch_id} 看 state：pending=队列不动、done=出结果、failed=任务级失败）。
 - **额度成本**：8 页书 = 1 份；191 页 = 2 份；400 页 = 3 份；1000 页 = 6 份。
 - **额度耗尽熔断**（10-08 修复）：`quota_error` 原先既不置 `_fatal_error` 也不冷却 → `available` 恒 True，**当天打满后每本书仍会白跑一次上传往返**（含 3 次重试 + 2/4/6s 退避）。现改为**长冷却到次日零点**：当天剩余书籍直接走本地链，次日 0 点自动恢复云端。
@@ -228,7 +228,7 @@ db 页记录
 
 - **生成吞吐**（`config.yaml`，2026-12-05）：`batch.output_workers` 默认 2（1=严格串行，只影响出书池）；`generation.structure.budget_sec` 默认 300（<=0 关闭整本预算）；`generation.structure.layer_cooldown_sec` 默认 1800（0 关闭层冷却）。三项均缺字段兜底，无需迁移。
 - **结构层**（`model_cards.json → struct_cards.layers`，env 兜底 `STRUCT_LLM_*`）：有序多层 LLM，逐层降级。
-  - **现状（11-25 定）**：L1 纪元律动 `hy4`（`https://tokenrhythm.studio/v1`，显式 `reasoning_effort:"none"`）+ L2 DeepSeek 官网 `deepseek-flash`（V4.1-Flash，`https://api.deepseek.com`，**effort 只认 low/high/max**，配 `low`；Key 走 `api_key_env=STRUCT_LLM_KEY_DEEPSEEK`）。L1 遇 content_filter 拒答（政治内容书常见）由 L2 接住，坑点 62⑥⑦。原 SenseNova 两层（共用同 Key、互抢 rpm/tpm）与 L3 deepseek-flash 已移出卡片。★**`reasoning_effort` 的接受度按模型而异、不按端点**（更正坑点 29②）：deepseek-flash 传 none → 400 `UNSUPPORTED_FIELD`；glm-5.3 传 none → 400 `REASONING_REQUIRED`；**hy4 传 none → 正常返回严格 JSON**。换模型后先探针实测。
+  - **现状（2026-12-23 统一口径）**：启用层、顺序、模型名与 `api_key_env` **一律以 `model_cards.json → struct_cards.layers` 为唯一事实源**（曾写死「L1 hy4 + L2 deepseek-flash」已过时，排障先看卡片）。L1 遇 content_filter 拒答由后续层接住，坑点 62⑥⑦。★**`reasoning_effort` 的接受度按模型而异、不按端点**（更正坑点 29②）：部分模型传 none → 400 `UNSUPPORTED_FIELD` 或 `REASONING_REQUIRED`；换模型后先探针实测，按模型实测值配，不按端点推断。
   - **推理模型关思考**：接受 `none` 的模型必须显式 `reasoning_effort:"none"`，否则 token 全烧在 `reasoning_content`、正文恒空（坑点 7）；**探针判据＝content 非空且能解析成 JSON，HTTP 200 不算通过**（推理模型 200 也能把正文烧没，见坑点 62）。
   - **Key 只存 .env（gitignored），绝不进 git 跟踪文件**。独立脚本必须先 `load_env()`，否则层判空全降级。
   - 未配层 → 降级出书（GLM 标题或整本一章），不假装成品。

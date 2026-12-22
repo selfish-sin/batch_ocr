@@ -298,8 +298,9 @@ class OCREngineRouter:
         # 主引擎冷却/熔断时，run_recognize 等待恢复的上限（超过直接走文档级兜底）
         self.document_fallback_wait_seconds = document_fallback_wait_seconds
         # OCR 质量门：引擎返回文本但明显乱码 → 视同识别失败走兜底。
-        # 纯文本分支全引擎生效（主/兜底各层都拦）；带图截断检测只对 GLM
-        # （其成功 confidence 写死 0.95 无质量信号，乱字页需在这里拦下）。
+        # 纯文本分支全引擎生效（主/兜底各层都拦）；带图截断检测只对
+        # _TRUNCATION_GATE_ENGINES（当前 glm/xiaomi/hunyuan，前两者历史兼容），
+        # 这些引擎成功 confidence 高、缺质量信号，截断页需在这里拦下。
         self.quality_gate_enabled = quality_gate_enabled
         self._cb_open_until = 0.0       # 熔断恢复时间戳
         self._cb_half_open = False      # 半开状态标记：只放行一次试探
@@ -960,7 +961,12 @@ class OCREngineRouter:
         # 逐页主引擎保留本地链（没有整批救援阶段），跑完仍失败才交给 main。
         if self.early_document_fallbacks or self.document_fallbacks:
             last_result = dict(last_result or {})
+            # 保留 error_type="document_fallback_needed" 契约（main 多处据此进入
+            # 文档级救援），同时把覆写前的真实类型单独透出，供永久错误止损消费。
+            last_result["upstream_error_type"] = (
+                last_result.get("error_type") or primary_error_type)
             last_result["error_type"] = "document_fallback_needed"
+            last_result["document_fallback_needed"] = True
             # 原始失败类型透传：main 据此区分「永久错误」与「页面难页」
             last_result.setdefault("primary_error_type", primary_error_type)
             # 只有真的跑完 router 内联本地链才置 True；文档级主引擎场景下

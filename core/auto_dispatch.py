@@ -32,6 +32,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.mineru_cloud_adapter import _STOP_TYPES
+
 logger = logging.getLogger(__name__)
 
 
@@ -193,6 +195,7 @@ class AutoDispatchEngine:
         tried: List[str] = []
         tried_engines: List[Any] = []
         last_error_type = ""
+        stop_types_seen: List[str] = []
         cancelled = False
 
         for eid, engine in self._docs:
@@ -241,6 +244,10 @@ class AutoDispatchEngine:
                             eid, len(got), len(remaining))
             # 仍缺的页保留最新一次失败原因，供上层日志/降级提示使用
             for pn, msg in (res.get("errors") or {}).items():
+                etype = (str(msg) or "").split(":", 1)[0].strip()
+                if etype in _STOP_TYPES and etype not in stop_types_seen:
+                    # 即使后续被引擎补齐，曾出现的永久/止损错误也要留下信号
+                    stop_types_seen.append(etype)
                 try:
                     pn = int(pn)
                 except (TypeError, ValueError):
@@ -279,6 +286,11 @@ class AutoDispatchEngine:
                 logger.warning("自动分发：本书未拿到任何页（%s），缺页交后续链路", detail)
             result["error"] = f"auto_dispatch_exhausted: {detail}"
             result["error_type"] = last_error_type or "unknown"
+        # 部分成功也必须为永久/止损类型留痕：否则额度打满、Key 失效在一批中
+        # 只有个别块失败时不会触发上层冷却（与 MinerU 的 _STOP_TYPES 同口径）。
+        if stop_types_seen:
+            result["stop_error_types"] = stop_types_seen
+            result.setdefault("error_type", stop_types_seen[0])
         return result
 
     # ---------- 记账 ----------

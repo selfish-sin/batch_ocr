@@ -27,7 +27,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,8 @@ LEASE_RESOURCE = "batch-ocr-api"
 LEASE_TTL_SEC = 120.0
 _LEASE_HEARTBEAT_SEC = 30.0
 _MAX_WORKERS = 2
+# 同 generation 内的悬挂任务看门狗阈值（大书云端解析可能超过 1 小时，取 2 小时）
+_JOB_WATCHDOG_SEC = 7200.0
 # 本机服务 Host 白名单；testserver 仅 Starlette TestClient 使用，DNS rebinding
 # 无法伪装该 Host（除非本地 hosts 文件被篡改）。
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
@@ -80,6 +82,16 @@ def _allowed_input_roots() -> tuple[Path, ...]:
 
 def _path_under_roots(path: Path, roots: tuple[Path, ...]) -> bool:
     return any(path.is_relative_to(root) for root in roots)
+
+
+def _safe_update_job(registry, job_id: str, status: str, **kwargs) -> bool:
+    """终态更新兜底：DB 瞬时异常记日志，不让 job 静默悬挂。"""
+    try:
+        return bool(registry.api_update_job(job_id, status, **kwargs))
+    except Exception as exc:  # noqa: BLE001 — 收口不能杀掉工作/心跳线程
+        logger.error("收口 job %s 为 %s 失败: %s", job_id, status, exc,
+                     exc_info=True)
+        return False
 
 
 class JobCreate(BaseModel):
@@ -197,8 +209,21 @@ def create_app() -> FastAPI:
         state.registry.api_interrupt_stale_jobs(state.generation)
 
         stop_heartbeat = threading.Event()
+        _hb_ticks = 0
+
+        def _watchdog():
+            cutoff = (datetime.now()
+                      - timedelta(seconds=_JOB_WATCHDOG_SEC)).isoformat(timespec="seconds")
+            for jid in registry.api_stalled_jobs(state.generation, cutoff):
+                logger.warning("看门狗收口悬挂任务 %s", jid)
+                _safe_update_job(
+                    registry, jid, "interrupted", generation=state.generation,
+                    expected_statuses=("pending", "running"),
+                    error="任务超时未收口", error_type="job_interrupted",
+                    finished_at=datetime.now(timezone.utc).isoformat())
 
         def _heartbeat():
+            nonlocal _hb_ticks
             while not stop_heartbeat.wait(_LEASE_HEARTBEAT_SEC):
                 try:
                     renewed = registry.api_renew_lease(
@@ -212,7 +237,14 @@ def create_app() -> FastAPI:
                     state.accepting = False
                     logger.warning("服务租约已丢失（owner/generation 不再匹配）")
                     break
+                _hb_ticks += 1
+                if _hb_ticks % 4 == 0:
+                    try:
+                        _watchdog()
+                    except Exception as exc:  # noqa: BLE001 — 看门狗异常不杀心跳
+                        logger.warning("任务看门狗异常: %s", exc, exc_info=True)
 
+        state._watchdog = _watchdog
         hb = threading.Thread(target=_heartbeat, name="api-lease-heartbeat", daemon=True)
         hb.start()
         try:
@@ -296,7 +328,9 @@ def create_app() -> FastAPI:
             raise ApiError(503, "无法创建任务输出目录",
                            "registry_unavailable") from exc
         try:
-            state.executor.submit(_run_job, job_id, body, state)
+            future = state.executor.submit(_run_job, job_id, body, state)
+            future.add_done_callback(
+                lambda f, jid=job_id: _log_future_error(jid, f))
         except RuntimeError as exc:
             logger.warning("任务执行器不可用: %s", exc)
             _registry(state).api_update_job(
@@ -357,15 +391,25 @@ app = create_app()
 # ------------------------------------------------------------------
 
 
+def _log_future_error(job_id: str, future) -> None:
+    try:
+        exc = future.exception()
+    except Exception:  # noqa: BLE001 — 回调绝不能抛穿
+        return
+    if exc is not None:
+        logger.error("job %s 工作线程未捕获异常: %s", job_id, exc, exc_info=exc)
+
+
 def _run_job(job_id: str, body: JobCreate, state) -> None:
     registry = state.registry
     generation = int(state.generation)
     now = datetime.now(timezone.utc).isoformat()
-    if not registry.api_update_job(job_id, "running", generation=generation,
-                                   expected_statuses=("pending",), started_at=now):
-        return  # 租约换代/任务已被收口：旧 worker 无权改写
     db = None
     try:
+        # running 转换纳入 try：DB 瞬时写失败也要走终态收口，不能让 job 悬挂
+        if not _safe_update_job(registry, job_id, "running", generation=generation,
+                                expected_statuses=("pending",), started_at=now):
+            return  # 租约换代/任务已被收口：旧 worker 无权改写
         if not _lease_ok(state):
             raise _LeaseLost("服务租约已丢失")
         cfg = _load_config()
@@ -407,8 +451,8 @@ def _run_job(job_id: str, body: JobCreate, state) -> None:
             md_path = (result or {}).get("output", {}).get("md")
             if md_path and Path(md_path).is_file():
                 md_files.append(str(Path(md_path).resolve()))
-        registry.api_update_job(
-            job_id, "completed", generation=generation,
+        _safe_update_job(
+            registry, job_id, "completed", generation=generation,
             expected_statuses=("running",),
             result_files=md_files,
             stats={"total": len(files), "success": len(md_files),
@@ -417,15 +461,15 @@ def _run_job(job_id: str, body: JobCreate, state) -> None:
     except _LeaseLost:
         # 租约丢失：本世代仍是当前世代（仅过期/心跳失败）时自己收口，避免 job
         # 永远停在 running；已被后继世代接管则 fencing 影响零行，由它 sweep 收口。
-        registry.api_update_job(
-            job_id, "interrupted", generation=generation,
+        _safe_update_job(
+            registry, job_id, "interrupted", generation=generation,
             expected_statuses=("pending", "running"),
             error="服务租约已丢失，任务中断", error_type="job_interrupted",
             finished_at=datetime.now(timezone.utc).isoformat())
         return
     except Exception as exc:
-        registry.api_update_job(
-            job_id, "failed", generation=generation,
+        _safe_update_job(
+            registry, job_id, "failed", generation=generation,
             expected_statuses=("running",),
             error=str(exc), error_type=_error_type_of(exc),
             finished_at=datetime.now(timezone.utc).isoformat())

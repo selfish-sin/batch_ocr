@@ -25,3 +25,9 @@ class TestClassifyTaskFailure:
 
     def test_dict_payload_is_scanned(self):
         assert classify_task_failure({"code": 402, "msg": "额度不足"}) == "quota_error"
+
+    def test_rate_limit_beats_quota_words(self):
+        """限流文案同时命中 exceed/quota 时按 rate_limited 短冷却，不误判次日零点耗尽。"""
+        for text in ("request rate limit exceeded", "429 quota limit reached",
+                     "请求过于频繁，超出限制"):
+            assert classify_task_failure(text) == "rate_limited", text

@@ -1897,7 +1897,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     break
                                 # 永久性错误（key 缺失/鉴权失败/额度耗尽）：重试必败，
                                 # 立即断出交文档级补漏，省下每页 max_retries 次云端调用
-                                if res.get("primary_error_type") in _PERMANENT_ERROR_TYPES:
+                                if (res.get("primary_error_type") in _PERMANENT_ERROR_TYPES
+                                        or res.get("upstream_error_type")
+                                        in _PERMANENT_ERROR_TYPES):
                                     logger.warning(
                                         "页%d 主引擎永久错误(%s)，跳过重试交兜底",
                                         pn, res.get("primary_error_type"))

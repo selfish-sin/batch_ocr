@@ -5,6 +5,7 @@
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -351,3 +352,24 @@ def test_result_path_outside_output_root_is_rejected(api_env, tmp_path):
         resp = c.get(f"/api/jobs/{job_id}/result")
         assert resp.status_code == 403
         assert resp.json()["error_type"] == "result_path_forbidden"
+
+
+def test_watchdog_interrupts_stalled_job(api_env):
+    """同 generation 内超过阈值的悬挂任务由看门狗收口为 interrupted。"""
+    with TestClient(server.create_app()) as c:
+        reg = c.app.state.registry
+        gen = c.app.state.generation
+        reg.api_create_job("ocr-stalled", status="pending", input_path="x",
+                           engine=None, options={}, output_dir=str(api_env / "ocr-stalled"),
+                           generation=gen)
+        reg.api_update_job("ocr-stalled", "running", generation=gen,
+                           expected_statuses=("pending",))
+        old = (datetime.now() - timedelta(seconds=server._JOB_WATCHDOG_SEC + 60))
+        reg.conn.execute("UPDATE api_jobs SET created_at=? WHERE job_id=?",
+                         (old.isoformat(timespec="seconds"), "ocr-stalled"))
+        assert reg.api_stalled_jobs(gen, (datetime.now() - timedelta(
+            seconds=server._JOB_WATCHDOG_SEC)).isoformat(timespec="seconds")) == ["ocr-stalled"]
+        c.app.state._watchdog()
+        job = c.get("/api/jobs/ocr-stalled").json()
+        assert job["status"] == "interrupted"
+        assert job["error_type"] == "job_interrupted"

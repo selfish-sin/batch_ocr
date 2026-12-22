@@ -426,5 +426,18 @@ class AutoDispatchEndToEndTests(unittest.TestCase):
         self.assertEqual(self.db.get_page(fid, 1)["ocr_engine"], "backup-ocr")
 
 
+def test_partial_success_surfaces_stop_error_type():
+    """部分成功也必须把 quota_error 等止损类型透出，供上层冷却/熔断。"""
+    first = FakeDocEngine("mineru", pages={1: "a"},
+                          errors={2: "quota_error: 今日额度已用完"})
+    second = FakeDocEngine("backup-ocr", pages={2: "b"})
+    auto = AutoDispatchEngine([("mineru", first), ("backup-ocr", second)])
+    res = auto.ocr_document("book.pdf", [1, 2])
+    assert res["ok"] is True
+    assert res["pages"] == {1: "a", 2: "b"}
+    assert "quota_error" in res["stop_error_types"]
+    assert res["error_type"] == "quota_error"
+
+
 if __name__ == "__main__":
     unittest.main()

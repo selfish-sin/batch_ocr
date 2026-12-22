@@ -1480,6 +1480,21 @@ class Database:
             cur.close()
             return changed
 
+    def api_stalled_jobs(self, generation: int, cutoff_iso: str) -> list[str]:
+        """本世代内创建时间早于 cutoff、仍停在 pending/running 的 job_id。
+
+        供服务看门狗收口「running 转换或终态更新失败」造成的悬挂任务。
+        """
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT job_id FROM api_jobs"
+                " WHERE COALESCE(lease_generation, 0)=?"
+                "   AND status IN ('pending', 'running') AND created_at < ?",
+                (int(generation), str(cutoff_iso)))
+            rows = [r[0] for r in cur.fetchall()]
+            cur.close()
+            return rows
+
     def api_acquire_lease(self, resource: str, owner_id: str,
                           ttl_sec: float) -> dict | None:
         """原子抢租约；已有活租约时返回 None，成功则 generation 递增。"""

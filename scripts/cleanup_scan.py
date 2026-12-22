@@ -112,7 +112,11 @@ def classify(p: Path, tracked: set[str]) -> tuple[str, str]:
     if parts and parts[0] == ".zcode" and len(parts) > 1 and parts[1] == "tmp":
         return "A", "tmp 区未跟踪文件"
     if p.suffix == ".log":
-        return "A", "日志文件"
+        # 不按后缀一刀切（与 cleanup-policy「判定靠证据不靠命名」一致）：
+        # output/ocr_work 下的运行日志是用户工作留档，归 B 待确认。
+        if rel.startswith("output/_probe_pandoc/"):
+            return "A", "探针日志（可重建）"
+        return "B", "日志留档（按需确认）"
     if rel.startswith("output/.output-ownership/") and p.suffix == ".lock":
         age = (time.time() - p.stat().st_mtime) / 86400
         if age > LOCK_STALE_DAYS:

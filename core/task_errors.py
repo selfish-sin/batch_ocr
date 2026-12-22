@@ -13,6 +13,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
+# 短时限流：必须先于额度词判定，否则 "request rate limit exceeded"
+# 会按 quota_error 冷却到次日零点，整日放弃云端（2026-12-23 审查）。
+_RATE_LIMIT_MARKERS = (
+    "rate limit", "rate-limit", "too many requests", "429",
+    "请求过于频繁", "限流",
+)
 # 额度/计费类：命中后走「到次日零点」或 30 分钟冷却，不再反复打
 _QUOTA_MARKERS = (
     "quota", "insufficient", "balance", "exceed", "limit reached",
@@ -51,6 +57,8 @@ def classify_task_failure(message: Any) -> str:
     low = _to_text(message).lower()
     if not low:
         return "task_failed"
+    if any(m in low for m in _RATE_LIMIT_MARKERS):
+        return "rate_limited"
     if any(m in low for m in _QUOTA_MARKERS):
         return "quota_error"
     if any(m in low for m in _AUTH_MARKERS):
