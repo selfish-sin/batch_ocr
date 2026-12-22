@@ -848,13 +848,15 @@ def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
         return True
     if str(card.get("api_key") or "").strip():
         return True
-    names = _AUTO_CARD_KEY_ENV.get(cid)
+    names = list(_AUTO_CARD_KEY_ENV.get(cid) or ())
+    # 自建卡（或用户改过变量名的卡）把 Key 变量名写在卡片 api_key_env：
+    # 与静态映射一起判断；两边都没有的一律按不可用，避免白占一条 lane。
+    card_env = str(card.get("api_key_env")
+                   or (card.get("extra") or {}).get("api_key_env") or "").strip()
+    if card_env and card_env not in names:
+        names.append(card_env)
     if not names:
-        # 自建卡可能把 Key 变量名写在卡片 api_key_env：照它判断，
-        # 仍未登记的一律按不可用处理，避免白占一条 lane 等本地兜底。
-        card_env = str(card.get("api_key_env")
-                       or (card.get("extra") or {}).get("api_key_env") or "").strip()
-        return bool(card_env and str(env_map.get(card_env) or "").strip())
+        return False
     return any(str(env_map.get(n) or "").strip() for n in names)
 
 

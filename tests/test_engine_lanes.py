@@ -652,6 +652,17 @@ def test_unregistered_custom_card_requires_key_env():
     # 声明了 api_key_env 但环境里没有：不放行
     assert not auto_card_ready("custom_1796122902", cards,
                                env={"OTHER_KEY": "k"})
+    # 已登记卡改了 api_key_env：新变量名有值也算就绪
+    renamed = {"visual_cards": [{"id": "custom_1796122902", "api_key": "",
+                                 "api_key_env": "MY_UNISOUND_KEY"}]}
+    assert auto_card_ready("custom_1796122902", renamed,
+                           env={"MY_UNISOUND_KEY": "k"})
+    # 完全未登记的自建卡走卡片 api_key_env 分支
+    other = {"visual_cards": [{"id": "custom_42", "api_key": "",
+                               "api_key_env": "CARD_KEY_CUSTOM_42"}]}
+    assert not auto_card_ready("custom_42", other, env={})
+    assert auto_card_ready("custom_42", other, env={"CARD_KEY_CUSTOM_42": "k"})
+    assert not auto_card_ready("custom_42", other, env={"OTHER_KEY": "k"})
 
 
 if __name__ == "__main__":
