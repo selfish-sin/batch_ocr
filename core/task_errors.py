@@ -11,14 +11,17 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # 短时限流：必须先于额度词判定，否则 "request rate limit exceeded"
 # 会按 quota_error 冷却到次日零点，整日放弃云端（2026-12-23 审查）。
 _RATE_LIMIT_MARKERS = (
-    "rate limit", "rate-limit", "too many requests", "429",
+    "rate limit", "rate-limit", "too many requests",
     "请求过于频繁", "限流",
 )
+# 状态码 429 必须独立成词：裸子串会把含 429 的任务号/页号误判成限流
+_RATE_LIMIT_CODE_RE = re.compile(r"\b429\b")
 # 额度/计费类：命中后走「到次日零点」或 30 分钟冷却，不再反复打
 _QUOTA_MARKERS = (
     "quota", "insufficient", "balance", "exceed", "limit reached",
@@ -51,13 +54,15 @@ def _to_text(value: Any) -> str:
 def classify_task_failure(message: Any) -> str:
     """把轮询阶段的失败文本归类成引擎错误类型。
 
-    返回 ``quota_error`` / ``auth_error`` / ``sensitive_content`` /
-    ``task_failed``（默认）。调用方负责保持原有异常类型不变，只替换 error_type。
+    返回 ``quota_error`` / ``rate_limited`` / ``auth_error`` /
+    ``sensitive_content`` / ``task_failed``（默认）。调用方负责保持原有异常
+    类型不变，只替换 error_type。
     """
     low = _to_text(message).lower()
     if not low:
         return "task_failed"
-    if any(m in low for m in _RATE_LIMIT_MARKERS):
+    if (any(m in low for m in _RATE_LIMIT_MARKERS)
+            or _RATE_LIMIT_CODE_RE.search(low)):
         return "rate_limited"
     if any(m in low for m in _QUOTA_MARKERS):
         return "quota_error"

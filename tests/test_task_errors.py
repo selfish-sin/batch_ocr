@@ -31,3 +31,11 @@ class TestClassifyTaskFailure:
         for text in ("request rate limit exceeded", "429 quota limit reached",
                      "请求过于频繁，超出限制"):
             assert classify_task_failure(text) == "rate_limited", text
+
+    def test_429_matches_only_as_standalone_code(self):
+        """429 必须独立成词：任务号/页号里的 429 不能被误判为限流。"""
+        for text in ("HTTP 429 Too Many Requests", "status=429", {"code": 429},
+                     "429"):
+            assert classify_task_failure(text) == "rate_limited", text
+        for text in ("task 429123 failed", "第429页无法识别", "code 14290"):
+            assert classify_task_failure(text) == "task_failed", text

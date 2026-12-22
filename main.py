@@ -1920,8 +1920,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                         or res.get("upstream_error_type")
                                         in _PERMANENT_ERROR_TYPES):
                                     logger.warning(
-                                        "页%d 主引擎永久错误(%s)，跳过重试交兜底",
-                                        pn, res.get("primary_error_type"))
+                                        "页%d 主引擎永久错误(%s)，跳过重试交兜底", pn,
+                                        res.get("primary_error_type")
+                                        or res.get("upstream_error_type"))
                                     le = res.get("error") or "document_fallback_needed"
                                     break
                                 # 主引擎单页失败（非熔断，主引擎断页漏页）：保留重试，
