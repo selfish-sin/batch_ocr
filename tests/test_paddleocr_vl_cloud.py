@@ -1,9 +1,13 @@
 """PaddleOCR-VL 文档级适配器（全离线 mock）。"""
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import main
+from core.database import Database
 from core.paddleocr_vl_cloud import (
     PaddleVLEngine,
     PaddleVLError,
@@ -166,3 +170,48 @@ def test_partial_reservation_abandons_chunk():
     assert "submission_pending" in (gate or {})[1]
     assert any(r.get("abandon") for r in seen)
     assert engine.client.submits == []
+
+
+def _paddle_ledger_run(fail_times, monkeypatch):
+    """用真实账本跑一次文档级识别（全离线 mock 云端）。"""
+    tmp = tempfile.mkdtemp()
+    db = Database(os.path.join(tmp, "t.db"))
+    book = os.path.join(tmp, "book.pdf")
+    db.add_file(book, 2)
+    fid = db.get_file_by_path(book)["id"]
+
+    engine = PaddleVLEngine(token="t", chunk_pages=25)
+    engine.client = FakeClient(fail_times=fail_times)
+    engine.submission_sink = main._make_submission_sink(db, fid, engine.engine_id)
+    monkeypatch.setattr("core.paddleocr_vl_cloud._build_chunk_pdf",
+                        lambda path, pages: ("tmp-chunk", True))
+    monkeypatch.setattr("core.paddleocr_vl_cloud._safe_remove", lambda path: None)
+    with patch("core.paddleocr_vl_cloud.time.sleep"):
+        res = engine.ocr_document(book, [1, 2])
+    main._finalize_submission_records(db, res)
+    return db, fid, res
+
+
+def test_retry_submits_create_independent_ledger_rows(monkeypatch):
+    """每次重提是独立远端任务：3 次 submit = 3 行独立账本与 3 个 job_id。"""
+    db, fid, res = _paddle_ledger_run(fail_times=2, monkeypatch=monkeypatch)
+    rows = db.list_submissions(file_id=fid)
+    assert len(rows) == 3
+    assert {r["submission_id"] for r in rows} == {"job-1", "job-2", "job-3"}
+    assert len({r["idempotency_key"] for r in rows}) == 3
+    assert all(r["status"] == "resolved" for r in rows)
+    assert all(r["billing_units"] == 1 for r in rows)
+    assert all(json.loads(r["pages_json"]) == [1, 2] for r in rows)
+    assert res["submission_ids"] == ["job-1", "job-2", "job-3"]
+
+
+def test_retry_exhausted_keeps_all_job_ids_recoverable(monkeypatch):
+    """重试耗尽时所有已发任务都保留独立账本行，重启可逐个按 ID 取回。"""
+    db, fid, res = _paddle_ledger_run(fail_times=10, monkeypatch=monkeypatch)
+    assert res["ok"] is False
+    rows = db.get_recoverable_submissions(fid)
+    assert len(rows) == 6  # max_retries=5 → 首次 + 5 次重提
+    assert {r["submission_id"] for r in rows} == {f"job-{i}" for i in range(1, 7)}
+    # 同家页仍受未决提交抑制，不会导致重传
+    assert db.get_unreserved_submission_pages(fid, "paddleocr-vl", [1, 2]) == []
+

@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -415,6 +416,9 @@ class PaddleVLEngine:
             return {}, 0, {int(p): msg for p in chunk_pages}
         if records is not None:
             records.append(rec)
+        # 首次预留行模板：重提是新的远端任务与新计费，必须另起账本行，
+        # 不能反复覆写同一个 ledger_key 的 submission_id（前次任务将无从恢复）。
+        base_rec = dict(rec)
         attempts = 0
         while True:
             attempts += 1
@@ -423,10 +427,19 @@ class PaddleVLEngine:
                 # per-call 局部列表：旧写法用实例属性，并发书会互相清空
                 if submission_ids is not None:
                     submission_ids.append(job_id)
-                rec["submission_id"] = job_id
+                if attempts > 1 and two_phase and self.submission_sink is not None:
+                    attempt_rec = dict(base_rec)
+                    attempt_rec["ledger_key"] = (
+                        f"{base_rec.get('ledger_key') or uuid.uuid4().hex}#r{attempts}")
+                    attempt_rec["submission_id"] = job_id
+                    if records is not None:
+                        records.append(attempt_rec)
+                else:
+                    attempt_rec = rec
+                    rec["submission_id"] = job_id
                 if two_phase and self.submission_sink is not None:
                     try:
-                        self.submission_sink(rec)  # 同一 attempt key 升级为 submitted
+                        self.submission_sink(attempt_rec)  # 本行升级为 submitted
                     except Exception:  # noqa: BLE001 — 远端已接单，不影响识别
                         logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
                 final = self.client.wait(job_id)
