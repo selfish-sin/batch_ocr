@@ -69,28 +69,7 @@ Write-Host ""
 # 启动 GUI（前台进程，关闭即退出）
 & $venvPython "gui.py"
 
-# GUI 退出后，保险清理可能残留的 mineru-api 进程
+# GUI 退出后不做全局进程清扫：MinerU 子进程生命周期由 gui.py 自己管理，
+# 按进程名 / 8000 端口盲杀会误伤同机其他程序，且 netstat→kill 存在 PID 复用窗口。
 Write-Host ""
-Write-Host "  GUI 已关闭，清理残留进程..." -ForegroundColor Gray
-$mineruProcs = Get-Process -Name "mineru-api" -ErrorAction SilentlyContinue
-if ($mineruProcs) {
-    $mineruProcs | ForEach-Object {
-        Write-Host "  终止残留进程: mineru-api (PID=$($_.Id))" -ForegroundColor Yellow
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# 清理可能监听 8000 端口的残留进程
-$portProcs = (netstat -ano | Select-String ":8000.*LISTENING" | ForEach-Object {
-    ($_.Line -split '\s+')[-1]
-} | Where-Object { $_ -match '^\d+$' } | Select-Object -Unique)
-if ($portProcs) {
-    foreach ($pid in $portProcs) {
-        if ($pid -ne $PID) {
-            Write-Host "  终止端口 8000 残留进程 (PID=$pid)" -ForegroundColor Yellow
-            taskkill /F /T /PID $pid 2>$null
-        }
-    }
-}
-
-Write-Host "  清理完成。" -ForegroundColor Green
+Write-Host "  GUI 已关闭。" -ForegroundColor Green

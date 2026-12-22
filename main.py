@@ -3665,10 +3665,15 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             "unisound": "u2-ocr",
             "teleocr-parse": "teleocr-parse",  # engine_id 与卡片 id 同名
         }
-        for _eid, _eng in (build_extra_engines(
-                ocr_eng_cfg, cancel_check=_skip_requested,
-                cloud_inflight=cloud_inflight_val,
-                cards=cards) or {}).items():
+        from core.extra_engines import build_failures as _build_failures
+        _extra_engines = build_extra_engines(
+            ocr_eng_cfg, cancel_check=_skip_requested,
+            cloud_inflight=cloud_inflight_val,
+            cards=cards) or {}
+        for _f in _build_failures():
+            logger.warning("可插拔云引擎构造失败（本次不参与引擎池）: %s: %s",
+                           _f["engine"], _f["error"])
+        for _eid, _eng in _extra_engines.items():
             _cached = shared.get(f"extra:{_eid}")
             if _cached is not None:
                 _eng = _cached

@@ -16,8 +16,16 @@ import hashlib
 import os
 import sys
 
-_MUTEX_NAME = r"Local\BatchOCR_SingleInstance"
-_EVENT_NAME = r"Local\BatchOCR_ShowWindowEvent"
+def _scope_tag() -> str:
+    """默认命名对象按用户+安装路径隔离，避免同会话他人/他处预先抢注。"""
+    ident = "|".join((os.environ.get("USERDOMAIN", ""),
+                      os.environ.get("USERNAME", ""),
+                      os.path.dirname(os.path.abspath(__file__))))
+    return hashlib.md5(ident.encode("utf-8", "ignore")).hexdigest()[:10]
+
+
+_MUTEX_NAME = rf"Local\BatchOCR_SingleInstance_{_scope_tag()}"
+_EVENT_NAME = rf"Local\BatchOCR_ShowWindowEvent_{_scope_tag()}"
 
 ERROR_ALREADY_EXISTS = 183
 WAIT_OBJECT_0 = 0
@@ -54,7 +62,9 @@ def is_first_instance(name=None):
     k32 = _k32()
     handle = k32.CreateMutexW(None, False, name or _MUTEX_NAME)
     if not handle:
-        return True  # 创建失败（权限等）时放行，避免误伤
+        # fail-closed：创建失败时若放行，会退化为「探测+拉起」不原子，
+        # 重新触发 2026-11-25/26 同目录重复批次事故。
+        return False
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         k32.CloseHandle(handle)
         return False
@@ -96,7 +106,7 @@ def try_lock(name: str):
     k32 = _k32()
     handle = k32.CreateMutexW(None, False, name)
     if not handle:
-        return True  # 创建失败时放行，避免误伤
+        return None  # fail-closed：创建失败视为抢锁失败，不放行原子闸
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         k32.CloseHandle(handle)
         return None
@@ -124,7 +134,7 @@ def is_busy(name=None):
     k32 = _k32()
     handle = k32.CreateMutexW(None, False, name or _MUTEX_NAME)
     if not handle:
-        return False
+        return True  # fail-closed：无法确定空闲时按忙处理
     busy = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
     k32.CloseHandle(handle)
     return busy

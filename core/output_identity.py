@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -54,6 +55,7 @@ def _move_merge(src: Path, dst: Path) -> int:
 
 
 _MIGRATED_ROOTS: set[str] = set()
+_MIGRATED_ROOTS_LOCK = threading.Lock()
 
 
 def migrate_legacy_layout(output_dir: str | Path) -> int:
@@ -64,9 +66,10 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
     """
     root = Path(output_dir)
     key = os.path.normcase(str(root))
-    if key in _MIGRATED_ROOTS:
-        return 0
-    _MIGRATED_ROOTS.add(key)
+    with _MIGRATED_ROOTS_LOCK:
+        if key in _MIGRATED_ROOTS:
+            return 0
+        _MIGRATED_ROOTS.add(key)
     if not root.is_dir():
         return 0
     moved = 0
@@ -239,7 +242,10 @@ class OutputTarget:
     def cached(self, pages: list[dict[str, Any]], formats: list[str]) -> bool:
         fingerprint = self.fingerprint(pages)
         with _file_lock(self.meta_dir / "index.lock"):
-            entries = self._read_index()[self.source]["formats"]
+            source_entry = self._read_index().get(self.source)
+            if not isinstance(source_entry, dict):
+                return False
+            entries = source_entry.get("formats") or {}
             for fmt in formats:
                 record, path = entries.get(fmt), self.path(fmt)
                 if not record or record["fingerprint"] != fingerprint or not path.is_file():

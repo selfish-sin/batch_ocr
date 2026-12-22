@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -38,7 +39,7 @@ os.chdir(ROOT)
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from core.env_loader import load_env
@@ -54,20 +55,41 @@ LEASE_RESOURCE = "batch-ocr-api"
 LEASE_TTL_SEC = 120.0
 _LEASE_HEARTBEAT_SEC = 30.0
 _MAX_WORKERS = 2
+# 本机服务 Host 白名单；testserver 仅 Starlette TestClient 使用，DNS rebinding
+# 无法伪装该 Host（除非本地 hosts 文件被篡改）。
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
 
 logger = logging.getLogger("batch_ocr.api")
 
 _JOB_STATUSES = ("pending", "running", "completed", "failed", "interrupted")
 
 
+def _allowed_input_roots() -> tuple[Path, ...]:
+    """允许 API 处理的输入根目录（纵深防御，配合 Host 校验）。
+
+    默认项目根 + 系统临时目录（兼容测试与临时输入）；需要处理其它目录时
+    用环境变量 ``BATCH_OCR_API_INPUT_ROOTS``（分号分隔）显式授权。
+    """
+    roots = [ROOT.resolve(), Path(tempfile.gettempdir()).resolve()]
+    extra = os.environ.get("BATCH_OCR_API_INPUT_ROOTS", "")
+    for raw in extra.split(";"):
+        if raw.strip():
+            roots.append(Path(raw.strip()).resolve())
+    return tuple(roots)
+
+
+def _path_under_roots(path: Path, roots: tuple[Path, ...]) -> bool:
+    return any(path.is_relative_to(root) for root in roots)
+
+
 class JobCreate(BaseModel):
     """提交 OCR 任务请求体。"""
-    input_path: str  # 文件或目录路径
-    engine: str | None = None  # OCR 引擎 ID（None=默认）
+    input_path: str = Field(..., max_length=4096)  # 文件或目录路径
+    engine: str | None = Field(default=None, max_length=64)  # OCR 引擎 ID
     force: bool = False
     force_ocr: bool = False
-    workers: int = 1
-    max_retries: int = 2
+    workers: int = Field(default=1, ge=1, le=16)
+    max_retries: int = Field(default=2, ge=0, le=10)
 
 
 class JobResponse(BaseModel):
@@ -142,6 +164,16 @@ def create_app() -> FastAPI:
     """app 工厂：每个实例独享 registry 连接、executor、owner 与心跳线程。"""
     app = FastAPI(title="Batch OCR Service", version="0.1.0")
 
+    @app.middleware("http")
+    async def _guard_host(request: Request, call_next):
+        # 阻断 DNS rebinding：恶意网页把域名指向 127.0.0.1 时 Host 是攻击者域名
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0].lower()
+        if host not in _ALLOWED_HOSTS:
+            return JSONResponse(status_code=403,
+                                content={"detail": "仅允许本机 Host 访问",
+                                         "error_type": "forbidden_host"})
+        return await call_next(request)
+
     @asynccontextmanager
     async def lifespan(instance: FastAPI):
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -213,8 +245,11 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def _internal_error(_request: Request, exc: Exception):
+        # 完整异常只进日志，HTTP 不回显内部路径/第三方错误文本
+        logger.exception("API 内部异常")
         return JSONResponse(status_code=500,
-                            content={"detail": str(exc), "error_type": "internal_error"})
+                            content={"detail": "服务内部错误",
+                                     "error_type": "internal_error"})
 
     @app.get("/api/health")
     def health(request: Request):
@@ -231,8 +266,10 @@ def create_app() -> FastAPI:
         if not state.accepting or not _lease_ok(state):
             raise ApiError(503, "服务租约已丢失，停止接收新任务", "service_lease_lost")
         input_path = Path(body.input_path).resolve()
+        if not _path_under_roots(input_path, _allowed_input_roots()):
+            raise ApiError(403, "输入路径不在允许的根目录内", "input_path_forbidden")
         if not input_path.exists():
-            raise ApiError(400, f"输入路径不存在：{body.input_path}", "input_not_found")
+            raise ApiError(400, "输入路径不存在", "input_not_found")
 
         fingerprint = json.dumps(body.model_dump(), sort_keys=True, ensure_ascii=False)
         job_id = f"ocr-{uuid.uuid4().hex[:12]}"
@@ -255,15 +292,17 @@ def create_app() -> FastAPI:
             _registry(state).api_update_job(
                 job_id, "failed", generation=state.generation,
                 error=str(exc), error_type="registry_unavailable")
-            raise ApiError(503, f"无法创建任务输出目录：{exc}",
+            logger.warning("无法创建任务输出目录: %s", exc)
+            raise ApiError(503, "无法创建任务输出目录",
                            "registry_unavailable") from exc
         try:
             state.executor.submit(_run_job, job_id, body, state)
         except RuntimeError as exc:
+            logger.warning("任务执行器不可用: %s", exc)
             _registry(state).api_update_job(
                 job_id, "failed", generation=state.generation,
-                error=str(exc), error_type="executor_unavailable")
-            raise ApiError(503, f"任务执行器不可用：{exc}",
+                error="任务执行器不可用", error_type="executor_unavailable")
+            raise ApiError(503, "任务执行器不可用",
                            "executor_unavailable") from exc
         return JobResponse(job_id=job_id, status="pending", message="任务已提交")
 
@@ -298,9 +337,11 @@ def create_app() -> FastAPI:
             raise ApiError(404, "无产物文件", "result_not_found")
         if index >= len(files):
             raise ApiError(404, "无产物文件", "result_file_missing")
-        path = Path(files[index])
-        if not path.is_file():
+        path = Path(files[index]).resolve()
+        if not path.is_file() or path.is_symlink():
             raise ApiError(404, "产物文件已丢失", "result_file_missing")
+        if not path.is_relative_to(OUTPUT_ROOT.resolve()):
+            raise ApiError(403, "产物路径不在允许目录内", "result_path_forbidden")
         return PlainTextResponse(path.read_text(encoding="utf-8"),
                                  media_type="text/markdown")
 

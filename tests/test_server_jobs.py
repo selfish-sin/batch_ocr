@@ -223,7 +223,8 @@ def test_http_error_contract(api_env, tmp_path, monkeypatch):
         missing = _make_job(c1, tmp_path / "no-such.pdf")
         assert missing.status_code == 400
         assert missing.json()["error_type"] == "input_not_found"
-        assert missing.json()["detail"] == "输入路径不存在：" + str(tmp_path / "no-such.pdf")
+        # 错误响应不回显本地绝对路径（2026-12-23 安全加固）
+        assert missing.json()["detail"] == "输入路径不存在"
 
         unknown = c1.get("/api/jobs/nope")
         assert unknown.status_code == 404
@@ -312,3 +313,41 @@ def test_heartbeat_survives_renew_exception(api_env, tmp_path, monkeypatch):
         assert _wait(c1, job_id)["status"] == "completed"
         time.sleep(0.06)  # 给心跳几个周期
     assert len(calls) >= 2, "续租异常后心跳必须继续运行"
+
+
+def test_api_host_and_input_boundaries(api_env, tmp_path):
+    """DNS rebinding / 越界路径 / 越界参数均被零破坏边界拦下。"""
+    with TestClient(server.create_app()) as c:
+        bad_host = c.get("/api/health", headers={"host": "evil.example:8003"})
+        assert bad_host.status_code == 403
+        assert bad_host.json()["error_type"] == "forbidden_host"
+
+        outside = _make_job(c, Path("C:/Windows/System32/drivers/etc/hosts"))
+        assert outside.status_code == 403
+        assert outside.json()["error_type"] == "input_path_forbidden"
+
+        src = tmp_path / "book.pdf"
+        src.write_bytes(b"%PDF-1.4")
+        for payload in ({"input_path": str(src), "workers": 100000},
+                        {"input_path": str(src), "max_retries": -1}):
+            bad = _make_job(c, src, body=payload)
+            assert bad.status_code == 422
+            assert bad.json()["error_type"] == "validation_error"
+
+
+def test_result_path_outside_output_root_is_rejected(api_env, tmp_path):
+    """注册表里被改写的越界 result_files 不得读出任意本机文本。"""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SENSITIVE", encoding="utf-8")
+    with TestClient(server.create_app()) as c:
+        job_id = "ocr-path-escape"
+        c.app.state.registry.api_create_job(
+            job_id, status="pending", input_path=str(tmp_path / "book.pdf"),
+            engine=None, options={}, output_dir=str(api_env / job_id),
+            generation=c.app.state.generation)
+        assert c.app.state.registry.api_update_job(
+            job_id, "completed", generation=c.app.state.generation,
+            expected_statuses=("pending",), result_files=[str(secret)])
+        resp = c.get(f"/api/jobs/{job_id}/result")
+        assert resp.status_code == 403
+        assert resp.json()["error_type"] == "result_path_forbidden"

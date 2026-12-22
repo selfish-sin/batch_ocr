@@ -819,6 +819,7 @@ _AUTO_CARD_KEY_ENV = {
     "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
     "somark-ocr": ("SOMARK_API_KEY",),
     "teleocr-parse": ("TELEOCR_API_KEYS", "TELEOCR_API_KEY"),
+    "custom_1796122902": ("CARD_KEY_CUSTOM_1796122902", "U2OCR_API_KEY"),
     "xf-ocr": ("XF_MAAS_API_KEY",),
     "modelbest-ocr": ("MODELBEST_API_KEY",),
     "deepseek-ocr": ("SILICONFLOW_EVAL_KEY",),
@@ -849,8 +850,11 @@ def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
         return True
     names = _AUTO_CARD_KEY_ENV.get(cid)
     if not names:
-        # 未登记 Key 变量的卡（编排层等）：不拦，交给 router 自己判可用性
-        return True
+        # 自建卡可能把 Key 变量名写在卡片 api_key_env：照它判断，
+        # 仍未登记的一律按不可用处理，避免白占一条 lane 等本地兜底。
+        card_env = str(card.get("api_key_env")
+                       or (card.get("extra") or {}).get("api_key_env") or "").strip()
+        return bool(card_env and str(env_map.get(card_env) or "").strip())
     return any(str(env_map.get(n) or "").strip() for n in names)
 
 

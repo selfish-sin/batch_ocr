@@ -284,3 +284,25 @@ def test_card_override_keeps_false_and_skips_empty():
 def test_card_override_missing_card_is_empty():
     assert _card_override(None, "deepseek-ocr") == {}
     assert _card_override({"visual_cards": []}, "deepseek-ocr") == {}
+
+
+def test_build_failures_recorded_on_constructor_error(monkeypatch):
+    """Key 与协议齐全但构造抛异常时，失败原因进入 build_failures() 而非静默消失。"""
+    import core.extra_engines as ee
+
+    class _Boom:
+        def __init__(self, **kwargs):
+            raise RuntimeError("bad dependency")
+
+    monkeypatch.setenv("MODELBEST_API_KEY", "k")
+    monkeypatch.setattr(ee, "ModelBestOCREngine", _Boom)
+    cfg = {"ocr": {"engines": {"modelbest": {"enabled": True}}}}
+    engines = ee.build_extra_engines(cfg)
+    assert "modelbest" not in engines
+    failures = ee.build_failures()
+    assert len(failures) == 1
+    assert failures[0]["engine"] == "modelbest"
+    assert "bad dependency" in failures[0]["error"]
+    # 下一次构建清空旧失败记录
+    ee.build_extra_engines({"ocr": {"engines": {"modelbest": {"enabled": False}}}})
+    assert ee.build_failures() == []

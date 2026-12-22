@@ -35,6 +35,19 @@ from core.openai_compat_ocr import OpenAICompatOCREngine
 
 logger = logging.getLogger(__name__)
 
+# 构造异常汇总：缺 Key/禁用是正常跳过，但「Key 与协议都齐却构造失败」会导致
+# 静默降级到兜底链，这里集中留痕供启动期/体检消费（零网络、不改既有契约）。
+_BUILD_FAILURES: list[dict] = []
+
+
+def build_failures() -> list[dict]:
+    """返回最近一次 build_extra_engines 的构造失败列表（副本）。"""
+    return list(_BUILD_FAILURES)
+
+
+def _record_build_failure(engine: str, exc: Exception) -> None:
+    _BUILD_FAILURES.append({"engine": engine, "error": f"{type(exc).__name__}: {exc}"})
+
 
 def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """兼容「完整配置」与「ocr.engines 子映射」两种入参。"""
@@ -105,6 +118,7 @@ def build_extra_engines(cfg: Dict[str, Any],
     ``cards`` = model_cards.json 内容；传了就让卡片上的 model/base_url/prompt
     等覆盖 config.yaml 缺省值，使「模型配置」页的修改真正生效。
     """
+    _BUILD_FAILURES.clear()
     engines_cfg = _engines_cfg(cfg)
     out: Dict[str, Any] = {}
     max_inflight = max(1, int(cloud_inflight or 2))
@@ -130,6 +144,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("modelbest", exc)
                 logger.error("ModelBest OCR 构建失败: %s", exc, exc_info=True)
 
     # ── DeepSeek-OCR（硅基流动，逐页 OpenAI 兼容）──
@@ -162,6 +177,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("deepseek", exc)
                 logger.error("DeepSeek-OCR 构建失败: %s", exc, exc_info=True)
 
     # ── PaddleOCR-VL AI Studio（文档级，手动选卡；Token 只从 .env 读）──
@@ -189,6 +205,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("paddleocr-vl", exc)
                 logger.error("PaddleOCR-VL 构建失败: %s", exc, exc_info=True)
 
     # ── SoMark 文档解析（手动选卡；同步优先，超时走异步）──
@@ -218,6 +235,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("somark", exc)
                 logger.error("SoMark 构建失败: %s", exc, exc_info=True)
 
     # ── 天翼星辰 TeleOCR-Parse（文档级异步 Pull，手动选卡）──
@@ -249,6 +267,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("teleocr-parse", exc)
                 logger.error("TeleOCR-Parse 构建失败: %s", exc, exc_info=True)
 
     # ── 云知声异步文档解析（u2-ocr，文档级）──
@@ -311,6 +330,7 @@ def build_extra_engines(cfg: Dict[str, Any],
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
+                _record_build_failure("unisound", exc)
                 logger.error("Unisound 文档解析引擎构建失败: %s", exc, exc_info=True)
 
     return out

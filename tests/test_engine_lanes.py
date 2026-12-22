@@ -641,5 +641,18 @@ def test_teleocr_registered_as_manual_doc_async_card():
                            env={"TELEOCR_API_KEYS": "k1,k2"})
 
 
+def test_unregistered_custom_card_requires_key_env():
+    """自建云卡（云知声）未配置 Key 时不得被判为就绪、白占一条 lane。"""
+    cards = {"visual_cards": [{"id": "custom_1796122902",
+                               "api_key": "", "api_key_env": "CARD_KEY_CUSTOM_1796122902"}]}
+    assert not auto_card_ready("custom_1796122902", cards, env={})
+    assert auto_card_ready("custom_1796122902", cards,
+                           env={"CARD_KEY_CUSTOM_1796122902": "k"})
+    assert auto_card_ready("custom_1796122902", cards, env={"U2OCR_API_KEY": "k"})
+    # 声明了 api_key_env 但环境里没有：不放行
+    assert not auto_card_ready("custom_1796122902", cards,
+                               env={"OTHER_KEY": "k"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1575,8 +1575,9 @@ class BatchOCRGUI:
             try:
                 pid = proc.pid
                 proc.kill()
-                subprocess.run(f"taskkill /F /T /PID {pid}",
-                               shell=True, capture_output=True, timeout=5)
+                if proc.poll() is None:
+                    subprocess.run(f"taskkill /F /T /PID {pid}",
+                                   shell=True, capture_output=True, timeout=5)
             except Exception:
                 pass
 
@@ -3272,12 +3273,13 @@ class BatchOCRGUI:
             self.process.wait(timeout=3)
         except Exception:
             self._append_log(f"3秒未退出，taskkill 强杀进程树\n", "error")
-            try:
-                import subprocess as _sp
-                _sp.run(f'taskkill /F /T /PID {pid}', shell=True,
-                        capture_output=True, timeout=5)
-            except Exception as e:
-                self._append_log(f"taskkill 失败: {e}\n", "error")
+            if self.process.poll() is None:
+                try:
+                    import subprocess as _sp
+                    _sp.run(f'taskkill /F /T /PID {pid}', shell=True,
+                            capture_output=True, timeout=5)
+                except Exception as e:
+                    self._append_log(f"taskkill 失败: {e}\n", "error")
 
         try:
             if os.path.exists(SKIP_SIGNAL_FILE):
@@ -3967,11 +3969,12 @@ class BatchOCRGUI:
         try:
             proc.wait(timeout=2)
         except Exception:
-            try:
-                subprocess.run(f"taskkill /F /T /PID {proc.pid}", shell=True,
-                               capture_output=True, timeout=5)
-            except Exception:
-                pass
+            if proc.poll() is None:
+                try:
+                    subprocess.run(f"taskkill /F /T /PID {proc.pid}", shell=True,
+                                   capture_output=True, timeout=5)
+                except Exception:
+                    pass
 
     def _drain_batch_queue(self):
         """放行排队批：跳过硬冲突（同引擎 / 清单重叠）的那几条，避免死循环。"""
@@ -7876,6 +7879,12 @@ class BatchOCRGUI:
         把 Key 写进卡片等于把它提交了（2026-11-25 之前的明文 Key 事故）。
         """
         env_path = ENV_FILE
+        for name, value in (updates or {}).items():
+            if not isinstance(name, str) or not name.strip() \
+                    or any(c in name for c in "\r\n="):
+                raise ValueError("非法环境变量名")
+            if any(c in str(value) for c in "\r\n"):
+                raise ValueError("环境变量值不能包含换行")
         lines = []
         if os.path.exists(env_path):
             with open(env_path, "r", encoding="utf-8") as f:
@@ -7891,6 +7900,17 @@ class BatchOCRGUI:
                 lines.append(f"{name}={value}")
         with open(env_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
+        if sys.platform == "win32":
+            # 收紧 ACL 到当前用户，避免安装目录 ACL 较宽时其他本地账户读到 Key
+            user = os.environ.get("USERNAME")
+            if user:
+                try:
+                    subprocess.run(
+                        ["icacls", env_path, "/inheritance:r",
+                         "/grant:r", f"{user}:(F)"],
+                        capture_output=True, timeout=5)
+                except Exception:
+                    logger.warning("收紧 .env 权限失败", exc_info=True)
         # 本进程 os.environ 同步：否则「测试连接」判定仍看启动时的旧值
         for name, value in updates.items():
             if value:
