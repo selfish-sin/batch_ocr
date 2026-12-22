@@ -179,7 +179,12 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def _guard_host(request: Request, call_next):
         # 阻断 DNS rebinding：恶意网页把域名指向 127.0.0.1 时 Host 是攻击者域名
-        host = (request.headers.get("host") or "").rsplit(":", 1)[0].lower()
+        # IPv6 字面量带方括号（[::1]:8003 或 [::1]），先剥离方括号再去端口
+        raw_host = (request.headers.get("host") or "").lower().strip()
+        if raw_host.startswith("["):
+            host = raw_host.split("]", 1)[0].lstrip("[")
+        else:
+            host = raw_host.rsplit(":", 1)[0]
         if host not in _ALLOWED_HOSTS:
             return JSONResponse(status_code=403,
                                 content={"detail": "仅允许本机 Host 访问",
@@ -302,6 +307,8 @@ def create_app() -> FastAPI:
             raise ApiError(403, "输入路径不在允许的根目录内", "input_path_forbidden")
         if not input_path.exists():
             raise ApiError(400, "输入路径不存在", "input_not_found")
+        # 把已校验的绝对路径交给 worker，避免校验→执行之间路径被替换（TOCTOU）
+        body.input_path = str(input_path)
 
         fingerprint = json.dumps(body.model_dump(), sort_keys=True, ensure_ascii=False)
         job_id = f"ocr-{uuid.uuid4().hex[:12]}"
@@ -371,8 +378,11 @@ def create_app() -> FastAPI:
             raise ApiError(404, "无产物文件", "result_not_found")
         if index >= len(files):
             raise ApiError(404, "无产物文件", "result_file_missing")
-        path = Path(files[index]).resolve()
-        if not path.is_file() or path.is_symlink():
+        raw_path = Path(files[index])
+        if raw_path.is_symlink():
+            raise ApiError(403, "产物路径不在允许目录内", "result_path_forbidden")
+        path = raw_path.resolve()
+        if not path.is_file():
             raise ApiError(404, "产物文件已丢失", "result_file_missing")
         if not path.is_relative_to(OUTPUT_ROOT.resolve()):
             raise ApiError(403, "产物路径不在允许目录内", "result_path_forbidden")
@@ -425,7 +435,9 @@ def _run_job(job_id: str, body: JobCreate, state) -> None:
 
         if not _lease_ok(state):
             raise _LeaseLost("服务租约已丢失")
-        input_path = Path(body.input_path)
+        input_path = Path(body.input_path).resolve()
+        if not _path_under_roots(input_path, _allowed_input_roots()):
+            raise ValueError("输入路径不在允许的根目录内")
         files = (scan_directory(str(input_path)) if input_path.is_dir()
                  else [str(input_path)])
         if not files:

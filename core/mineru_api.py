@@ -601,7 +601,30 @@ def _is_transient_task_failure(e: MinerUApiError) -> bool:
     return any(m in msg for m in _TRANSIENT_FAILURE_MARKERS)
 
 
-class MinerUClient:
+class ThreadLocalSinkMixin:
+    """submission_sink 按线程隔离，避免共享引擎实例跨书注入串 file_id。
+
+    兼容直接赋值与 set_submission_sink；注入与 ocr_document 在同一线程内执行。
+    """
+
+    @property
+    def _sink_local(self):
+        local = self.__dict__.get("_sink_local_obj")
+        if local is None:
+            local = threading.local()
+            self.__dict__["_sink_local_obj"] = local
+        return local
+
+    @property
+    def submission_sink(self):
+        return getattr(self._sink_local, "sink", None)
+
+    @submission_sink.setter
+    def submission_sink(self, value):
+        self._sink_local.sink = value
+
+
+class MinerUClient(ThreadLocalSinkMixin):
     """MinerU 云 API 客户端。线程安全由外层（engine 单 worker）保证。"""
 
     def __init__(self, api_key: str = "", base_url: str = DEFAULT_BASE_URL,

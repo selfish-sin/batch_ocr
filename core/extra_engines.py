@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from typing import Any, Dict, Optional
 
 from core.engine_lanes import card_engine_id
@@ -38,15 +39,19 @@ logger = logging.getLogger(__name__)
 # 构造异常汇总：缺 Key/禁用是正常跳过，但「Key 与协议都齐却构造失败」会导致
 # 静默降级到兜底链，这里集中留痕供启动期/体检消费（零网络、不改既有契约）。
 _BUILD_FAILURES: list[dict] = []
+_BUILD_FAILURES_LOCK = threading.Lock()
 
 
 def build_failures() -> list[dict]:
-    """返回最近一次 build_extra_engines 的构造失败列表（副本）。"""
-    return list(_BUILD_FAILURES)
+    """返回构造失败列表（副本）；并发构建下仍需按 engine 判断归属。"""
+    with _BUILD_FAILURES_LOCK:
+        return list(_BUILD_FAILURES)
 
 
 def _record_build_failure(engine: str, exc: Exception) -> None:
-    _BUILD_FAILURES.append({"engine": engine, "error": f"{type(exc).__name__}: {exc}"})
+    with _BUILD_FAILURES_LOCK:
+        _BUILD_FAILURES.append({"engine": engine,
+                                "error": f"{type(exc).__name__}: {exc}"})
 
 
 def _engines_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -118,7 +123,8 @@ def build_extra_engines(cfg: Dict[str, Any],
     ``cards`` = model_cards.json 内容；传了就让卡片上的 model/base_url/prompt
     等覆盖 config.yaml 缺省值，使「模型配置」页的修改真正生效。
     """
-    _BUILD_FAILURES.clear()
+    with _BUILD_FAILURES_LOCK:
+        _BUILD_FAILURES.clear()
     engines_cfg = _engines_cfg(cfg)
     out: Dict[str, Any] = {}
     max_inflight = max(1, int(cloud_inflight or 2))

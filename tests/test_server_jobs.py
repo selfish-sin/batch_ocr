@@ -322,6 +322,9 @@ def test_api_host_and_input_boundaries(api_env, tmp_path):
         bad_host = c.get("/api/health", headers={"host": "evil.example:8003"})
         assert bad_host.status_code == 403
         assert bad_host.json()["error_type"] == "forbidden_host"
+        # IPv6 回环的 Host 字面量带方括号（含/不含端口），不能被误杀
+        assert c.get("/api/health", headers={"host": "[::1]:8003"}).status_code == 200
+        assert c.get("/api/health", headers={"host": "[::1]"}).status_code == 200
 
         outside = _make_job(c, Path("C:/Windows/System32/drivers/etc/hosts"))
         assert outside.status_code == 403
@@ -352,6 +355,17 @@ def test_result_path_outside_output_root_is_rejected(api_env, tmp_path):
         resp = c.get(f"/api/jobs/{job_id}/result")
         assert resp.status_code == 403
         assert resp.json()["error_type"] == "result_path_forbidden"
+
+        # OUTPUT_ROOT 内指向外部的符号链接同样拒绝
+        link = api_env / job_id / "escape.md"
+        try:
+            link.symlink_to(secret)
+        except OSError:
+            pytest.skip("当前环境不允许创建符号链接")
+        c.app.state.registry.api_update_job(
+            job_id, "completed", generation=c.app.state.generation,
+            expected_statuses=("completed",), result_files=[str(link)])
+        assert c.get(f"/api/jobs/{job_id}/result").status_code == 403
 
 
 def test_watchdog_interrupts_stalled_job(api_env):

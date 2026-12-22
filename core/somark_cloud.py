@@ -17,7 +17,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 
 import requests
 
-from core.mineru_api import _build_chunk_pdf, _safe_remove
+from core.mineru_api import ThreadLocalSinkMixin, _build_chunk_pdf, _safe_remove
 from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
@@ -250,7 +250,7 @@ class SoMarkClient:
         raise SoMarkError("timeout", f"异步任务轮询超时（{int(self.task_timeout)}s）")
 
 
-class SoMarkEngine:
+class SoMarkEngine(ThreadLocalSinkMixin):
     """文档级 OCR：同步优先，超时/大文件走异步；300 页/块。"""
 
     engine_id = "somark"

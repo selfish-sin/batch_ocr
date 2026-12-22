@@ -27,7 +27,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
-from core.mineru_api import _build_chunk_pdf, _looks_like_image, _safe_remove
+from core.mineru_api import (
+    ThreadLocalSinkMixin, _build_chunk_pdf, _looks_like_image, _safe_remove,
+)
 from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.task_errors import classify_task_failure
 
@@ -256,7 +258,7 @@ class PaddleVLClient:
         return resp.text or ""
 
 
-class PaddleVLEngine:
+class PaddleVLEngine(ThreadLocalSinkMixin):
     """文档级 OCR：25 页切块 → 提交 → 轮询 → JSONL 按页回填。"""
 
     engine_id = "paddleocr-vl"

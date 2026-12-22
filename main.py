@@ -165,6 +165,13 @@ def _early_batch_guard():
         _BATCH_LOCK_READY = True
     except SystemExit:
         raise
+    except OSError as exc:
+        # 互斥体创建失败必须 fail-closed，不能退化成「不影响跑批」
+        try:
+            print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
+        except OSError:
+            pass
+        sys.exit(2)
     except Exception as exc:  # noqa: BLE001 — 判重失败不阻断正常跑批
         try:
             print(f"[!] 启动期批次判重失败（不影响跑批）: {exc}")
@@ -173,6 +180,16 @@ def _early_batch_guard():
 
 
 _early_batch_guard()
+
+
+def _acquire_batch_mutex(output_dir) -> bool:
+    """持有批次互斥体；创建失败给出可读中文报错并 fail-closed 退出。"""
+    from core.single_instance import batch_mutex_name, is_first_instance
+    try:
+        return is_first_instance(name=batch_mutex_name(output_dir))
+    except OSError as exc:
+        print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
+        sys.exit(2)
 
 from tqdm import tqdm
 from core.env_loader import load_env; ensure_runtime_files(); load_env()
@@ -1202,9 +1219,10 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
     _sink_tracker = {"claimed": {}}
     _sink = _make_submission_sink(db, fid, _eng_tag, tracker=_sink_tracker)
     _set_sink = getattr(engine, "set_submission_sink", None)
-    _old_sink = getattr(engine, "submission_sink", None)
     res = None
     with _engine_sink_lock(engine):
+        # 必须在锁内读取旧 sink：锁外读取可能拿到并发另一本书刚注入的值
+        _old_sink = getattr(engine, "submission_sink", None)
         if callable(_set_sink):
             try:
                 _set_sink(_sink)
@@ -1228,8 +1246,9 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                 except Exception:  # noqa: BLE001 — 旁路记账
                     logger.warning("恢复提交账本回调失败", exc_info=True)
     # 异常穿出 ocr_document 时适配器来不及回传 submission_records：
-    # 把本次调用已预留但未在 res 中出现的行补进 records，交给统一收口，
-    # 避免 unknown 行无人收口导致同家页永久 submission_pending。
+    # 把本次调用已预留但未在 res 中出现的行补进 records，交给统一收口。
+    # 无 submission_id 且非确定性失败时收口为 unknown 是「防双倍计费」的既定
+    # 权衡（远端可能已接单），不强行标 lost 放行重传。
     _finalized_keys = {
         str(r.get("ledger_key") or "") for r in (res.get("submission_records") or [])
         if isinstance(r, dict)
@@ -4109,7 +4128,7 @@ def main():
     # ★放在建日志/扫描/建引擎之前：重复启动要在 1 秒内退出，不能把「同一个日志
     # 文件」写成两个进程交错（2026-11-26 实测两个 GUI 同时点「开始」，输的那个
     # 卡在启动阶段空转，日志两边互相覆盖）。
-    if not _BATCH_LOCK_READY and not is_first_instance(name=batch_mutex_name(args.output)):
+    if not _BATCH_LOCK_READY and not _acquire_batch_mutex(args.output):
         if not args.allow_concurrent:
             print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
             print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")

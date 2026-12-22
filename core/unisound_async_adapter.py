@@ -30,7 +30,7 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import requests
 
-from core.mineru_api import _build_chunk_pdf, _safe_remove
+from core.mineru_api import ThreadLocalSinkMixin, _build_chunk_pdf, _safe_remove
 from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
 
@@ -324,7 +324,7 @@ def pages_from_json(payload) -> Dict[int, str]:
             for pn, parts in pages.items()}
 
 
-class UnisoundAsyncEngine:
+class UnisoundAsyncEngine(ThreadLocalSinkMixin):
     """文档级 OCR：整份（或按页子集）上传，返回按页 markdown。"""
 
     engine_id = "unisound"

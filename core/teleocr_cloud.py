@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from core.mineru_api import _build_chunk_pdf, _safe_remove
+from core.mineru_api import ThreadLocalSinkMixin, _build_chunk_pdf, _safe_remove
 from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
 from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
@@ -502,7 +502,7 @@ class TeleOCRClient:
             "timeout", f"轮询 TeleOCR 任务 {request_id} 超时（{self.task_timeout:g}s）")
 
 
-class TeleOCRParseEngine:
+class TeleOCRParseEngine(ThreadLocalSinkMixin):
     """文档级云 OCR：手动选卡；不进逐页链、不进默认自动分发池。"""
 
     engine_id = "teleocr-parse"

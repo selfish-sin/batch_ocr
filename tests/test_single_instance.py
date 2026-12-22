@@ -87,3 +87,14 @@ class TestShowEvent:
 
     def test_wait_without_handle(self):
         assert si.wait_show_event(None) is False
+
+
+class TestFailClosed:
+    def test_mutex_creation_failure_is_fail_closed(self, monkeypatch):
+        """CreateMutexW 返回 0 时：is_first_instance 显式报错，探测/抢锁不放行。"""
+        k32 = si._k32()
+        monkeypatch.setattr(k32, "CreateMutexW", lambda *args: 0)
+        with pytest.raises(OSError):
+            si.is_first_instance(name=_unique("F"))
+        assert si.try_lock(_unique("F")) is None
+        assert si.is_busy(name=_unique("F")) is True

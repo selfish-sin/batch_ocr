@@ -461,5 +461,25 @@ def test_document_ocr_exception_finalizes_reserved_rows_and_restores_sink():
     assert db.get_unreserved_submission_pages(fid, "boom-cloud", [1, 2]) == []
 
 
+def test_thread_local_sink_isolates_shared_engine_instances():
+    """共享引擎实例的 submission_sink 按线程隔离，跨书注入不串 file_id。"""
+    from core.mineru_api import ThreadLocalSinkMixin
+
+    class SharedEngine(ThreadLocalSinkMixin):
+        pass
+
+    eng = SharedEngine()
+    seen = {}
+
+    def worker(tag):
+        eng.submission_sink = lambda rec, _tag=tag: _tag
+        seen[tag] = eng.submission_sink({})
+
+    t1 = threading.Thread(target=worker, args=("book-1",))
+    t2 = threading.Thread(target=worker, args=("book-2",))
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert seen == {"book-1": "book-1", "book-2": "book-2"}
+
+
 if __name__ == "__main__":
     unittest.main()

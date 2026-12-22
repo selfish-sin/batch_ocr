@@ -63,8 +63,10 @@ def is_first_instance(name=None):
     handle = k32.CreateMutexW(None, False, name or _MUTEX_NAME)
     if not handle:
         # fail-closed：创建失败时若放行，会退化为「探测+拉起」不原子，
-        # 重新触发 2026-11-25/26 同目录重复批次事故。
-        return False
+        # 重新触发 2026-11-25/26 同目录重复批次事故；也不能静默返回 False
+        # 让 GUI 误以为「已有实例」而无声退出，必须显式报错。
+        raise OSError(ctypes.get_last_error(),
+                      "无法创建单实例互斥体，拒绝启动以避免重复批次")
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         k32.CloseHandle(handle)
         return False

@@ -11423,7 +11423,13 @@ class BatchOCRGUI:
 
 if __name__ == "__main__":
     # 单实例：已有进程在跑则唤起它的主窗口并退出，不另开新进程
-    if not is_first_instance():
+    try:
+        _first = is_first_instance()
+    except OSError as exc:
+        import tkinter.messagebox as _mb
+        _mb.showerror("启动失败", f"无法创建单实例互斥体，请检查权限：{exc}")
+        sys.exit(1)
+    if not _first:
         signal_show_window()
         sys.exit(0)
     # 崩溃留痕：GUI 常由 pythonw 启动，stdout/stderr 无处可去——C 层硬崩与
