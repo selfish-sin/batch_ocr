@@ -72,10 +72,11 @@ _CARD_ENGINE_IDS: dict[str, str] = {
 RECOVERABLE_SUBMISSION_ENGINES: frozenset[str] = frozenset(
     {"mineru", "somark", "paddleocr-vl", "unisound", "teleocr-parse"})
 
-# 允许写到 config.yaml 的 enabled 键（与 config.yaml 实际引擎段一一对应）
+# 允许写到 config.yaml 的 enabled 键（键名须与 main._create_ocr_router 读取的
+# 引擎段名一致：讯飞段是 xf_ocr，不是 xf）
 ENABLED_ENGINE_KEYS: tuple[str, ...] = (
     "paddleocr", "rapid", "mineru", "deepseek", "modelbest",
-    "paddleocr_vl", "somark", "xiaomi", "teleocr", "unisound", "xf",
+    "paddleocr_vl", "somark", "xiaomi", "teleocr", "unisound", "xf_ocr",
 )
 
 # 字段 → config.yaml 里的点分路径

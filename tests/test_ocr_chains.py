@@ -231,7 +231,9 @@ def test_cloud_engine_whitelists_cover_teleocr():
     assert "teleocr-parse" in RECOVERABLE_SUBMISSION_ENGINES
     assert {"mineru", "somark", "paddleocr-vl", "unisound", "teleocr-parse"} <= \
         RECOVERABLE_SUBMISSION_ENGINES
-    assert {"teleocr", "unisound", "xf"} <= set(ENABLED_ENGINE_KEYS)
+    # enabled 键名必须与 main._create_ocr_router 读取的配置段名一致（讯飞是 xf_ocr）
+    assert {"teleocr", "unisound", "xf_ocr"} <= set(ENABLED_ENGINE_KEYS)
+    assert "xf" not in ENABLED_ENGINE_KEYS
 
 
 if __name__ == "__main__":
