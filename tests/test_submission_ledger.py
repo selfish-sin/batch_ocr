@@ -5,6 +5,7 @@
 2. 客户端/适配器把「提交记录」带出来（含没拿到任务 ID 的尝试）；
 3. 重跑时先按任务 ID 取结果（不重新上传），取不到才交原链路。
 """
+import gc
 import os
 import tempfile
 import threading
@@ -517,6 +518,21 @@ def test_engine_sink_lock_is_shared_for_non_weakrefable_engine():
 
     eng = SlotEngine()
     assert main._engine_sink_lock(eng) is main._engine_sink_lock(eng)
+
+
+def test_engine_sink_lock_prunes_dead_engine_slots():
+    """已回收引擎的锁槽位要清掉，长驻服务每 job 建新引擎不能无限累积。"""
+    class Dummy:
+        pass
+
+    e1 = Dummy()
+    main._engine_sink_lock(e1)
+    stale_key = id(e1)
+    e2 = Dummy()  # 在 e1 存活时创建，保证 id 不同
+    del e1
+    gc.collect()
+    main._engine_sink_lock(e2)
+    assert stale_key not in main._SUBMISSION_SINK_ENGINE_LOCKS
 
 
 if __name__ == "__main__":

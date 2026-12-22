@@ -885,6 +885,10 @@ def _engine_sink_lock(engine):
         entry = _SUBMISSION_SINK_ENGINE_LOCKS.get(key)
         if entry is not None and entry[1]() is engine:
             return entry[0]
+        # 清理已回收实例的旧槽位：长驻服务（API 每 job 新建引擎）不能无限累积
+        for stale_key, (_, stale_ref) in list(_SUBMISSION_SINK_ENGINE_LOCKS.items()):
+            if stale_ref() is None:
+                _SUBMISSION_SINK_ENGINE_LOCKS.pop(stale_key, None)
         try:
             ref = weakref.ref(engine)
         except TypeError:
