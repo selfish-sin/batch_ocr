@@ -177,6 +177,7 @@ python scripts/build_epub.py a.md -o a.epub --json                             #
 | 伪链接 `[字](非URL非锚点)` | 去语法留文字 `字（…）`（防 RSC-007 死链；外链与有效 `#锚点` 保留） |
 | `> 引用` / 粗体 / 外链 / 列表 | Pandoc 原生 |
 | 章拆文件 | `--split-level=2`：depth 0/1 各起一个 xhtml；`###` 小节留在章内 |
+| 每个 xhtml 的 `<head>` | 补 `<meta name="viewport" content="width=device-width, initial-scale=1.0" />`（手机浏览器 / WebView 阅读器按设备宽度排版） |
 | 旧体例 MD（无 `generator: "batch_ocr"`） | 拒绝并抛 `UnsupportedMarkdown`（存量 583 本不重出） |
 
 **成品安全**：构建先写目标目录下的临时文件 `.epubbuild-*.epub`，Pandoc → page-list →（`--check` 时）EPUBCheck 全部通过才 `os.replace` 成目标文件；任何一步失败只清理临时文件，**已有同名 EPUB 原样保留**（`output/books/epub/` 里另有 491 个旧流程 EPUB）。

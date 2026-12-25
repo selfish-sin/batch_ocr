@@ -293,6 +293,8 @@ class TestBuildEpubIntegration(unittest.TestCase):
                     if n.startswith("EPUB/text/") and n.endswith(".xhtml")
                 )
             self.assertIn('id="page-list"', nav)
+            self.assertIn('name="viewport"', nav)
+            self.assertIn('name="viewport"', texts)
             toc_part = nav.split('<ol class="toc">', 1)[1].split("</nav>", 1)[0]
             self.assertNotIn(">测试书<", toc_part)  # 不出现隐式书名 H1 条目
             self.assertIn('href="text/ch001.xhtml#ch-001"', toc_part)

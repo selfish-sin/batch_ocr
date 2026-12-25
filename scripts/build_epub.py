@@ -316,37 +316,33 @@ def find_epubcheck_jar(explicit: str | None = None) -> str | None:
     return None
 
 
-def add_page_list(epub_path: Path) -> int:
-    """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）；返回条目数。"""
-    epub_path = Path(epub_path)
-    with zipfile.ZipFile(epub_path) as zf:
-        infos = zf.infolist()
-        data = {info.filename: zf.read(info.filename) for info in infos}
-    nav_name = next((n for n in data if n == "nav.xhtml" or n.endswith("/nav.xhtml")), None)
-    if nav_name is None:
-        return 0
-    nav_dir = posixpath.dirname(nav_name)
-    entries: list[tuple[int, str]] = []
-    for name in data:
-        if name == nav_name or not name.lower().endswith((".xhtml", ".html", ".htm")):
+_HEAD_META_RE = re.compile(r'(<meta charset="utf-8"\s*/?>)')
+_VIEWPORT_META = '<meta name="viewport" content="width=device-width, initial-scale=1.0" />'
+
+
+def _inject_viewport_meta(data: dict[str, bytes]) -> bool:
+    """给每个 xhtml 的 <head> 补 viewport meta（手机浏览器/WebView 阅读器按设备宽度排版）。
+
+    Pandoc 产出的 XHTML 没有 viewport meta；手机浏览器直开时按 980px 布局再裁到屏宽，
+    390px 视口下正文被横向截断（2026-12-26 headless Chrome 实测）。阅读器 App 自己
+    会设视口，但补这一行对所有环境都无害。
+    """
+    changed = False
+    for name in list(data):
+        if not name.lower().endswith((".xhtml", ".html", ".htm")):
             continue
         text = data[name].decode("utf-8", "replace")
-        rel = posixpath.relpath(name, nav_dir or ".")
-        for m in _PAGE_ID_RE.finditer(text):
-            entries.append((int(m.group(1)), f"{rel}#page-{m.group(1)}"))
-    if not entries:
-        return 0
-    nav_text = data[nav_name].decode("utf-8")
-    if 'id="page-list"' in nav_text:
-        return len(entries)  # 幂等：已插过
-    if "</body>" not in nav_text:
-        return 0
-    items = "\n".join(f'<li><a href="{href}">{n}</a></li>' for n, href in entries)
-    block = (
-        '<nav epub:type="page-list" role="doc-pagelist" id="page-list" hidden="hidden">\n'
-        f"<ol>\n{items}\n</ol>\n</nav>\n"
-    )
-    data[nav_name] = nav_text.replace("</body>", block + "</body>", 1).encode("utf-8")
+        if 'name="viewport"' in text:
+            continue
+        new_text, n = _HEAD_META_RE.subn(r"\1\n  " + _VIEWPORT_META, text, count=1)
+        if n:
+            data[name] = new_text.encode("utf-8")
+            changed = True
+    return changed
+
+
+def _rewrite_zip(epub_path: Path, infos: list[zipfile.ZipInfo], data: dict[str, bytes]) -> None:
+    """原顺序重写 zip：mimetype 仍第一条且 ZIP_STORED（EPUB OCF 硬约束），再原子替换。"""
     tmp = epub_path.with_name(epub_path.name + ".tmp")
     with zipfile.ZipFile(tmp, "w") as out:
         for info in infos:
@@ -357,7 +353,43 @@ def add_page_list(epub_path: Path) -> int:
             zi.external_attr = info.external_attr
             out.writestr(zi, data[info.filename])
     os.replace(tmp, epub_path)
-    return len(entries)
+
+
+def add_page_list(epub_path: Path) -> int:
+    """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）+ 补 viewport meta；返回页码条目数。"""
+    epub_path = Path(epub_path)
+    with zipfile.ZipFile(epub_path) as zf:
+        infos = zf.infolist()
+        data = {info.filename: zf.read(info.filename) for info in infos}
+    changed = _inject_viewport_meta(data)
+    nav_name = next((n for n in data if n == "nav.xhtml" or n.endswith("/nav.xhtml")), None)
+    if nav_name is None:
+        if changed:
+            _rewrite_zip(epub_path, infos, data)
+        return 0
+    nav_dir = posixpath.dirname(nav_name)
+    entries: list[tuple[int, str]] = []
+    for name in data:
+        if name == nav_name or not name.lower().endswith((".xhtml", ".html", ".htm")):
+            continue
+        text = data[name].decode("utf-8", "replace")
+        rel = posixpath.relpath(name, nav_dir or ".")
+        for m in _PAGE_ID_RE.finditer(text):
+            entries.append((int(m.group(1)), f"{rel}#page-{m.group(1)}"))
+    result = len(entries)
+    if entries:
+        nav_text = data[nav_name].decode("utf-8")
+        if 'id="page-list"' not in nav_text and "</body>" in nav_text:
+            items = "\n".join(f'<li><a href="{href}">{n}</a></li>' for n, href in entries)
+            block = (
+                '<nav epub:type="page-list" role="doc-pagelist" id="page-list" hidden="hidden">\n'
+                f"<ol>\n{items}\n</ol>\n</nav>\n"
+            )
+            data[nav_name] = nav_text.replace("</body>", block + "</body>", 1).encode("utf-8")
+            changed = True
+    if changed:
+        _rewrite_zip(epub_path, infos, data)
+    return result
 
 
 def build_epub(
