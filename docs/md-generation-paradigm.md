@@ -19,7 +19,7 @@ language: "zh-CN"
 pages: 407
 chapters: 24
 generator: "batch_ocr"
-rules_version: 8
+rules_version: 9
 ---
 
 ## 目录
@@ -34,6 +34,7 @@ rules_version: 8
 ---
 
 <a id="ch-000"></a>
+
 ## 前言
 
 <!-- page:1 -->
@@ -43,6 +44,7 @@ rules_version: 8
 继续正文……
 
 <a id="ch-001"></a>
+
 # 第一篇 绪论
 
 <!-- page:18 -->
@@ -54,9 +56,9 @@ rules_version: 8
 | 字段 | 类型 | 来源 | 说明 |
 |---|---|---|---|
 | `title` | string | 书名归一（LLM + 规则） | 与输出文件名无关（文件名按源文件，归属稳定） |
-| `author` | string | 版权页 / LLM | 抽不到写 `""`，**不写 `null`** |
+| `author` | string | 版权页 / LLM | 抽不到**省略该行**（不写 `""`、不写 `null`） |
 | `contributor` | string | 版权页译者 | 同上 |
-| `publisher` / `year` / `isbn` | string | 版权页前 5 页 | 抽不到写 `""`，绝不猜 |
+| `publisher` / `year` / `isbn` | string | 版权页前 5 页 | 抽不到**省略该行**，绝不猜 |
 | `language` | string | 固定 `zh-CN` | |
 | `pages` | int | 页块数（空白页不计） | 不等于 PDF 总页数；页范围以 `<!-- page:N -->` 为准 |
 | `chapters` | int | 结构化章数 | |
@@ -64,12 +66,16 @@ rules_version: 8
 | `rules_version` | int | `OUTPUT_RULES_VERSION` | 清洗/渲染规则版本；变化即缓存失效 |
 
 序列化约束（`render_front_matter`）：字符串一律双引号并转义 `\` `"` 与换行；整数裸写；
-字段顺序固定为表中顺序。**不引入 PyYAML 依赖**，手写序列化，`yaml.safe_load` 可解析（有单测）。
+字段顺序固定为表中顺序；**空字符串（抽不到）的字段整行省略**（rules_version 9 起，不写 `""`
+也不写 `null`；旧产物可能仍含空串，消费方按「缺失 = 空」处理）。**不引入 PyYAML 依赖**，
+手写序列化，`yaml.safe_load` 可解析（有单测）。
 
 ## 三、章节与锚点
 
 - 章 ID：`ch-{i:03d}`（按 `assembled["chapters"]` 顺序，i 从 0 起），锚点写作
-  `<a id="ch-000"></a>`，紧邻其后的章标题行。
+  `<a id="ch-000"></a>`，与紧随其后的章标题行之间**必须隔一个空行**
+  （rules_version 9 起；否则 CommonMark type-7 HTML 块会把标题行吞成 HTML 文本）。
+  小节锚点同理：`<a id="ch-NNN-MMM"></a>` 空一行后再接小节标题。
 - 章内小节 ID：`ch-{i:03d}-{j:03d}`（j 从 1 起，按出现顺序）。同名小节不去重，各得唯一 ID。
 - 标题层级：`#`/`##`/`###` 由结构层 `level` 映射；前言/整本一章用 `##`。
   正文里被识别为「正文句/页码噪声/目录头」的行保持原样，不加锚点、不进目录。

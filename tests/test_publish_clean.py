@@ -188,7 +188,7 @@ class TestStructuredToc:
         assert out.startswith("---\n")
         head = out.split("---\n", 2)
         assert 'title: "内科学"' in out
-        assert 'author: ""' in out          # 缺失写空串，不写 null
+        assert "author:" not in out         # 空串字段省略该行（不写 ""、不写 null）
         assert "pages: 407" in out          # 数字裸写
         assert "## 目录" in out
         assert out.index("<!-- toc:begin -->") < out.index("<!-- toc:end -->")
@@ -204,7 +204,15 @@ class TestStructuredToc:
                            front_matter=fm)
         block = out.split("---\n", 2)[1]
         loaded = yaml.safe_load(block)
-        assert loaded == fm
+        assert loaded == {k: v for k, v in fm.items() if v != ""}
+        assert "author" not in loaded and "isbn" not in loaded
+
+    def test_anchors_separated_from_headings_by_blank_line(self):
+        # CommonMark type-7 HTML 块：锚点与标题之间没有空行会把标题吞成 HTML 文本
+        out = self._render([{"title": "第一章", "md": "### 第一节 概述\n\nA",
+                             "level": 1}])
+        assert '<a id="ch-000"></a>\n\n# 第一章' in out
+        assert '<a id="ch-000-001"></a>\n\n### 第一节 概述' in out
 
 
 

@@ -101,7 +101,9 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 #    epubcheck 报 RSC-005（坑点 86 补）——存量 EPUB 需重出，不 +1 会一直「已跳过」（2026-12-01）
 # 8: MD 清洗范式改口径——R14 圈码回退（[^N] → ①）、R15 页眉页脚、R16 超长行、
 #    目录条目上限 500（2026-12-10）。旧成品里仍是字面 [^1] 与 5 万字符长行。
-OUTPUT_RULES_VERSION = 8
+# 9: 锚点后补空行（否则 CommonMark 把标题吞进 HTML 块）+ front matter 省略空串字段
+#    （空 dc:publisher 触发 EPUBCheck RSC-005）——2026-12-26，MD 转 EPUB（Pandoc）前置。
+OUTPUT_RULES_VERSION = 9
 
 
 def _open_lock_handle(path: Path):

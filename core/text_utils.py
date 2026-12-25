@@ -405,7 +405,10 @@ def anchor_chapter_sections(md: str, chapter_id: str) -> tuple[str, list[dict]]:
             continue
         slug = f"{chapter_id}-{len(sections) + 1:03d}"
         sections.append({"level": level, "title": title, "slug": slug})
+        # 锚点与标题之间必须空一行：CommonMark type-7 HTML 块会把紧邻的
+        # 标题行吞成 HTML 文本（Pandoc 下整章标题消失，2026-12-26）
         out.append(f'<a id="{slug}"></a>')
+        out.append("")
         out.append(line)
     return "\n".join(out), sections
 

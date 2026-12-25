@@ -44,9 +44,16 @@ def _yaml_scalar(value) -> str:
 
 
 def render_front_matter(fields: dict) -> str:
-    """书级元数据 → YAML front matter（字段顺序由调用方 dict 顺序决定）。"""
+    """书级元数据 → YAML front matter（字段顺序由调用方 dict 顺序决定）。
+
+    值为 None 或空字符串的字段省略该行（不写 ""、不写 null）：
+    空串喂给 Pandoc 会产出空的 <dc:publisher></dc:publisher>，
+    触发 EPUBCheck RSC-005（2026-12-26）。
+    """
     lines = ["---"]
     for key, value in fields.items():
+        if value is None or (isinstance(value, str) and value == ""):
+            continue
         lines.append(f"{key}: {_yaml_scalar(value)}")
     lines.append("---")
     return "\n".join(lines)
@@ -118,7 +125,7 @@ def render_markdown(chapters: list[dict], book_title: str = "",
         front = bool(ch.get("front_matter")) or level == 0
         marker = _heading_marker(level, front)
         marker_level = len(marker)
-        block = f'<a id="{cid}"></a>\n{marker} {title}\n\n{md}'.strip()
+        block = f'<a id="{cid}"></a>\n\n{marker} {title}\n\n{md}'.strip()
         if block.strip():
             parts.append(block)
         depth = max(0, level - min_level) if not front else 0
@@ -131,7 +138,7 @@ def render_markdown(chapters: list[dict], book_title: str = "",
     body = "\n\n".join(parts)
     if not body.strip():
         title = book_title or "正文"
-        body = f'<a id="ch-000"></a>\n## {title}\n\n'
+        body = f'<a id="ch-000"></a>\n\n## {title}\n\n'
         entries = [{"title": title, "slug": "ch-000", "depth": 0}]
 
     head: list[str] = []
