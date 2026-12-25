@@ -20,6 +20,7 @@ This directory contains guidelines for batch_ocr backend development. These file
 | [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | Filled |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels, secrets | Filled |
 | [Runtime Regression Contracts](./runtime-regression-contracts.md) | Current CLI/Tkinter PDF fallback, output ownership, completion checks, shared worker state and cold startup | Verified 2026-12-01 |
+| [OCR Engine Onboarding Spec](./ocr-engine-onboarding.md) | 新增/重构 OCR 引擎的准入条件、九大强制基础规范（`BaseCloudDocumentEngine`/闸门/排队止损/账本/Session/切块/冷却/质量门）、10 处注册清单与验收矩阵 | Added 2026-12-25 |
 | [Cleanup & Deletion Policy](./cleanup-policy.md) | 「什么可以删」的三级分类与四道闸门；配套只读扫描器 `scripts/cleanup_scan.py` | Filled 2026-10-11 |
 
 ---
