@@ -2431,6 +2431,46 @@ def run_output(db, filepath, output_dir, force=False, output_name=None,
         return _run_output_target(db, filepath, force, formats, target)
 
 
+def _load_build_epub_module():
+    """按文件路径安全加载 scripts/build_epub.py（不依赖 scripts/__init__.py）。"""
+    import importlib.util
+    mod_name = "build_epub"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    script_path = Path(__file__).resolve().parent / "scripts" / "build_epub.py"
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载 EPUB 转换器：{script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _build_epub_sidecar(md_path: Path, epub_path: Path, filename: str, db, fid: int,
+                        *, force: bool = False) -> str | None:
+    """可选后置派生：将 MD 转为 EPUB3；失败只记 WARNING，不阻断 MD/TXT 主交付。"""
+    md_path = Path(md_path)
+    epub_path = Path(epub_path)
+    if not md_path.is_file():
+        logger.warning("%s: EPUB 派生跳过，找不到 MD: %s", filename, md_path)
+        db.add_log(fid, "WARNING", f"EPUB 派生跳过：找不到 MD {md_path}")
+        return None
+    try:
+        be = _load_build_epub_module()
+        if not force and be._is_uptodate(md_path, epub_path, css_path=be.DEFAULT_CSS):
+            db.add_log(fid, "INFO", f"EPUB 跳过（最新）: {epub_path.name}")
+            return str(epub_path)
+        be.build_epub(md_path, epub_path)
+        _status(file=filename, stage="文档生成", step="EPUB", conf="100%")
+        db.add_log(fid, "INFO", f"EPUB 派生完成: {epub_path.name}")
+        return str(epub_path)
+    except Exception as e:
+        logger.warning("%s: EPUB 派生失败（不影响 MD/TXT 交付）: %s", filename, e)
+        db.add_log(fid, "WARNING", f"EPUB 派生失败（不影响 MD/TXT 交付）: {e}")
+        return None
+
+
 def _run_output_target(db, filepath, force, formats, target):
     """Generate and cache only artifacts owned by this source."""
     filename = Path(filepath).stem
@@ -2438,8 +2478,16 @@ def _run_output_target(db, filepath, force, formats, target):
     fid = fr["id"]
     dps = db.get_all_pages(fid)
 
+    want_epub = "epub" in formats
+    core_formats = [f for f in formats if f in ("md", "txt")]
+    if want_epub and "md" not in core_formats:
+        core_formats = ["md"] + core_formats
+    if not core_formats:
+        core_formats = ["md"]
+
     md_path = target.path("md")
     txt_path = target.path("txt")
+    epub_path = target.path("epub")
 
     # 输出前完整性校验：漏页（库里缺行）不会改变成品指纹，缓存分支也会照样
     # 跳过，所以必须放在缓存判断之前——否则缺页书永远无人发现。
@@ -2449,19 +2497,29 @@ def _run_output_target(db, filepath, force, formats, target):
               f"输出可能缺页或含「⚠️ 识别失败」标注块", flush=True)
         db.add_log(fid, "WARNING", "输出前完整性校验未通过: " + "; ".join(integ["issues"]))
 
-    # 缓存命中：所有已选格式文件都在才算跳过
-    want_md = "md" in formats
-    want_txt = "txt" in formats
+    # 缓存命中：所有核心格式（md/txt）文件都在才算跳过；epub 单独做派生增量判断
+    want_md = "md" in core_formats
+    want_txt = "txt" in core_formats
     all_cached = (
         db.is_stage_done(fid, "output") and not force
-        and target.cached(dps, formats)
+        and target.cached(dps, core_formats)
     )
     if all_cached:
-        db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(formats)}")
+        db.add_log(fid, "INFO", f"文档生成跳过（缓存）: {','.join(core_formats)}")
         _status(file=filename, stage="文档生成", step="缓存", conf="100%")
-        return fid, {"md": str(md_path) if want_md else None,
-                     "txt": str(txt_path) if want_txt else None,
-                     "generated": [], "status": "skipped"}
+        res = {"md": str(md_path) if want_md else None,
+               "txt": str(txt_path) if want_txt else None,
+               "generated": [], "status": "skipped"}
+        if want_epub:
+            before_mtime = epub_path.stat().st_mtime if epub_path.is_file() else None
+            epub_res = _build_epub_sidecar(md_path, epub_path, filename, db, fid,
+                                           force=force)
+            after_mtime = epub_path.stat().st_mtime if epub_path.is_file() else None
+            res["epub"] = epub_res
+            if epub_res and after_mtime is not None and after_mtime != before_mtime:
+                res["generated"] = [epub_res]
+                res.pop("status", None)
+        return fid, res
 
     db.add_log(fid, "INFO", f"文档生成: {filepath} (formats={','.join(formats)})")
     _status(file=filename, stage="文档生成", step="开始")
@@ -2469,6 +2527,7 @@ def _run_output_target(db, filepath, force, formats, target):
     generated = []
     md_result = None
     txt_result = None
+    epub_result = None
     failed = []
 
     # v2 生成管线：一次跑六阶段，md/txt 共享同一份切章结果
@@ -2486,7 +2545,7 @@ def _run_output_target(db, filepath, force, formats, target):
         opts = GenerateOptions(file_path=str(filepath),
                                generation_budget_sec=budget_sec,
                                layer_cooldown_sec=cooldown_sec)
-        v2 = target.generate(dps, formats, opts, _v2_progress_cb(filename))
+        v2 = target.generate(dps, core_formats, opts, _v2_progress_cb(filename))
         report = v2.get("report") or {}
         # 假成品防线：所有页空白/被排除时 assemble 无章可交，render 兜底只剩
         # 书名标题行——这种空壳不是成品，写出+标 done = 空 md 假 done
@@ -2528,12 +2587,19 @@ def _run_output_target(db, filepath, force, formats, target):
                      "error": "; ".join(failed) or "无输出"}
 
     db.mark_stage(fid, "output", "done")
+    if want_epub and md_result:
+        epub_result = _build_epub_sidecar(Path(md_result), epub_path, filename,
+                                          db, fid, force=force)
+        if epub_result:
+            generated.append(epub_result)
     db.add_log(fid, "INFO", f"文档生成完成: {', '.join(Path(g).name for g in generated)}")
     # 完结复核：只读页文本 + 原 PDF，写一份报告；不改页、不阻断返回。
     _submit_page_review(filename, filepath, dps, target.stem, target.root,
                         force=force)
-    return fid, {"md": md_result, "txt": txt_result,
-                 "generated": generated}
+    res = {"md": md_result, "txt": txt_result, "generated": generated}
+    if want_epub:
+        res["epub"] = epub_result
+    return fid, res
 
 
 # ═══════════════════════════════════════════════════════════
@@ -4100,12 +4166,12 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
 
 
 def _parse_formats(s: str) -> list[str]:
-    """校验 --formats：md/txt 的任意顺序子集，返回 list。"""
+    """校验 --formats：md/txt/epub 的任意顺序子集，返回 list。"""
     parts = [x.strip() for x in s.split(",") if x.strip()]
-    bad = [x for x in parts if x not in ("md", "txt")]
+    bad = [x for x in parts if x not in ("md", "txt", "epub")]
     if bad:
         raise argparse.ArgumentTypeError(
-            f"未知输出格式: {', '.join(bad)}（可用 md/txt）")
+            f"未知输出格式: {', '.join(bad)}（可用 md/txt/epub）")
     return parts or ["md"]
 
 
@@ -4156,7 +4222,7 @@ def main():
     p.add_argument("--json", action="store_true",
                    help="配合 --list-batches 以 JSON 输出，便于 GUI 画进度")
     p.add_argument("--formats", default="md", type=_parse_formats,
-                   help="输出格式: md/txt 任意组合，逗号分隔（默认 md）")
+                   help="输出格式: md/txt/epub 任意组合，逗号分隔（默认 md）")
     p.add_argument("--stages", default="recognize,output",
                    help="环节: recognize,output")
     p.add_argument("--repair-blank", action="store_true",
@@ -4556,7 +4622,7 @@ def main():
     # 解析输出格式：_parse_formats 已校验并返回 list
     out_formats = args.formats or ["md"]
 
-    fmt_labels = {"md": "Markdown", "txt": "TXT"}
+    fmt_labels = {"md": "Markdown", "txt": "TXT", "epub": "EPUB"}
     _safe_print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
     _safe_print(f"    目录: {os.path.abspath(args.output)}/")
     _safe_print(f"    环节: {' → '.join(stages)}")

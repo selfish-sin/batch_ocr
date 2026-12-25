@@ -1469,6 +1469,7 @@ class BatchOCRGUI:
         self.cloud_inflight_var = tk.IntVar(value=2)  # 同一账号在飞任务数（1=严格一收一出）
         self.out_md_var = tk.BooleanVar(value=True)
         self.out_txt_var = tk.BooleanVar(value=True)
+        self.out_epub_var = tk.BooleanVar(value=False)
 
         self.running = False
         self.process = None
@@ -2199,13 +2200,14 @@ class BatchOCRGUI:
         self._caption(body, "产出格式", "download").pack(anchor="w", pady=(0, 2))
         _fmt = tk.Frame(body, bg=T.SURFACE)
         _fmt.pack(fill="both", expand=True)
-        for _c in (0, 1):
+        for _c in (0, 1, 2):
             _fmt.columnconfigure(_c, weight=1, uniform="fmt")
         self._fmt_checks = []
         for _i, (_text, _var, _cmd) in enumerate((
                 ("Markdown", self.out_md_var, None),
-                ("TXT", self.out_txt_var, None))):
-            _r, _c = divmod(_i, 2)
+                ("TXT", self.out_txt_var, None),
+                ("EPUB", self.out_epub_var, None))):
+            _r, _c = divmod(_i, 3)
             _fmt.rowconfigure(_r, weight=1)
             _cb = tk.Checkbutton(
                 _fmt, text=_text, variable=_var, anchor="w",
@@ -3682,6 +3684,8 @@ class BatchOCRGUI:
                 formats.append("md")
             if self.out_txt_var.get():
                 formats.append("txt")
+            if self.out_epub_var.get():
+                formats.append("epub")
             if not formats:
                 formats = ["md"]
         return stages, formats
@@ -4737,6 +4741,8 @@ class BatchOCRGUI:
                 formats.append("md")
             if self.out_txt_var.get():
                 formats.append("txt")
+            if self.out_epub_var.get():
+                formats.append("epub")
             # 环节开着但一种格式都没勾：保 Markdown，避免零产出
             if not formats:
                 formats = ["md"]

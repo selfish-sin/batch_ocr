@@ -644,5 +644,82 @@ class TestBuildEpubIntegration(unittest.TestCase):
             self.assertEqual(code, 1)
 
 
+class TestMainEpubHook(unittest.TestCase):
+    def test_parse_formats_accepts_epub_and_rejects_unknown(self):
+        import argparse
+        import main as main_mod
+
+        self.assertEqual(main_mod._parse_formats("md,txt,epub"), ["md", "txt", "epub"])
+        self.assertEqual(main_mod._parse_formats("epub"), ["epub"])
+        with self.assertRaises(argparse.ArgumentTypeError):
+            main_mod._parse_formats("md,pdf")
+
+    def test_build_epub_sidecar_success_skip_and_failure(self):
+        import main as main_mod
+
+        db = mock.Mock()
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "book.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            ep = Path(td) / "book.epub"
+
+            with mock.patch.object(be, "_is_uptodate", return_value=False), \
+                    mock.patch.object(be, "build_epub") as m_build:
+                res = main_mod._build_epub_sidecar(md, ep, "book", db, 1)
+                self.assertEqual(res, str(ep))
+                m_build.assert_called_once_with(md, ep)
+
+            with mock.patch.object(be, "_is_uptodate", return_value=True), \
+                    mock.patch.object(be, "build_epub") as m_build:
+                res = main_mod._build_epub_sidecar(md, ep, "book", db, 1)
+                self.assertEqual(res, str(ep))
+                m_build.assert_not_called()
+
+            with mock.patch.object(be, "_is_uptodate", return_value=False), \
+                    mock.patch.object(be, "build_epub", side_effect=be.EpubBuildError("boom")):
+                res = main_mod._build_epub_sidecar(md, ep, "book", db, 1)
+                self.assertIsNone(res)
+                self.assertTrue(
+                    any(c.args[1] == "WARNING" and "EPUB 派生失败" in c.args[2]
+                        for c in db.add_log.call_args_list)
+                )
+
+    def test_run_output_target_epub_failure_does_not_block_md(self):
+        import main as main_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            md_path = Path(td) / "book.md"
+            md_path.write_text(SAMPLE_MD, encoding="utf-8")
+            epub_path = Path(td) / "book.epub"
+
+            db = mock.Mock()
+            db.add_file.return_value = {"id": 42, "total_pages": 1}
+            db.get_all_pages.return_value = [{"page_num": 1, "ocr_status": "done", "ocr_text": "正文"}]
+            db.is_stage_done.return_value = False
+
+            target = mock.Mock()
+            target.stem = "book"
+            target.root = Path(td)
+            target.path.side_effect = lambda fmt: {"md": md_path, "txt": Path(td) / "book.txt", "epub": epub_path}[fmt]
+            target.cached.return_value = False
+            target.generate.return_value = {
+                "report": {"chapters": [{"title": "c"}], "structure_mode": "llm",
+                           "conservation": {"ratio": 1.0}, "quality": {"overall": "pass"}},
+                "failed_formats": {},
+            }
+
+            with mock.patch.object(main_mod, "_page_integrity", return_value={"ok": True, "issues": []}), \
+                    mock.patch.object(main_mod, "_submit_page_review"), \
+                    mock.patch.object(main_mod, "_build_epub_sidecar", return_value=None) as m_sidecar:
+                fid, res = main_mod._run_output_target(db, str(md_path), False, ["md", "epub"], target)
+
+            self.assertEqual(fid, 42)
+            self.assertEqual(res["md"], str(md_path))
+            self.assertIsNone(res["epub"])
+            self.assertEqual(res["generated"], [str(md_path)])
+            m_sidecar.assert_called_once()
+            db.mark_stage.assert_called_once_with(42, "output", "done")
+
+
 if __name__ == "__main__":
     unittest.main()
