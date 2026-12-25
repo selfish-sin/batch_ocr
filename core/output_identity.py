@@ -103,7 +103,8 @@ def migrate_legacy_layout(output_dir: str | Path) -> int:
 #    目录条目上限 500（2026-12-10）。旧成品里仍是字面 [^1] 与 5 万字符长行。
 # 9: 锚点后补空行（否则 CommonMark 把标题吞进 HTML 块）+ front matter 省略空串字段
 #    （空 dc:publisher 触发 EPUBCheck RSC-005）——2026-12-26，MD 转 EPUB（Pandoc）前置。
-OUTPUT_RULES_VERSION = 9
+# 10: 清洗层前移 OCR 垃圾清理（$\underset{\cdot}$、$\n$、带过期签名的云端临时图链接）
+OUTPUT_RULES_VERSION = 10
 
 
 def _open_lock_handle(path: Path):

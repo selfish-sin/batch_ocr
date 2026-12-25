@@ -357,3 +357,33 @@ class TestReflowLongParagraphs:
     def test_idempotent(self):
         once = clean_publish_markdown(self._long_line())
         assert clean_publish_markdown(once) == once
+
+
+class TestUpstreamOcrGarbageCleanup:
+    """RULES_VERSION 10：前移 $\\underset{\\cdot}$、$\\n$、过期签名远程图清理。"""
+
+    def test_underset_dot_and_lone_newline_math_removed(self):
+        src = "神$\\underset{\\cdot}${化}之境，孤立$\\underset{\\cdot}$符号，甲$\\n$乙。"
+        out = clean_publish_markdown(src)
+        assert "神化之境" in out
+        assert "underset" not in out
+        assert "$\\n$" not in out
+        assert "甲乙。" in out
+        assert clean_publish_markdown(out) == out
+
+    def test_expired_signed_remote_images_removed_preserving_alt(self):
+        # _hold_own_image_refs 原本会连 alt 一起删掉所有非自有 markdown 图片；
+        # 前置签名图清理可保留 alt 文字并收口跨行折断的云端临时图链接。
+        src = (
+            "图1 ![](http://oss.example.com/a.jpg?OSSAccessKeyId=AK&Expires=1&Signature=S)\n\n"
+            "图2 ![说明文字](https://s3.example.com/b.png?X-Amz-Signature=ABC)\n\n"
+            "图3 ![](http://oss.example.com/c.jpg?\n\nOSSAccessKeyId=AK&Expires=2&Signature=S)\n\n"
+            "图4 ![普通外链](https://example.com/diagram.png)\n"
+        )
+        out = clean_publish_markdown(src)
+        assert "OSSAccessKeyId" not in out
+        assert "X-Amz-Signature" not in out
+        assert "图2 说明文字" in out
+        # 非自有图片由既有 _hold_own_image_refs 统一清理（不留死链）
+        assert "https://example.com/diagram.png" not in out
+        assert clean_publish_markdown(out) == out

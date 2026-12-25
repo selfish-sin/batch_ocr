@@ -732,6 +732,12 @@ _SOURCE_LINK_RE = re.compile(
 # （OCR 残留的 ![](images/xxx.jpg) 指向不存在的本地资源，epubcheck RSC-007 实测）
 _IMG_PLACEHOLDER_RE = re.compile(r"!\[\]\(page=[^\)]*\)")
 _ANY_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(([^)]*)\)")
+_SIGNED_REMOTE_IMG_RE = re.compile(
+    r"!\[([^\]\n]*)\]\((https?://[^\s)]*(?:OSSAccessKeyId=|X-Amz-Signature=)[^\s)]*)\)"
+)
+_BROKEN_SIGNED_REMOTE_IMG_RE = re.compile(
+    r"!\[([^\]\n]*)\]\((https?://[^\s)]+)\s+([^\s)]*(?:OSSAccessKeyId=|X-Amz-Signature=)[^\s)]*)\)"
+)
 # R3.5b 云端引擎（MinerU）的图片是**裸路径** `images/<hash>.jpg`，不是 markdown
 # 图片语法，上面两条清不掉 → 原样进正文就是一串乱码 hash（2026-10-10 中内科学实测）
 #
@@ -869,6 +875,11 @@ _TOC_DOTS_ONLY_LINE_RE = re.compile(
 # 上标 $^{\textcircled{1}}$。核心 \textcircled{N} 一致，外围 $...$ 与可选 ^{} / 空格放宽。
 # 落定由 R14 负责：没有定义行的 [^N] 会回退成 ①（绝大多数书属此列）。
 _LATEX_CIRCLED_RE = re.compile(r"\$\s*\^?\{?\\textcircled\{(\d+)\}\}?\s*\$")
+_OCR_UNDERSCORE_DOT_CHAR_RE = re.compile(
+    r"\$\s*\\underset\{\\cdot\}\s*\$\s*\{([^{}\n]{1,4})\}"
+)
+_OCR_UNDERSCORE_DOT_RE = re.compile(r"\$\s*\\underset\{\\cdot\}\s*\$")
+_OCR_LONE_NEWLINE_MATH_RE = re.compile(r"(?<!\$)\$\s*\\n\s*\$(?!\$)")
 # R7 接页标记
 _PAGE_CONT_RE = re.compile(r"【接上页】|【接下页】")
 # R8 孤立页码行（纯数字 / 「— 057 —」 这类）
@@ -1451,6 +1462,10 @@ def clean_publish_markdown(md: str) -> str:
     # R6 圈号 → 脚注引用。**提前到公式保护之前**：`$\textcircled{2}$` 也要转成
     # `[^2]`，一旦公式被占位符隔离就再也看不见了。
     s = _LATEX_CIRCLED_RE.sub(r"[^\1]", s)
+    # 前移 OCR 垃圾公式清理（幂等、早于公式定界/隔离）：着重号碎裂与孤立 $\n$ 占位
+    s = _OCR_UNDERSCORE_DOT_CHAR_RE.sub(r"\1", s)
+    s = _OCR_UNDERSCORE_DOT_RE.sub("", s)
+    s = _OCR_LONE_NEWLINE_MATH_RE.sub("", s)
 
     # 公式定界 + 整段保护（2026-11-29）。必须早于 R3/R4/R12：
     #   · R4 去标签会把 `$a<b$ 与 $c>d$` 的 `<b$ 与 $c>` 当 HTML 标签吃掉；
@@ -1466,6 +1481,9 @@ def clean_publish_markdown(md: str) -> str:
     # R3 图片死链占位符 + markdown 图片引用（**自有引用先摘出**，见 _hold_own_image_refs：
     # 自有的 images/<sha256>.<ext> 是要交付的图片，其余 markdown 图一律当死链删）
     s = _IMG_PLACEHOLDER_RE.sub("", s)
+    # 清理带过期签名的云端临时图链接（含跨行折断 URL），不误伤普通外链图
+    s = _BROKEN_SIGNED_REMOTE_IMG_RE.sub(lambda m: m.group(1).strip(), s)
+    s = _SIGNED_REMOTE_IMG_RE.sub(lambda m: m.group(1).strip(), s)
     s, _held_images = _hold_own_image_refs(s)
     # R3.5b/c 云端引擎的裸图片路径与表格占位标记（存量数据也要清，
     # 否则「从缓存重输出」出来的书里仍是一串乱码 hash）
