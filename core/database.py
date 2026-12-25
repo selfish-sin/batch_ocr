@@ -31,11 +31,14 @@ class Database:
         self.conn = sqlite3.connect(db_path, check_same_thread=False,
                                      isolation_level=None, cached_statements=0)
         self.conn.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        # RLock：允许 _query_one/_query_all/_exec_write 在持锁期间调用 _exec，
+        # 既保证 execute + fetch + close 全程原子无跨线程游标竞态，又保持 _exec
+        # 作为单点执行钩子兼容既有调用与测试桩。
+        self._lock = threading.RLock()
         # PRAGMA 的游标必须关掉：留着会把连接钉在建库时的 WAL 快照上，
         # 之后本连接读不到任何后来提交的租约/job（脏读般的假「不存在」）。
-        self._exec("PRAGMA journal_mode=WAL").close()
-        self._exec("PRAGMA busy_timeout=5000").close()
+        self._exec_write("PRAGMA journal_mode=WAL")
+        self._exec_write("PRAGMA busy_timeout=5000")
         self._create_tables()
         # 迁移在 __init__ 跑一次：先补列，再按补齐后的列建索引
         # （索引写在 executescript 里会因老库缺列当场炸，迁移都没机会跑）
@@ -43,12 +46,40 @@ class Database:
         self._create_optional_indexes()
 
     def _exec(self, sql, params=None):
-        """线程安全的写操作（Lock + execute，autocommit 自动提交）"""
+        """线程安全的 SQL 执行入口（Lock + execute，autocommit 自动提交）。"""
         with self._lock:
             if params is not None:
                 return self.conn.execute(sql, params)
             else:
                 return self.conn.execute(sql)
+
+    def _query_one(self, sql, params=None):
+        """线程安全单行查询：execute + fetchone + close 全程在同一锁内完成。"""
+        with self._lock:
+            cur = self._exec(sql, params)
+            try:
+                return cur.fetchone()
+            finally:
+                cur.close()
+
+    def _query_all(self, sql, params=None):
+        """线程安全多行查询：execute + fetchall + close 全程在同一锁内完成。"""
+        with self._lock:
+            cur = self._exec(sql, params)
+            try:
+                return cur.fetchall()
+            finally:
+                cur.close()
+
+    def _exec_write(self, sql, params=None) -> int:
+        """线程安全写操作：execute + 取 rowcount + close 全程在同一锁内完成。"""
+        with self._lock:
+            cur = self._exec(sql, params)
+            try:
+                rc = getattr(cur, "rowcount", 0)
+                return rc if isinstance(rc, int) and rc > 0 else 0
+            finally:
+                cur.close()
 
     def _create_tables(self):
         """建表（如果不存在）"""
@@ -277,13 +308,13 @@ class Database:
 
         for table, columns in migrations.items():
             existing = {
-                row[1] for row in self._exec(f"PRAGMA table_info({table})").fetchall()
+                row[1] for row in self._query_all(f"PRAGMA table_info({table})")
             }
             if not existing:
                 continue  # 表不存在（老库缺表）→ 不 ALTER，等 CREATE TABLE 建全
             for column, col_type in columns.items():
                 if column not in existing:
-                    self._exec(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+                    self._exec_write(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
     def _create_optional_indexes(self):
         """按「列确实存在」补建索引。
@@ -298,14 +329,14 @@ class Database:
         }
         for table, specs in wanted.items():
             existing = {
-                row[1] for row in self._exec(f"PRAGMA table_info({table})").fetchall()
+                row[1] for row in self._query_all(f"PRAGMA table_info({table})")
             }
             for index_name, column in specs:
                 if column not in existing:
                     continue
-                self._exec(
+                self._exec_write(
                     f"CREATE INDEX IF NOT EXISTS {index_name} ON {table}({column})"
-                ).close()
+                )
 
     # ===== 环节状态管理 =====
 
@@ -341,9 +372,9 @@ class Database:
 
     def get_stage(self, file_id):
         """获取文件所有环节状态，返回 dict"""
-        row = self._exec(
+        row = self._query_one(
             "SELECT stage_status FROM files WHERE id=?", (file_id,)
-        ).fetchone()
+        )
         if row and row[0]:
             try:
                 return json.loads(row[0])
@@ -360,9 +391,9 @@ class Database:
         获取需要进行某个环节的文件。
         条件：文件状态为 done（文本识别已完成），且 stage_status 中该环节未完成。
         """
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM files WHERE status='done' ORDER BY id"
-        ).fetchall()
+        )
         result = []
         for r in rows:
             d = dict(r)
@@ -391,7 +422,7 @@ class Database:
         last_exc = None
         for attempt in range(1, 4):
             try:
-                self._exec(
+                self._exec_write(
                     "INSERT OR IGNORE INTO files (path, filename, total_pages) VALUES (?, ?, ?)",
                     (path, filename, total_pages)
                 )
@@ -421,16 +452,16 @@ class Database:
 
     def get_file_by_path(self, path):
         """根据路径获取文件记录"""
-        row = self._exec(
+        row = self._query_one(
             "SELECT * FROM files WHERE path = ?", (path,)
-        ).fetchone()
+        )
         return dict(row) if row else None
 
     def get_pending_files(self):
         """获取所有待处理文件"""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM files WHERE status IN ('pending', 'processing') ORDER BY id"
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def list_done_files(self):
@@ -440,14 +471,14 @@ class Database:
                   updated_at / stage_status
         按 updated_at 倒序，最近处理的在前。
         """
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM files WHERE status='done' ORDER BY updated_at DESC, id DESC"
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def get_file_by_id(self, file_id):
         """按 id 获取文件记录（重输出功能用）"""
-        row = self._exec("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+        row = self._query_one("SELECT * FROM files WHERE id=?", (file_id,))
         return dict(row) if row else None
 
     def find_done_same_name(self, filename, exclude_path=None):
@@ -464,7 +495,7 @@ class Database:
             sql += " AND path<>?"
             params.append(exclude_path)
         sql += " ORDER BY updated_at DESC"
-        rows = self._exec(sql, tuple(params)).fetchall()
+        rows = self._query_all(sql, tuple(params))
         return [dict(r) for r in rows]
 
 
@@ -472,7 +503,7 @@ class Database:
 
     def set_file_batch(self, file_id, batch_id):
         """给一条文件记录打批次标识（--batch-id）。"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET batch_id=?, updated_at=? WHERE id=?",
             (batch_id, datetime.now().isoformat(), int(file_id))
         )
@@ -482,16 +513,16 @@ class Database:
     def set_file_engine(self, file_id, card_id):
         """记录该文件选择的 OCR 卡片；空值写 NULL（回退批次默认）。"""
         value = (card_id or "").strip() or None
-        self._exec(
+        self._exec_write(
             "UPDATE files SET ocr_card=?, updated_at=? WHERE id=?",
             (value, datetime.now().isoformat(), int(file_id))
         )
 
     def get_file_engine(self, file_id) -> str | None:
         """读取该文件选择的 OCR 卡片；未选择/老记录返回 None。"""
-        row = self._exec(
+        row = self._query_one(
             "SELECT ocr_card FROM files WHERE id=?", (int(file_id),)
-        ).fetchone()
+        )
         if not row:
             return None
         value = (row[0] or "").strip()
@@ -503,7 +534,7 @@ class Database:
         以 processed_pages / total_pages 作为进度口径，与 GUI 任务清单一致；
         计数为 0 的批次（只有历史 NULL 行）也会出现，方便用户辨认旧数据。
         """
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT COALESCE(batch_id,'') AS batch_id, "
             " COUNT(*) AS files, "
             " SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_files, "
@@ -514,12 +545,12 @@ class Database:
             " MAX(updated_at) AS updated_at "
             "FROM files GROUP BY COALESCE(batch_id,'') "
             "ORDER BY updated_at DESC"
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def get_batch_summary(self, batch_id):
         """单个批次的进度摘要；不存在时返回零值结构而不是 None。"""
-        row = self._exec(
+        row = self._query_one(
             "SELECT COALESCE(batch_id,'') AS batch_id, "
             " COUNT(*) AS files, "
             " SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_files, "
@@ -530,7 +561,7 @@ class Database:
             " MAX(updated_at) AS updated_at "
             "FROM files WHERE COALESCE(batch_id,'')=?",
             (batch_id or "",)
-        ).fetchone()
+        )
         summary = dict(row) if row else {}
         summary["batch_id"] = batch_id or ""
         for key in ("files", "done_files", "error_files", "pending_files",
@@ -540,35 +571,35 @@ class Database:
 
     def update_file_status(self, file_id, status, error_msg=None):
         """更新文件状态"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET status=?, error_msg=?, updated_at=? WHERE id=?",
             (status, error_msg, datetime.now().isoformat(), file_id)
         )
 
     def update_file_pages(self, file_id, total_pages):
         """更新文件总页数"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET total_pages=? WHERE id=?",
             (total_pages, file_id)
         )
 
     def increment_processed(self, file_id):
         """处理页数+1"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET processed_pages = processed_pages + 1, updated_at=? WHERE id=?",
             (datetime.now().isoformat(), file_id)
         )
 
     def reset_processed(self, file_id):
         """重置已处理页数（新流程开始前归零）"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET processed_pages = 0, updated_at=? WHERE id=?",
             (datetime.now().isoformat(), file_id)
         )
 
     def set_processed_pages(self, file_id, count):
         """断点续跑时把已处理页数设为已完成页数，避免进度被清零。"""
-        self._exec(
+        self._exec_write(
             "UPDATE files SET processed_pages=?, updated_at=? WHERE id=?",
             (int(count or 0), datetime.now().isoformat(), file_id)
         )
@@ -606,33 +637,33 @@ class Database:
         """
         cutoff = (datetime.now() - timedelta(seconds=max_age_sec)).isoformat()
         now = datetime.now().isoformat()
-        files_fixed = self._exec(
+        files_fixed = self._exec_write(
             "UPDATE files SET status='pending', updated_at=? "
             "WHERE status='processing' AND datetime(updated_at) < datetime(?)",
             (now, cutoff)
-        ).rowcount
-        runs_fixed = self._exec(
+        )
+        runs_fixed = self._exec_write(
             "UPDATE usage_runs SET status='interrupted', finished_at=? "
             "WHERE finished_at IS NULL AND datetime(started_at) < datetime(?)",
             (now, cutoff)
-        ).rowcount
-        pending_fixed = self._exec(
+        )
+        pending_fixed = self._exec_write(
             "UPDATE files SET status='error', updated_at=?, "
             "error_msg='interrupted: 批次中断，识别未完成（重跑会从已完成页续跑）' "
             "WHERE status='pending' AND datetime(updated_at) < datetime(?)",
             (now, cutoff)
-        ).rowcount
+        )
         # 计数收口对全库做（不按 updated_at 过滤）：批次启动时刻没有任何
         # 本书在跑，done 页数就是此刻的真值；正在排队的书计数会在识别
         # 过程中正常递增，不受影响。
-        counters_fixed = self._exec(
+        counters_fixed = self._exec_write(
             "UPDATE files SET processed_pages=("
             " SELECT COUNT(*) FROM pages"
             "  WHERE pages.file_id = files.id AND pages.ocr_status = 'done')"
             " WHERE processed_pages <> ("
             " SELECT COUNT(*) FROM pages"
             "  WHERE pages.file_id = files.id AND pages.ocr_status = 'done')"
-        ).rowcount
+        )
         if files_fixed or runs_fixed or pending_fixed or counters_fixed:
             logger.warning(
                 "收口陈旧状态：%d 个卡在 processing 的文件已复位为 pending，"
@@ -657,7 +688,7 @@ class Database:
             raise ValueError(
                 f"add_page 拒绝无效 file_id={file_id!r}（page_num={page_num!r}）")
         try:
-            self._exec(
+            self._exec_write(
                 "INSERT OR IGNORE INTO pages (file_id, page_num) VALUES (?, ?)",
                 (file_id, page_num)
             )
@@ -668,15 +699,15 @@ class Database:
 
     def orphan_page_count(self):
         """pages 表里 file_id 为空的孤儿页数量（只读，0 页门禁诊断用）。"""
-        row = self._exec("SELECT COUNT(*) FROM pages WHERE file_id IS NULL").fetchone()
+        row = self._query_one("SELECT COUNT(*) FROM pages WHERE file_id IS NULL")
         return int(row[0]) if row else 0
 
     def get_pending_pages(self, file_id):
         """获取某文件的待处理页面"""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM pages WHERE file_id=? AND ocr_status IN ('pending', 'error') ORDER BY page_num",
             (file_id,)
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     # 字段未传入时保留旧值，避免多路写入互相抹掉（竞态/脏链）
@@ -723,21 +754,21 @@ class Database:
 
         params.extend([file_id, page_num])
         sql = f"UPDATE pages SET {', '.join(sets)} WHERE file_id=? AND page_num=?"
-        self._exec(sql, tuple(params))
+        self._exec_write(sql, tuple(params))
 
     def increment_page_retry(self, file_id, page_num):
         """页面重试次数+1"""
-        self._exec(
+        self._exec_write(
             "UPDATE pages SET retry_count = retry_count + 1 WHERE file_id=? AND page_num=?",
             (file_id, page_num)
         )
 
     def get_page(self, file_id, page_num):
         """获取单页信息"""
-        row = self._exec(
+        row = self._query_one(
             "SELECT * FROM pages WHERE file_id=? AND page_num=?",
             (file_id, page_num)
-        ).fetchone()
+        )
         return dict(row) if row else None
 
     def update_page_ai(self, file_id, page_num, proofread_text=None,
@@ -747,20 +778,20 @@ class Database:
 
     def get_done_pages(self, file_id):
         """获取某文件所有已完成OCR的页面"""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM pages WHERE file_id=? AND ocr_status='done' ORDER BY page_num",
             (file_id,)
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     # ===== v4.2.2 资源记账 =====
 
     def get_all_pages(self, file_id):
         """Return all pages, including failed pages, in page order."""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM pages WHERE file_id=? ORDER BY page_num",
             (file_id,)
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def start_run(self, run_id, cli_args=None, stages=None, file_count=0):
@@ -770,7 +801,7 @@ class Database:
             if isinstance(v, str): return v
             try: return json.dumps(v, ensure_ascii=False)
             except Exception: return repr(v)
-        self._exec(
+        self._exec_write(
             "INSERT INTO usage_runs (run_id, started_at, cli_args, stages, file_count, status) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (run_id, datetime.now().isoformat(),
@@ -780,27 +811,28 @@ class Database:
 
     def update_run_pages(self, run_id, total_pages):
         """运行过程中累加总页数（每个文件识别后调用）。"""
-        self._exec(
+        self._exec_write(
             "UPDATE usage_runs SET total_pages = total_pages + ? WHERE run_id=?",
             (int(total_pages or 0), run_id)
         )
 
     def finish_run(self, run_id, status="ok"):
         """标记运行结束，写 finished_at + elapsed_sec。"""
-        row = self._exec(
-            "SELECT started_at FROM usage_runs WHERE run_id=?", (run_id,)
-        ).fetchone()
-        if not row:
-            return
-        try:
-            started = datetime.fromisoformat(row["started_at"])
-            elapsed = (datetime.now() - started).total_seconds()
-        except Exception:
-            elapsed = 0.0
-        self._exec(
-            "UPDATE usage_runs SET finished_at=?, elapsed_sec=?, status=? WHERE run_id=?",
-            (datetime.now().isoformat(), float(elapsed), status, run_id)
-        )
+        with self._lock:
+            row = self._query_one(
+                "SELECT started_at FROM usage_runs WHERE run_id=?", (run_id,)
+            )
+            if not row:
+                return
+            try:
+                started = datetime.fromisoformat(row["started_at"])
+                elapsed = (datetime.now() - started).total_seconds()
+            except Exception:
+                elapsed = 0.0
+            self._exec_write(
+                "UPDATE usage_runs SET finished_at=?, elapsed_sec=?, status=? WHERE run_id=?",
+                (datetime.now().isoformat(), float(elapsed), status, run_id)
+            )
 
     def add_usage_call(self, run_id, engine, elapsed_sec, *,
                        file_id=None, page_num=None, model=None, stage=None,
@@ -810,7 +842,7 @@ class Database:
         extra_json = None
         if extra is not None:
             extra_json = json.dumps(extra, ensure_ascii=False) if not isinstance(extra, str) else extra
-        self._exec(
+        self._exec_write(
             "INSERT INTO usage_calls "
             "(run_id, file_id, page_num, engine, model, stage, "
             " prompt_tokens, completion_tokens, total_tokens, "
@@ -852,38 +884,39 @@ class Database:
 
     def list_runs(self, limit=100):
         """列出最近 N 次运行（不带明细，明细用 get_run_calls 取）。"""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM usage_runs ORDER BY started_at DESC, run_id DESC LIMIT ?",
             (int(limit),)
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def get_run_calls(self, run_id):
         """取某次运行的全部调用明细。"""
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT * FROM usage_calls WHERE run_id=? ORDER BY id ASC",
             (run_id,)
-        ).fetchall()
+        )
         return [dict(r) for r in rows]
 
     def get_run_summary(self, run_id):
         """某次运行的按引擎聚合统计。
         返回: {run_row, by_engine: [{engine, calls, total_elapsed, prompt, completion, total}, ...]}
         """
-        run = self._exec(
-            "SELECT * FROM usage_runs WHERE run_id=?", (run_id,)
-        ).fetchone()
-        if not run:
-            return None
-        rows = self._exec(
-            "SELECT engine, COUNT(*) AS calls, "
-            " COALESCE(SUM(elapsed_sec), 0) AS total_elapsed, "
-            " SUM(prompt_tokens) AS prompt, "
-            " SUM(completion_tokens) AS completion, "
-            " SUM(total_tokens) AS total "
-            "FROM usage_calls WHERE run_id=? GROUP BY engine ORDER BY calls DESC",
-            (run_id,)
-        ).fetchall()
+        with self._lock:
+            run = self._query_one(
+                "SELECT * FROM usage_runs WHERE run_id=?", (run_id,)
+            )
+            if not run:
+                return None
+            rows = self._query_all(
+                "SELECT engine, COUNT(*) AS calls, "
+                " COALESCE(SUM(elapsed_sec), 0) AS total_elapsed, "
+                " SUM(prompt_tokens) AS prompt, "
+                " SUM(completion_tokens) AS completion, "
+                " SUM(total_tokens) AS total "
+                "FROM usage_calls WHERE run_id=? GROUP BY engine ORDER BY calls DESC",
+                (run_id,)
+            )
         by_engine = []
         for r in rows:
             d = dict(r)
@@ -906,7 +939,7 @@ class Database:
         _exec 的 params=None 分支是「不绑参数」，SQL 带 ? 时 0 绑定会抛
         ProgrammingError——08-27 实测三处无参调用全部因此失败（坑点 25）。
         """
-        row = self._exec(
+        row = self._query_one(
             "SELECT COALESCE(SUM("
             "  CASE WHEN json_valid(extra)"
             "       THEN CAST(json_extract(extra,'$.batch_pages') AS INTEGER)"
@@ -915,7 +948,7 @@ class Database:
             "WHERE engine='mineru' "
             "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",
             (day,),
-        ).fetchone()
+        )
         return int(row["pages"] or 0) if row else 0
 
     def get_mineru_daily_files(self, day=None):
@@ -932,7 +965,7 @@ class Database:
         所以按 SUM(chunks) 才是真口径；老行没有该字段，回落按 1 份计
         （保守，宁多算不少算）。坏 extra 行 json_valid=0，同样回落 1。
         """
-        row = self._exec(
+        row = self._query_one(
             "SELECT COALESCE(SUM("
             " CASE WHEN json_valid(extra) AND json_extract(extra,'$.chunks') IS NOT NULL"
             "      THEN CAST(json_extract(extra,'$.chunks') AS INTEGER) ELSE 1 END"
@@ -941,7 +974,7 @@ class Database:
             "WHERE engine='mineru' "
             "AND date(created_at,'localtime')=COALESCE(?, date('now','localtime'))",
             (day,),
-        ).fetchone()
+        )
         return int(row["files"] or 0) if row else 0
 
     def get_cloud_daily_usage(self, day=None):
@@ -955,7 +988,7 @@ class Database:
         返回 {engine: {"calls": n, "chunks": n, "pages": n}}；没有记录的引擎
         不出现，调用方用 .get(engine, {}) 兜底。
         """
-        rows = self._exec(
+        rows = self._query_all(
             "SELECT engine, COUNT(*) AS calls, "
             " COALESCE(SUM(CASE WHEN json_valid(extra)"
             "   AND json_extract(extra,'$.chunks') IS NOT NULL"
@@ -967,7 +1000,7 @@ class Database:
             "WHERE date(created_at,'localtime')=COALESCE(?, date('now','localtime')) "
             "GROUP BY engine",
             (day,),
-        ).fetchall()
+        )
         out = {}
         for row in rows:
             out[row["engine"]] = {
@@ -1000,7 +1033,7 @@ class Database:
         now = datetime.now().isoformat(timespec="seconds")
         status = str(record.get("status") or "submitted")
         try:
-            self._exec(
+            self._exec_write(
                 "INSERT INTO ocr_submissions"
                 " (submission_id, file_id, engine, page_start, page_end, pages_json,"
                 "  submitted_at, status, last_polled_at, billing_units,"
@@ -1054,7 +1087,11 @@ class Database:
         if exclude_key:
             sql += " AND COALESCE(idempotency_key, '') <> ?"
             params.append(str(exclude_key))
-        rows = self.conn.execute(sql, tuple(params)).fetchall()
+        cur = self.conn.execute(sql, tuple(params))
+        try:
+            rows = cur.fetchall()
+        finally:
+            cur.close()
         blocked = set()
         for row in rows:
             try:
@@ -1165,7 +1202,7 @@ class Database:
             return False
         now = time.time()
         try:
-            self._exec(
+            self._exec_write(
                 "UPDATE ocr_submissions SET last_polled_at=?, lease_until=?,"
                 " owner=COALESCE(?, owner), updated_at=?"
                 " WHERE idempotency_key=? AND status IN ('submitted','unknown')",
@@ -1188,14 +1225,14 @@ class Database:
         返回 dict 列表，pages 已从 pages_json 解成 int 列表。
         """
         try:
-            rows = self._exec(
+            rows = self._query_all(
                 "SELECT * FROM ocr_submissions"
                 " WHERE file_id=? AND status='submitted'"
                 "   AND COALESCE(submission_id, '') <> ''"
                 "   AND COALESCE(lease_until, 0) < ?"
                 " ORDER BY id",
                 (file_id, time.time()),
-            ).fetchall()
+            )
         except Exception as e:
             logger.warning("读取提交账本失败: %s", e)
             return []
@@ -1214,12 +1251,12 @@ class Database:
         """抢占一条提交记录（租约未过期则失败）。多进程/多 lane 不重复轮询。"""
         now = time.time()
         try:
-            cur = self._exec(
+            changed = self._exec_write(
                 "UPDATE ocr_submissions SET owner=?, lease_until=?, updated_at=?"
                 " WHERE id=? AND COALESCE(lease_until, 0) < ?",
                 (str(owner), now + float(lease_sec),
                  datetime.now().isoformat(timespec="seconds"), int(row_id), now))
-            return getattr(cur, "rowcount", 0) > 0
+            return changed > 0
         except Exception as e:
             logger.warning("提交账本抢占失败: %s", e)
             return False
@@ -1228,7 +1265,7 @@ class Database:
                           poll_attempts_inc: int = 0) -> bool:
         """收口一条提交记录（resolved/lost/cancelled/unknown）并释放租约。"""
         try:
-            self._exec(
+            self._exec_write(
                 "UPDATE ocr_submissions SET status=?, last_polled_at=?,"
                 " poll_attempts=poll_attempts+?, lease_until=NULL, owner=NULL, updated_at=?"
                 " WHERE id=?",
@@ -1249,7 +1286,7 @@ class Database:
         if not key:
             return False
         try:
-            self._exec(
+            self._exec_write(
                 "UPDATE ocr_submissions SET status=?, poll_attempts=poll_attempts+1,"
                 " last_polled_at=?, lease_until=NULL, owner=NULL, updated_at=?"
                 " WHERE idempotency_key=?"
@@ -1260,6 +1297,23 @@ class Database:
         except Exception as e:
             logger.warning("提交账本按 key 收口失败: %s", e)
             return False
+
+    def resolve_done_file_submissions(self, file_id: int) -> int:
+        """当整本书已全部页完成时，收口残留的 submitted 记录为 resolved。
+
+        部分云端块因含 1~2 页空白页未能命中全页返回，而剩余页随后被本地/空白跳过
+        补齐；全书既已 done，这些旧 submitted 行不再需要远端恢复。
+        """
+        now = datetime.now().isoformat(timespec="seconds")
+        try:
+            return self._exec_write(
+                "UPDATE ocr_submissions SET status='resolved', lease_until=NULL,"
+                " owner=NULL, updated_at=?"
+                " WHERE file_id=? AND status='submitted'",
+                (now, int(file_id)))
+        except Exception as e:
+            logger.warning("按完成文件收口提交账本失败 file_id=%s: %s", file_id, e)
+            return 0
 
     def list_submissions(self, file_id: int = None, status: str = None,
                          limit: int = 200) -> list:
@@ -1275,7 +1329,7 @@ class Database:
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(int(limit))
         try:
-            return [dict(r) for r in self._exec(sql, tuple(params)).fetchall()]
+            return [dict(r) for r in self._query_all(sql, tuple(params))]
         except Exception as e:
             logger.warning("查询提交账本失败: %s", e)
             return []
@@ -1285,7 +1339,7 @@ class Database:
     def add_judge_score(self, file_id, page_num, block_text, prob_yes,
                         verdict="", category="text", model=""):
         """记录一次 Jev 块级判分（旁路，不影响识别）。"""
-        self._exec(
+        self._exec_write(
             "INSERT INTO ocr_judge_scores "
             "(file_id, page_num, block_text, prob_yes, verdict, category, model) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1297,11 +1351,11 @@ class Database:
         这里以 0.5 为统一口径（与默认 threshold 一致）。"""
         where = " WHERE file_id=?" if file_id is not None else ""
         params = (int(file_id),) if file_id is not None else ()
-        row = self._exec(
+        row = self._query_one(
             "SELECT COUNT(*) AS n, "
             "SUM(CASE WHEN prob_yes < 0.5 THEN 1 ELSE 0 END) AS low, "
             "AVG(prob_yes) AS avg_p FROM ocr_judge_scores" + where, params
-        ).fetchone()
+        )
         if not row:
             return {"scored": 0, "low": 0, "mean_prob": None}
         return {"scored": int(row[0] or 0), "low": int(row[1] or 0),
@@ -1311,7 +1365,7 @@ class Database:
 
     def add_log(self, file_id, level, message):
         """添加处理日志"""
-        self._exec(
+        self._exec_write(
             "INSERT INTO logs (file_id, level, message) VALUES (?, ?, ?)",
             (file_id, level, message)
         )
@@ -1320,23 +1374,24 @@ class Database:
 
     def get_stats(self):
         """获取处理统计"""
-        stats = {}
-        stats["total_files"] = self._exec(
-            "SELECT COUNT(*) FROM files"
-        ).fetchone()[0]
-        stats["done_files"] = self._exec(
-            "SELECT COUNT(*) FROM files WHERE status='done'"
-        ).fetchone()[0]
-        stats["error_files"] = self._exec(
-            "SELECT COUNT(*) FROM files WHERE status='error'"
-        ).fetchone()[0]
-        stats["total_pages"] = self._exec(
-            "SELECT COALESCE(SUM(total_pages), 0) FROM files"
-        ).fetchone()[0]
-        stats["done_pages"] = self._exec(
-            "SELECT COUNT(*) FROM pages WHERE ocr_status='done'"
-        ).fetchone()[0]
-        return stats
+        with self._lock:
+            stats = {}
+            stats["total_files"] = self._query_one(
+                "SELECT COUNT(*) FROM files"
+            )[0]
+            stats["done_files"] = self._query_one(
+                "SELECT COUNT(*) FROM files WHERE status='done'"
+            )[0]
+            stats["error_files"] = self._query_one(
+                "SELECT COUNT(*) FROM files WHERE status='error'"
+            )[0]
+            stats["total_pages"] = self._query_one(
+                "SELECT COALESCE(SUM(total_pages), 0) FROM files"
+            )[0]
+            stats["done_pages"] = self._query_one(
+                "SELECT COUNT(*) FROM pages WHERE ocr_status='done'"
+            )[0]
+            return stats
 
     # ===== API job 中央注册表 =====
     # HTTP 层的 job 元数据与每本书自己的 batch_ocr.db 分开存放。所有读写走
@@ -1358,9 +1413,7 @@ class Database:
         return item
 
     def api_get_job(self, job_id: str) -> dict | None:
-        cur = self._exec("SELECT * FROM api_jobs WHERE job_id=?", (str(job_id),))
-        row = cur.fetchone()
-        cur.close()  # 游标留着会让本连接停在旧 WAL 快照上，读不到刚提交的租约/job
+        row = self._query_one("SELECT * FROM api_jobs WHERE job_id=?", (str(job_id),))
         return self._api_job_dict(row)
 
     def api_create_job(self, job_id: str, *, status: str, input_path: str,
@@ -1564,12 +1617,11 @@ class Database:
             return changed
 
     def api_lease_status(self, resource: str) -> dict | None:
-        cur = self._exec("SELECT * FROM api_service_leases WHERE resource=?",
-                         (resource,))
-        row = cur.fetchone()
-        cur.close()
+        row = self._query_one("SELECT * FROM api_service_leases WHERE resource=?",
+                              (resource,))
         return dict(row) if row else None
 
     def close(self):
         """关闭连接"""
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
