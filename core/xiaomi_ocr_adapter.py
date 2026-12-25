@@ -53,6 +53,17 @@ DEFAULT_NGL = 99
 DEFAULT_STARTUP_TIMEOUT = 120.0
 DEFAULT_REQUEST_TIMEOUT = 600.0
 HEALTH_CACHE_SECONDS = 30.0
+MAX_SERVER_LOG_BYTES = 10 * 1024 * 1024  # 10MB 轮转上限，防 xiaomi_server.log 无限膨胀
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = MAX_SERVER_LOG_BYTES) -> None:
+    """超过体积阈值时将日志轮转为 .1（单份滚动，失败只记告警不阻断启动）。"""
+    try:
+        if log_path.exists() and log_path.stat().st_size >= max_bytes:
+            rotated = log_path.with_name(f"{log_path.name}.1")
+            os.replace(log_path, rotated)
+    except OSError as exc:
+        logger.warning("轮转本地模型日志失败 %s: %s", log_path, exc)
 
 # Phase 0 实测：llama-server 启动时会警告 Qwen-VL 系模型「至少需要 1024 个图像 token，
 # 否则 grounding 类任务精度下降」。全页 OCR 默认输出已正确，但这是遇到漏字/错位时
@@ -276,7 +287,9 @@ class XiaomiOCREngine:
             try:
                 # A slow startup may outlive our wait; don't launch a second server.
                 if self._proc is None or self._proc.poll() is not None:
-                    with open(log_dir / "xiaomi_server.log", "ab") as log_fh:
+                    log_path = log_dir / "xiaomi_server.log"
+                    _rotate_log_if_needed(log_path)
+                    with open(log_path, "ab") as log_fh:
                         self._proc = subprocess.Popen(
                             cmd, cwd=str(self.server_exe.parent),
                             stdout=log_fh, stderr=subprocess.STDOUT, **kwargs,

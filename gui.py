@@ -402,6 +402,8 @@ def card_probe_plan(card):
             return "paddle", base, ""
         if cid == "somark-ocr" or engine == "somark":
             return "somark", base, ""
+        if cid == "teleocr-parse" or engine == "teleocr-parse":
+            return "teleocr", base, ""
         if engine == "unisound":
             return "unisound", base, ""
         return "unknown", base, "文档级引擎，但没有对应探针"
@@ -10738,6 +10740,9 @@ class BatchOCRGUI:
         elif kind == "somark":
             self._update_status(f"正在测试 {card['name']}（SoMark 额度接口）...")
             self._test_somark_card(card, api_key, endpoint or base_url, dialog)
+        elif kind == "teleocr":
+            self._update_status(f"正在测试 {card['name']}（TeleOCR-Parse 查询接口）...")
+            self._test_teleocr_card(card, api_key, endpoint or base_url, dialog)
         elif kind == "unisound":
             # 云知声 u2-ocr：上传 → 建任务 → 轮询，不是同步 layout_parsing
             self._update_status(f"正在测试 {card['name']}（云知声异步文档解析接口）...")
@@ -10855,6 +10860,53 @@ class BatchOCRGUI:
                 else:
                     lines.append(f"⚠ 返回 HTTP {code}，未按预期响应")
                     lines.append(f"   详情: {str(resp.text)[:200]}")
+            except Exception as exc:  # noqa: BLE001 — 探针失败只回报，不连坐
+                lines.append(f"❌ 网络异常: {exc}")
+                lines.append("   → 检查代理/VPN/网络")
+            self.root.after(0, lambda: self._show_test_result(
+                ok, card['name'], "\n".join(lines), dialog))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _test_teleocr_card(self, card, api_key, base_url, dialog):
+        """TeleOCR-Parse：GET 一个不存在的 requestId 验鉴权，零解析额度。"""
+        def _run():
+            import requests as _req
+            from core.teleocr_cloud import QUERY_PATH, _classify, _code_of, normalize_base_url
+
+            root = normalize_base_url(base_url)
+            probe = f"{root}{QUERY_PATH}"
+            lines = [f"🔍 {card['name']} 连接测试（TeleOCR-Parse 查询接口）", ""]
+            lines.append(f"   端点: {probe}")
+            lines.append(f"   模型: {card.get('model_id') or '8000400022'}")
+            ok = False
+            try:
+                resp = _req.get(
+                    probe,
+                    headers={"Authorization": f"Bearer {api_key}",
+                             "Content-Type": "application/json"},
+                    params={"requestId": "probe-not-exist"},
+                    timeout=20,
+                    proxies={"http": None, "https": None},
+                )
+                code = resp.status_code
+                try:
+                    body = resp.json() if resp.text else {}
+                except ValueError:
+                    body = {}
+                biz = _code_of(body) if isinstance(body, dict) else None
+                msg = str(body.get("message") or "") if isinstance(body, dict) else ""
+                etype = _classify(biz, code, msg)
+                if code in (401, 403) or etype == "auth_error":
+                    lines.append(f"❌ 鉴权失败（HTTP {code}，code={biz}）：Key 无效或已过期")
+                elif etype == "quota_error":
+                    lines.append(f"❌ 额度不足（HTTP {code}，code={biz}）：{msg[:160]}")
+                elif code in (200, 404):
+                    lines.append(f"✅ 鉴权通过、服务可达（HTTP {code}，假 requestId 返回 code={biz}）")
+                    lines.append("   → 该探针不消耗解析额度")
+                    ok = True
+                else:
+                    lines.append(f"⚠ 返回 HTTP {code}（code={biz}）：{msg[:160] or str(resp.text)[:160]}")
             except Exception as exc:  # noqa: BLE001 — 探针失败只回报，不连坐
                 lines.append(f"❌ 网络异常: {exc}")
                 lines.append("   → 检查代理/VPN/网络")

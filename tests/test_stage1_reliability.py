@@ -167,3 +167,64 @@ def test_main_has_no_raw_print_outside_safe_print():
         and node.lineno not in safe_lines
     ]
     assert offenders == [], f"Found bare print() in main.py at lines: {offenders}"
+
+
+def test_save_chain_config_temp_path_does_not_pollute_output_logs(tmp_path):
+    """非默认 config_path 保存配置时备份应落目标同级目录，绝不污染生产 output/logs/。"""
+    from dataclasses import replace
+    from core.ocr_chains import load_chain_config, save_chain_config
+
+    prod_logs = pathlib.Path("output/logs")
+    before = set(prod_logs.glob("config.backup_*.yaml")) if prod_logs.exists() else set()
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "ocr:\n"
+        "  engines:\n"
+        "    mineru:\n"
+        "      fallback: true\n"
+        "    fallback_order: [\"somark-ocr\", \"xiaomi-ocr\", \"rapid-ocr\"]\n"
+        "    auto_dispatch:\n"
+        "      lane_order: [\"mineru-ocr\"]\n"
+        "      max_lanes: 2\n",
+        encoding="utf-8",
+    )
+    loaded = load_chain_config(cfg_file)
+    res = save_chain_config(replace(loaded, max_lanes=3), cfg_file)
+    assert res.ok, res.message
+    assert res.backup_path
+    assert pathlib.Path(res.backup_path).parent.resolve() == tmp_path.resolve()
+
+    after = set(prod_logs.glob("config.backup_*.yaml")) if prod_logs.exists() else set()
+    assert after == before, f"Leaked backups into output/logs/: {after - before}"
+
+
+def test_xiaomi_log_rotation_triggers_over_limit(tmp_path):
+    """xiaomi_server.log 超阈值时应轮转为 .1，未超阈值则保持不动。"""
+    from core.xiaomi_ocr_adapter import _rotate_log_if_needed
+
+    log_path = tmp_path / "xiaomi_server.log"
+    log_path.write_bytes(b"a" * 50)
+    _rotate_log_if_needed(log_path, max_bytes=100)
+    assert log_path.exists()
+    assert not (tmp_path / "xiaomi_server.log.1").exists()
+
+    log_path.write_bytes(b"b" * 120)
+    _rotate_log_if_needed(log_path, max_bytes=100)
+    assert not log_path.exists()
+    assert (tmp_path / "xiaomi_server.log.1").read_bytes() == b"b" * 120
+
+
+def test_card_probe_plan_supports_teleocr_parse():
+    """TeleOCR-Parse 内置卡必须映射到 teleocr 探针，不能落入 unknown。"""
+    import gui
+
+    kind, endpoint, note = gui.card_probe_plan({
+        "id": "teleocr-parse",
+        "type": "visual",
+        "base_url": "https://api-maas.teleai.com.cn/aipaas",
+        "extra": {"api_protocol": "doc_async"},
+    })
+    assert kind == "teleocr"
+    assert "teleai.com.cn" in endpoint
+    assert note == ""

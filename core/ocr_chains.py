@@ -573,7 +573,14 @@ def save_chain_config(
             if actual != expected:
                 return SaveResult(False, f"写入后校验失败：{'.'.join(key_path)} 未生效，已放弃")
 
-        backup_dir = Path(str(writable_root())) / "output" / "logs"
+        # 只有改默认 config.yaml 才把备份放进 output/logs/；
+        # 显式传入外部/临时 config_path（如单测 tmp_path）时落目标同级目录，
+        # 避免每次跑 pytest 往真实 output/logs/ 堆积 config.backup_*.yaml。
+        default_cfg = _config_path(None).resolve()
+        if path.resolve() == default_cfg:
+            backup_dir = Path(str(writable_root())) / "output" / "logs"
+        else:
+            backup_dir = path.parent
         backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         backup = backup_dir / f"config.backup_{stamp}.yaml"
