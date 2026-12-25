@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import ast
+import errno
+import pathlib
+from unittest.mock import patch
+
 import main
 from core.database import Database
 from core.generation.evidence import collect_candidate_lines, normalize_page_numbers
 from core.generation.llm_structure import locate_title_in_pages, quality_gate
 from core.ocr_router import assess_ocr_quality
+from core.utils import atomic_write_text
 
 
 def test_finalize_submission_resolves_completed_chunk_with_blank_pages(tmp_path):
@@ -114,3 +120,50 @@ def test_toc_pages_normalization_handles_unhashable_dict():
         pages,
     )
     assert gate["ok"] is True
+
+
+def test_atomic_write_text_backup_and_failure_preserves_original(tmp_path):
+    """原子写应先生成滚动备份；替换失败时保留原文件内容且不遗留 .tmp。"""
+    target = tmp_path / ".env"
+    bak = tmp_path / ".env.bak"
+    target.write_text("OLD_KEY=123\n", encoding="utf-8")
+
+    atomic_write_text(target, "OLD_KEY=456\n", backup_path=bak)
+    assert target.read_text(encoding="utf-8") == "OLD_KEY=456\n"
+    assert bak.read_text(encoding="utf-8") == "OLD_KEY=123\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    with patch("os.replace", side_effect=OSError("disk full")):
+        try:
+            atomic_write_text(target, "CORRUPTED\n")
+            assert False, "expected OSError"
+        except OSError:
+            pass
+    assert target.read_text(encoding="utf-8") == "OLD_KEY=456\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_safe_print_swallows_pipe_errno22():
+    """Windows 管道异常抛出 [Errno 22] Invalid argument 时不得击穿工作线程。"""
+    with patch("builtins.print", side_effect=OSError(errno.EINVAL, "Invalid argument")):
+        main._safe_print("[STATUS] test", flush=True)
+
+
+def test_main_has_no_raw_print_outside_safe_print():
+    """main.py 不允许再出现绕过 _safe_print 的裸 print() 调用。"""
+    src = pathlib.Path("main.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    safe_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_safe_print":
+            safe_lines = set(range(node.lineno, node.end_lineno + 1))
+            break
+    offenders = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "print"
+        and node.lineno not in safe_lines
+    ]
+    assert offenders == [], f"Found bare print() in main.py at lines: {offenders}"

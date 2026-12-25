@@ -2,10 +2,57 @@
 工具函数
 """
 
+import os
 import re
+import shutil
+import tempfile
 import time
 import logging
 from pathlib import Path
+
+
+def atomic_write_text(
+    path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str | None = None,
+    backup_path=None,
+) -> Path:
+    """原子写文本文件：同目录临时文件 + flush + fsync + os.replace。
+
+    防止进程崩溃、强杀或与子进程并发读写时将 .env / model_cards.json 等关键
+    文件截断成 0 字节或半截 JSON。传入 ``backup_path`` 且目标文件已存在时，
+    替换前先写入单份滚动备份。
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if backup_path is not None and target.exists():
+        bak = Path(backup_path)
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(target, bak)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("原子写前置备份失败 %s → %s: %s", target, bak, exc)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def page_hint(pages, head=5) -> str:

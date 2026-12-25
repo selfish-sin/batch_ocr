@@ -14,6 +14,22 @@ from core.runtime_paths import (
     default_output_dir, ensure_runtime_files, writable_root,
 )
 
+_PRINT_LOCK = threading.Lock()
+
+
+def _safe_print(*args, **kwargs):
+    """线程安全的 stdout 输出：串行化多线程输出并吞掉管道断开导致的 OSError。
+
+    Windows 上 GUI 管道接管 stdout 时，多 lane 线程并发 print(..., flush=True)
+    或管道瞬时异常会抛 [Errno 22] Invalid argument 击穿整条 lane（2026-12-15 实测）；
+    同时加锁可避免多线程行交错撕裂 [STATUS]/[EVENT] 协议行。
+    """
+    with _PRINT_LOCK:
+        try:
+            print(*args, **kwargs)
+        except OSError:
+            pass
+
 # 跳过当前文件的信号文件路径（与 gui.py 保持一致；冻结态在 EXE 同目录）
 SKIP_SIGNAL_FILE = os.path.join(str(writable_root()), ".skip_signal")
 # 书级暂停信号（与 gui.py 保持一致）：存在即暂停，只在书边界生效
@@ -159,7 +175,7 @@ def _early_batch_guard():
             return
         from core.single_instance import batch_mutex_name, is_first_instance
         if not is_first_instance(name=batch_mutex_name(out)):
-            print(f"[X] 已取消：{os.path.abspath(out)} 已有批次在运行"
+            _safe_print(f"[X] 已取消：{os.path.abspath(out)} 已有批次在运行"
                   "（重复启动，或另一个窗口先点了开始）。")
             sys.exit(2)
         _BATCH_LOCK_READY = True
@@ -168,13 +184,13 @@ def _early_batch_guard():
     except OSError as exc:
         # 互斥体创建失败必须 fail-closed，不能退化成「不影响跑批」
         try:
-            print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
+            _safe_print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
         except OSError:
             pass
         sys.exit(2)
     except Exception as exc:  # noqa: BLE001 — 判重失败不阻断正常跑批
         try:
-            print(f"[!] 启动期批次判重失败（不影响跑批）: {exc}")
+            _safe_print(f"[!] 启动期批次判重失败（不影响跑批）: {exc}")
         except OSError:
             pass
 
@@ -188,7 +204,7 @@ def _acquire_batch_mutex(output_dir) -> bool:
     try:
         return is_first_instance(name=batch_mutex_name(output_dir))
     except OSError as exc:
-        print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
+        _safe_print(f"[X] 无法创建批次互斥体，拒绝启动以避免重复批次: {exc}")
         sys.exit(2)
 
 from tqdm import tqdm
@@ -246,7 +262,7 @@ _PAGE_REVIEW_FUTURES: list = []
 # ─── 状态输出 ──────────────────────────────────────────────
 def _status(**kw):
     try:
-        print(f"[STATUS] {_json.dumps(kw, ensure_ascii=False)}", flush=True)
+        _safe_print(f"[STATUS] {_json.dumps(kw, ensure_ascii=False)}", flush=True)
     except OSError:
         # GUI 子进程 stdout 管道断开（GUI 进程已退出/管道破裂）：
         # 08-23 实测 18 本书因这里抛 [Errno 22] 被 _safe_do 误标 error，
@@ -290,7 +306,7 @@ def _v2_progress_cb(filename):
             d = dict(d)
             if d.get("type") == "event":
                 d.pop("type", None)
-                print(f"[EVENT] {_json.dumps(d, ensure_ascii=False)}", flush=True)
+                _safe_print(f"[EVENT] {_json.dumps(d, ensure_ascii=False)}", flush=True)
                 return
             d.pop("type", None)
             stage = d.pop("stage", "")
@@ -631,7 +647,7 @@ def _classify_pdf_pages(filepath, total_pages, force_ocr=False):
 def _emit_event(**payload) -> None:
     """发一条 [EVENT] 行（F1 协议，gui._handle_event 消费）。通知失败不影响识别。"""
     try:
-        print(f"[EVENT] {_json.dumps(payload, ensure_ascii=False)}", flush=True)
+        _safe_print(f"[EVENT] {_json.dumps(payload, ensure_ascii=False)}", flush=True)
     except Exception:
         pass
 
@@ -2371,7 +2387,7 @@ def _run_output_target(db, filepath, force, formats, target):
     # 跳过，所以必须放在缓存判断之前——否则缺页书永远无人发现。
     integ = _page_integrity(db, fid, total_pages=int((fr or {}).get("total_pages") or 0))
     if not integ["ok"]:
-        print(f"[WARNING] {filename}: 页完整性异常（{'; '.join(integ['issues'])}），"
+        _safe_print(f"[WARNING] {filename}: 页完整性异常（{'; '.join(integ['issues'])}），"
               f"输出可能缺页或含「⚠️ 识别失败」标注块", flush=True)
         db.add_log(fid, "WARNING", "输出前完整性校验未通过: " + "; ".join(integ["issues"]))
 
@@ -2671,12 +2687,12 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                 if hits:
                     dups.append((f, hits[0]))
         if dups:
-            print(f"  [重复] {len(dups)} 本同名书在库里已有成品（路径不同），本次仍会重跑：")
+            _safe_print(f"  [重复] {len(dups)} 本同名书在库里已有成品（路径不同），本次仍会重跑：")
             for f, row in dups[:5]:
-                print(f"         - {Path(f).name[:44]}  ← 旧: {row.get('path')}"
+                _safe_print(f"         - {Path(f).name[:44]}  ← 旧: {row.get('path')}"
                       f"（{(row.get('updated_at') or '')[:10]}）")
             if len(dups) > 5:
-                print(f"         …另有 {len(dups) - 5} 本，详见日志")
+                _safe_print(f"         …另有 {len(dups) - 5} 本，详见日志")
             logger.warning("跨路径重复：%d 本同名文件已有 done 记录，本次将重复识别", len(dups))
     except Exception as e:
         logger.warning("跨路径重复检查失败（不影响处理）: %s", e)
@@ -2712,23 +2728,23 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
             chunk_pages=_chunk_pages or None,
             sec_per_page=sec_per_page, history_runs=hist_runs)
         for line in format_batch_preview(plan):
-            print(line, flush=True)
+            _safe_print(line, flush=True)
         _auto_chain = list(getattr(_primary_eng, "document_engines", None) or [])
         if _auto_chain:
-            print(f"  [自动分发] 云端顺位 "
+            _safe_print(f"  [自动分发] 云端顺位 "
                   f"{' → '.join(eid for eid, _ in _auto_chain)}；"
                   f"上面的份数按首选引擎口径估算", flush=True)
-        print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
+        _safe_print(f"  [额度] 今日 MinerU 已用 {mineru_used} / {mineru_cap} 份"
               f"（免费额度，按提交文件计费——190 页/块、大书切多块，每块 1 份）", flush=True)
         remaining = plan["remaining"]
         need = plan["est_submissions"]
         if remaining <= 0:
-            print("  [额度] ★今日额度已用尽，云端解析不再上传"
+            _safe_print("  [额度] ★今日额度已用尽，云端解析不再上传"
                   "（失败页改走本地逐页链）", flush=True)
             logger.warning("今日 MinerU 额度已用尽（%d/%d），本批次 %d 本不走云端",
                            mineru_used, mineru_cap, len(files))
         elif plan["document_level"] and need > remaining:
-            print(f"  [额度] ★注意：本批预计需 {need} 份、剩余仅 {remaining} 份，"
+            _safe_print(f"  [额度] ★注意：本批预计需 {need} 份、剩余仅 {remaining} 份，"
                   f"预计差 {plan['shortfall']} 份，靠后的书会降级本地逐页链"
                   f"（慢很多；二分重切与重试还会多扣）", flush=True)
             logger.warning("MinerU 额度不足：本批预计 %d 份，剩余 %d 份，缺口 %d 份",
@@ -2737,7 +2753,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         # 逐页云引擎的当日用量一起呈现（单位不同，带名字写，绝不做总和）。
         _usage_today = db.get_cloud_daily_usage()
         _x_today = int((_usage_today.get("xf-ocr") or {}).get("calls") or 0)
-        print(f"  [额度] 讯飞 MaaS：今日 {_x_today:,} 页"
+        _safe_print(f"  [额度] 讯飞 MaaS：今日 {_x_today:,} 页"
               f"（限免至 2026-12-31 10:00，无固定上限）", flush=True)
     except _SkipBatchPreview:
         pass
@@ -2767,7 +2783,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                     db.update_file_status(_row["id"], "skipped")
             except Exception as e:  # noqa: BLE001 — 状态写入失败不影响跳过
                 logger.warning("标记跳过状态失败（不影响跳过）: %s", e)
-            print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
+            _safe_print(f"  [SKIP] 跳过文件: {Path(fp).name}", flush=True)
             _status(file=Path(fp).name, stage="跳过", batch=f"{fp_index.get(fp, 0)+1}/{len(files)}")
             return {"file": fp, "skipped": True}
 
@@ -2776,7 +2792,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
         for st in stages:
             if _skip_requested(fp):
                 _consume_cancel(fp)
-                print(f"  [SKIP] 跳过文件（环节{st}中）: {Path(fp).name}", flush=True)
+                _safe_print(f"  [SKIP] 跳过文件（环节{st}中）: {Path(fp).name}", flush=True)
                 fr[st] = "skipped_by_user"
                 break
             if st == "recognize":
@@ -2788,7 +2804,7 @@ def run_workflow(db, ocr, files, output_dir, stages=None,
                 )
                 fr["recognize"] = stats
                 if stats.get("skipped"):
-                    print(f"  [SKIP] 文件已被跳过，跳过后续环节: {Path(fp).name}", flush=True)
+                    _safe_print(f"  [SKIP] 文件已被跳过，跳过后续环节: {Path(fp).name}", flush=True)
                     break
                 if stats.get("fatal_error"):
                     fr["error"] = stats["fatal_error"]
@@ -3153,11 +3169,11 @@ def _print_auto_dynamic_plan(files, counts, pool, cards=None):
         cap = auto_lane_page_cap(cid, by_id.get(str(cid).strip()))
         caps.append(f"{cid}（不限）" if cap == 0
                     else f"{cid}（≤{cap} 页）")
-    print(f"\n[*] 自动分发：{len(pool)} 条 lane 动态取书，谁空谁领本", flush=True)
-    print(f"    {' / '.join(caps)}", flush=True)
+    _safe_print(f"\n[*] 自动分发：{len(pool)} 条 lane 动态取书，谁空谁领本", flush=True)
+    _safe_print(f"    {' / '.join(caps)}", flush=True)
     big = sum(1 for p in files if int(counts.get(p, 1) or 1) > AUTO_LANE_PAGE_CAP)
     if big:
-        print(f"    其中 {big} 本超过 {AUTO_LANE_PAGE_CAP} 页：优先给文档级云，"
+        _safe_print(f"    其中 {big} 本超过 {AUTO_LANE_PAGE_CAP} 页：优先给文档级云，"
               f"逐页云空闲时兜底领", flush=True)
 
 
@@ -3251,7 +3267,7 @@ def _load_config():
         with open(cfg_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
     except Exception as e:
-        print(f"[!] config.yaml 解析失败，使用默认值: {e}")
+        _safe_print(f"[!] config.yaml 解析失败，使用默认值: {e}")
         return defaults
 
     def _merge(base, override):
@@ -3446,9 +3462,9 @@ def _warmup_local_engines(ocr) -> None:
             continue
         if not getattr(eng, "available", True):
             logger.warning("跳过预热：引擎 %s 当前不可用（路径/依赖缺失）", eid)
-            print(f"   [!] 引擎 {eid} 不可用，跳过预热", flush=True)
+            _safe_print(f"   [!] 引擎 {eid} 不可用，跳过预热", flush=True)
             continue
-        print(f"   [*] 预热本地引擎: {eid} ...", flush=True)
+        _safe_print(f"   [*] 预热本地引擎: {eid} ...", flush=True)
         _status(stage="预热", engine=eid)
         try:
             err = ensure()
@@ -3459,15 +3475,15 @@ def _warmup_local_engines(ocr) -> None:
                     err.get("error_type"),
                     err.get("error"),
                 )
-                print(
+                _safe_print(
                     f"   [!] 预热失败 {eid}: {err.get('error_type')}: {err.get('error')}",
                     flush=True,
                 )
             else:
-                print(f"   [OK] 引擎就绪: {eid}", flush=True)
+                _safe_print(f"   [OK] 引擎就绪: {eid}", flush=True)
         except Exception as exc:
             logger.warning("预热异常 engine=%s: %s", eid, exc, exc_info=True)
-            print(f"   [!] 预热异常 {eid}: {exc}", flush=True)
+            _safe_print(f"   [!] 预热异常 {eid}: {exc}", flush=True)
 
 
 # fallback 顺序（卡片 id；可用 config ocr.engines.fallback_order 覆盖）。
@@ -3916,7 +3932,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     """打印资源消耗汇总到 CLI，并把同样内容写成 markdown 报告。\n    返回报告文件路径（output/usage/{run_id}.md）。\n    """
     summary = db.get_run_summary(run_id)
     if not summary:
-        print("  ── 资源消耗 ──（无数据）")
+        _safe_print("  ── 资源消耗 ──（无数据）")
         return None
     run = summary["run"]
     by_engine = summary["by_engine"]
@@ -3930,7 +3946,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         if c.get("status") == "error":
             err_by_engine[c["engine"]] = err_by_engine.get(c["engine"], 0) + 1
 
-    print(f"\n  ── 资源消耗（运行 {run_id}）──")
+    _safe_print(f"\n  ── 资源消耗（运行 {run_id}）──")
     for e in by_engine_sorted:
         eng = e["engine"]
         calls = e["calls"]
@@ -3941,7 +3957,7 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
         err = err_by_engine.get(eng, 0)
         err_str = f"  失败 {err}" if err else ""
         token_note = "" if e["total"] is not None else "  (API 未提供 token)"
-        print(f"  [{eng:>9}]  {calls:>4} 次调用  耗时 {_fmt_seconds(elapsed):>8}"
+        _safe_print(f"  [{eng:>9}]  {calls:>4} 次调用  耗时 {_fmt_seconds(elapsed):>8}"
               f"  prompt {pt} / completion {ct} / total {tt}{token_note}{err_str}")
     # MinerU 额度单独示出：一条 usage = 一次文档级调用，但实际提交份数 = extra.chunks
     # （190 页/块，大书切多块），真正要回答的是「免费 5000 份/天还剩多少」
@@ -3951,11 +3967,11 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     except Exception as e:
         logger.warning("MinerU 当日用量聚合失败: %s", e)
     if any(e["engine"] == "mineru" for e in by_engine_sorted) and mineru_files is not None:
-        print(f"  [今日 MinerU] 已用 {mineru_files} / 5000 份"
+        _safe_print(f"  [今日 MinerU] 已用 {mineru_files} / 5000 份"
               f"（免费额度，按提交文件计费——190 页/块，每块 1 份）")
     if elapsed_str:
-        print(f"  本次总计耗时: {elapsed_str}")
-    print(f"  状态: {run.get('status', '?')}")
+        _safe_print(f"  本次总计耗时: {elapsed_str}")
+    _safe_print(f"  状态: {run.get('status', '?')}")
 
     md_lines = []
     md_lines.append(f"# 处理报告 {run.get('started_at', '')[:19].replace('T', ' ')}")
@@ -4017,9 +4033,9 @@ def _print_usage_summary(db, run_id, output_dir, elapsed_str=None):
     try:
         with open(report_path, "w", encoding="utf-8") as f:
             f.write("\n".join(md_lines))
-        print(f"  资源报告: {report_path}")
+        _safe_print(f"  资源报告: {report_path}")
     except Exception as e:
-        print(f"  [!] 资源报告写入失败: {e}")
+        _safe_print(f"  [!] 资源报告写入失败: {e}")
         return None
     return report_path
 
@@ -4100,15 +4116,15 @@ def main():
         finally:
             db.close()
         if args.json:
-            print(_json.dumps(rows, ensure_ascii=False, indent=2))
+            _safe_print(_json.dumps(rows, ensure_ascii=False, indent=2))
         else:
             if not rows:
-                print("（暂无批次记录）")
+                _safe_print("（暂无批次记录）")
             else:
-                print(f"{'批次':<24}{'文件':>6}{'完成':>6}{'失败':>6}  页进度        最近更新")
+                _safe_print(f"{'批次':<24}{'文件':>6}{'完成':>6}{'失败':>6}  页进度        最近更新")
                 for r in rows:
                     label = r.get("batch_id") or "(未标记)"
-                    print(f"{label:<24}{r.get('files', 0):>6}{r.get('done_files', 0):>6}"
+                    _safe_print(f"{label:<24}{r.get('files', 0):>6}{r.get('done_files', 0):>6}"
                           f"{r.get('error_files', 0):>6}  "
                           f"{r.get('processed_pages', 0):>6}/{r.get('total_pages', 0):<6}  "
                           f"{r.get('updated_at') or ''}")
@@ -4125,7 +4141,7 @@ def main():
         db = Database(db_path)
         try:
             fixed = repair_blank_error_pages(db)
-            print(f"[OK] repair-blank: 复判修复 {len(fixed)} 页"
+            _safe_print(f"[OK] repair-blank: 复判修复 {len(fixed)} 页"
                   + (f"（file_id/page: {fixed[:20]}）" if fixed else ""))
         finally:
             db.close()
@@ -4157,11 +4173,11 @@ def main():
     # 卡在启动阶段空转，日志两边互相覆盖）。
     if not _BATCH_LOCK_READY and not _acquire_batch_mutex(args.output):
         if not args.allow_concurrent:
-            print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
-            print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
-            print("    还会重复上传同一本书。确需并行请显式加 --allow-concurrent。")
+            _safe_print(f"[X] 已取消：{os.path.abspath(args.output)} 已有批次在运行。")
+            _safe_print("    同时跑两个批次会争抢 MinerU 额度、互相把运行记录标成「中断」，")
+            _safe_print("    还会重复上传同一本书。确需并行请显式加 --allow-concurrent。")
             sys.exit(2)
-        print("[!] 检测到已有批次在跑，按 --allow-concurrent 继续并行（额度/运行记录可能互相干扰）")
+        _safe_print("[!] 检测到已有批次在跑，按 --allow-concurrent 继续并行（额度/运行记录可能互相干扰）")
 
     log_dir = ensure_dir(os.path.join(args.output, "logs"))
     # 多批次并行：每批独立日志文件，避免两个进程往同一个 batch_ocr.log 交错写。
@@ -4172,11 +4188,11 @@ def main():
     if args.allow_concurrent:
         logger.warning("批次互斥已放行：输出目录 %s 仍有另一个批次在跑", args.output)
 
-    print("\n" + "=" * 60)
-    print("  批量OCR处理系统 v4.0")
-    print("=" * 60)
+    _safe_print("\n" + "=" * 60)
+    _safe_print("  批量OCR处理系统 v4.0")
+    _safe_print("=" * 60)
 
-    print(f"\n[OK] 导入: {args.input}")
+    _safe_print(f"\n[OK] 导入: {args.input}")
     rejected: list[tuple[str, float]] = []
     try:
         files = scan_directory(args.input,
@@ -4184,19 +4200,19 @@ def main():
                                 min_size=file_filter_min,
                                 max_size=file_filter_max,
                                 rejected=rejected)
-    except FileNotFoundError as e: print(f"[X] {e}"); sys.exit(1)
+    except FileNotFoundError as e: _safe_print(f"[X] {e}"); sys.exit(1)
     if rejected:
         # 静默丢过 >1GB 的书（用户只会看到"这批怎么少了一本"）——这里必须响
-        print(f"   [!] {len(rejected)} 个文件因体积超限被跳过"
+        _safe_print(f"   [!] {len(rejected)} 个文件因体积超限被跳过"
               f"（上限 {file_filter_max} KB ≈ {file_filter_max / 1024:.1f} GB）：")
         for p, kb in rejected[:5]:
-            print(f"       - {Path(p).name}（{kb / 1024:.1f} GB）")
+            _safe_print(f"       - {Path(p).name}（{kb / 1024:.1f} GB）")
         if len(rejected) > 5:
-            print(f"       …另有 {len(rejected) - 5} 个；调大 batch.file_filter.max_size 可纳入")
-    if not files: print("[X] 未找到支持的文件"); sys.exit(1)
-    print(f"   找到 {len(files)} 个文件")
+            _safe_print(f"       …另有 {len(rejected) - 5} 个；调大 batch.file_filter.max_size 可纳入")
+    if not files: _safe_print("[X] 未找到支持的文件"); sys.exit(1)
+    _safe_print(f"   找到 {len(files)} 个文件")
 
-    print(f"\n[*] 初始化引擎...")
+    _safe_print(f"\n[*] 初始化引擎...")
     db = Database(os.path.join(args.output, "batch_ocr.db"))
     cards = _load_model_cards()
     ocr_cfg = cfg.get("ocr", {}) or {}
@@ -4236,7 +4252,7 @@ def main():
             m_default, manifest_map, default_explicit = read_engine_manifest_ex(
                 args.file_engines)
         except ValueError as exc:
-            print(f"[X] {exc}", flush=True)
+            _safe_print(f"[X] {exc}", flush=True)
             sys.exit(2)
         if m_default:
             default_card = m_default
@@ -4246,10 +4262,10 @@ def main():
         if default_card and default_card not in known_ids:
             unknown.add(default_card)
         if unknown:
-            print(f"[X] manifest 引用了未知 OCR 卡片: "
+            _safe_print(f"[X] manifest 引用了未知 OCR 卡片: "
                   f"{', '.join(sorted(unknown))}", flush=True)
             sys.exit(2)
-        print(f"   按书选模型: {len(manifest_map)} 条显式选择，"
+        _safe_print(f"   按书选模型: {len(manifest_map)} 条显式选择，"
               f"默认卡片 {default_card or '(槽位)'}", flush=True)
     if auto_lanes_from_config and default_card in ("auto", "auto-ocr"):
         auto_lanes = max(0, load_chain_config().max_lanes)
@@ -4284,31 +4300,31 @@ def main():
     primary_ok = ocr.primary_available
     if rapid is not None and not rapid_ok and getattr(rapid, "init_error", None):
         etype, emsg = rapid.init_error
-        print(f"   [X] RapidOCR 不可用（{etype}）：{emsg}", flush=True)
+        _safe_print(f"   [X] RapidOCR 不可用（{etype}）：{emsg}", flush=True)
     else:
-        print(
+        _safe_print(
             f"   RapidOCR(低档兜底): "
             f"{'就绪' if rapid_ok else ('未启用' if not engine_meta['rapid_enabled'] else '不可用')}",
             flush=True,
         )
-    print(
+    _safe_print(
         f"   PaddleOCR(中层经典): "
         f"{'就绪' if paddle_ok else ('未启用' if not engine_meta.get('paddle_enabled', True) else '不可用')}",
         flush=True,
     )
-    print(f"   主引擎 {ocr.primary_engine_id}: {'就绪' if primary_ok else '配置不可用'}", flush=True)
+    _safe_print(f"   主引擎 {ocr.primary_engine_id}: {'就绪' if primary_ok else '配置不可用'}", flush=True)
     config_summary = _format_ocr_config_summary(
         engine_meta, ocr, rapid_ok, paddle_ok
     )
-    print(f"   模型配置: {config_summary}", flush=True)
+    _safe_print(f"   模型配置: {config_summary}", flush=True)
     logger.info("OCR runtime configuration: %s", config_summary)
-    print(f"   环节: {' → '.join(stages)}", flush=True)
-    print("   输出格式: Markdown (.md) 默认", flush=True)
+    _safe_print(f"   环节: {' → '.join(stages)}", flush=True)
+    _safe_print("   输出格式: Markdown (.md) 默认", flush=True)
 
     if not ocr.has_available_engine:
-        print("\n[!] 没有可用的 OCR 引擎，无法继续处理：", flush=True)
-        print("    · RapidOCR 未安装/初始化失败 → 运行：pip install rapidocr-onnxruntime", flush=True)
-        print(f"    · 所选主引擎 {ocr.primary_engine_id} 配置或依赖不可用", flush=True)
+        _safe_print("\n[!] 没有可用的 OCR 引擎，无法继续处理：", flush=True)
+        _safe_print("    · RapidOCR 未安装/初始化失败 → 运行：pip install rapidocr-onnxruntime", flush=True)
+        _safe_print(f"    · 所选主引擎 {ocr.primary_engine_id} 配置或依赖不可用", flush=True)
         sys.exit(2)
 
     # 仅当主引擎要求单 worker 时限制文件级并发（Rapid 不需要）。
@@ -4319,7 +4335,7 @@ def main():
             "Primary engine requires single worker; overriding workers=%s to 1",
             args.workers,
         )
-        print(
+        _safe_print(
             f"   主引擎 {ocr.primary_engine_id} 需要单 worker；使用 workers=1",
             flush=True,
         )
@@ -4389,12 +4405,12 @@ def main():
             if _ok:
                 auto_pool.append(_cid)
             else:
-                print(f"   自动分发: 跳过暂不可用引擎 {_cid}"
+                _safe_print(f"   自动分发: 跳过暂不可用引擎 {_cid}"
                       f"（缺 Key / 冷却中 / 熔断）", flush=True)
             if len(auto_pool) >= auto_lanes:
                 break
         if not auto_pool:
-            print("   [!] 自动分发：没有可用引擎，本批退回单卡模式", flush=True)
+            _safe_print("   [!] 自动分发：没有可用引擎，本批退回单卡模式", flush=True)
             auto_lanes = 0
             lanes_mode = bool(args.file_engines)
         elif len(auto_pool) <= 1:
@@ -4404,14 +4420,14 @@ def main():
             # 退回单卡模式：书由 --workers 并行，云端上传由账号闸门限流。
             auto_lanes = 0
             lanes_mode = bool(args.file_engines)
-            print("   自动分发: 池内只有 1 家引擎，改用单卡模式"
+            _safe_print("   自动分发: 池内只有 1 家引擎，改用单卡模式"
                   "（同时跑几本由「同时跑几本书」决定，上传仍按账号限流）",
                   flush=True)
         else:
             # 4 家云实质并行：开跑前不把书分死，各 lane 跑完一本领下一本
             # （AutoBookQueue）。静态分书会让快 lane 早早干完闲着、慢 lane
             # 压着长尾——整批时间被最慢那条钉住。
-            print(f"   自动分发: 统计页数（{len(files)} 本）...", flush=True)
+            _safe_print(f"   自动分发: 统计页数（{len(files)} 本）...", flush=True)
             auto_counts = _book_page_counts(files)
             auto_dynamic = True
             _print_auto_dynamic_plan(files, auto_counts, auto_pool, cards=cards)
@@ -4442,7 +4458,7 @@ def main():
             _card_obj = next((c for c in (cards or {}).get("visual_cards", [])
                               if c.get("id") == _card), None) if _card else None
             if _card and not card_has_adapter(_card, _card_obj):
-                print(f"   [!] 卡片 {_card} 没有 OCR 适配器，本书改按本批引擎处理",
+                _safe_print(f"   [!] 卡片 {_card} 没有 OCR 适配器，本书改按本批引擎处理",
                       flush=True)
                 logger.warning("行级选卡 %s 无适配器，本书改按默认引擎", _card)
                 _card = None
@@ -4453,7 +4469,7 @@ def main():
         logger.warning("写入批次标识/按书选模型失败（不影响处理）: %s", e)
         resolved = [(fp, None) for fp in files]
     logger.info("批次标识: %s（日志: %s）", batch_id, log_file)
-    print(f"    批次: {batch_id}  ·  本次运行 ID: {_CURRENT_RUN_ID}")
+    _safe_print(f"    批次: {batch_id}  ·  本次运行 ID: {_CURRENT_RUN_ID}")
 
     tm = Timer().start()
     err_cfg = (cfg.get("error_handling", {}) or {})
@@ -4481,11 +4497,11 @@ def main():
     out_formats = args.formats or ["md"]
 
     fmt_labels = {"md": "Markdown", "txt": "TXT"}
-    print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
-    print(f"    目录: {os.path.abspath(args.output)}/")
-    print(f"    环节: {' → '.join(stages)}")
-    print(f"    文件级并发: {args.workers}  ·  页面级OCR并发: {effective_ocr_workers}  ·  预渲染上限: {effective_max_inflight if effective_max_inflight > 0 else effective_ocr_workers * 2}")
-    print(f"    共 {len(files)} 个文件\n")
+    _safe_print(f"\n[>] 输出: {' + '.join(fmt_labels.get(f, f) for f in out_formats)}")
+    _safe_print(f"    目录: {os.path.abspath(args.output)}/")
+    _safe_print(f"    环节: {' → '.join(stages)}")
+    _safe_print(f"    文件级并发: {args.workers}  ·  页面级OCR并发: {effective_ocr_workers}  ·  预渲染上限: {effective_max_inflight if effective_max_inflight > 0 else effective_ocr_workers * 2}")
+    _safe_print(f"    共 {len(files)} 个文件\n")
 
     results = []
     output_pool = None
@@ -4581,34 +4597,34 @@ def main():
         run_status = "ok"
     db.finish_run(_CURRENT_RUN_ID, run_status)
 
-    print(f"\n{'=' * 60}")
-    print(f"  处理完成！")
-    print(f"{'=' * 60}")
-    print(f"  [*] 耗时: {elapsed}")
+    _safe_print(f"\n{'=' * 60}")
+    _safe_print(f"  处理完成！")
+    _safe_print(f"{'=' * 60}")
+    _safe_print(f"  [*] 耗时: {elapsed}")
     # 收尾数字先给本批口径：跑 1 本时不该看到全库累计（用户实测以为是本批）。
     # 全库累计退到次行，仅作参考。
     _tally = _batch_tally(results)
-    print(f"  [#] 本批文件: {_tally['total']}  成功: {_tally['ok']}  "
+    _safe_print(f"  [#] 本批文件: {_tally['total']}  成功: {_tally['ok']}  "
           f"失败: {_tally['failed']}  跳过: {_tally['skipped']}")
     if _tally["pages"]:
-        print(f"  [=] 本批页面: {_tally['pages'] - _tally['page_fail']}"
+        _safe_print(f"  [=] 本批页面: {_tally['pages'] - _tally['page_fail']}"
               f"/{_tally['pages']}")
-    print(f"  [库] 全库累计: 文件 {st['total_files']} · "
+    _safe_print(f"  [库] 全库累计: 文件 {st['total_files']} · "
           f"页面 {st['done_pages']}/{st['total_pages']}")
-    print(f"  [库] 全库累计: 文件 {st['total_files']} · "
+    _safe_print(f"  [库] 全库累计: 文件 {st['total_files']} · "
           f"页面 {st['done_pages']}/{st['total_pages']}")
-    print(f"  [>] 输出目录: {os.path.abspath(args.output)}/")
+    _safe_print(f"  [>] 输出目录: {os.path.abspath(args.output)}/")
 
     usage_report_path = _print_usage_summary(db, _CURRENT_RUN_ID, args.output, elapsed_str=elapsed)
 
-    print(f"\n  ── 输出文件 ──")
+    _safe_print(f"\n  ── 输出文件 ──")
     for r in results:
         if r.get("error"): continue
         fn = Path(r.get("file", "")).stem
         if not fn: continue
         out = r.get("output", {})
         if isinstance(out, dict) and out.get("status") == "skipped":
-            print(f"    ⏭ {fn}: 已跳过（之前已完成）")
+            _safe_print(f"    ⏭ {fn}: 已跳过（之前已完成）")
             continue
         shown = False
         for key, label in [("md", "Markdown"), ("txt", "TXT")]:
@@ -4617,16 +4633,16 @@ def main():
                 size_str = ""
                 try: size_str = f" ({Path(p).stat().st_size / 1024 / 1024:.1f} MB)" if os.path.exists(p) else ""
                 except: pass
-                print(f"    📄 {label}: {p}{size_str}")
+                _safe_print(f"    📄 {label}: {p}{size_str}")
                 shown = True
         if not shown:
-            print(f"    ❌ {fn}: 无输出文件")
-    print(f"{'=' * 60}\n")
+            _safe_print(f"    ❌ {fn}: 无输出文件")
+    _safe_print(f"{'=' * 60}\n")
 
     errs = [r for r in results if r.get("error")]
     if errs:
-        print("[!] 失败文件:")
-        for r in errs: print(f"   - {Path(r['file']).name}: {r['error']}")
+        _safe_print("[!] 失败文件:")
+        for r in errs: _safe_print(f"   - {Path(r['file']).name}: {r['error']}")
     _drain_page_reviews()
     db.close()
 

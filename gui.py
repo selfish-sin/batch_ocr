@@ -8,7 +8,7 @@ from core.mineru_api import DAILY_FILE_CAP
 # 顶层直接引：pdf_utils 的重量依赖（fitz/numpy）都在函数内延迟导入。
 from core.pdf_utils import precheck_pdf
 from core.scanner import scan_directory
-from core.utils import page_hint
+from core.utils import atomic_write_text, page_hint
 
 # 模块级 logger：导入期体检放行、拦下清单、结算补拉 DB 等分支都要写日志。
 # 之前三处 logger.* 全靠「运行时没走到」才没炸（ruff F821 抓到）；except 里
@@ -6283,9 +6283,12 @@ class BatchOCRGUI:
 
     def _save_history(self):
         try:
-            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.history[-self.HISTORY_MAX_KEEP:], f, ensure_ascii=False, indent=2)
-        except Exception: pass
+            payload = json.dumps(
+                self.history[-self.HISTORY_MAX_KEEP:], ensure_ascii=False, indent=2
+            )
+            atomic_write_text(HISTORY_FILE, payload)
+        except Exception:
+            logger.warning("保存历史记录失败", exc_info=True)
 
     @staticmethod
     def _entry_stages(entry):
@@ -7731,8 +7734,11 @@ class BatchOCRGUI:
                 _set_env("TELEOCR_API_KEYS", ",".join([new_key] + rest))
             _set_env("TELEOCR_API_KEY", new_key)
 
-        with open(env_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(env_lines) + "\n")
+        atomic_write_text(
+            env_path,
+            "\n".join(env_lines) + "\n",
+            backup_path=f"{env_path}.bak",
+        )
 
     def _find_card(self, card_id, pool_type):
         key = "visual_cards" if pool_type == "visual" else "text_cards"
@@ -7898,8 +7904,11 @@ class BatchOCRGUI:
                     break
             else:
                 lines.append(f"{name}={value}")
-        with open(env_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        atomic_write_text(
+            env_path,
+            "\n".join(lines) + "\n",
+            backup_path=f"{env_path}.bak",
+        )
         if sys.platform == "win32":
             # 收紧 ACL 到当前用户，避免安装目录 ACL 较宽时其他本地账户读到 Key
             user = os.environ.get("USERNAME")
@@ -8693,8 +8702,7 @@ class BatchOCRGUI:
                 extra.pop("image_format", None)
 
         try:
-            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            self._write_cards_file()
         except Exception as e:
             messagebox.showerror("错误", f"保存失败：{e}")
             return
@@ -8709,8 +8717,7 @@ class BatchOCRGUI:
         for key in ("render_dpi", "image_quality", "image_format"):
             extra.pop(key, None)
         try:
-            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            self._write_cards_file()
         except Exception as e:
             messagebox.showerror("错误", f"保存失败：{e}")
             return
@@ -9595,13 +9602,9 @@ class BatchOCRGUI:
                                 command=cmd).pack(side="left", padx=1)
 
     def _write_cards_file(self):
-        """原子写：临时文件 + os.replace，避免子进程读到半截 JSON。"""
-        tmp = MODEL_CARDS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.cards, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, MODEL_CARDS_FILE)
+        """原子写：同目录临时文件 + fsync + os.replace，避免子进程读到半截 JSON。"""
+        payload = json.dumps(self.cards, ensure_ascii=False, indent=2)
+        atomic_write_text(MODEL_CARDS_FILE, payload)
 
     def _save_cards_quiet(self):
         self._scrub_card_keys()
@@ -10364,8 +10367,7 @@ class BatchOCRGUI:
                 "ocr": self.slot_vars["ocr"].get()
             }
             self._scrub_card_keys()
-            with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.cards, f, ensure_ascii=False, indent=2)
+            self._write_cards_file()
             msg = f"已保存 {card['name']}"
             if pool_env:
                 keys = normalize_key_pool([v.get() for v, _fr, _ent in pool_rows])
@@ -10630,8 +10632,7 @@ class BatchOCRGUI:
 
             card["model_id"] = chosen
             try:
-                with open(MODEL_CARDS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(self.cards, f, ensure_ascii=False, indent=2)
+                self._write_cards_file()
             except Exception as e:
                 status_var.set(f"保存失败：{e}")
                 return
