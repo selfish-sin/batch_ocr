@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import html as html_lib
 import json
 import os
 import posixpath
@@ -99,7 +100,10 @@ _PAGEBREAK_HTML = (
     'role="doc-pagebreak" title="{n}"></div>'
 )
 _MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)")
+_MD_IMG_RE = re.compile(r"!\[([^\]\n]*)\]\(([^)\n]+)\)")
+_BROKEN_EXT_IMG_RE = re.compile(r"!\[([^\]\n]*)\]\((https?://[^\s)]+)\s+([^\s)]+)\)")
 _EXT_LINK_RE = re.compile(r"^(?:https?://|mailto:|ftp://)", re.I)
+_EXT_IMG_RE = re.compile(r"^https?://", re.I)
 _ORPHAN_TR_RUN_RE = re.compile(r"(?:\s*<tr\b[^>]*>.*?</tr\s*>)+", re.S | re.I)
 _BR_RE = re.compile(r"<br\s*/?>", re.I)
 _LEFTOVER_TABLE_TAG_RE = re.compile(
@@ -151,17 +155,72 @@ def _transform_outside_code_fences(body: str, fn) -> str:
     return "".join(out)
 
 
+_INLINE_DOUBLE_DOLLAR_RE = re.compile(r"\$\$([^$\n]+?)\$\$")
+_BROKEN_DOUBLE_SINGLE_RE = re.compile(r"\$\$([^$\n]+?)\$(?!\$)")
+_PATH_MACRO_RE = re.compile(r"\\(?:[A-Z]{2,}|[A-Z][a-z]*\s+\d)")
+_VALID_UPPER_TEX = frozenset({"AE", "OE", "AA", "DH", "NG", "TH", "DJ", "SS"})
+
+
+def _demote_inline_double_dollars(body: str) -> str:
+    """把夹在正文句里的行内 `$$...$$` 降为行内 `$...$`，并修同行残缺的 `$$ expr $`。
+
+    独占一行的块级公式（`$$ ... $$` 或多行 `$$\\n...\\n$$`）完整保留。
+    """
+    if "$$" not in body:
+        return body
+    out_lines: list[str] = []
+    in_block = False
+    for line in body.splitlines(keepends=True):
+        s = line.strip()
+        if s == "$$":
+            in_block = not in_block
+            out_lines.append(line)
+            continue
+        if in_block or "$$" not in line:
+            out_lines.append(line)
+            continue
+        # 独占一行的单个 `$$ ... $$` 块级公式保留原样
+        if s.startswith("$$") and s.endswith("$$") and s.count("$$") == 2 and "$" not in s[2:-2]:
+            out_lines.append(line)
+            continue
+        # 行内混排：先把成对的 `$$ expr $$` 降成 `$expr$`
+        fixed = _INLINE_DOUBLE_DOLLAR_RE.sub(
+            lambda m: "$" + m.group(1).strip() + "$" if m.group(1).strip() else "",
+            line,
+        )
+        # 再修同句里 OCR 误把左 `$` 写成 `$$` 的 `$$ expr $`
+        if "$$" in fixed:
+            fixed = _BROKEN_DOUBLE_SINGLE_RE.sub(
+                lambda m: "$" + m.group(1).strip() + "$" if m.group(1).strip() else "",
+                fixed,
+            )
+        out_lines.append(fixed)
+    return "".join(out_lines)
+
+
+def _is_ocr_path_pseudo_math(inner: str) -> bool:
+    """判断 `$...$` 是否其实是 OCR 误包成公式的 Windows/PLC 路径或带中文引号片段。"""
+    if "“" in inner or "”" in inner:
+        return True
+    for m in re.finditer(r"\\([A-Z]{2,})\b", inner):
+        if m.group(1) not in _VALID_UPPER_TEX:
+            return True
+    return False
+
+
 def normalize_math(body: str) -> str:
     """修 OCR 公式的高频坏形态（Pandoc texmath 失败/不认 → 会在正文露源码）：
 
     1. `$\\underset{\\cdot}$` 夹在汉字之间（着重号被 OCR 拆坏）：去掉标记与紧随的
        `{字}` 花括号，如 神 + 该标记 + {化} → 神化（海德格尔文集 3301 处）；
     2. 孤立的 `$\\n$` 换行占位（西医外科学习题集 29 处）→ 清掉；
-    3. 行内 `$…\\tag{编号}$`（Pandoc texmath 不支持行内 \\tag）→ 拆出编号放括号；
+    3. 夹在正文句里的行内 `$$...$$` / 残缺 `$$...$` → 降为行内 `$...$`（独占行块级公式保留）；
+    4. 行内 `$…\\tag{编号}$`（Pandoc texmath 不支持行内 \\tag）→ 拆出编号放括号；
        `\\textsuperscript{x}` 在数学模式不合法 → 转为 `^{\\text{x}}`；
-    4. `$ ^{①} $` / 定界符内侧有空格带 \\frac 的公式 → Pandoc 不当作公式，露出字面 $…$；
+       含中文引号或全大写路径宏（如 `\\SYSTEM`、`\\PROFINET`、`\\CM`）的伪公式 → 剥 `$` 还原文本；
+    5. `$ ^{①} $` / 定界符内侧有空格带 \\frac 的公式 → Pandoc 不当作公式，露出字面 $…$；
        内容以 `^` `_` 反斜杠 `{` 开头时 trim 两侧空白；末尾悬空 `^`/`_`（`\\mathrm{HCO}_3^`）去掉；
-    5. 纯中文且无 LaTeX 记号（`$分离$`）→ 去掉定界符当普通文字（仅限会被 Pandoc 当公式的
+    6. 纯中文且无 LaTeX 记号（`$分离$`）→ 去掉定界符当普通文字（仅限会被 Pandoc 当公式的
        紧贴定界符形态，避免误伤 `花了 $100 买了 $200` 这类双货币符号）。
     """
     if "$" not in body:
@@ -169,12 +228,20 @@ def normalize_math(body: str) -> str:
     body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$\s*\{([^{}\n]{1,4})\}", r"\1", body)
     body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$", "", body)
     body = re.sub(r"(?<!\$)\$\s*\\n\s*\$(?!\$)", "", body)
+    body = _demote_inline_double_dollars(body)
 
     def _fix(match: re.Match) -> str:
         inner = match.group(1)
         stripped = inner.strip()
         if not stripped:
             return match.group(0)
+        if _is_ocr_path_pseudo_math(stripped):
+            return stripped
+        # 去掉末尾残留的字面 `\n`（如 `$(-)\n$`）
+        inner = re.sub(r"\\n\s*$", "", inner)
+        stripped = inner.strip()
+        if not stripped:
+            return ""
         tag_suffix = ""
         tag_m = re.search(r"\\tag\{([^{}\n]+)\}\s*$", inner)
         if tag_m:
@@ -191,7 +258,8 @@ def normalize_math(body: str) -> str:
         has_tex = bool(re.search(r"[\\^_{}]", stripped))
         if stripped != inner and (stripped[0] in "^_\\{" or has_tex):
             inner = stripped
-        inner = re.sub(r"([_^])\s*$", "", inner)
+        # 清理内部或末尾悬空上下标（如 `39^  41^`、`\mathrm{HCO}_3^`）
+        inner = re.sub(r"([_^])(?=\s|$)", "", inner)
         if (
             not has_tex
             and inner
@@ -206,6 +274,32 @@ def normalize_math(body: str) -> str:
         return "$" + inner + "$" + tag_suffix
 
     return _MATH_SPAN_RE.sub(_fix, body)
+
+
+def sanitize_images(body: str, *, base_dir: Path | None = None) -> str:
+    """移除离线不可用的远程外链图片（如过期 OSS 签名 URL）及缺失的本地图片。
+
+    避免 Pandoc 构建时联网抓取失败后把原始 `![](http://...)` 源码直接吐进正文。
+    有 alt 文字时保留 alt，无 alt 时直接删除。
+    """
+    if "![" not in body:
+        return body
+    # 跨行折断的远程外链图（如 OCR 把长 OSS 签名 URL 在 `?` 后换行折成两段）
+    body = _BROKEN_EXT_IMG_RE.sub(lambda m: m.group(1).strip(), body)
+
+    def _repl(match: re.Match) -> str:
+        alt, target = match.group(1).strip(), match.group(2).strip()
+        # 去掉可选 title 部分（`path "title"`）
+        url_part = target.split()[0] if target else ""
+        if not url_part or _EXT_IMG_RE.match(url_part):
+            return alt
+        if base_dir is not None and not url_part.startswith("data:"):
+            candidate = (base_dir / url_part)
+            if not candidate.is_file():
+                return alt
+        return match.group(0)
+
+    return _MD_IMG_RE.sub(_repl, body)
 
 
 def sanitize_links(body: str) -> str:
@@ -344,6 +438,8 @@ def _normalize_headings(body: str, toc_depths: dict[str, int]) -> str:
         else:
             depth = max(0, len(hashes) - min_unmapped)
         level = max(1, min(6, depth + 1))
+        # 标题里的纯上标脚注号 `$^{①}$` 转 `<sup>①</sup>`，避免在 nav.xhtml 目录里塞 MathML
+        title = re.sub(r"\$\s*\^\{([①-⑳\d]+)\}\s*\$", r"<sup>\1</sup>", title)
         if not (title.endswith("}") and "{#" in title[-48:]):
             title = f"{title} {{#{anchor}}}"
         seg = body[pos:m.start()]
@@ -410,7 +506,9 @@ def _dedupe_heading_repeat(body: str) -> str:
     return "\n".join(out)
 
 
-def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown:
+def prepare_markdown(
+    text: str, *, fallback_title: str = "", base_dir: Path | None = None
+) -> PreparedMarkdown:
     """新体例 MD → Pandoc 可直接渲染的 Markdown + 元数据。"""
     fields, body = split_front_matter(text)
     generator = fields.get("generator")
@@ -434,6 +532,9 @@ def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown
         return _PAGEBREAK_HTML.format(n=n)
 
     body = _PAGE_MARK_RE.sub(_page_repl, body)
+    body = _transform_outside_code_fences(
+        body, lambda s: sanitize_images(s, base_dir=base_dir)
+    )
     body = _transform_outside_code_fences(body, sanitize_links)
     body = _transform_outside_code_fences(body, normalize_math)
     body = _transform_outside_code_fences(body, sanitize_raw_html)
@@ -606,14 +707,72 @@ def _spine_xhtml_order(data: dict[str, bytes], nav_name: str) -> list[str]:
     ]
 
 
+_TABLE_BLOCK_RE = re.compile(r"(<table\b.*?</table>)", re.S)
+
+
+def _wrap_tables_responsive(data: dict[str, bytes], nav_name: str | None) -> bool:
+    """给正文 xhtml 的 <table> 外包 <div class="table-wrap">（幂等），让宽表在小屏可横向滑动。"""
+    changed = False
+    for name in list(data):
+        if name == nav_name or not name.lower().endswith((".xhtml", ".html", ".htm")):
+            continue
+        raw = data[name]
+        if b"<table" not in raw:
+            continue
+        text = raw.decode("utf-8", "replace")
+        if 'class="table-wrap"' in text:
+            continue
+        new_text, n = _TABLE_BLOCK_RE.subn(r'<div class="table-wrap">\1</div>', text)
+        if n:
+            data[name] = new_text.encode("utf-8")
+            changed = True
+    return changed
+
+
+def _inject_titlepage_contributor(data: dict[str, bytes]) -> bool:
+    """Pandoc 默认书名页不显示 dc:contributor（译者/编者）；若 OPF 有则补到书名页。"""
+    opf_name = next((n for n in data if n.lower().endswith(".opf")), None)
+    tp_name = next((n for n in data if "title_page" in n and n.lower().endswith(".xhtml")), None)
+    if opf_name is None or tp_name is None:
+        return False
+    opf = data[opf_name].decode("utf-8", "replace")
+    contribs = [
+        html_lib.unescape(m.group(1)).strip()
+        for m in re.finditer(r"<dc:contributor\b[^>]*>(.*?)</dc:contributor>", opf, re.S)
+    ]
+    contribs = [c for c in contribs if c]
+    if not contribs:
+        return False
+    tp = data[tp_name].decode("utf-8", "replace")
+    if 'class="contributor"' in tp:
+        return False
+    lines = "\n".join(f'  <p class="contributor">{html_lib.escape(c)}</p>' for c in contribs)
+    # 插在最后一个 author 之后；无 author 则插在 title 之后
+    author_matches = list(re.finditer(r'<p class="author"[^>]*>.*?</p>', tp, re.S))
+    if author_matches:
+        pos = author_matches[-1].end()
+    else:
+        title_m = re.search(r'<h1 class="title"[^>]*>.*?</h1>', tp, re.S)
+        if not title_m:
+            return False
+        pos = title_m.end()
+    new_tp = tp[:pos] + "\n" + lines + tp[pos:]
+    data[tp_name] = new_tp.encode("utf-8")
+    return True
+
+
 def add_page_list(epub_path: Path) -> int:
-    """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）+ 补 viewport meta；返回页码条目数。"""
+    """后处理：viewport meta + 宽表容器 + 书名页译者 + nav page-list + nav mathml 属性（全部幂等）。"""
     epub_path = Path(epub_path)
     with zipfile.ZipFile(epub_path) as zf:
         infos = zf.infolist()
         data = {info.filename: zf.read(info.filename) for info in infos}
-    changed = _inject_viewport_meta(data)
     nav_name = next((n for n in data if n == "nav.xhtml" or n.endswith("/nav.xhtml")), None)
+    changed = _inject_viewport_meta(data)
+    if _wrap_tables_responsive(data, nav_name):
+        changed = True
+    if _inject_titlepage_contributor(data):
+        changed = True
     if nav_name is None:
         if changed:
             _rewrite_zip(epub_path, infos, data)
@@ -664,7 +823,8 @@ def build_epub(
     if not src.is_file():
         raise EpubBuildError(f"找不到 MD：{src}")
     text = src.read_text(encoding="utf-8")
-    prepared = prepare_markdown(text, fallback_title=src.stem)
+    src_dir = src.resolve().parent
+    prepared = prepare_markdown(text, fallback_title=src.stem, base_dir=src_dir)
     exe = find_pandoc(pandoc)
     css_path = Path(css) if css else DEFAULT_CSS
     if not css_path.is_file():
@@ -674,7 +834,6 @@ def build_epub(
             raise EpubBuildError(f"找不到字体文件：{font}")
     dst = Path(out_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
-    src_dir = src.resolve().parent
     fd, tmp_name = tempfile.mkstemp(prefix=".epubbuild-", suffix=".epub", dir=str(dst.parent))
     os.close(fd)
     tmp_epub = Path(tmp_name)

@@ -44,6 +44,7 @@ h4 { font-size: 1.05em; margin: 1.1em 0 0.5em; }
 .titlepage .title { font-size: 2em; text-align: center; margin: 0 0 1.2em; letter-spacing: 0.08em; }
 .titlepage p { text-indent: 0; text-align: center; margin: 0.3em 0; opacity: 0.85; }
 .titlepage .author { margin-top: 2.5em; font-size: 1.1em; }
+.titlepage .contributor { margin-top: 0.4em; font-size: 1em; }
 .titlepage .publisher, .titlepage .date { font-size: 0.95em; }
 
 /* ── 目录页（nav.xhtml）── */
@@ -64,6 +65,12 @@ blockquote p { text-indent: 0; }
 hr { border: none; border-top: 1px solid rgba(128, 128, 128, 0.45); width: 30%; margin: 1.4em auto; }
 
 /* ── 表格 ── */
+.table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+}
+.table-wrap table { margin: 0; }
 table {
   width: 100%;
   border-collapse: collapse;

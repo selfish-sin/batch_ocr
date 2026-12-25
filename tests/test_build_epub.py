@@ -211,6 +211,58 @@ class TestPrepareMarkdown(unittest.TestCase):
             be.normalize_math("$sex\\textsuperscript{e}$"),
             "$sex^{\\text{e}}$",
         )
+        # 行内 $$...$$ 降为行内 $...$，独占行块级公式保留
+        self.assertEqual(
+            be.normalize_math("温度可达 $$ 105^{\\circ}C $$，杀菌"),
+            "温度可达 $105^{\\circ}C$，杀菌",
+        )
+        self.assertEqual(
+            be.normalize_math("$$ E = mc^2 $$\n"),
+            "$$ E = mc^2 $$\n",
+        )
+        # 同行残缺 $$ expr $ 修复
+        self.assertEqual(
+            be.normalize_math("克服掉 $$ \\kappa\\omega $ [共相]"),
+            "克服掉 $\\kappa\\omega$ [共相]",
+        )
+        # OCR 路径/中文引号伪公式剥 $
+        self.assertEqual(
+            be.normalize_math("$“HKEY_LOCAL_MACHINE\\SYSTEM”$"),
+            "“HKEY_LOCAL_MACHINE\\SYSTEM”",
+        )
+        self.assertEqual(be.normalize_math("$\\SIMATIC S7-1200\\CPU”$"), "\\SIMATIC S7-1200\\CPU”")
+        self.assertEqual(be.normalize_math("$\\MODBUS$"), "\\MODBUS")
+        self.assertEqual(be.normalize_math("$(-)\\n$"), "$(-)$")
+        self.assertEqual(be.normalize_math("温度 $$ 39^  41^ $$ 度"), "温度 $39  41$ 度")
+
+    def test_heading_superscript_footnote_converted_to_sup(self):
+        text = (
+            '---\ngenerator: "batch_ocr"\n---\n\n'
+            '<a id="ch-001"></a>\n\n## 第一章 $^{①}$\n\n正文\n'
+        )
+        md = be.prepare_markdown(text).markdown
+        self.assertIn("# 第一章 <sup>①</sup> {#ch-001}", md)
+
+    def test_sanitize_images_strips_remote_and_missing_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            img_dir = base / "images"
+            img_dir.mkdir()
+            (img_dir / "ok.png").write_bytes(b"PNG")
+            body = (
+                "图1 ![](http://oss.example.com/expired.png?sig=1)\n"
+                "图2 ![说明](https://oss.example.com/a.jpg)\n"
+                "图3 ![](images/missing.png)\n"
+                "图4 ![保留](images/ok.png)\n"
+                "图5 ![](http://oss.example.com/a.jpg?\n\nExpires=123&Sig=abc)\n"
+            )
+            out = be.sanitize_images(body, base_dir=base)
+            self.assertNotIn("expired.png", out)
+            self.assertNotIn("a.jpg", out)
+            self.assertNotIn("Expires=123", out)
+            self.assertIn("图2 说明", out)
+            self.assertNotIn("missing.png", out)
+            self.assertIn("![保留](images/ok.png)", out)
 
     def test_duplicate_heading_paragraph_dropped(self):
         text = ('---\ngenerator: "batch_ocr"\n---\n\n'
@@ -347,6 +399,31 @@ class TestPageListPostprocess(unittest.TestCase):
             with mock.patch.object(be.shutil, "which", return_value=None):
                 with self.assertRaises(be.EpubBuildError):
                     be.run_epubcheck("fake.jar", epub)
+
+    def test_titlepage_contributor_and_table_wrap_idempotent(self):
+        data = {
+            "EPUB/content.opf": (
+                "<package><metadata><dc:contributor>朱刚</dc:contributor></metadata></package>"
+            ).encode("utf-8"),
+            "EPUB/text/title_page.xhtml": (
+                '<html><body><section class="titlepage">'
+                '<h1 class="title">论精神</h1>'
+                '<p class="author">德里达</p>'
+                "</section></body></html>"
+            ).encode("utf-8"),
+            "EPUB/text/ch001.xhtml": (
+                b"<html><body><table><tr><td>1</td></tr></table></body></html>"
+            ),
+        }
+        self.assertTrue(be._inject_titlepage_contributor(data))
+        self.assertIn(
+            '<p class="contributor">朱刚</p>'.encode("utf-8"),
+            data["EPUB/text/title_page.xhtml"],
+        )
+        self.assertFalse(be._inject_titlepage_contributor(data))  # 幂等
+        self.assertTrue(be._wrap_tables_responsive(data, "EPUB/nav.xhtml"))
+        self.assertIn(b'<div class="table-wrap"><table>', data["EPUB/text/ch001.xhtml"])
+        self.assertFalse(be._wrap_tables_responsive(data, "EPUB/nav.xhtml"))  # 幂等
 
     def test_nav_mathml_property_added(self):
         data = {
