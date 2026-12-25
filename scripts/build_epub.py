@@ -74,6 +74,7 @@ class BuildResult:
     title: str
     page_list: int
     bytes: int
+    epubcheck: dict | None = None
 
 
 _FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
@@ -368,8 +369,14 @@ def build_epub(
     embed_fonts: tuple[str, ...] | list[str] = (),
     toc_depth: int = 3,
     split_level: int = 2,
+    check_jar: str | None = None,
 ) -> BuildResult:
-    """单本新体例 MD → EPUB3。失败抛 EpubBuildError（不静默吞）。"""
+    """单本新体例 MD → EPUB3。失败抛 EpubBuildError（不静默吞）。
+
+    成品安全：先在同目录临时文件里完成 Pandoc → page-list →（可选）EPUBCheck，
+    全部成功后才 os.replace 到最终路径；任何一步失败都只清理临时文件，
+    **已有的同名成品保持原样**（输出目录里躺着 491 个旧流程 EPUB，不能失手删掉）。
+    """
     src = Path(md_path)
     if not src.is_file():
         raise EpubBuildError(f"找不到 MD：{src}")
@@ -385,43 +392,62 @@ def build_epub(
     dst = Path(out_path).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     src_dir = src.resolve().parent
-    with tempfile.TemporaryDirectory(prefix="batch_ocr_epub_") as td:
-        tmpdir = Path(td)
-        pre = tmpdir / "book.md"
-        pre.write_text(prepared.markdown, encoding="utf-8")
-        meta_file = tmpdir / "meta.json"
-        meta_file.write_text(
-            json.dumps(prepared.metadata, ensure_ascii=False), encoding="utf-8"
-        )
-        cmd = [
-            exe, str(pre), "-o", str(dst),
-            "--to", "epub3",
-            "--toc", "--toc-depth", str(toc_depth),
-            "--split-level", str(split_level),
-            "--mathml",
-            "--css", str(css_path.resolve()),
-            "--metadata-file", str(meta_file),
-            "--resource-path", str(src_dir),
-        ]
-        for font in embed_fonts:
-            cmd += ["--epub-embed-font", str(Path(font).resolve())]
-        proc = subprocess.run(
-            cmd, cwd=str(src_dir), capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0 or not dst.is_file():
-            if dst.exists():
-                dst.unlink(missing_ok=True)
-            raise EpubBuildError(
-                f"Pandoc 失败（exit {proc.returncode}）：{(proc.stderr or '').strip()[:800]}"
+    fd, tmp_name = tempfile.mkstemp(prefix=".epubbuild-", suffix=".epub", dir=str(dst.parent))
+    os.close(fd)
+    tmp_epub = Path(tmp_name)
+    chk: dict | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="batch_ocr_epub_") as td:
+            tmpdir = Path(td)
+            pre = tmpdir / "book.md"
+            pre.write_text(prepared.markdown, encoding="utf-8")
+            meta_file = tmpdir / "meta.json"
+            meta_file.write_text(
+                json.dumps(prepared.metadata, ensure_ascii=False), encoding="utf-8"
             )
-    page_count = add_page_list(dst)
+            cmd = [
+                exe, str(pre), "-o", str(tmp_epub),
+                "--to", "epub3",
+                "--toc", "--toc-depth", str(toc_depth),
+                "--split-level", str(split_level),
+                "--mathml",
+                "--css", str(css_path.resolve()),
+                "--metadata-file", str(meta_file),
+                "--resource-path", str(src_dir),
+            ]
+            for font in embed_fonts:
+                cmd += ["--epub-embed-font", str(Path(font).resolve())]
+            proc = subprocess.run(
+                cmd, cwd=str(src_dir), capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+            )
+            if proc.returncode != 0 or not tmp_epub.is_file() or tmp_epub.stat().st_size == 0:
+                raise EpubBuildError(
+                    f"Pandoc 失败（exit {proc.returncode}）：{(proc.stderr or '').strip()[:800]}"
+                )
+        page_count = add_page_list(tmp_epub)
+        if check_jar:
+            chk = run_epubcheck(check_jar, tmp_epub)
+            if not chk["ok"]:
+                raise EpubBuildError(
+                    f"EPUBCheck 未通过（errors={chk['errors']}, warnings={chk['warnings']}）："
+                    + " / ".join(
+                        l for l in chk["output"].splitlines()
+                        if l.startswith(("ERROR", "FATAL"))
+                    )[:600]
+                )
+        os.replace(tmp_epub, dst)
+    except BaseException:
+        if tmp_epub.exists():
+            tmp_epub.unlink(missing_ok=True)
+        raise
     return BuildResult(
         source=src,
         output=dst,
         title=str(prepared.metadata.get("title") or src.stem),
         page_list=page_count,
         bytes=dst.stat().st_size,
+        epubcheck=chk,
     )
 
 
@@ -509,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
             res = build_epub(
                 md, out, pandoc=args.pandoc, css=args.css,
                 embed_fonts=args.embed_font, toc_depth=args.toc_depth,
-                split_level=args.split_level,
+                split_level=args.split_level, check_jar=jar,
             )
             row: dict = {
                 "source": str(md),
@@ -518,15 +544,11 @@ def main(argv: list[str] | None = None) -> int:
                 "page_list": res.page_list,
                 "bytes": res.bytes,
             }
-            if jar:
-                chk = run_epubcheck(jar, res.output)
+            if res.epubcheck:
                 row["epubcheck"] = {
-                    "ok": chk["ok"], "fatal": chk["fatal"],
-                    "errors": chk["errors"], "warnings": chk["warnings"],
+                    "ok": res.epubcheck["ok"], "fatal": res.epubcheck["fatal"],
+                    "errors": res.epubcheck["errors"], "warnings": res.epubcheck["warnings"],
                 }
-                if not chk["ok"]:
-                    row["epubcheck_output"] = chk["output"][-4000:]
-                    failed += 1
             results.append(row)
         except EpubBuildError as exc:
             failed += 1

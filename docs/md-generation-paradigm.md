@@ -179,6 +179,8 @@ python scripts/build_epub.py a.md -o a.epub --json                             #
 | 章拆文件 | `--split-level=2`：depth 0/1 各起一个 xhtml；`###` 小节留在章内 |
 | 旧体例 MD（无 `generator: "batch_ocr"`） | 拒绝并抛 `UnsupportedMarkdown`（存量 583 本不重出） |
 
+**成品安全**：构建先写目标目录下的临时文件 `.epubbuild-*.epub`，Pandoc → page-list →（`--check` 时）EPUBCheck 全部通过才 `os.replace` 成目标文件；任何一步失败只清理临时文件，**已有同名 EPUB 原样保留**（`output/books/epub/` 里另有 491 个旧流程 EPUB）。
+
 **已知边界**：
 
 - 不把页底 `① 注文` 结构化弹注脚（新体例 `[^N]:` 定义数为 0；若存在定义行由 Pandoc 原生转 footnote）。

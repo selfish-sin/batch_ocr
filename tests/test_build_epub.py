@@ -8,11 +8,13 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location(
@@ -245,6 +247,33 @@ class TestResolveOutputs(unittest.TestCase):
 
 @unittest.skipUnless(_has_pandoc(), "本机没有 Pandoc，跳过集成用例")
 class TestBuildEpubIntegration(unittest.TestCase):
+    def test_failed_build_keeps_existing_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "sample.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "sample.epub"
+            out.write_bytes(b"OLD-EPUB-MUST-SURVIVE")
+            failed_proc = subprocess.CompletedProcess(["pandoc"], 1, "", "boom")
+            with mock.patch.object(be.subprocess, "run", return_value=failed_proc):
+                with self.assertRaises(be.EpubBuildError):
+                    be.build_epub(md, out)
+            self.assertEqual(out.read_bytes(), b"OLD-EPUB-MUST-SURVIVE")
+            self.assertEqual(list(Path(td).glob(".epubbuild-*")), [])
+
+    def test_epubcheck_failure_does_not_publish(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "sample.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "sample.epub"
+            out.write_bytes(b"OLD-EPUB-MUST-SURVIVE")
+            bad = {"ok": False, "fatal": 0, "errors": 2, "warnings": 0,
+                   "returncode": 1, "output": "ERROR(RSC-005): boom"}
+            with mock.patch.object(be, "run_epubcheck", return_value=bad):
+                with self.assertRaises(be.EpubBuildError):
+                    be.build_epub(md, out, check_jar="fake.jar")
+            self.assertEqual(out.read_bytes(), b"OLD-EPUB-MUST-SURVIVE")
+            self.assertEqual(list(Path(td).glob(".epubbuild-*")), [])
+
     def test_build_sample_and_check_package(self):
         with tempfile.TemporaryDirectory() as td:
             md = Path(td) / "sample.md"
