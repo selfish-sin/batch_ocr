@@ -161,6 +161,7 @@ rules_version: 9
 python scripts/build_epub.py "output/books/markdown/萨特的世纪 哲学研究.md"   # → output/books/epub/萨特的世纪 哲学研究.epub
 python scripts/build_epub.py a.md b.md -o output/books/epub --check            # 批量 + EPUBCheck 5.3.0
 python scripts/build_epub.py a.md -o a.epub --json                             # 单本指定输出文件
+python scripts/build_epub.py --sync -j 4 --check                               # 增量同步新体例 MD（跳过旧体例与未变更书）；支持 --force / --cover <IMAGE>
 ```
 
 转换器做的事（薄预处理，不 fork 第三方打包器）：

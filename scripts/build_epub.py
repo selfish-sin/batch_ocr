@@ -47,6 +47,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from core.text_utils import html_table_to_markdown  # noqa: E402  （复用 R3.5 的表格转换）
 
+DEFAULT_MD_DIR = PROJECT_ROOT / "output" / "books" / "markdown"
 DEFAULT_OUT_DIR = PROJECT_ROOT / "output" / "books" / "epub"
 DEFAULT_CSS = Path(__file__).resolve().with_name("epub_style.css")
 DEFAULT_EPUBCHECK_JAR = (
@@ -802,12 +803,58 @@ def add_page_list(epub_path: Path) -> int:
     return result
 
 
+def is_new_paradigm_md(path: str | Path) -> bool:
+    """轻量判定是否为 batch_ocr 新体例 MD（只读文首 front matter，不加载全文）。"""
+    p = Path(path)
+    if not p.is_file() or yaml is None:
+        return False
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            head_lines: list[str] = []
+            first = f.readline().lstrip("\ufeff")
+            if first.rstrip("\r\n") != "---":
+                return False
+            head_lines.append(first)
+            for _ in range(64):
+                line = f.readline()
+                if not line:
+                    return False
+                head_lines.append(line)
+                if line.rstrip("\r\n").rstrip(" \t") == "---":
+                    break
+            else:
+                return False
+        m = _FRONT_MATTER_RE.match("".join(head_lines))
+        if not m:
+            return False
+        fields = yaml.safe_load(m.group(1))
+        return isinstance(fields, dict) and fields.get("generator") == "batch_ocr"
+    except (OSError, yaml.YAMLError):
+        return False
+
+
+def _is_uptodate(
+    src: Path, dst: Path, *, css_path: Path, cover_path: Path | None = None
+) -> bool:
+    """成品存在非空且不早于源文件/CSS/转换器/封面时视为最新。"""
+    try:
+        dst_stat = dst.stat()
+    except OSError:
+        return False
+    if dst_stat.st_size == 0:
+        return False
+    deps = (src, css_path, Path(__file__), cover_path)
+    latest_input = max(p.stat().st_mtime for p in deps if p and p.is_file())
+    return dst_stat.st_mtime >= latest_input
+
+
 def build_epub(
     md_path: str | Path,
     out_path: str | Path,
     *,
     pandoc: str | None = None,
     css: str | Path | None = None,
+    cover: str | Path | None = None,
     embed_fonts: tuple[str, ...] | list[str] = (),
     toc_depth: int = 3,
     split_level: int = 2,
@@ -829,6 +876,9 @@ def build_epub(
     css_path = Path(css) if css else DEFAULT_CSS
     if not css_path.is_file():
         raise EpubBuildError(f"找不到 CSS：{css_path}")
+    cover_path = Path(cover) if cover else None
+    if cover_path is not None and not cover_path.is_file():
+        raise EpubBuildError(f"找不到封面图片：{cover_path}")
     for font in embed_fonts:
         if not Path(font).is_file():
             raise EpubBuildError(f"找不到字体文件：{font}")
@@ -861,6 +911,8 @@ def build_epub(
             ]
             for font in embed_fonts:
                 cmd += ["--epub-embed-font", str(Path(font).resolve())]
+            if cover_path is not None:
+                cmd += ["--epub-cover-image", str(cover_path.resolve())]
             try:
                 proc = subprocess.run(
                     cmd, cwd=str(src_dir), capture_output=True, text=True,
@@ -957,22 +1009,53 @@ def main(argv: list[str] | None = None) -> int:
         prog="build_epub.py",
         description="新体例 MD → EPUB3（Pandoc 路线，默认输出 output/books/epub/）",
     )
-    parser.add_argument("md", nargs="+", help="新体例 MD 文件（front matter generator: batch_ocr）")
+    parser.add_argument(
+        "md", nargs="*",
+        help="新体例 MD 文件或目录（--sync 未指定时默认 output/books/markdown）",
+    )
     parser.add_argument("-o", "--output", help="输出 .epub 文件（仅单本）或目录；默认 output/books/epub")
     parser.add_argument("--pandoc", help="Pandoc 可执行文件路径")
     parser.add_argument("--css", help=f"精排 CSS（默认 scripts/{DEFAULT_CSS.name}）")
+    parser.add_argument("--cover", metavar="IMAGE", help="封面图片路径（可选）")
     parser.add_argument("--embed-font", action="append", default=[], metavar="FONT",
                         help="嵌入字体文件（可重复；默认不嵌字体）")
     parser.add_argument("--toc-depth", type=int, default=3)
     parser.add_argument("--split-level", type=int, default=2)
     parser.add_argument("--check", action="store_true", help="构建后运行 EPUBCheck")
     parser.add_argument("--epubcheck-jar", help="EPUBCheck jar 路径（默认 EPUBCHECK_JAR 或 tools/epubcheck/...）")
+    parser.add_argument("--sync", action="store_true",
+                        help="增量同步：自动跳过旧体例 MD 与已是最新的 EPUB")
+    parser.add_argument("--force", action="store_true", help="配合 --sync/目录模式强制重建")
     parser.add_argument("-j", "--jobs", type=int, default=1, help="批量构建并发数（默认 1）")
     parser.add_argument("--json", action="store_true", help="结果输出 JSON")
     args = parser.parse_args(argv)
 
-    mds = [Path(p) for p in args.md]
+    raw_inputs = [Path(p) for p in args.md]
+    if not raw_inputs:
+        if args.sync:
+            raw_inputs = [DEFAULT_MD_DIR]
+        else:
+            parser.error("请指定 MD 文件/目录，或使用 --sync")
+
+    has_dir = any(p.is_dir() for p in raw_inputs)
+    sync_mode = bool(args.sync or has_dir)
+    mds: list[Path] = []
+    skipped_legacy = 0
+    for p in raw_inputs:
+        if p.is_dir():
+            for child in sorted(p.glob("*.md")):
+                if is_new_paradigm_md(child):
+                    mds.append(child)
+                else:
+                    skipped_legacy += 1
+        elif sync_mode and p.is_file() and not is_new_paradigm_md(p):
+            skipped_legacy += 1
+        else:
+            mds.append(p)
+
     outputs = _resolve_outputs(mds, args.output)
+    css_path = Path(args.css) if args.css else DEFAULT_CSS
+    cover_path = Path(args.cover) if args.cover else None
     jar: str | None = None
     if args.check:
         jar = find_epubcheck_jar(args.epubcheck_jar)
@@ -981,11 +1064,19 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
 
-    def _run_one(pair: tuple[Path, Path]) -> tuple[dict, bool]:
+    def _run_one(pair: tuple[Path, Path]) -> tuple[dict, str]:
         md, out = pair
+        if sync_mode and not args.force and _is_uptodate(
+            md, out, css_path=css_path, cover_path=cover_path
+        ):
+            return {
+                "source": str(md),
+                "output": str(out.resolve()),
+                "status": "skipped_uptodate",
+            }, "skipped_uptodate"
         try:
             res = build_epub(
-                md, out, pandoc=args.pandoc, css=args.css,
+                md, out, pandoc=args.pandoc, css=args.css, cover=args.cover,
                 embed_fonts=args.embed_font, toc_depth=args.toc_depth,
                 split_level=args.split_level, check_jar=jar,
             )
@@ -1003,12 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
                     "ok": res.epubcheck["ok"], "fatal": res.epubcheck["fatal"],
                     "errors": res.epubcheck["errors"], "warnings": res.epubcheck["warnings"],
                 }
-            return row, True
+            return row, "built"
         except EpubBuildError as exc:
-            return {"source": str(md), "error": str(exc)}, False
+            return {"source": str(md), "error": str(exc)}, "failed"
 
     pairs = list(zip(mds, outputs))
-    workers = max(1, min(args.jobs, len(pairs)))
+    workers = max(1, min(args.jobs, len(pairs))) if pairs else 1
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             outcomes = list(pool.map(_run_one, pairs))
@@ -1016,7 +1107,9 @@ def main(argv: list[str] | None = None) -> int:
         outcomes = [_run_one(p) for p in pairs]
 
     results = [row for row, _ in outcomes]
-    failed = sum(1 for _, ok in outcomes if not ok)
+    built = sum(1 for _, st in outcomes if st == "built")
+    skipped_uptodate = sum(1 for _, st in outcomes if st == "skipped_uptodate")
+    failed = sum(1 for _, st in outcomes if st == "failed")
 
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -1024,6 +1117,8 @@ def main(argv: list[str] | None = None) -> int:
         for row in results:
             if "error" in row:
                 print(f"[FAIL] {row['source']}: {row['error']}", file=sys.stderr)
+                continue
+            if row.get("status") == "skipped_uptodate":
                 continue
             chk = row.get("epubcheck")
             tail = ""
@@ -1034,6 +1129,11 @@ def main(argv: list[str] | None = None) -> int:
                 tail += f"  pandoc_warnings={len(row['warnings'])}"
             print(f"[OK] {row['output']}  <- {row['source']}  "
                   f"({row['bytes'] / 1024 / 1024:.2f} MB, page-list {row['page_list']}){tail}")
+        if sync_mode or len(pairs) >= 2:
+            print(
+                f"[SUMMARY] built={built}, skipped_uptodate={skipped_uptodate}, "
+                f"skipped_legacy={skipped_legacy}, failed={failed}"
+            )
     return 1 if failed else 0
 
 

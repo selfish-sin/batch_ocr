@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import base64
 import html
 import importlib.util
 import subprocess
@@ -574,6 +575,57 @@ class TestBuildEpubIntegration(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue((out_dir / "a.epub").is_file())
             self.assertTrue((out_dir / "b.epub").is_file())
+
+    def test_is_new_paradigm_md(self):
+        with tempfile.TemporaryDirectory() as td:
+            new_md = Path(td) / "new.md"
+            old_md = Path(td) / "old.md"
+            no_fm = Path(td) / "nofm.md"
+            new_md.write_text(SAMPLE_MD, encoding="utf-8")
+            old_md.write_text("---\ntitle: 旧书\n---\n\n## 书签\n", encoding="utf-8")
+            no_fm.write_text("# 标题\n", encoding="utf-8")
+            self.assertTrue(be.is_new_paradigm_md(new_md))
+            self.assertFalse(be.is_new_paradigm_md(old_md))
+            self.assertFalse(be.is_new_paradigm_md(no_fm))
+            self.assertFalse(be.is_new_paradigm_md(Path(td) / "missing.md"))
+
+    def test_cli_sync_skips_legacy_and_uptodate_and_force_rebuilds(self):
+        with tempfile.TemporaryDirectory() as td:
+            md_dir = Path(td) / "mds"
+            out_dir = Path(td) / "out"
+            md_dir.mkdir()
+            (md_dir / "new.md").write_text(SAMPLE_MD, encoding="utf-8")
+            (md_dir / "old.md").write_text("## 书签\n\n正文\n", encoding="utf-8")
+            # 首次 --sync：构建 1 本，跳过旧体例 1 本
+            self.assertEqual(be.main([str(md_dir), "-o", str(out_dir), "--sync"]), 0)
+            self.assertTrue((out_dir / "new.epub").is_file())
+            self.assertFalse((out_dir / "old.epub").exists())
+            # 二次 --sync：增量跳过，不重调 build_epub
+            with mock.patch.object(be, "build_epub") as m_build:
+                self.assertEqual(be.main([str(md_dir), "-o", str(out_dir), "--sync"]), 0)
+                m_build.assert_not_called()
+            # --force：强制重建
+            self.assertEqual(be.main([str(md_dir), "-o", str(out_dir), "--sync", "--force"]), 0)
+
+    def test_cover_missing_raises_and_valid_png_embeds(self):
+        # 1x1 PNG
+        png_1x1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "s.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "s.epub"
+            with self.assertRaises(be.EpubBuildError):
+                be.build_epub(md, out, cover=Path(td) / "nope.png")
+            cover = Path(td) / "cover.png"
+            cover.write_bytes(png_1x1)
+            be.build_epub(md, out, cover=cover)
+            with zipfile.ZipFile(out) as zf:
+                media = [n for n in zf.namelist() if n.startswith("EPUB/media/")]
+                opf = zf.read("EPUB/content.opf").decode("utf-8")
+            self.assertTrue(media, f"未发现内嵌封面文件：{media}")
+            self.assertIn("cover-image", opf)
 
     def test_cli_json_build(self):
         with tempfile.TemporaryDirectory() as td:
