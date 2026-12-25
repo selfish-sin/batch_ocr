@@ -994,6 +994,7 @@ def _finalize_submission_records(db, res):
         return
     cancelled = _is_cancelled(res)
     pages = res.get("pages") or {}
+    errors = res.get("errors") or {}
     for rec in records:
         if not isinstance(rec, dict):
             continue
@@ -1010,7 +1011,22 @@ def _finalize_submission_records(db, res):
             # 同步引擎没有任务 ID 可回取：这一次返回就是最终结果，缺页释放
             status = "lost"
         elif sid:
-            status = "submitted"
+            # 远端异步任务已取回本块部分页且缺页仅为空页/无未决错误（非超时/断连），
+            # 说明该远端任务已达终态、重查也不会多出内容，应直接收口 resolved，
+            # 避免含 1~2 页空白页的正常块永久悬挂在 submitted。
+            rec_err = str(rec.get("error_type") or "").split(":", 1)[0].strip()
+            missing = [p for p in rec_pages if p not in pages]
+            missing_errs = [
+                str(errors.get(p) or "").split(":", 1)[0].strip()
+                for p in missing
+            ]
+            chunk_completed = (
+                bool(rec_pages)
+                and any(p in pages for p in rec_pages)
+                and not rec_err
+                and all(e in ("", "empty", "empty_result") for e in missing_errs)
+            )
+            status = "resolved" if chunk_completed else "submitted"
         else:
             etype = str(rec.get("error_type") or "").split(":", 1)[0].strip()
             status = ("lost" if etype in _PERMANENT_ERROR_TYPES
@@ -2294,6 +2310,9 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
         db, fid, filename, total_pages=total_pages,
         expected_done={pn for pn, r in results_by_page.items() if r.get("ok")},
     )
+    if integ.get("ok") and not error_pages and hasattr(db, "resolve_done_file_submissions"):
+        # 全书页已完整落库：收口该书残留 submitted 账本，避免已完工书长期挂账
+        db.resolve_done_file_submissions(fid)
     if _CURRENT_RUN_ID and total_pages:
         try:
             db.update_run_pages(_CURRENT_RUN_ID, total_pages)

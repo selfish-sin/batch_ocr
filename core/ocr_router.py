@@ -120,7 +120,20 @@ def assess_ocr_quality(text: str, image: Any = None) -> tuple[bool, str]:
             return False, "model_reasoning_leak"
     top_char, top_count = Counter(body).most_common(1)[0]
     if top_count / len(body) > 0.6:
-        return False, f"repeated_char:{top_char!r}"
+        # 目录页点引线（...... / ······ / —— / __）常占整页非空字符 >60%：
+        # 若剔除排版引线符后仍有足够正文且正文自身无单字符刷屏，则放行；
+        # 纯符号刷屏页（无有效正文）照旧拦截。
+        _leader_chars = frozenset(".·…．-—_")
+        if top_char in _leader_chars:
+            non_leader = "".join(c for c in body if c not in _leader_chars)
+            if len(non_leader) >= 12:
+                nl_char, nl_count = Counter(non_leader).most_common(1)[0]
+                if nl_count / len(non_leader) > 0.6:
+                    return False, f"repeated_char:{nl_char!r}"
+            else:
+                return False, f"repeated_char:{top_char!r}"
+        else:
+            return False, f"repeated_char:{top_char!r}"
     unknown = len(_KNOWN_OCR_CHARS.sub("", body))
     if unknown / len(body) > 0.15:
         return False, f"unknown_chars:{unknown}"

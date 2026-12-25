@@ -14,7 +14,9 @@ from __future__ import annotations
 import logging
 import re
 
-from core.generation.evidence import build_evidence_prompt, expand_toc_page_range
+from core.generation.evidence import (
+    build_evidence_prompt, expand_toc_page_range, normalize_page_numbers,
+)
 from core.text_utils import _normalize_title
 
 logger = logging.getLogger(__name__)
@@ -90,7 +92,7 @@ def locate_title_in_pages(title: str, pages: list[dict], *, skip_pages=None,
     norm = _normalize_title(title)
     if not norm:
         return None
-    skip = set(skip_pages or ())
+    skip = normalize_page_numbers(skip_pages)
     for pi, pb in enumerate(pages):
         if pb.get("page_num") in skip:
             continue
@@ -173,7 +175,7 @@ def quality_gate(outline, evidence: dict, pages: list[dict]) -> dict:
                 "mode": None, "outline": [], "dropped": dropped}
 
     # 命中率：每条 title 须在正文页（排除目录页）实际命中
-    skip = set(evidence.get("toc_pages") or ()) if isinstance(evidence, dict) else set()
+    skip = normalize_page_numbers(evidence.get("toc_pages")) if isinstance(evidence, dict) else set()
     kept: list[dict] = []
     for e in clean:
         anchor = match_title_in_pages(e["title"], pages, skip_pages=skip)
@@ -298,7 +300,8 @@ def recover_structure(book_title: str, evidence: dict, pages: list[dict],
         # 不并入的话章名会命中在目录页上、命中率和锚点全错
         ev_for_gate = dict(evidence)
         ev_for_gate["toc_pages"] = expand_toc_page_range(sorted(
-            set(evidence.get("toc_pages") or []) | {int(t) for t in toc_pages if isinstance(t, int)}))
+            normalize_page_numbers(evidence.get("toc_pages"))
+            | normalize_page_numbers(toc_pages)))
         gate = quality_gate(outline, ev_for_gate, pages)
         for u in usage:
             llm_calls.append(_call_entry(

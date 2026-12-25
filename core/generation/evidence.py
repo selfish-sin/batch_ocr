@@ -42,7 +42,7 @@ def collect_candidate_lines(page_blocks, *, max_pages: int = _MAX_SCAN_PAGES,
     """
     cands: list[str] = []
     struct_hits = 0
-    skip_toc = set(toc_pages or ())
+    skip_toc = normalize_page_numbers(toc_pages)
     for pb in page_blocks[:max_pages]:
         if pb.get("is_error"):
             continue
@@ -100,7 +100,7 @@ def _as_page_number(value) -> int | None:
     """把 LLM 结构层给的页码归一化成 int；认不出返回 None。
 
     结构层 json 里页码偶尔是字符串（``"12"``）或整数值浮点（``12.0``），
-    直接丢会让目录页不被跳过、章锚点落回目录正文。
+    也可能混入 dict 等不可哈希元素，直接 set() 会抛 TypeError。
     """
     if isinstance(value, bool):
         return None
@@ -111,6 +111,18 @@ def _as_page_number(value) -> int | None:
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
+
+
+def normalize_page_numbers(values) -> set[int]:
+    """把任意页码集合安全归一为 int 集合，过滤 dict/None/bool/非法字符串。"""
+    if not values:
+        return set()
+    out: set[int] = set()
+    for v in values:
+        pn = _as_page_number(v)
+        if pn is not None:
+            out.add(pn)
+    return out
 
 
 def expand_toc_page_range(toc_pages: list[int], *, max_gap: int = 2,
