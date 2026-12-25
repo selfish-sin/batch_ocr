@@ -1,6 +1,7 @@
 # MD 生成体例（agent 可消费的中间表示）
 
-> 2026-12-10 起，EPUB 生成已从本项目下线，改由外部 agent 基于 MD 制作精排版。
+> 2026-12-10 起，EPUB 生成从主流程下线，改为基于 MD 的外部转换；
+> 2026-12-26 起由本项目自带转换器 `scripts/build_epub.py`（Pandoc 路线，见 §九）承接。
 > 本文件是 MD 的**格式契约**：人类可直接阅读，agent 可稳定解析并映射到 EPUB3。
 > 实现：`core/generation/render.py`、`core/generation/assemble.py`、`core/text_utils.py`。
 > 存量 583 本旧成品**不重出**，新体例只对新生成/主动重输出的书生效。
@@ -11,7 +12,6 @@
 ---
 title: "内科学"
 author: "潘涛，戴爱国 主编"
-contributor: ""
 publisher: "中国中医药出版社"
 year: "2021"
 isbn: "978-7-5132-6789-2"
@@ -65,7 +65,7 @@ rules_version: 9
 | `generator` | string | 固定 `batch_ocr` | |
 | `rules_version` | int | `OUTPUT_RULES_VERSION` | 清洗/渲染规则版本；变化即缓存失效 |
 
-序列化约束（`render_front_matter`）：字符串一律双引号并转义 `\` `"` 与换行；整数裸写；
+序列化约束（`render_front_matter`）：字符串一律双引号并转义 `` `"` 与换行；整数裸写；
 字段顺序固定为表中顺序；**空字符串（抽不到）的字段整行省略**（rules_version 9 起，不写 `""`
 也不写 `null`；旧产物可能仍含空串，消费方按「缺失 = 空」处理）。**不引入 PyYAML 依赖**，
 手写序列化，`yaml.safe_load` 可解析（有单测）。
@@ -152,3 +152,37 @@ rules_version: 9
   属引擎层数据问题（该引擎未落本地图片），未在渲染层处理；agent 转换时按普通外链对待。
 - 存量 583 本旧 MD 仍是「`## 书签` + 中文 slug」体例，不重出；新体例只影响新产物。
 - `core/pdf_generator.py` 是历史遗留的独立文本 PDF 生成器（无调用方），未随本次体例改造。
+
+## 九、EPUB3 生成（Pandoc 路线，2026-12-26）
+
+`scripts/build_epub.py` 把新体例 MD 转成 EPUB3（本机 Pandoc 3.10 渲染，CSS = `scripts/epub_style.css`）：
+
+```powershell
+python scripts/build_epub.py "output/books/markdown/萨特的世纪 哲学研究.md"   # → output/books/epub/萨特的世纪 哲学研究.epub
+python scripts/build_epub.py a.md b.md -o output/books/epub --check            # 批量 + EPUBCheck 5.3.0
+python scripts/build_epub.py a.md -o a.epub --json                             # 单本指定输出文件
+```
+
+转换器做的事（薄预处理，不 fork 第三方打包器）：
+
+| MD 体例 | EPUB3 处理 |
+|---|---|
+| `---` front matter | 映射 OPF：title / author→creator / contributor / publisher / year→date / isbn→identifier（空则省略，无 identifier 时 Pandoc 自动 UUID）/ language→lang；pages/chapters/generator/rules_version 不输出 |
+| `## 目录` + `<!-- toc:begin/end -->` | 删除，改由 Pandoc `--toc --toc-depth=3` 生成 nav；**目录深度（4 空格/层）回写为标题层级**（depth 0→`#`、1→`##`、2→`###`），避免前置章 `## 前言` / 全 `##` 书触发 Pandoc 的隐式书名 H1 |
+| `<a id="ch-NNN"></a>` + 标题行 | 合成 `## 标题 {#ch-NNN}` 标题属性（旧产物锚点后无空行、rules_version 9 起空一行都认） |
+| `<!-- page:N -->` | `<div class="pagebreak" id="page-N" epub:type="pagebreak" role="doc-pagebreak" title="N">`（同页重复只留首次），并在 `nav.xhtml` 补 `epub:type="page-list"` 导航（Pandoc 不自己产） |
+| `\| a \| b \|` 表格 | Pandoc 原生 `<table>`；OCR 残留的原始 HTML `<table>` 与游离 `<tr>` 行复用 `core.text_utils.html_table_to_markdown` 转表后进包 |
+| `$...$` / `$$...$$` | `--mathml` → MathML（畸形 LaTeX 按 Pandoc 能力降级留原文） |
+| `![alt](images/x.jpg)` | `--resource-path`＝MD 所在目录，图片进 `EPUB/media/` |
+| 伪链接 `[字](非URL非锚点)` | 去语法留文字 `字（…）`（防 RSC-007 死链；外链与有效 `#锚点` 保留） |
+| `> 引用` / 粗体 / 外链 / 列表 | Pandoc 原生 |
+| 章拆文件 | `--split-level=2`：depth 0/1 各起一个 xhtml；`###` 小节留在章内 |
+| 旧体例 MD（无 `generator: "batch_ocr"`） | 拒绝并抛 `UnsupportedMarkdown`（存量 583 本不重出） |
+
+**已知边界**：
+
+- 不把页底 `① 注文` 结构化弹注脚（新体例 `[^N]:` 定义数为 0；若存在定义行由 Pandoc 原生转 footnote）。
+- 远程图片 URL（u2-ocr 签名链接）构建时会联网抓取，过期/失败则缺图。
+- 默认不嵌字体（CSS 用系统宋体栈）；`--embed-font` 为可选参数。
+- 本机 Java 读不了中文路径：`--check` 会先把 EPUB 复制到纯 ASCII 临时目录再交 EPUBCheck。
+- 2026-12-26 全量 28 本新体例 MD 实跑：EPUBCheck 5.3.0 28/28 0 错 0 警；新增 `tests/test_build_epub.py`。

@@ -1,0 +1,555 @@
+"""新体例 MD → 精排 EPUB3 转换器（Pandoc 路线）。
+
+契约：docs/md-generation-paradigm.md（front matter `generator: "batch_ocr"` 的 MD）。
+旧体例 MD（`## 书签` + 中文 slug，存量 583 本按契约不重出）明确拒绝，不做兼容。
+
+流程：
+  1. 预处理（纯函数，可单测）：
+     - 拆分 YAML front matter → Pandoc 元数据（title/author/contributor/publisher/year→date/isbn→identifier/lang）
+     - 去掉 MD 自带的 `## 目录` 生成目录块（交给 Pandoc --toc 生成导航）
+     - `<a id="ch-NNN"></a>` + 标题行 → 标题属性 `## 标题 {#ch-NNN}`（Pandoc 直接得 section id）
+     - `<!-- page:N -->` → `<div class="pagebreak" id="page-N" epub:type="pagebreak" ...>`（同页重复只留首次）
+     - 其余 HTML 注释删除
+  2. 调本机 Pandoc 3.10：`--to epub3 --toc --toc-depth=3 --split-level=2 --mathml --css`
+  3. 后处理：扫描生成的 xhtml，在 `nav.xhtml` 里补 `epub:type="page-list"` 导航（Pandoc 不会自己产）
+  4. 可选 `--check`：调 EPUBCheck 5.3.0 校验（默认找 tools/epubcheck/epubcheck-5.3.0/epubcheck.jar）
+
+用法：
+  python scripts/build_epub.py "output/books/markdown/萨特的世纪 哲学研究.md"
+  python scripts/build_epub.py a.md b.md -o output/books/epub --check
+  python scripts/build_epub.py a.md -o a.epub --pandoc C:/path/pandoc.exe --json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - 缺依赖时在调用点给明确报错
+    yaml = None  # type: ignore[assignment]
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from core.text_utils import html_table_to_markdown  # noqa: E402  （复用 R3.5 的表格转换）
+
+DEFAULT_OUT_DIR = PROJECT_ROOT / "output" / "books" / "epub"
+DEFAULT_CSS = Path(__file__).resolve().with_name("epub_style.css")
+DEFAULT_EPUBCHECK_JAR = (
+    PROJECT_ROOT / "tools" / "epubcheck" / "epubcheck-5.3.0" / "epubcheck.jar"
+)
+
+
+class EpubBuildError(RuntimeError):
+    """转换失败（输入体例 / 环境 / Pandoc 报错）。"""
+
+
+class UnsupportedMarkdown(EpubBuildError):
+    """不是 batch_ocr 新体例 MD（旧体例或其它来源）。"""
+
+
+@dataclass
+class PreparedMarkdown:
+    fields: dict
+    metadata: dict
+    markdown: str
+    pages: list[int] = field(default_factory=list)
+
+
+@dataclass
+class BuildResult:
+    source: Path
+    output: Path
+    title: str
+    page_list: int
+    bytes: int
+
+
+_FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
+_TOC_BEGIN_RE = re.compile(r"<!--\s*toc:begin\s*-->")
+_TOC_ANY_RE = re.compile(r"<!--\s*toc:begin\s*-->.*?<!--\s*toc:end\s*-->", re.S)
+_TOC_HEADING_RE = re.compile(
+    r"(?m)^##[ \t]*目录[ \t]*\n(?:[ \t]*\n)*(?:---[ \t]*\n(?:[ \t]*\n)*)?"
+)
+# 锚点与标题之间允许 0~N 个空行：旧产物无空行（render rules_version<=8），
+# 新产物（rules_version 9 起）隔一个空行；两种都要能转
+_ANCHOR_HEADING_RE = re.compile(
+    r'(?m)^[ \t]*<a id="([^"]+)"></a>[ \t]*(?:\r?\n[ \t]*)+[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*$'
+)
+_PAGE_MARK_RE = re.compile(r"(?m)^[ \t]*<!--\s*page:(\d+)\s*-->[ \t]*$")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_PAGE_ID_RE = re.compile(r'\bid="page-(\d+)"')
+_PAGEBREAK_HTML = (
+    '<div class="pagebreak" id="page-{n}" epub:type="pagebreak" '
+    'role="doc-pagebreak" title="{n}"></div>'
+)
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)")
+_EXT_LINK_RE = re.compile(r"^(?:https?://|mailto:|ftp://)", re.I)
+_ORPHAN_TR_RUN_RE = re.compile(r"(?:\s*<tr\b[^>]*>.*?</tr\s*>)+", re.S | re.I)
+_BR_RE = re.compile(r"<br\s*/?>", re.I)
+_LEFTOVER_TABLE_TAG_RE = re.compile(
+    r"</?(?:table|thead|tbody|tfoot|tr|td|th|caption|colgroup|col)\b[^>]*>", re.I
+)
+
+
+def sanitize_links(body: str) -> str:
+    """伪链接去语法留文字：非外链 / 非有效锚点的 [label](target) → label（target）。
+
+    OCR 产物里有 `Sein und Zeit[《存在与时间》](1927)`、`[……](一大段译注)` 这种
+    括号文本被当成链接目标的形态；Pandoc 原样转成指向不存在文件的 <a href>，
+    EPUBCheck 报 RSC-007（2026-12-26 全量 28 本实测 3 本中招，5 个死链）。
+    外链（http/https/mailto/ftp）与能解析到本文锚点的 #链接 保留。
+    """
+    if "](" not in body:
+        return body
+    ids = set(re.findall(r"\{#([^}\s]+)\}", body)) | set(re.findall(r'\bid="([^"]+)"', body))
+
+    def _repl(match: re.Match) -> str:
+        label, target = match.group(1), match.group(2).strip()
+        if _EXT_LINK_RE.match(target):
+            return match.group(0)
+        if target.startswith("#") and target[1:] in ids:
+            return match.group(0)
+        return f"{label}（{target}）" if target else label
+
+    return _MD_LINK_RE.sub(_repl, body)
+
+
+def sanitize_raw_html(body: str) -> str:
+    """把 OCR 残留的原始 HTML 表/行安全化（Pandoc 不校验 raw HTML，原样进 XHTML 会挂 EPUBCheck）。
+
+    - 完整 \`<table>…</table>\` 复用 core.text_utils.html_table_to_markdown（含 rowspan/colspan 展开）；
+    - 游离的 \`<tr>…</tr>\` 连续段包成 \`<table>\` 再走同一转换（中医外科学习题集实测 79 行）；
+    - 残留表标签一律剥掉；\`<br>\` 统一成 XHTML 自闭合 \`<br />\`。
+    """
+    if not body or "<" not in body:
+        return body
+    if "<table" in body.lower():
+        body = html_table_to_markdown(body)
+
+    def _orphan(match: re.Match) -> str:
+        wrapped = "<table>" + match.group(0) + "</table>"
+        return "\n" + html_table_to_markdown(wrapped) + "\n"
+
+    body = _ORPHAN_TR_RUN_RE.sub(_orphan, body)
+    body = _LEFTOVER_TABLE_TAG_RE.sub("", body)
+    body = _BR_RE.sub("<br />", body)
+    return body
+
+
+def split_front_matter(text: str) -> tuple[dict, str]:
+    """拆出 YAML front matter，返回 (字段 dict, 正文)。"""
+    if yaml is None:
+        raise EpubBuildError("缺少 PyYAML，无法解析 front matter")
+    raw = text.lstrip("\ufeff")
+    m = _FRONT_MATTER_RE.match(raw)
+    if not m:
+        raise EpubBuildError("缺少 YAML front matter（不是 batch_ocr 新体例 MD）")
+    try:
+        fields = yaml.safe_load(m.group(1))
+    except yaml.YAMLError as exc:
+        raise EpubBuildError(f"front matter 不是合法 YAML：{exc}") from exc
+    if not isinstance(fields, dict):
+        raise EpubBuildError("front matter 不是 key: value 映射")
+    return fields, raw[m.end():]
+
+
+def build_metadata(fields: dict, fallback_title: str = "") -> dict:
+    """front matter → Pandoc 元数据（只保留 OPF 有意义且非空的字段）。"""
+    def pick(key: str) -> str:
+        value = fields.get(key)
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    meta: dict[str, str] = {}
+    title = pick("title") or fallback_title
+    if title:
+        meta["title"] = title
+    for src, dst in (
+        ("author", "author"),
+        ("contributor", "contributor"),
+        ("publisher", "publisher"),
+        ("year", "date"),
+        ("isbn", "identifier"),
+    ):
+        value = pick(src)
+        if value:
+            meta[dst] = value
+    meta["lang"] = pick("language") or "zh-CN"
+    return meta
+
+
+def _parse_toc_depths(toc_block: str) -> dict[str, int]:
+    """解析 MD 生成目录：anchor id → 目录深度（4 空格 / 层）。"""
+    depths: dict[str, int] = {}
+    for line in toc_block.splitlines():
+        m = re.match(r"^( *)(\d+)\. \[(.+?)\]\(#([^)]+)\)\s*$", line)
+        if m:
+            depths[m.group(4)] = len(m.group(1)) // 4
+    return depths
+
+
+def _strip_generated_toc(body: str) -> tuple[str, dict[str, int]]:
+    """删掉 MD 自带的 ## 目录 块，并返回它声明的 anchor→深度表（Pandoc 目录层级按它对齐）。"""
+    m = _TOC_ANY_RE.search(body)
+    if not m:
+        return body, {}
+    depths = _parse_toc_depths(m.group(0))
+    body = _TOC_ANY_RE.sub("", body, count=1)
+    body = _TOC_HEADING_RE.sub("", body, count=1)
+    return body.lstrip("\r\n"), depths
+
+
+def _normalize_headings(body: str, toc_depths: dict[str, int]) -> str:
+    """<a id> + 标题行 → 标题属性 {#id}，并按 MD 目录深度把标题层级归一成 #/##/###。
+
+    为什么不能照抄原层级：
+    - 前置章（前言等）渲染成 ## 却排在 # 篇之前 → Pandoc 会把书名当隐式 H1 根
+      插进正文与目录（多出一页只有书名的章节）；
+    - 有的书全是 ## 章（没有 #）→ 同样触发隐式书名 H1；
+    - 小节层级与目录深度偶尔不同步。
+    以 MD 目录的深度为准重排（depth 0 → #，depth 1 → ## …），Pandoc 的 nav 就与
+    契约目录逐条同构；目录被 500 条截断时缺项按原层级相对最小层级折算。
+    """
+    matches = list(_ANCHOR_HEADING_RE.finditer(body))
+    if not matches:
+        return body
+    unmapped = [len(m.group(2)) for m in matches if m.group(1) not in toc_depths]
+    min_unmapped = min(unmapped) if unmapped else 1
+    pieces: list[str] = []
+    pos = 0
+    for m in matches:
+        anchor, hashes, title = m.group(1), m.group(2), m.group(3).rstrip()
+        if anchor in toc_depths:
+            depth = toc_depths[anchor]
+        else:
+            depth = max(0, len(hashes) - min_unmapped)
+        level = max(1, min(6, depth + 1))
+        if not (title.endswith("}") and "{#" in title[-48:]):
+            title = f"{title} {{#{anchor}}}"
+        pieces.append(body[pos:m.start()])
+        pieces.append("#" * level + f" {title}")
+        pos = m.end()
+    pieces.append(body[pos:])
+    return "".join(pieces)
+
+
+def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown:
+    """新体例 MD → Pandoc 可直接渲染的 Markdown + 元数据。"""
+    fields, body = split_front_matter(text)
+    generator = fields.get("generator")
+    if generator != "batch_ocr":
+        raise UnsupportedMarkdown(
+            f"不是 batch_ocr 新体例 MD（generator={generator!r}）："
+            "旧体例 MD（## 书签 + 中文 slug，存量 583 本）按契约不重出"
+        )
+    body, toc_depths = _strip_generated_toc(body)
+    body = _normalize_headings(body, toc_depths)
+
+    pages: list[int] = []
+    seen: set[int] = set()
+
+    def _page_repl(m: re.Match) -> str:
+        n = int(m.group(1))
+        if n in seen:
+            return ""
+        seen.add(n)
+        pages.append(n)
+        return _PAGEBREAK_HTML.format(n=n)
+
+    body = _PAGE_MARK_RE.sub(_page_repl, body)
+    body = sanitize_links(body)
+    body = sanitize_raw_html(body)
+    body = _HTML_COMMENT_RE.sub("", body)
+    body = re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", body).strip() + "\n"
+    return PreparedMarkdown(
+        fields=fields,
+        metadata=build_metadata(fields, fallback_title=fallback_title),
+        markdown=body,
+        pages=pages,
+    )
+
+
+def find_pandoc(explicit: str | None = None) -> str:
+    """按 --pandoc > PANDOC > PATH > 常见安装位置 找 Pandoc。"""
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env = os.environ.get("PANDOC")
+    if env:
+        candidates.append(env)
+    found = shutil.which("pandoc")
+    if found:
+        candidates.append(found)
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        candidates.append(str(Path(local_appdata) / "Pandoc" / "pandoc.exe"))
+    candidates += [
+        r"C:\Program Files\Pandoc\pandoc.exe",
+        "/usr/bin/pandoc",
+        "/usr/local/bin/pandoc",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(Path(cand))
+    raise EpubBuildError("找不到 Pandoc（可用 --pandoc 或 PANDOC 环境变量指定）")
+
+
+def find_epubcheck_jar(explicit: str | None = None) -> str | None:
+    candidates = [explicit, os.environ.get("EPUBCHECK_JAR"), str(DEFAULT_EPUBCHECK_JAR)]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(Path(cand))
+    return None
+
+
+def add_page_list(epub_path: Path) -> int:
+    """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）；返回条目数。"""
+    epub_path = Path(epub_path)
+    with zipfile.ZipFile(epub_path) as zf:
+        infos = zf.infolist()
+        data = {info.filename: zf.read(info.filename) for info in infos}
+    nav_name = next((n for n in data if n == "nav.xhtml" or n.endswith("/nav.xhtml")), None)
+    if nav_name is None:
+        return 0
+    nav_dir = posixpath.dirname(nav_name)
+    entries: list[tuple[int, str]] = []
+    for name in data:
+        if name == nav_name or not name.lower().endswith((".xhtml", ".html", ".htm")):
+            continue
+        text = data[name].decode("utf-8", "replace")
+        rel = posixpath.relpath(name, nav_dir or ".")
+        for m in _PAGE_ID_RE.finditer(text):
+            entries.append((int(m.group(1)), f"{rel}#page-{m.group(1)}"))
+    if not entries:
+        return 0
+    nav_text = data[nav_name].decode("utf-8")
+    if 'id="page-list"' in nav_text:
+        return len(entries)  # 幂等：已插过
+    if "</body>" not in nav_text:
+        return 0
+    items = "\n".join(f'<li><a href="{href}">{n}</a></li>' for n, href in entries)
+    block = (
+        '<nav epub:type="page-list" role="doc-pagelist" id="page-list" hidden="hidden">\n'
+        f"<ol>\n{items}\n</ol>\n</nav>\n"
+    )
+    data[nav_name] = nav_text.replace("</body>", block + "</body>", 1).encode("utf-8")
+    tmp = epub_path.with_name(epub_path.name + ".tmp")
+    with zipfile.ZipFile(tmp, "w") as out:
+        for info in infos:
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = (
+                zipfile.ZIP_STORED if info.filename == "mimetype" else info.compress_type
+            )
+            zi.external_attr = info.external_attr
+            out.writestr(zi, data[info.filename])
+    os.replace(tmp, epub_path)
+    return len(entries)
+
+
+def build_epub(
+    md_path: str | Path,
+    out_path: str | Path,
+    *,
+    pandoc: str | None = None,
+    css: str | Path | None = None,
+    embed_fonts: tuple[str, ...] | list[str] = (),
+    toc_depth: int = 3,
+    split_level: int = 2,
+) -> BuildResult:
+    """单本新体例 MD → EPUB3。失败抛 EpubBuildError（不静默吞）。"""
+    src = Path(md_path)
+    if not src.is_file():
+        raise EpubBuildError(f"找不到 MD：{src}")
+    text = src.read_text(encoding="utf-8")
+    prepared = prepare_markdown(text, fallback_title=src.stem)
+    exe = find_pandoc(pandoc)
+    css_path = Path(css) if css else DEFAULT_CSS
+    if not css_path.is_file():
+        raise EpubBuildError(f"找不到 CSS：{css_path}")
+    for font in embed_fonts:
+        if not Path(font).is_file():
+            raise EpubBuildError(f"找不到字体文件：{font}")
+    dst = Path(out_path).resolve()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_dir = src.resolve().parent
+    with tempfile.TemporaryDirectory(prefix="batch_ocr_epub_") as td:
+        tmpdir = Path(td)
+        pre = tmpdir / "book.md"
+        pre.write_text(prepared.markdown, encoding="utf-8")
+        meta_file = tmpdir / "meta.json"
+        meta_file.write_text(
+            json.dumps(prepared.metadata, ensure_ascii=False), encoding="utf-8"
+        )
+        cmd = [
+            exe, str(pre), "-o", str(dst),
+            "--to", "epub3",
+            "--toc", "--toc-depth", str(toc_depth),
+            "--split-level", str(split_level),
+            "--mathml",
+            "--css", str(css_path.resolve()),
+            "--metadata-file", str(meta_file),
+            "--resource-path", str(src_dir),
+        ]
+        for font in embed_fonts:
+            cmd += ["--epub-embed-font", str(Path(font).resolve())]
+        proc = subprocess.run(
+            cmd, cwd=str(src_dir), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0 or not dst.is_file():
+            if dst.exists():
+                dst.unlink(missing_ok=True)
+            raise EpubBuildError(
+                f"Pandoc 失败（exit {proc.returncode}）：{(proc.stderr or '').strip()[:800]}"
+            )
+    page_count = add_page_list(dst)
+    return BuildResult(
+        source=src,
+        output=dst,
+        title=str(prepared.metadata.get("title") or src.stem),
+        page_list=page_count,
+        bytes=dst.stat().st_size,
+    )
+
+
+def run_epubcheck(jar: str, epub_path: str | Path) -> dict:
+    """EPUBCheck 5.3.0 校验；返回 {ok, fatal, errors, warnings, returncode, output}。
+
+    本机 Java 读不了中文路径（命令行参数变 `?????` 报 File not found），
+    先把 EPUB 复制到纯 ASCII 临时目录再校验（2026-12-26 实测）。
+    """
+    java = shutil.which("java") or "java"
+    epub_path = Path(epub_path).resolve()
+    with tempfile.TemporaryDirectory(prefix="epubcheck_") as td:
+        tmp_dir = Path(td)
+        if not str(tmp_dir).isascii():
+            tmp_dir = PROJECT_ROOT / "output" / "_epubcheck_tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        copy = tmp_dir / "book.epub"
+        shutil.copyfile(epub_path, copy)
+        try:
+            proc = subprocess.run(
+                [java, "-jar", str(Path(jar).resolve()), str(copy)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+        finally:
+            if copy.exists():
+                copy.unlink(missing_ok=True)
+    output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    m = re.search(
+        r"Messages:\s*(\d+)\s*fatals?\s*/\s*(\d+)\s*errors?\s*/\s*(\d+)\s*warnings?",
+        output,
+    )
+    fatal = int(m.group(1)) if m else None
+    errors = int(m.group(2)) if m else None
+    warnings = int(m.group(3)) if m else None
+    ok = proc.returncode == 0 and m is not None and fatal == 0 and errors == 0
+    return {
+        "ok": ok,
+        "fatal": fatal,
+        "errors": errors,
+        "warnings": warnings,
+        "returncode": proc.returncode,
+        "output": output,
+    }
+
+
+def _resolve_outputs(mds: list[Path], output: str | None) -> list[Path]:
+    if output and len(mds) == 1 and output.lower().endswith(".epub"):
+        return [Path(output)]
+    out_dir = Path(output) if output else DEFAULT_OUT_DIR
+    return [out_dir / f"{md.stem}.epub" for md in mds]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="build_epub.py",
+        description="新体例 MD → EPUB3（Pandoc 路线，默认输出 output/books/epub/）",
+    )
+    parser.add_argument("md", nargs="+", help="新体例 MD 文件（front matter generator: batch_ocr）")
+    parser.add_argument("-o", "--output", help="输出 .epub 文件（仅单本）或目录；默认 output/books/epub")
+    parser.add_argument("--pandoc", help="Pandoc 可执行文件路径")
+    parser.add_argument("--css", help=f"精排 CSS（默认 scripts/{DEFAULT_CSS.name}）")
+    parser.add_argument("--embed-font", action="append", default=[], metavar="FONT",
+                        help="嵌入字体文件（可重复；默认不嵌字体）")
+    parser.add_argument("--toc-depth", type=int, default=3)
+    parser.add_argument("--split-level", type=int, default=2)
+    parser.add_argument("--check", action="store_true", help="构建后运行 EPUBCheck")
+    parser.add_argument("--epubcheck-jar", help="EPUBCheck jar 路径（默认 EPUBCHECK_JAR 或 tools/epubcheck/...）")
+    parser.add_argument("--json", action="store_true", help="结果输出 JSON")
+    args = parser.parse_args(argv)
+
+    mds = [Path(p) for p in args.md]
+    outputs = _resolve_outputs(mds, args.output)
+    jar: str | None = None
+    if args.check:
+        jar = find_epubcheck_jar(args.epubcheck_jar)
+        if jar is None:
+            print("[ERR] 找不到 EPUBCheck jar（用 --epubcheck-jar 或 EPUBCHECK_JAR 指定）",
+                  file=sys.stderr)
+            return 2
+
+    results: list[dict] = []
+    failed = 0
+    for md, out in zip(mds, outputs):
+        try:
+            res = build_epub(
+                md, out, pandoc=args.pandoc, css=args.css,
+                embed_fonts=args.embed_font, toc_depth=args.toc_depth,
+                split_level=args.split_level,
+            )
+            row: dict = {
+                "source": str(md),
+                "output": str(res.output),
+                "title": res.title,
+                "page_list": res.page_list,
+                "bytes": res.bytes,
+            }
+            if jar:
+                chk = run_epubcheck(jar, res.output)
+                row["epubcheck"] = {
+                    "ok": chk["ok"], "fatal": chk["fatal"],
+                    "errors": chk["errors"], "warnings": chk["warnings"],
+                }
+                if not chk["ok"]:
+                    row["epubcheck_output"] = chk["output"][-4000:]
+                    failed += 1
+            results.append(row)
+        except EpubBuildError as exc:
+            failed += 1
+            results.append({"source": str(md), "error": str(exc)})
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for row in results:
+            if "error" in row:
+                print(f"[FAIL] {row['source']}: {row['error']}", file=sys.stderr)
+                continue
+            chk = row.get("epubcheck")
+            tail = ""
+            if chk:
+                tail = (f"  epubcheck={'OK' if chk['ok'] else 'FAIL'}"
+                        f"(errors={chk['errors']}, warnings={chk['warnings']})")
+            print(f"[OK] {row['output']}  <- {row['source']}  "
+                  f"({row['bytes'] / 1024 / 1024:.2f} MB, page-list {row['page_list']}){tail}")
+            if chk and not chk["ok"] and row.get("epubcheck_output"):
+                print(row["epubcheck_output"], file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

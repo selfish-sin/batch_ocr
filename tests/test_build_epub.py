@@ -1,0 +1,297 @@
+"""build_epub.py（MD → EPUB3，Pandoc 路线）的离线回归。
+
+锁定：
+- 预处理纯函数：去生成目录、锚点→标题属性、页码锚点去重→pagebreak、元数据映射、旧体例拒绝；
+- page-list 后处理：nav.xhtml 注入 + 幂等 + mimetype 仍是首条且 ZIP_STORED；
+- 集成：本机有 Pandoc 时用最小 MD 真跑一遍，查 nav/page-list/table/math/OPF 非空元数据。
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location(
+    "build_epub", ROOT / "scripts" / "build_epub.py")
+be = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = be
+assert _spec.loader is not None
+_spec.loader.exec_module(be)
+
+
+SAMPLE_MD = """---
+title: "测试书"
+author: "某作者"
+contributor: ""
+publisher: ""
+year: "2021"
+isbn: ""
+language: "zh-CN"
+pages: 3
+chapters: 2
+generator: "batch_ocr"
+rules_version: 9
+---
+
+## 目录
+
+<!-- toc:begin -->
+1. [第一篇 总论](#ch-001)
+    1. [第一章 绪论](#ch-001-001)
+2. [第二章 其他](#ch-002)
+<!-- toc:end -->
+
+---
+
+<a id="ch-001"></a>
+
+# 第一篇 总论
+
+<!-- page:1 -->
+
+<a id="ch-001-001"></a>
+
+## 第一章 绪论
+
+<!-- page:2 -->
+
+正文，含 **粗体** 与 $E=mc^2$。
+
+| 列A | 列B |
+| --- | --- |
+| 1 | 2 |
+
+<!-- page:2 -->
+
+<a id="ch-002"></a>
+
+## 第二章 其他
+
+<!-- page:3 -->
+
+> 引用文字
+"""
+
+
+def _has_pandoc() -> bool:
+    try:
+        be.find_pandoc()
+        return True
+    except be.EpubBuildError:
+        return False
+
+
+class TestPrepareMarkdown(unittest.TestCase):
+    def test_toc_stripped_and_anchors_become_heading_attrs(self):
+        p = be.prepare_markdown(SAMPLE_MD)
+        md = p.markdown
+        self.assertNotIn("## 目录", md)
+        self.assertNotIn("toc:begin", md)
+        self.assertTrue(md.lstrip().startswith("# 第一篇 总论 {#ch-001}"))
+        self.assertIn("## 第一章 绪论 {#ch-001-001}", md)
+        self.assertIn("# 第二章 其他 {#ch-002}", md)  # TOC depth 0 → 一级标题
+        # 目录分隔用的 --- 与注释类锚点不再出现
+        self.assertNotIn("<a id=", md)
+        self.assertNotIn("<!--", md)
+
+    def test_metadata_maps_and_omits_empty(self):
+        p = be.prepare_markdown(SAMPLE_MD)
+        self.assertEqual(
+            p.metadata,
+            {"title": "测试书", "author": "某作者", "date": "2021", "lang": "zh-CN"},
+        )
+        self.assertNotIn("publisher", p.metadata)
+        self.assertNotIn("identifier", p.metadata)
+        self.assertNotIn("contributor", p.metadata)
+
+    def test_isbn_maps_to_identifier(self):
+        text = SAMPLE_MD.replace('isbn: ""', 'isbn: "9787513267892"')
+        p = be.prepare_markdown(text)
+        self.assertEqual(p.metadata["identifier"], "9787513267892")
+
+    def test_page_marks_dedupe_and_pagebreak(self):
+        p = be.prepare_markdown(SAMPLE_MD)
+        self.assertEqual(p.pages, [1, 2, 3])
+        md = p.markdown
+        self.assertEqual(md.count('id="page-2"'), 1)  # 同页第二次只删不加
+        self.assertIn('<div class="pagebreak" id="page-2" epub:type="pagebreak"', md)
+        self.assertNotIn("page:2", md)
+
+    def test_heading_levels_follow_toc_depth(self):
+        # 前言渲染成 ## 却排在 # 篇之前；按 MD 目录深度(depth0)应提到 #，
+        # 否则 Pandoc 会把书名当隐式 H1 插进正文与目录
+        text = (
+            '---\ngenerator: "batch_ocr"\n---\n\n## 目录\n\n<!-- toc:begin -->\n'
+            "1. [前言](#ch-000)\n2. [第一篇](#ch-001)\n    1. [第一章](#ch-002)\n"
+            "<!-- toc:end -->\n\n---\n\n"
+            '<a id="ch-000"></a>\n\n## 前言\n\n正文\n\n'
+            '<a id="ch-001"></a>\n\n# 第一篇\n\n正文\n\n'
+            '<a id="ch-002"></a>\n\n## 第一章\n\n正文\n'
+        )
+        md = be.prepare_markdown(text).markdown
+        self.assertIn("# 前言 {#ch-000}", md)
+        self.assertIn("# 第一篇 {#ch-001}", md)
+        self.assertIn("## 第一章 {#ch-002}", md)
+
+    def test_heading_with_existing_attr_is_kept(self):
+        text = '---\ngenerator: "batch_ocr"\n---\n\n<a id="ch-001"></a>\n\n# 标题 {#custom}\n'
+        p = be.prepare_markdown(text)
+        self.assertIn("# 标题 {#custom}", p.markdown)
+        self.assertNotIn("{#ch-001}", p.markdown)
+
+    def test_legacy_markdown_rejected(self):
+        legacy = "---\ntitle: 旧书\n---\n\n## 书签\n\n<a id=\"书签\"></a>\n\n## 第一章\n"
+        with self.assertRaises(be.UnsupportedMarkdown):
+            be.prepare_markdown(legacy)
+
+    def test_missing_front_matter_rejected(self):
+        with self.assertRaises(be.EpubBuildError):
+            be.prepare_markdown("# 没有 front matter 的 MD\n")
+
+    def test_pseudo_links_unwrapped(self):
+        body = (
+            "# 章 {#ch-001}\n\n"
+            "见 [外链](https://example.com) 与 [回跳](#ch-001) 与 [坏锚点](#nope)。\n\n"
+            "Sein und Zeit[《存在与时间》](1927)：某书；[……](因此,就其反对而言[……])。"
+        )
+        out = be.sanitize_links(body)
+        self.assertIn("[外链](https://example.com)", out)
+        self.assertIn("[回跳](#ch-001)", out)
+        self.assertIn("《存在与时间》（1927）", out)
+        self.assertNotIn("(1927)", out)
+        self.assertIn("……（因此,就其反对而言[……]）", out)
+        self.assertIn("坏锚点（#nope）", out)
+
+    def test_raw_html_tables_sanitized(self):
+        body = (
+            "<table><tr><td>1.C</td><td>2.C</td></tr>"
+            "<tr><td colspan=\"2\">(二) 题型</td></tr></table>\n\n"
+            "<tr><td>6.E</td><td>7.C</td></tr>\n\n"
+            "文字<br>换行"
+        )
+        out = be.sanitize_raw_html(body)
+        self.assertNotIn("<tr", out)
+        self.assertNotIn("<td", out)
+        self.assertNotIn("<table", out)
+        self.assertIn("| 1.C | 2.C |", out)
+        self.assertIn("| 6.E | 7.C |", out)
+        self.assertIn("<br />", out)
+
+
+class TestPageListPostprocess(unittest.TestCase):
+    def _make_epub(self, tmp: Path) -> Path:
+        epub = tmp / "t.epub"
+        with zipfile.ZipFile(epub, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip",
+                        compress_type=zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", "<container/>", compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("EPUB/nav.xhtml",
+                        '<html xmlns:epub="http://www.idpf.org/2007/ops"><body>'
+                        '<nav epub:type="toc"></nav></body></html>',
+                        compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("EPUB/text/ch001.xhtml",
+                        '<html><body><span id="page-1"></span><span id="page-2"></span></body></html>',
+                        compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("EPUB/text/ch002.xhtml",
+                        '<html><body><span id="page-3"></span></body></html>',
+                        compress_type=zipfile.ZIP_DEFLATED)
+        return epub
+
+    def test_injects_page_list_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            epub = self._make_epub(Path(td))
+            n = be.add_page_list(epub)
+            self.assertEqual(n, 3)
+            with zipfile.ZipFile(epub) as zf:
+                infos = zf.infolist()
+                self.assertEqual(infos[0].filename, "mimetype")
+                self.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
+                nav = zf.read("EPUB/nav.xhtml").decode("utf-8")
+            self.assertIn('epub:type="page-list"', nav)
+            self.assertIn('href="text/ch001.xhtml#page-1"', nav)
+            self.assertIn('href="text/ch002.xhtml#page-3"', nav)
+            # 幂等：再调一次不重复插
+            self.assertEqual(be.add_page_list(epub), 3)
+            with zipfile.ZipFile(epub) as zf:
+                nav2 = zf.read("EPUB/nav.xhtml").decode("utf-8")
+            self.assertEqual(nav2.count('id="page-list"'), 1)
+
+    def test_no_page_ids_returns_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            epub = Path(td) / "e.epub"
+            with zipfile.ZipFile(epub, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("EPUB/nav.xhtml", "<html><body></body></html>")
+            self.assertEqual(be.add_page_list(epub), 0)
+
+
+class TestResolveOutputs(unittest.TestCase):
+    def test_single_md_to_epub_file(self):
+        outs = be._resolve_outputs([Path("a.md")], "x/out.epub")
+        self.assertEqual(outs, [Path("x/out.epub")])
+
+    def test_multi_md_to_dir(self):
+        outs = be._resolve_outputs([Path("a.md"), Path("b.md")], "x/out")
+        self.assertEqual(outs, [Path("x/out/a.epub"), Path("x/out/b.epub")])
+
+    def test_default_dir(self):
+        outs = be._resolve_outputs([Path("a.md")], None)
+        self.assertEqual(outs, [be.DEFAULT_OUT_DIR / "a.epub"])
+
+
+@unittest.skipUnless(_has_pandoc(), "本机没有 Pandoc，跳过集成用例")
+class TestBuildEpubIntegration(unittest.TestCase):
+    def test_build_sample_and_check_package(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "sample.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "sample.epub"
+            res = be.build_epub(md, out)
+            self.assertTrue(out.is_file())
+            self.assertEqual(res.page_list, 3)
+            with zipfile.ZipFile(out) as zf:
+                names = zf.namelist()
+                self.assertIn("EPUB/nav.xhtml", names)
+                self.assertIn("EPUB/content.opf", names)
+                nav = zf.read("EPUB/nav.xhtml").decode("utf-8")
+                opf = zf.read("EPUB/content.opf").decode("utf-8")
+                texts = "".join(
+                    zf.read(n).decode("utf-8") for n in names
+                    if n.startswith("EPUB/text/") and n.endswith(".xhtml")
+                )
+            self.assertIn('id="page-list"', nav)
+            toc_part = nav.split('<ol class="toc">', 1)[1].split("</nav>", 1)[0]
+            self.assertNotIn(">测试书<", toc_part)  # 不出现隐式书名 H1 条目
+            self.assertIn('href="text/ch001.xhtml#ch-001"', toc_part)
+            self.assertIn("<table>", texts)
+            self.assertIn("<math", texts)
+            # 空 publisher/isbn 被省略，不会产出空标签（EPUBCheck RSC-005）
+            self.assertNotIn("dc:publisher", opf)
+            self.assertNotIn("<dc:publisher></dc:publisher>", opf)
+            self.assertNotIn("<dc:publisher />", opf)
+            self.assertIn("dc:identifier", opf)
+            self.assertIn("2021", opf)
+
+    def test_cli_json_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "s.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "s.epub"
+            code = be.main([str(md), "-o", str(out), "--json"])
+            self.assertEqual(code, 0)
+            self.assertTrue(out.is_file())
+
+    def test_cli_rejects_legacy(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "old.md"
+            md.write_text("## 书签\n\n正文\n", encoding="utf-8")
+            code = be.main([str(md), "-o", str(Path(td) / "old.epub")])
+            self.assertEqual(code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
