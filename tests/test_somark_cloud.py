@@ -170,7 +170,7 @@ def test_quota_error_blocks_rest_of_day_and_recovers_next_day(monkeypatch, caplo
     with caplog.at_level("WARNING", logger="core.somark_cloud"):
         engine._mark_failure("quota_error")
     assert engine.available is False
-    assert "今日不再调用 SoMark" in caplog.text
+    assert "今日不再调用" in caplog.text
     assert "明日自动恢复" in caplog.text
 
     # 模拟跨到次日零点之后：无需重建对象，available 自然恢复

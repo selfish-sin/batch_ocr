@@ -30,7 +30,12 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 import requests
 
-from core.mineru_api import ThreadLocalSinkMixin, _build_chunk_pdf, _safe_remove
+from core.cloud_doc_base import (
+    BaseCloudDocumentEngine,
+    PendingAbortTracker,
+    make_cloud_session,
+)
+from core.mineru_api import _build_chunk_pdf, _safe_remove
 from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
 
@@ -98,6 +103,7 @@ _CODE_TO_TYPE = {
 }
 
 _SUCCESS_STATES = {"success", "succeeded", "completed", "done", "finished"}
+_PENDING_STATES = {"pending", "queued", "waiting", "created", "init"}
 _FAILED_STATES = {"failed", "error", "cancelled", "canceled"}
 
 
@@ -166,6 +172,7 @@ class UnisoundAsyncClient:
     def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL,
                  model: str = DEFAULT_MODEL, request_timeout: float = 60.0,
                  task_timeout: float = 600.0, poll_interval: float = 3.0,
+                 pending_abort_sec: float = 300.0,
                  cancel_check=None):
         self.api_key = (api_key or "").strip()
         self.base_url = normalize_base_url(base_url)
@@ -173,9 +180,15 @@ class UnisoundAsyncClient:
         self.request_timeout = max(5.0, float(request_timeout or 60.0))
         self.task_timeout = max(30.0, float(task_timeout or 600.0))
         self.poll_interval = max(1.0, float(poll_interval or 3.0))
+        self.pending_abort_sec = float(pending_abort_sec) if pending_abort_sec else 0.0
         self.cancel_check = cancel_check
-        self.session = requests.Session()
-        self.session.trust_env = False      # 不吃系统代理（与 GUI 测试按钮一致）
+        self.session = make_cloud_session()
+
+    def close(self) -> None:
+        """显式关闭 HTTP Session，释放连接池句柄。"""
+        sess = getattr(self, "session", None)
+        if sess is not None and callable(getattr(sess, "close", None)):
+            sess.close()
 
     # ---------- HTTP ----------
 
@@ -232,6 +245,7 @@ class UnisoundAsyncClient:
 
     def wait(self, task_id: str) -> dict:
         deadline = time.time() + self.task_timeout
+        pending_tracker = PendingAbortTracker(abort_sec=self.pending_abort_sec)
         last: dict = {}
         while time.time() < deadline:
             if self.cancel_check is not None:
@@ -251,6 +265,15 @@ class UnisoundAsyncClient:
                 _raw = json.dumps(last, ensure_ascii=False)[:300]
                 raise UnisoundApiError(classify_task_failure(last),
                                        f"任务失败 status={status}：{_raw}")
+            should_warn, should_abort, pending_elapsed = pending_tracker.update(
+                status in _PENDING_STATES)
+            if should_warn:
+                logger.warning("Unisound 连续排队 %.0fs 未进入解析（task=%s）",
+                               pending_elapsed, task_id)
+            if should_abort:
+                raise UnisoundApiError(
+                    "timeout",
+                    f"连续排队 {int(pending_elapsed)}s 未进入解析（上限 {int(self.pending_abort_sec)}s，task={task_id}）")
             time.sleep(self.poll_interval)
         raise UnisoundApiError("timeout",
                                f"轮询超时（{int(self.task_timeout)}s，task={task_id}）")
@@ -324,7 +347,7 @@ def pages_from_json(payload) -> Dict[int, str]:
             for pn, parts in pages.items()}
 
 
-class UnisoundAsyncEngine(ThreadLocalSinkMixin):
+class UnisoundAsyncEngine(BaseCloudDocumentEngine):
     """文档级 OCR：整份（或按页子集）上传，返回按页 markdown。"""
 
     engine_id = "unisound"
@@ -333,91 +356,36 @@ class UnisoundAsyncEngine(ThreadLocalSinkMixin):
                  base_url: str = DEFAULT_BASE_URL, model: str = DEFAULT_MODEL,
                  chunk_pages: int = 100, rpm: float = 20.0,
                  request_timeout: float = 60.0, task_timeout: float = 600.0,
-                 poll_interval: float = 3.0, cancel_check=None):
+                 poll_interval: float = 3.0, pending_abort_sec: float = 300.0,
+                 max_inflight: int = 2, account: str = "unisound-main",
+                 max_upload_bytes: int = 300 * 1024 * 1024,
+                 cancel_check=None):
         self.api_key = (api_key or os.getenv(api_key_env) or "").strip()
         self.api_key_env = api_key_env
         self.model = normalize_model(model)
-        self.chunk_pages = max(1, int(chunk_pages or 100))
+        self._init_cloud_base(
+            chunk_pages=chunk_pages,
+            account=account,
+            max_inflight=max_inflight,
+            pending_abort_sec=pending_abort_sec,
+            transient_cooldown_sec=60.0,
+            # 100110 是 5 小时滑窗限额、100104 是欠费：冷却 1800s 而非次日零点
+            quota_cooldown_sec=1800.0,
+            max_upload_bytes=max_upload_bytes,
+        )
         self.client = UnisoundAsyncClient(
             api_key=self.api_key, base_url=base_url, model=self.model,
             request_timeout=request_timeout, task_timeout=task_timeout,
-            poll_interval=poll_interval, cancel_check=cancel_check)
-        self.limiter = RateLimiter(qpm=rpm, max_concurrent=1)
-        self.requires_single_worker = True
-        self.document_level = True
-        self.per_page_supported = False
-        self.billing = "pages"
-        self._usage_log: list[dict] = []
-        self._usage_lock = threading.Lock()
-        self._fatal_error = None
-        self._cooldown_until = 0.0
-        self.submission_sink = None
+            poll_interval=poll_interval, pending_abort_sec=pending_abort_sec,
+            cancel_check=cancel_check)
+        self.limiter = RateLimiter(qpm=rpm, max_concurrent=self.max_inflight)
         # 注意：不保留 submission_ids_this_call 实例属性——并发书会互相清空。
-
-    # ---------- 记账 / 状态 ----------
-
-    def take_usage(self):
-        with self._usage_lock:
-            items = self._usage_log
-            self._usage_log = []
-            return items
-
-    def _push_usage(self, meta: dict):
-        with self._usage_lock:
-            self._usage_log.append(meta)
-
-    @property
-    def available(self) -> bool:
-        if not self.api_key:
-            return False
-        if self._fatal_error:
-            return False
-        return time.time() >= self._cooldown_until
-
-    def _error_result(self, error_type: str, error_code: str, error: str) -> Dict:
-        return {"text": "", "confidence": 0, "words": [], "error": error,
-                "error_type": error_type, "error_code": error_code, "engine": "unisound"}
-
-    def ocr_image(self, image) -> Dict:
-        return self._error_result("internal_error", "unisound_document_level_only",
-                                  "Unisound 解析是文档级接口，不走逐页 OCR")
-
-    def set_submission_sink(self, sink) -> None:
-        self.submission_sink = sink
-
-    def _unavailable_error_type(self) -> str:
-        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
-
-        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
-        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
-        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
-        错误处理（等一会儿重试），这才是冷却的语义。
-        """
-        if self._fatal_error:
-            return self._fatal_error
-        if not self._api_key_present():
-            return "missing_api_key"
-        return "cooldown"
-
-    def _api_key_present(self) -> bool:
-        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
-
-    def _mark_failure(self, error_type: str):
-        # 只对「永久/账号级」错误做长期冷却；模型未开通、Key 无效重试没意义
-        if error_type in ("model_permission", "auth_error", "missing_api_key"):
-            self._fatal_error = error_type
-        elif error_type == "quota_error":
-            # 欠费/额度用尽：充值后才可能恢复，冷却久一点避免整批空跑
-            self._cooldown_until = time.time() + 1800.0
-        elif error_type in ("rate_limited", "server_error", "timeout"):
-            self._cooldown_until = time.time() + 60.0
 
     # ---------- 文档级 ----------
 
     def _chunk_pages(self, page_nums: List[int]) -> Iterable[List[int]]:
         """按 ``chunk_pages`` 切页；真正导出子集 PDF 留到用的时候（失败不留垃圾文件）。"""
-        for i in range(0, len(page_nums), self.chunk_pages):
-            yield page_nums[i:i + self.chunk_pages]
+        return self._chunks(page_nums)
 
     @staticmethod
     def _map_pages(chunk_pages: List[int], chunk_texts: Dict[int, str]) -> Dict[int, str]:
@@ -459,35 +427,7 @@ class UnisoundAsyncEngine(ThreadLocalSinkMixin):
                     "error_type": getattr(exc, "error_type", "unknown")}
 
     def _reserve_chunk(self, chunk_pages: List[int]):
-        """发请求前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
-
-        与 TeleOCR 同形：账本是提交边界，预留失败或同家未决页覆盖时绝不发请求。
-        """
-        rec = {"engine": "unisound", "model": self.model,
-               "pages": list(chunk_pages)}
-        sink = self.submission_sink
-        if sink is None:
-            return list(chunk_pages), "", rec, False
-        try:
-            out = sink(rec)
-        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
-            logger.warning("Unisound 提交账本预留失败，禁止上传: %s",
-                           exc, exc_info=True)
-            return [], "ledger_error", rec, False
-        if not isinstance(out, dict):
-            return list(chunk_pages), "", rec, False
-        if not out.get("ok", True):
-            return [], str(out.get("error_type") or "ledger_error"), rec, False
-        return [int(p) for p in (out.get("pages") or [])], "", rec, True
-
-    def _abandon_submission(self, rec: dict) -> None:
-        """整块放弃：把本次刚预留的行收口为 lost（该块不会上传）。"""
-        payload = dict(rec)
-        payload["abandon"] = True
-        try:
-            self.submission_sink(payload)  # type: ignore[misc]
-        except Exception:  # noqa: BLE001 — 旁路记账
-            logger.warning("Unisound 提交账本放弃回写失败", exc_info=True)
+        return super()._reserve_chunk(chunk_pages, extra={"model": self.model})
 
     def _parse_one(self, path: str, chunk_pages: List[int],
                    submission_ids: List[str] | None = None,
@@ -556,13 +496,23 @@ class UnisoundAsyncEngine(ThreadLocalSinkMixin):
             chunks = [[1]]
         self.limiter.acquire()
         try:
-            for idx, chunk_pages in enumerate(chunks):
+            idx = 0
+            while idx < len(chunks):
+                chunk_pages = chunks[idx]
                 path, is_temp = filepath, False
                 if not is_image:
                     path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
+                    if len(chunk_pages) > 1 and not self._chunk_fits_upload(path):
+                        _safe_remove(path)
+                        mid = len(chunk_pages) // 2
+                        chunks[idx:idx + 1] = [chunk_pages[:mid], chunk_pages[mid:]]
+                        continue
+                idx += 1
                 try:
-                    chunk_texts, final, gate_errors = self._parse_one(
-                        path, chunk_pages, submission_ids, records)
+                    label = f"块 {chunk_pages[0]}-{chunk_pages[-1]}（{len(chunk_pages)} 页）"
+                    with self._hold_account(label=label):
+                        chunk_texts, final, gate_errors = self._parse_one(
+                            path, chunk_pages, submission_ids, records)
                     if gate_errors:
                         errors.update(gate_errors)
                         continue
@@ -600,7 +550,7 @@ class UnisoundAsyncEngine(ThreadLocalSinkMixin):
                     if exc.error_type in ("model_permission", "auth_error",
                                           "missing_api_key", "cancelled"):
                         # 账号级/取消：后面的块必然同样失败，别再逐块重试白等
-                        for rest in chunks[idx + 1:]:
+                        for rest in chunks[idx:]:
                             for pn in rest:
                                 errors.setdefault(pn, f"{exc.error_type}: {exc}")
                         break

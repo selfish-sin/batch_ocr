@@ -19,6 +19,10 @@ import time
 from datetime import datetime, timedelta
 from typing import Dict
 
+from core.cloud_doc_base import (
+    BaseCloudDocumentEngine,
+    seconds_until_next_local_midnight as _seconds_until_next_local_midnight,
+)
 from core.engine_lanes import get_window
 from core.mineru_api import MinerUApiError, MinerUClient
 from core.rate_limiter import RateLimiter
@@ -48,19 +52,11 @@ _KNOWN_ERROR_TYPES = frozenset({
 _STOP_TYPES = ("auth_error", "missing_api_key", "quota_error", "timeout")
 
 
-def _seconds_until_next_local_midnight() -> float:
-    """到次日零点还有多少秒（用于额度打满后的长冷却）。
-
-    MinerU 免费额度按自然日重置，所以额度耗尽只需锁定到当天结束，
-    次日应自动恢复云端解析（故这里不能用永久熔断）。
-    """
-    now = datetime.now()
-    tomorrow = (now + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0)
-    return (tomorrow - now).total_seconds()
+# 兼容旧引用：单点定义已下沉至 core.cloud_doc_base.seconds_until_next_local_midnight
+__all__ = ["MinerUCloudEngine", "_seconds_until_next_local_midnight"]
 
 
-class MinerUCloudEngine:
+class MinerUCloudEngine(BaseCloudDocumentEngine):
     """MinerU 云端文档级 OCR。document_level=True → 主引擎只走文档分支。"""
 
     engine_id = "mineru"
@@ -123,45 +119,21 @@ class MinerUCloudEngine:
             60.0, float(probe_task_timeout_sec))
         self._timeout_streak = 0      # 连续任务超时次数（任何成功清零）
         self._orig_task_timeout = None  # 进探测模式前的轮询上限，退出时还原
-        self.requires_single_worker = True  # 上传/轮询/下载全程串行
-        self.document_level = True          # run_recognize 走文档级分支
-        # 明确声明「没有逐页接口」：路由逐页路径据此直接跳过本引擎。
-        # ocr_image 只是占位（恒返回 internal_error），若被逐页循环真调起来，
-        # 每页一次假失败会把熔断计数推爆，然后 30s→60s 冷却空转整本（2026-10-10 实测）。
-        self.per_page_supported = False
-        # 连续非重试失败后的冷却（照 GLM 429 冷却模式，避免硬刷无意义重试）
-        self._fatal_error = None
-        self._cooldown_until = 0.0
-        self._usage_log: list[dict] = []
-        self._usage_lock = threading.Lock()
+        self._init_cloud_base(
+            chunk_pages=chunk_pages,
+            account=account,
+            max_inflight=max_inflight,
+            pending_abort_sec=pending_abort_sec,
+            transient_cooldown_sec=transient_cooldown_sec,
+            quota_cooldown_sec=None,
+            max_upload_bytes=200 * 1024 * 1024,
+        )
         # 账号级书锁：MinerU 内部块并发同样受在飞上限约束（默认 1 = 串行），
         # 一本书没跑完不允许另一本书进入同一账号窗口。
         self.window = get_window(account, min(max_concurrent, self.max_inflight),
                                  "sliding")
 
-    # ---------- 记账 ----------
-
-    def take_usage(self):
-        with self._usage_lock:
-            items = self._usage_log
-            self._usage_log = []
-            return items
-
-    def _push_usage(self, meta: dict):
-        with self._usage_lock:
-            item = dict(meta)
-            item.setdefault("_thread_id", threading.get_ident())
-            self._usage_log.append(item)
-
     # ---------- 引擎接口 ----------
-
-    @property
-    def available(self) -> bool:
-        if not self.api_key:
-            return False
-        if self._fatal_error:
-            return False
-        return time.time() >= self._cooldown_until
 
     def _error_result(self, error_type: str, error_code: str, error: str) -> Dict:
         return {"text": "", "confidence": 0, "words": [], "error": error,

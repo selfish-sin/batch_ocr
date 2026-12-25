@@ -27,10 +27,14 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
-from core.mineru_api import (
-    ThreadLocalSinkMixin, _build_chunk_pdf, _looks_like_image, _safe_remove,
+from core.cloud_doc_base import (
+    BaseCloudDocumentEngine,
+    NO_PROXIES,
+    PendingAbortTracker,
+    make_cloud_session,
 )
-from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
+from core.mineru_api import _build_chunk_pdf, _looks_like_image, _safe_remove
+from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
 
 logger = logging.getLogger(__name__)
@@ -97,19 +101,22 @@ def _safe_ext(ref: str, content_type: str = "") -> str:
     return guessed if guessed in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp") else ".jpg"
 
 
+_PENDING_STATES = frozenset({"pending", "queued", "waiting"})
+
+
 def _download_images(text: str, images: dict, assets_dir: str,
-                     timeout: float = 60.0) -> str:
+                     timeout: float = 60.0, session=None) -> str:
     """把 Paddle 返回的图片下载到内容寻址目录，并把正文引用改成相对路径。"""
     if not assets_dir or not images:
         return text
     out_dir = Path(assets_dir) / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
+    getter = session.get if session is not None else requests.get
     for ref, url in (images or {}).items():
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             continue
         try:
-            resp = requests.get(url, timeout=timeout,
-                                proxies={"http": None, "https": None})
+            resp = getter(url, timeout=timeout, proxies=NO_PROXIES)
         except requests.RequestException as exc:
             logger.warning("PaddleOCR-VL 图片下载失败 %s: %s", ref, exc)
             continue
@@ -130,7 +137,8 @@ def _download_images(text: str, images: dict, assets_dir: str,
 
 def pages_from_jsonl(jsonl_text: str, chunk_pages: List[int],
                      assets_dir: str | None = None,
-                     timeout: float = 60.0) -> Dict[int, str]:
+                     timeout: float = 60.0,
+                     session=None) -> Dict[int, str]:
     """把结果 JSONL 按块内顺序映射回原书页号。"""
     pages: Dict[int, str] = {}
     offset = 0
@@ -154,7 +162,7 @@ def pages_from_jsonl(jsonl_text: str, chunk_pages: List[int],
             text = str(md.get("text") or "").strip()
             if assets_dir and md.get("images"):
                 text = _download_images(text, md.get("images") or {},
-                                        assets_dir, timeout=timeout)
+                                        assets_dir, timeout=timeout, session=session)
             text = _normalize_image_markup(text)
             if text:
                 pages[chunk_pages[idx]] = text
@@ -167,6 +175,7 @@ class PaddleVLClient:
                  task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  poll_interval: float = DEFAULT_POLL_INTERVAL,
                  max_retries: int = DEFAULT_MAX_RETRIES,
+                 pending_abort_sec: float = 300.0,
                  cancel_check=None):
         self.token = (token or "").strip()
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
@@ -175,7 +184,15 @@ class PaddleVLClient:
         self.task_timeout = max(30.0, float(task_timeout or DEFAULT_TASK_TIMEOUT))
         self.poll_interval = max(1.0, float(poll_interval or DEFAULT_POLL_INTERVAL))
         self.max_retries = max(0, int(max_retries or 0))
+        self.pending_abort_sec = float(pending_abort_sec) if pending_abort_sec else 0.0
         self.cancel_check = cancel_check
+        self._session = make_cloud_session()
+
+    def close(self) -> None:
+        """显式关闭 HTTP Session，释放连接池句柄。"""
+        sess = getattr(self, "_session", None)
+        if sess is not None and callable(getattr(sess, "close", None)):
+            sess.close()
 
     def _headers(self) -> dict:
         return {"Authorization": f"bearer {self.token}"}
@@ -186,11 +203,11 @@ class PaddleVLClient:
         name = os.path.basename(path)
         try:
             with open(path, "rb") as fh:
-                resp = requests.post(
+                resp = self._session.post(
                     self.base_url, headers=self._headers(), data=data,
                     files={"file": (name, fh, "application/pdf")},
                     timeout=self.request_timeout,
-                    proxies={"http": None, "https": None})
+                    proxies=NO_PROXIES)
         except requests.RequestException as exc:
             raise PaddleVLError("network_error", f"提交任务失败：{exc}") from exc
         payload = _json_payload(resp)
@@ -208,9 +225,9 @@ class PaddleVLClient:
 
     def get_job(self, job_id: str) -> dict:
         try:
-            resp = requests.get(f"{self.base_url}/{job_id}", headers=self._headers(),
-                                timeout=self.request_timeout,
-                                proxies={"http": None, "https": None})
+            resp = self._session.get(
+                f"{self.base_url}/{job_id}", headers=self._headers(),
+                timeout=self.request_timeout, proxies=NO_PROXIES)
         except requests.RequestException as exc:
             raise PaddleVLError("network_error", f"查询任务失败：{exc}") from exc
         payload = _json_payload(resp)
@@ -223,6 +240,7 @@ class PaddleVLClient:
 
     def wait(self, job_id: str) -> dict:
         deadline = time.monotonic() + self.task_timeout
+        pending_tracker = PendingAbortTracker(abort_sec=self.pending_abort_sec)
         while time.monotonic() < deadline:
             if self.cancel_check is not None:
                 try:
@@ -243,13 +261,22 @@ class PaddleVLClient:
                 raise PaddleVLError(
                     classify_task_failure(msg), f"任务失败 state={state}: {msg[:300]}",
                     retryable=retryable)
+            should_warn, should_abort, pending_elapsed = pending_tracker.update(
+                state in _PENDING_STATES)
+            if should_warn:
+                logger.warning("PaddleOCR-VL 连续排队 %.0fs 未进入解析（job=%s）",
+                               pending_elapsed, job_id)
+            if should_abort:
+                raise PaddleVLError(
+                    "timeout",
+                    f"连续排队 {int(pending_elapsed)}s 未进入解析（上限 {int(self.pending_abort_sec)}s，job={job_id}）")
             time.sleep(self.poll_interval)
         raise PaddleVLError("timeout", f"任务轮询超时（{int(self.task_timeout)}s）")
 
     def download_jsonl(self, url: str) -> str:
         try:
-            resp = requests.get(url, timeout=self.request_timeout,
-                                proxies={"http": None, "https": None})
+            resp = self._session.get(
+                url, timeout=self.request_timeout, proxies=NO_PROXIES)
         except requests.RequestException as exc:
             raise PaddleVLError("network_error", f"下载结果失败：{exc}") from exc
         if resp.status_code != 200:
@@ -258,7 +285,7 @@ class PaddleVLClient:
         return resp.text or ""
 
 
-class PaddleVLEngine(ThreadLocalSinkMixin):
+class PaddleVLEngine(BaseCloudDocumentEngine):
     """文档级 OCR：25 页切块 → 提交 → 轮询 → JSONL 按页回填。"""
 
     engine_id = "paddleocr-vl"
@@ -270,83 +297,34 @@ class PaddleVLEngine(ThreadLocalSinkMixin):
                  task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  poll_interval: float = DEFAULT_POLL_INTERVAL,
                  max_retries: int = DEFAULT_MAX_RETRIES,
+                 pending_abort_sec: float = 300.0,
+                 qpm: float = 60.0,
+                 max_inflight: int = 2,
+                 account: str = "paddleocr-vl-main",
+                 max_upload_bytes: int = 100 * 1024 * 1024,
                  cancel_check=None):
         self.token = (token or os.getenv(token_env) or "").strip()
         self.token_env = token_env
         self.model = model or DEFAULT_MODEL
-        self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
+        self._init_cloud_base(
+            chunk_pages=chunk_pages,
+            account=account,
+            max_inflight=max_inflight,
+            pending_abort_sec=pending_abort_sec,
+            transient_cooldown_sec=60.0,
+            quota_cooldown_sec=None,
+            max_upload_bytes=max_upload_bytes,
+        )
         self.client = PaddleVLClient(
             token=self.token, base_url=base_url, model=self.model,
             request_timeout=request_timeout, task_timeout=task_timeout,
             poll_interval=poll_interval, max_retries=max_retries,
+            pending_abort_sec=pending_abort_sec,
             cancel_check=cancel_check)
-        self.requires_single_worker = True
-        self.document_level = True
-        self.per_page_supported = False
-        self.billing = "pages"
-        self._usage_log: list[dict] = []
-        self._usage_lock = threading.Lock()
-        self._fatal_error = None
-        self._cooldown_until = 0.0
-        # 提交账本回调（主流程注入，发请求前落库）。本类用 per-call 局部列表
-        # 记 submission_ids，不依赖实例属性区分并发书。
-        self.submission_sink = None
-
-    # ---------- 状态 / 记账 ----------
-
-    def take_usage(self):
-        with self._usage_lock:
-            items = self._usage_log
-            self._usage_log = []
-            return items
-
-    def _push_usage(self, meta: dict):
-        with self._usage_lock:
-            self._usage_log.append(dict(meta))
-
-    @property
-    def available(self) -> bool:
-        if not self.token:
-            return False
-        if self._fatal_error:
-            return False
-        return time.time() >= self._cooldown_until
-
-    def _unavailable_error_type(self) -> str:
-        """引擎不可用时的错误分类——别把「冷却/额度」说成「没配 Key」。
-
-        旧口径 ``self._fatal_error or "missing_api_key"`` 会把 60s 冷却、额度
-        冷却、临时不可用全报成缺 Key，上层据此标 permanent=True，用户按
-        「Key 没配」排查方向完全错。cooldown 不在永久错误集合里，会按瞬时
-        错误处理（等一会儿重试），这才是冷却的语义。
-        """
-        if self._fatal_error:
-            return self._fatal_error
-        if not self._api_key_present():
-            return "missing_api_key"
-        return "cooldown"
-
-    def _api_key_present(self) -> bool:
-        return bool(getattr(self, "token", None) or getattr(self, "api_key", None))
-
-    def _mark_failure(self, error_type: str):
-        if error_type in ("auth_error", "missing_api_key"):
-            self._fatal_error = error_type
-        elif error_type == "quota_error":
-            # 与 TeleOCR / SoMark 同口径：额度按自然日重置，今日停手、明日零点恢复，
-            # 不能只当 60s 瞬时错误反复上传撞同一额度。
-            self._cooldown_until = max(
-                self._cooldown_until,
-                time.time() + _seconds_until_next_local_midnight())
-            logger.warning("PaddleOCR-VL 今日额度已耗尽，今日不再调用，明日自动恢复")
-        elif error_type in ("rate_limited", "server_error", "network_error", "timeout"):
-            self._cooldown_until = time.time() + 60.0
+        self.limiter = RateLimiter(qpm=max(1.0, float(qpm or 60.0)),
+                                   max_concurrent=self.max_inflight)
 
     # ---------- 文档级 ----------
-
-    def set_submission_sink(self, sink) -> None:
-        """注入提交账本回调（主流程用：发请求前落库，进程被杀也不丢记录）。"""
-        self.submission_sink = sink
 
     def recover_document_submission(self, submission_id: str, page_nums: list[int],
                                     assets_dir: str | None = None) -> Dict:
@@ -367,7 +345,8 @@ class PaddleVLEngine(ThreadLocalSinkMixin):
             text = self.client.download_jsonl(url)
             pages = pages_from_jsonl(
                 text, list(page_nums), assets_dir=assets_dir,
-                timeout=self.client.request_timeout)
+                timeout=self.client.request_timeout,
+                session=getattr(self.client, "_session", None))
             return {"ok": bool(pages), "pages": pages, "errors": {},
                     "engine": self.engine_id, "submission_ids": [submission_id],
                     "submitted": True, "submission_records": []}
@@ -376,40 +355,6 @@ class PaddleVLEngine(ThreadLocalSinkMixin):
             return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
                     "error": str(exc),
                     "error_type": getattr(exc, "error_type", "unknown")}
-
-    def _chunks(self, page_nums: List[int]) -> Iterable[List[int]]:
-        for i in range(0, len(page_nums), self.chunk_pages):
-            yield page_nums[i:i + self.chunk_pages]
-
-    def _reserve_chunk(self, chunk_pages: List[int]):
-        """发请求前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
-
-        与 TeleOCR 同形：账本是提交边界，预留失败或同家未决页覆盖时绝不发请求。
-        """
-        rec = {"engine": self.engine_id, "pages": list(chunk_pages)}
-        sink = self.submission_sink
-        if sink is None:
-            return list(chunk_pages), "", rec, False
-        try:
-            out = sink(rec)
-        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
-            logger.warning("PaddleOCR-VL 提交账本预留失败，禁止上传: %s",
-                           exc, exc_info=True)
-            return [], "ledger_error", rec, False
-        if not isinstance(out, dict):
-            return list(chunk_pages), "", rec, False
-        if not out.get("ok", True):
-            return [], str(out.get("error_type") or "ledger_error"), rec, False
-        return [int(p) for p in (out.get("pages") or [])], "", rec, True
-
-    def _abandon_submission(self, rec: dict) -> None:
-        """整块放弃：把本次刚预留的行收口为 lost（该块不会上传）。"""
-        payload = dict(rec)
-        payload["abandon"] = True
-        try:
-            self.submission_sink(payload)  # type: ignore[misc]
-        except Exception:  # noqa: BLE001 — 旁路记账
-            logger.warning("PaddleOCR-VL 提交账本放弃回写失败", exc_info=True)
 
     def _parse_one(self, path: str, chunk_pages: List[int],
                    assets_dir: str | None,
@@ -429,51 +374,57 @@ class PaddleVLEngine(ThreadLocalSinkMixin):
         # 首次预留行模板：重提是新的远端任务与新计费，必须另起账本行，
         # 不能反复覆写同一个 ledger_key 的 submission_id（前次任务将无从恢复）。
         base_rec = dict(rec)
+        label = f"块 {chunk_pages[0]}-{chunk_pages[-1]}（{len(chunk_pages)} 页）"
         attempts = 0
         while True:
             attempts += 1
-            try:
-                job_id = self.client.submit(path)
-                # per-call 局部列表：旧写法用实例属性，并发书会互相清空
-                if submission_ids is not None:
-                    submission_ids.append(job_id)
-                if attempts > 1 and two_phase and self.submission_sink is not None:
-                    attempt_rec = dict(base_rec)
-                    attempt_rec["ledger_key"] = (
-                        f"{base_rec.get('ledger_key') or uuid.uuid4().hex}#r{attempts}")
-                    attempt_rec["submission_id"] = job_id
-                    if records is not None:
-                        records.append(attempt_rec)
-                else:
-                    attempt_rec = rec
-                    rec["submission_id"] = job_id
-                if two_phase and self.submission_sink is not None:
-                    try:
-                        self.submission_sink(attempt_rec)  # 本行升级为 submitted
-                    except Exception:  # noqa: BLE001 — 远端已接单，不影响识别
-                        logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
-                final = self.client.wait(job_id)
-                url = ((final.get("resultUrl") or {}).get("jsonUrl")
-                       or final.get("jsonUrl") or final.get("result_url"))
-                if not url:
-                    raise PaddleVLError("invalid_response",
-                                        "任务成功但没有 resultUrl.jsonUrl")
-                text = self.client.download_jsonl(url)
-                return pages_from_jsonl(
-                    text, chunk_pages, assets_dir=assets_dir,
-                    timeout=self.client.request_timeout), attempts, None
-            except PaddleVLError as exc:
-                rec["error_type"] = exc.error_type
-                if (exc.retryable
-                        and attempts <= self.client.max_retries):
-                    delay = _RETRY_BACKOFF_SEC[
-                        min(attempts - 1, len(_RETRY_BACKOFF_SEC) - 1)]
-                    logger.warning(
-                        "PaddleOCR-VL 块失败（%s），%ds 后重提（第 %d 次）：%s",
-                        exc.error_type, delay, attempts, exc)
-                    time.sleep(delay)
-                    continue
-                raise
+            retry_delay = 0.0
+            with self._hold_account(label=label):
+                try:
+                    job_id = self.client.submit(path)
+                    # per-call 局部列表：旧写法用实例属性，并发书会互相清空
+                    if submission_ids is not None:
+                        submission_ids.append(job_id)
+                    if attempts > 1 and two_phase and self.submission_sink is not None:
+                        attempt_rec = dict(base_rec)
+                        attempt_rec["ledger_key"] = (
+                            f"{base_rec.get('ledger_key') or uuid.uuid4().hex}#r{attempts}")
+                        attempt_rec["submission_id"] = job_id
+                        if records is not None:
+                            records.append(attempt_rec)
+                    else:
+                        attempt_rec = rec
+                        rec["submission_id"] = job_id
+                    if two_phase and self.submission_sink is not None:
+                        try:
+                            self.submission_sink(attempt_rec)  # 本行升级为 submitted
+                        except Exception:  # noqa: BLE001 — 远端已接单，不影响识别
+                            logger.warning("提交账本写入失败（不影响识别）", exc_info=True)
+                    final = self.client.wait(job_id)
+                    url = ((final.get("resultUrl") or {}).get("jsonUrl")
+                           or final.get("jsonUrl") or final.get("result_url"))
+                    if not url:
+                        raise PaddleVLError("invalid_response",
+                                            "任务成功但没有 resultUrl.jsonUrl")
+                    text = self.client.download_jsonl(url)
+                    return pages_from_jsonl(
+                        text, chunk_pages, assets_dir=assets_dir,
+                        timeout=self.client.request_timeout,
+                        session=getattr(self.client, "_session", None)), attempts, None
+                except PaddleVLError as exc:
+                    rec["error_type"] = exc.error_type
+                    if (exc.retryable
+                            and attempts <= self.client.max_retries):
+                        retry_delay = _RETRY_BACKOFF_SEC[
+                            min(attempts - 1, len(_RETRY_BACKOFF_SEC) - 1)]
+                        logger.warning(
+                            "PaddleOCR-VL 块失败（%s），%ds 后重提（第 %d 次）：%s",
+                            exc.error_type, retry_delay, attempts, exc)
+                    else:
+                        raise
+            # 退避 sleep 放在账号闸门外，不阻塞同账号其他任务
+            if retry_delay:
+                time.sleep(retry_delay)
 
     def ocr_document(self, filepath: str, page_nums: List[int],
                      assets_dir: str | None = None) -> Dict:
@@ -501,55 +452,67 @@ class PaddleVLEngine(ThreadLocalSinkMixin):
                   for c in self._chunks(list(page_nums))]
         if not chunks:
             chunks = [[1]]
-        for idx, chunk_pages in enumerate(chunks):
-            path, is_temp = filepath, False
-            if not is_image:
-                path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
-            try:
-                got, attempts, gate_errors = self._parse_one(
-                    path, chunk_pages, assets_dir, submission_ids, records)
-                if gate_errors:
-                    errors.update(gate_errors)
-                    continue
-                for pn, text in got.items():
-                    if text:
-                        pages[pn] = text
-                for pn in chunk_pages:
-                    if pn not in pages:
-                        errors.setdefault(pn, "empty: 云端未返回该页内容")
-                self._push_usage({
-                    "engine": self.engine_id, "model": self.model,
-                    "stage": "recognize", "elapsed_sec": time.time() - t0,
-                    "prompt_tokens": None, "completion_tokens": None,
-                    "total_tokens": None,
-                    "status": "ok" if got else "error",
-                    "error_type": None if got else "empty_result",
-                    "page_num": None,
-                    "extra": {"batch_pages": len(chunk_pages), "chunks": 1,
-                              "ok_pages": len(got),
-                              "error_pages": len(chunk_pages) - len(got),
-                              "attempts": attempts}})
-            except PaddleVLError as exc:
-                for pn in chunk_pages:
-                    errors[pn] = f"{exc.error_type}: {exc}"
-                self._mark_failure(exc.error_type)
-                self._push_usage({
-                    "engine": self.engine_id, "model": self.model,
-                    "stage": "recognize", "elapsed_sec": time.time() - t0,
-                    "prompt_tokens": None, "completion_tokens": None,
-                    "total_tokens": None, "status": "error",
-                    "error_type": exc.error_type, "page_num": None,
-                    "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
-                if exc.error_type in ("auth_error", "cancelled"):
-                    for rest in chunks[idx + 1:]:
-                        for pn in rest:
-                            errors.setdefault(pn, f"{exc.error_type}: {exc}")
-                    break
-            finally:
-                if is_temp:
-                    _safe_remove(path)
-        submission["submission_ids"] = list(submission_ids)
-        submission["submission_records"] = records
-        submission["submitted"] = bool(submission_ids)
-        return {"ok": bool(pages), "pages": pages, "errors": errors,
-                "engine": self.engine_id, **submission}
+        self.limiter.acquire()
+        try:
+            idx = 0
+            while idx < len(chunks):
+                chunk_pages = chunks[idx]
+                path, is_temp = filepath, False
+                if not is_image:
+                    path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
+                    if len(chunk_pages) > 1 and not self._chunk_fits_upload(path):
+                        _safe_remove(path)
+                        mid = len(chunk_pages) // 2
+                        chunks[idx:idx + 1] = [chunk_pages[:mid], chunk_pages[mid:]]
+                        continue
+                idx += 1
+                try:
+                    got, attempts, gate_errors = self._parse_one(
+                        path, chunk_pages, assets_dir, submission_ids, records)
+                    if gate_errors:
+                        errors.update(gate_errors)
+                        continue
+                    for pn, text in got.items():
+                        if text:
+                            pages[pn] = text
+                    for pn in chunk_pages:
+                        if pn not in pages:
+                            errors.setdefault(pn, "empty: 云端未返回该页内容")
+                    self._push_usage({
+                        "engine": self.engine_id, "model": self.model,
+                        "stage": "recognize", "elapsed_sec": time.time() - t0,
+                        "prompt_tokens": None, "completion_tokens": None,
+                        "total_tokens": None,
+                        "status": "ok" if got else "error",
+                        "error_type": None if got else "empty_result",
+                        "page_num": None,
+                        "extra": {"batch_pages": len(chunk_pages), "chunks": 1,
+                                  "ok_pages": len(got),
+                                  "error_pages": len(chunk_pages) - len(got),
+                                  "attempts": attempts}})
+                except PaddleVLError as exc:
+                    for pn in chunk_pages:
+                        errors[pn] = f"{exc.error_type}: {exc}"
+                    self._mark_failure(exc.error_type)
+                    self._push_usage({
+                        "engine": self.engine_id, "model": self.model,
+                        "stage": "recognize", "elapsed_sec": time.time() - t0,
+                        "prompt_tokens": None, "completion_tokens": None,
+                        "total_tokens": None, "status": "error",
+                        "error_type": exc.error_type, "page_num": None,
+                        "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
+                    if exc.error_type in ("auth_error", "cancelled"):
+                        for rest in chunks[idx:]:
+                            for pn in rest:
+                                errors.setdefault(pn, f"{exc.error_type}: {exc}")
+                        break
+                finally:
+                    if is_temp:
+                        _safe_remove(path)
+            submission["submission_ids"] = list(submission_ids)
+            submission["submission_records"] = records
+            submission["submitted"] = bool(submission_ids)
+            return {"ok": bool(pages), "pages": pages, "errors": errors,
+                    "engine": self.engine_id, **submission}
+        finally:
+            self.limiter.release()

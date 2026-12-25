@@ -1,5 +1,6 @@
 """天翼星辰 TeleOCR-Parse 适配器离线回归（全部 mock，零网络零额度）。"""
 
+import os
 from unittest.mock import Mock, patch
 
 import pytest
@@ -142,7 +143,7 @@ def test_network_and_timeout_are_typed_not_bare():
     for exc, expected in ((requests.Timeout("slow"), "timeout"),
                           (requests.ConnectionError("offline"), "network_error")):
         client = TeleOCRClient("k", base_url="http://tele.test/aipaas")
-        with patch("core.teleocr_cloud.requests.post", side_effect=exc):
+        with patch.object(client._session, "post", side_effect=exc):
             with pytest.raises(TeleOCRError) as caught:
                 client.submit("b64")
         assert caught.value.error_type == expected
@@ -150,7 +151,7 @@ def test_network_and_timeout_are_typed_not_bare():
 
 def test_query_payload_error_is_typed():
     client = TeleOCRClient("k", base_url="http://tele.test/aipaas")
-    with patch("core.teleocr_cloud.requests.get",
+    with patch.object(client._session, "get",
                return_value=_Resp({"code": 10903, "message": "免费额度不足"})):
         with pytest.raises(TeleOCRError) as caught:
             client.query("req-1")
@@ -160,7 +161,7 @@ def test_query_payload_error_is_typed():
 
 def test_submit_payload_uses_pull_and_zero_based_pages():
     client = TeleOCRClient("k", base_url="http://tele.test/aipaas")
-    with patch("core.teleocr_cloud.requests.post",
+    with patch.object(client._session, "post",
                return_value=_Resp({"code": 10000, "flag": 1, "requestId": "req-1"})) as post:
         rid = client.submit("b64", needed_pages=[0, 1])
     assert rid == "req-1"
@@ -185,10 +186,10 @@ def test_one_qps_applies_to_submit_and_poll(monkeypatch):
                            poll_interval=0)
     assert client.limiter.interval == pytest.approx(1.0)
     good = _Resp({"code": 10000, "flag": 1, "requestId": "req-1"})
-    with patch("core.teleocr_cloud.requests.post", return_value=good):
+    with patch.object(client._session, "post", return_value=good):
         client.submit("a")
         client.submit("b")
-    with patch("core.teleocr_cloud.requests.get", return_value=_Resp(_done())):
+    with patch.object(client._session, "get", return_value=_Resp(_done())):
         client.query("req-1")
     assert len(clock.sleeps) == 2
     assert all(sec == pytest.approx(1.0) for sec in clock.sleeps)
@@ -197,7 +198,7 @@ def test_one_qps_applies_to_submit_and_poll(monkeypatch):
 def test_cancel_probe_blocks_polling():
     client = TeleOCRClient("k", base_url="http://tele.test/aipaas",
                            cancel_check=lambda: True)
-    with patch("core.teleocr_cloud.requests.get") as get:
+    with patch.object(client._session, "get") as get:
         with pytest.raises(TeleOCRError) as caught:
             client.wait_async("req-1")
     assert caught.value.error_type == "cancelled"
@@ -210,7 +211,7 @@ def test_pull_polling_waits_until_done(monkeypatch):
                            poll_interval=0, task_timeout=30)
     pending = _Resp({"code": 10000, "flag": 0})
     done = _Resp(_done([_page(0, "正文")]))
-    with patch("core.teleocr_cloud.requests.get", side_effect=[pending, done]) as get:
+    with patch.object(client._session, "get", side_effect=[pending, done]) as get:
         result = client.wait_async("req-42")
     assert get.call_count == 2
     assert get.call_args.kwargs["params"] == {"requestId": "req-42"}
@@ -463,16 +464,14 @@ def test_oversized_chunk_splits_before_submit(monkeypatch, tmp_path):
 
     monkeypatch.setattr("core.teleocr_cloud._build_chunk_pdf", fake_build)
     monkeypatch.setattr("core.teleocr_cloud._safe_remove", lambda path: None)
-    real_open = open
+    real_getsize = os.path.getsize
 
-    def selective_open(path, mode="r", *a, **kw):
+    def fake_getsize(path):
         if path == "big":
-            return Mock(__enter__=Mock(return_value=Mock(
-                read=Mock(return_value=b"x" * (MAX_IMAGE_BYTES + 1)))),
-                __exit__=Mock(return_value=False))
-        return real_open(path, mode, *a, **kw)
+            return MAX_IMAGE_BYTES + 1
+        return real_getsize(path)
 
-    with patch("builtins.open", side_effect=selective_open):
+    with patch("core.cloud_doc_base.os.path.getsize", side_effect=fake_getsize):
         res = engine.ocr_document("book.pdf", [1, 2, 3, 4])
 
     assert res["ok"] is True
@@ -568,7 +567,7 @@ def test_key_fingerprint_never_leaks_full_key(caplog):
 def test_owner_key_binding_survives_rotation():
     """submit 用 k1；即便索引被推进到 k2，query 仍用 k1（任务属提交账号）。"""
     client = TeleOCRClient(api_keys=["k1", "k2"], base_url="http://tele.test/aipaas")
-    with patch("core.teleocr_cloud.requests.post",
+    with patch.object(client._session, "post",
                return_value=_Resp({"code": 10000, "flag": 1,
                                    "requestId": "req-a"})) as post:
         rid = client.submit("b64")
@@ -576,7 +575,7 @@ def test_owner_key_binding_survives_rotation():
 
     assert client._mark_key_dead("quota_error", "k1") is True
     assert client.api_key == "k2"
-    with patch("core.teleocr_cloud.requests.get", return_value=_Resp(_done())) as get:
+    with patch.object(client._session, "get", return_value=_Resp(_done())) as get:
         client.wait_async(rid)
     assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer k1"
 
@@ -590,7 +589,7 @@ def test_recovery_without_owner_falls_back_to_first_key(caplog):
     assert owner == "k1"
     assert "无归属" in caplog.text
 
-    with patch("core.teleocr_cloud.requests.get", return_value=_Resp(_done())) as get:
+    with patch.object(client._session, "get", return_value=_Resp(_done())) as get:
         client.wait_async("req-old", owner_key=owner)
     assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer k1"
 
@@ -619,9 +618,9 @@ def test_engine_quota_switch_continues_with_next_key(monkeypatch, tmp_path):
     quota = _Resp({"code": 10903, "message": "免费额度已用完"})
     ok_submit = _Resp({"code": 10000, "flag": 1, "requestId": "req-2"})
     done = _Resp(_done([_page(0, "第二把的内容")]))
-    with patch("core.teleocr_cloud.requests.post",
+    with patch.object(engine.client._session, "post",
                side_effect=[quota, ok_submit]) as post, \
-            patch("core.teleocr_cloud.requests.get", return_value=done) as get:
+            patch.object(engine.client._session, "get", return_value=done) as get:
         res = engine.ocr_document("book.pdf", [11, 12])
 
     assert post.call_count == 2  # 没 break，第二块继续提交
@@ -698,7 +697,7 @@ def test_rate_limited_does_not_switch_key(monkeypatch, tmp_path):
                                 base_url="http://tele.test/aipaas",
                                 chunk_pages=1, poll_interval=0, qps=100)
     limited = _Resp({"code": 10000, "message": "too many requests"}, status=429)
-    with patch("core.teleocr_cloud.requests.post", return_value=limited):
+    with patch.object(engine.client._session, "post", return_value=limited):
         res = engine.ocr_document("book.pdf", [11])
     assert res["ok"] is False
     assert "rate_limited" in res["errors"][11]

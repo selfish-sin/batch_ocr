@@ -25,8 +25,13 @@ from urllib.parse import urlsplit
 
 import requests
 
-from core.mineru_api import ThreadLocalSinkMixin, _build_chunk_pdf, _safe_remove
-from core.mineru_cloud_adapter import _seconds_until_next_local_midnight
+from core.cloud_doc_base import (
+    BaseCloudDocumentEngine,
+    NO_PROXIES,
+    make_cloud_session,
+    seconds_until_next_local_midnight as _seconds_until_next_local_midnight,
+)
+from core.mineru_api import _build_chunk_pdf, _safe_remove
 from core.rate_limiter import RateLimiter
 from core.task_errors import classify_task_failure
 
@@ -252,6 +257,13 @@ class TeleOCRClient:
         self.cancel_check = cancel_check
         self.limiter = RateLimiter(qpm=max(1.0, float(qps or DEFAULT_QPS) * 60.0),
                                    max_concurrent=1)
+        self._session = make_cloud_session()
+
+    def close(self) -> None:
+        """显式关闭 HTTP Session，释放连接池句柄。"""
+        sess = getattr(self, "_session", None)
+        if sess is not None and callable(getattr(sess, "close", None)):
+            sess.close()
 
     @staticmethod
     def _dedup(keys: Iterable[str]) -> List[str]:
@@ -392,10 +404,10 @@ class TeleOCRClient:
         self.limiter.acquire()
         try:
             try:
-                resp = requests.post(
+                resp = self._session.post(
                     url, headers=self._headers(used), json=payload,
                     timeout=self.request_timeout,
-                    proxies={"http": None, "https": None})
+                    proxies=NO_PROXIES)
             except requests.Timeout as exc:
                 raise TeleOCRError("timeout", f"{what}请求超时：{exc}") from exc
             except requests.RequestException as exc:
@@ -412,11 +424,11 @@ class TeleOCRClient:
         self.limiter.acquire()
         try:
             try:
-                resp = requests.get(
+                resp = self._session.get(
                     self.query_url, headers=self._headers(used),
                     params={"requestId": request_id},
                     timeout=self.request_timeout,
-                    proxies={"http": None, "https": None})
+                    proxies=NO_PROXIES)
             except requests.Timeout as exc:
                 raise TeleOCRError("timeout", f"{what}请求超时：{exc}") from exc
             except requests.RequestException as exc:
@@ -502,7 +514,7 @@ class TeleOCRClient:
             "timeout", f"轮询 TeleOCR 任务 {request_id} 超时（{self.task_timeout:g}s）")
 
 
-class TeleOCRParseEngine(ThreadLocalSinkMixin):
+class TeleOCRParseEngine(BaseCloudDocumentEngine):
     """文档级云 OCR：手动选卡；不进逐页链、不进默认自动分发池。"""
 
     engine_id = "teleocr-parse"
@@ -517,20 +529,32 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
                  request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
                  task_timeout: float = DEFAULT_TASK_TIMEOUT,
                  poll_interval: float = DEFAULT_POLL_INTERVAL,
+                 max_inflight: int = 1,
+                 account: str = "teleocr-main",
                  qps: float = DEFAULT_QPS, cancel_check=None,
                  api_keys: Optional[List[str]] = None):
         self.api_key_env = api_key_env
-        self.chunk_pages = max(1, int(chunk_pages or DEFAULT_CHUNK_PAGES))
+        # TeleOCR 官方硬限流 1 QPS，默认在飞上限 1；不启用排队强停（远端无 pending/running 区分）
+        self._init_cloud_base(
+            chunk_pages=chunk_pages,
+            account=account,
+            max_inflight=max_inflight,
+            pending_abort_sec=0.0,
+            transient_cooldown_sec=60.0,
+            quota_cooldown_sec=None,
+            max_upload_bytes=MAX_IMAGE_BYTES,
+        )
         self.client = TeleOCRClient(
             api_key=api_key, api_keys=api_keys, api_key_env=api_key_env,
             base_url=base_url,
             request_timeout=request_timeout, task_timeout=task_timeout,
             poll_interval=poll_interval, qps=qps, cancel_check=cancel_check)
-        self._usage_log: list[dict] = []
-        self._usage_lock = threading.Lock()
-        self._fatal_error: str | None = None
-        self._cooldown_until = 0.0
-        self.submission_sink = None
+        # 复用客户端同一把 1 QPS 限流器，对外保持五家引擎接口一致
+        self.limiter = self.client.limiter
+
+    def _now(self) -> float:
+        # 兼容单测 monkeypatch core.teleocr_cloud.time
+        return time.time()
 
     @property
     def api_key(self) -> str:
@@ -540,7 +564,7 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
     @property
     def available(self) -> bool:
         # 池里还有活 Key 才能继续；引擎自身的 fatal/cooldown 是另一道闸。
-        if self._fatal_error or time.time() < self._cooldown_until:
+        if self._fatal_error or self._now() < self._cooldown_until:
             return False
         # 单把/全池额度耗尽后长冷却到次日零点：额度按自然日重置，进程内判死
         # 的 Key 必须在新的一天重新放行，否则长跑批次从此永久停摆（12-13
@@ -548,16 +572,6 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
         if self._cooldown_until > 0:
             self.client.revive_dead_keys()
         return self.client.available
-
-    def _api_key_present(self) -> bool:
-        return bool(self.api_key)
-
-    def _unavailable_error_type(self) -> str:
-        if self._fatal_error:
-            return self._fatal_error
-        if not self._api_key_present():
-            return "missing_api_key"
-        return "cooldown"
 
     def _mark_failure(self, error_type: str, key: str | None = None,
                       key_switched: bool = False) -> None:
@@ -585,73 +599,22 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
             # 免费额度按自然日重置：全池耗尽才当日停手、次日零点自动恢复。
             self._cooldown_until = max(
                 self._cooldown_until,
-                time.time() + _seconds_until_next_local_midnight())
+                self._now() + _seconds_until_next_local_midnight())
             logger.warning("TeleOCR 所有 Key 今日额度已耗尽，今日不再调用，明日自动恢复")
         elif error_type in ("rate_limited", "server_error", "network_error", "timeout"):
-            self._cooldown_until = time.time() + 60.0
+            self._cooldown_until = self._now() + self.transient_cooldown_sec
         # cancelled / bad_request 不冷却：前者是用户操作，后者是单块问题。
-
-    def take_usage(self) -> list[dict]:
-        with self._usage_lock:
-            items = list(self._usage_log)
-            self._usage_log.clear()
-            return items
-
-    def _push_usage(self, meta: dict) -> None:
-        with self._usage_lock:
-            self._usage_log.append(meta)
-
-    def _chunks(self, page_nums: List[int]) -> Iterable[List[int]]:
-        for i in range(0, len(page_nums), self.chunk_pages):
-            yield page_nums[i:i + self.chunk_pages]
 
     def _bounded_chunks(self, filepath: str, page_nums: List[int],
                         is_image: bool) -> Iterable[List[int]]:
-        """按编码后字节上限二次细分块（design.md 承诺）。
-
-        官方多页无页数限制，但图片编码后 ≤10MB。默认 ``chunk_pages`` 块在
-        高清扫描件上很可能整块超限——若不在提交前二分，整本会全灭在
-        ``bad_request`` 上。这里在生成临时 PDF 后先量字节，超限就二分到
-        合规或单页；两侧各自独立（一侧预检失败不连坐另一侧）。单页仍超
-        10MB 时保留原样，交给 ``_parse_one`` 报明确 ``bad_request``（单页
-        无法再分，诚实报错不静默）。
-
-        预检多一次 ``_build_chunk_pdf`` + 读文件开销，相对云端 OCR 的
-        网络轮询可忽略；只做一次，不重复计费。
-        """
+        """按 Base64 编码后 ≤10MB 上限二次细分块（复用底座二分实现）。"""
         if is_image:
-            if page_nums:
-                yield [page_nums[0]]
-            else:
-                yield [1]
+            yield [page_nums[0]] if page_nums else [1]
             return
         for base in self._chunks(page_nums):
-            yield from self._split_oversized(filepath, base)
-
-    def _split_oversized(self, filepath: str, pages: List[int]) -> Iterable[List[int]]:
-        if len(pages) <= 1:
-            yield pages
-            return
-        path = _build_chunk_pdf(filepath, pages)
-        try:
-            try:
-                with open(path, "rb") as fh:
-                    over = len(base64.b64encode(fh.read())) > MAX_IMAGE_BYTES
-            except OSError:
-                # 预检读失败不阻断：交给 _parse_one 兜底，不能因此丢页。
-                over = False
-        finally:
-            _safe_remove(path)
-        if not over:
-            yield pages
-        else:
-            mid = len(pages) // 2
-            yield from self._split_oversized(filepath, pages[:mid])
-            yield from self._split_oversized(filepath, pages[mid:])
-
-    def set_submission_sink(self, sink) -> None:
-        """注入提交账本回调（发请求前落账，进程被强杀也留记录）。"""
-        self.submission_sink = sink
+            yield from self._split_oversized_pdf(
+                filepath, base, MAX_IMAGE_BYTES, base64_encoded=True,
+                build_fn=_build_chunk_pdf, remove_fn=_safe_remove)
 
     def recover_document_submission(self, submission_id: str, page_nums: list[int],
                                     assets_dir: str | None = None) -> Dict:
@@ -672,28 +635,6 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
             return {"ok": False, "pages": {}, "errors": {}, "engine": self.engine_id,
                     "error": str(exc),
                     "error_type": getattr(exc, "error_type", "unknown")}
-
-    def _reserve_chunk(self, chunk_pages: List[int]):
-        """发 POST 前向账本预留本块页 → (可提交页, ledger_error, rec, 两阶段)。
-
-        账本是提交边界：预留失败（写库异常）必须阻止 POST；返回空页表示同家
-        已有未决提交覆盖这些页，调用方跳过本块或只提交返回的子集。
-        返回 None 的旧式回调没有预留协议，保持原来的「只事后上报」行为。
-        """
-        rec = {"engine": self.engine_id, "pages": list(chunk_pages)}
-        sink = self.submission_sink
-        if sink is None:
-            return list(chunk_pages), "", rec, False
-        try:
-            out = sink(rec)
-        except Exception as exc:  # noqa: BLE001 — 账本故障转成受控错误
-            logger.warning("TeleOCR 提交账本预留失败，禁止上传: %s", exc, exc_info=True)
-            return [], "ledger_error", rec, False
-        if not isinstance(out, dict):
-            return list(chunk_pages), "", rec, False
-        if not out.get("ok", True):
-            return [], str(out.get("error_type") or "ledger_error"), rec, False
-        return [int(p) for p in (out.get("pages") or [])], "", rec, True
 
     def _parse_one(self, path: str, chunk_pages: List[int],
                    submission_ids: List[str] | None = None,
@@ -792,9 +733,11 @@ class TeleOCRParseEngine(ThreadLocalSinkMixin):
             if not is_image:
                 path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
             try:
-                got, chunk_errors, charged = self._parse_one(
-                    path, chunk_pages, submission_ids, records,
-                    ledger_rec=ledger_rec, two_phase=two_phase)
+                label = f"块 {chunk_pages[0]}-{chunk_pages[-1]}（{len(chunk_pages)} 页）"
+                with self._hold_account(label=label):
+                    got, chunk_errors, charged = self._parse_one(
+                        path, chunk_pages, submission_ids, records,
+                        ledger_rec=ledger_rec, two_phase=two_phase)
                 charged_any = charged_any or charged
                 pages.update(got)
                 errors.update(chunk_errors)

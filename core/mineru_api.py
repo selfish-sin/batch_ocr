@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from core.account_gate import hold_account
+from core.cloud_doc_base import PendingAbortTracker, ThreadLocalSinkMixin  # noqa: F401 — re-export
 from core.generation.providers import build_retry_session, classify_llm_error
 from core.text_utils import MD_IMG_REF_RE, strip_cloud_marks
 from core.task_errors import classify_task_failure
@@ -601,30 +602,6 @@ def _is_transient_task_failure(e: MinerUApiError) -> bool:
     return any(m in msg for m in _TRANSIENT_FAILURE_MARKERS)
 
 
-class ThreadLocalSinkMixin:
-    """submission_sink 按线程隔离，避免共享引擎实例跨书注入串 file_id。
-
-    兼容直接赋值与 set_submission_sink；注入与 ocr_document 在同一线程内执行。
-    """
-
-    @property
-    def _sink_local(self):
-        local = self.__dict__.get("_sink_local_obj")
-        if local is None:
-            # 首次访问可能并发：setdefault 原子返回同一个 threading.local，
-            # 避免两线程各建一份、后建者覆盖前者导致已注入的 sink 丢失。
-            local = self.__dict__.setdefault("_sink_local_obj", threading.local())
-        return local
-
-    @property
-    def submission_sink(self):
-        return getattr(self._sink_local, "sink", None)
-
-    @submission_sink.setter
-    def submission_sink(self, value):
-        self._sink_local.sink = value
-
-
 class MinerUClient(ThreadLocalSinkMixin):
     """MinerU 云 API 客户端。线程安全由外层（engine 单 worker）保证。"""
 
@@ -695,6 +672,13 @@ class MinerUClient(ThreadLocalSinkMixin):
         # 长阻塞调用也能被中断——否则只能等整本跑完。
         self._cancel_check = cancel_check
         self._session = build_retry_session()
+        self._session.trust_env = False
+
+    def close(self) -> None:
+        """显式关闭 HTTP Session，释放连接池句柄。"""
+        sess = getattr(self, "_session", None)
+        if sess is not None and callable(getattr(sess, "close", None)):
+            sess.close()
 
     @property
     def available(self) -> bool:
@@ -1271,8 +1255,8 @@ class MinerUClient(ThreadLocalSinkMixin):
         interval = self.poll_interval
         polls = 0
         last_note = t0
-        pending_since = None
-        pending_warned = False
+        pending_tracker = PendingAbortTracker(
+            abort_sec=self.pending_abort_sec, warn_sec=PENDING_WARN_SEC)
         last_state = ""
         while time.time() - t0 < limit:
             # 有归属 key 就固定用它；没有（旧调用路径）才按当前索引取。
@@ -1338,12 +1322,8 @@ class MinerUClient(ThreadLocalSinkMixin):
             if state:
                 last_state = state
             now = time.time()
-            if state == "pending":
-                if pending_since is None:
-                    pending_since = now
-            else:
-                pending_since = None
-                pending_warned = False
+            should_warn, should_abort, pending_elapsed = pending_tracker.update(
+                state == "pending", now=now)
             if now - last_note >= POLL_NOTE_SEC:
                 last_note = now
                 logger.info("MinerU 解析中 %s: state=%s 已等 %.1f 分钟（第 %d 次轮询）",
@@ -1351,20 +1331,17 @@ class MinerUClient(ThreadLocalSinkMixin):
                 # 同频心跳到提交账本：证明「本地还在盯这个任务」，
                 # 别的进程/线程据此不抢租约、不重复轮询（进程被杀后租约自然过期）
                 self._notify_submission(rec, heartbeat=True)
-            if (pending_since is not None and not pending_warned
-                    and now - pending_since >= PENDING_WARN_SEC):
-                pending_warned = True
+            if should_warn:
                 logger.warning(
                     "MinerU 连续 pending %.0f 分钟未进入 running（batch %s）："
                     "疑似该 Key/账号不被调度（坑点 67① —— 认证通过但任务不排，"
                     "不是 auth/quota 故障，池轮换不会触发）",
-                    (now - pending_since) / 60.0, batch_id)
+                    pending_elapsed / 60.0, batch_id)
             # pending 硬放弃：排队不会因为多等而变快，继续等只是把整条流水线
             # 钉在同步阻塞上（2026-11-25 两批 pending 12+ 分钟后进程消失）。
-            if (self.pending_abort_sec > 0 and pending_since is not None
-                    and now - pending_since >= self.pending_abort_sec):
+            if should_abort:
                 raise MinerUApiError(
-                    f"连续 pending {int(now - pending_since)}s 未进入 running"
+                    f"连续 pending {int(pending_elapsed)}s 未进入 running"
                     f"（上限 {int(self.pending_abort_sec)}s，batch {batch_id}）："
                     "该 Key/账号未被调度，放弃本次云端解析交本地/其他云端引擎",
                     "timeout")

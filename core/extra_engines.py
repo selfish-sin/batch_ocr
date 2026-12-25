@@ -208,6 +208,10 @@ def build_extra_engines(cfg: Dict[str, Any],
                     task_timeout=float(pvl_cfg.get("task_timeout", 1800) or 1800),
                     poll_interval=float(pvl_cfg.get("poll_interval", 5) or 5),
                     max_retries=int(pvl_cfg.get("max_retries", 5) or 5),
+                    pending_abort_sec=float(
+                        pvl_cfg.get("pending_abort_seconds", 300.0) or 300.0),
+                    qpm=float(ov.get("qpm") or pvl_cfg.get("qpm", 60) or 60),
+                    max_inflight=max_inflight,
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
@@ -237,6 +241,9 @@ def build_extra_engines(cfg: Dict[str, Any],
                     async_over_bytes=int(
                         sm_cfg.get("async_over_bytes", 100 * 1024 * 1024)
                         or 100 * 1024 * 1024),
+                    pending_abort_sec=float(
+                        sm_cfg.get("pending_abort_seconds", 300.0) or 300.0),
+                    max_inflight=max_inflight,
                     qps=float(sm_cfg.get("qps", 4) or 4),
                     cancel_check=cancel_check,
                 )
@@ -269,6 +276,8 @@ def build_extra_engines(cfg: Dict[str, Any],
                         or tele_cfg.get("request_timeout", 120) or 120),
                     task_timeout=float(tele_cfg.get("task_timeout", 1200) or 1200),
                     poll_interval=float(tele_cfg.get("poll_interval", 1.0) or 1.0),
+                    # TeleOCR 官方 1 QPS 串行：默认在飞 1，不因全局 cloud_inflight 放宽
+                    max_inflight=int(tele_cfg.get("max_inflight", 1) or 1),
                     qps=float(tele_cfg.get("qps", 1) or 1),
                     cancel_check=cancel_check,
                 )
@@ -333,6 +342,9 @@ def build_extra_engines(cfg: Dict[str, Any],
                                        or us_cfg.get("task_timeout", 600) or 600),
                     poll_interval=float(extra.get("poll_interval")
                                         or us_cfg.get("poll_interval", 3) or 3),
+                    pending_abort_sec=float(
+                        us_cfg.get("pending_abort_seconds", 300.0) or 300.0),
+                    max_inflight=max_inflight,
                     cancel_check=cancel_check,
                 )
             except Exception as exc:
