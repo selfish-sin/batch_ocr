@@ -449,7 +449,7 @@ def _thread_local_ocr_router(base):
     if base_rapid is None or not isinstance(base, OCREngineRouter):
         return base
     thr = float(getattr(base_rapid, "confidence_threshold", 0.0) or 0.0)
-    local_rapid = RapidOCREngine(confidence_threshold=thr)
+    local_rapid = RapidOCREngine(confidence_threshold=thr, lazy=True)
     primary = local_rapid if base.primary is base_rapid else base.primary
     fallbacks = [(eid, local_rapid if eng is base_rapid else eng)
                  for eid, eng in base._fallbacks]
@@ -1384,9 +1384,61 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
 _DOC_FALLBACK_MIN_PAGES = 50
 
 
+_BLANK_PRECHECK_MAX_PAGES = 30
+
+
+def _filter_blank_pages_before_cloud(db, fid, filepath, pnums, results_by_page,
+                                     text_fallback=None):
+    """二道云端文档级救援前快速筛除空白页（避免白传云端 + 虚假降级告警）。
+
+    仅当剩余缺页 ≤30 且源文件真实存在时才渲染 100 DPI 做空白检：整本失败
+    （数百页）时不白花渲染时间，直接交给下一家云端。保留坑点 26 短文本兜底。
+    """
+    if (not pnums or len(pnums) > _BLANK_PRECHECK_MAX_PAGES
+            or not filepath or not os.path.isfile(filepath)
+            or not str(filepath).lower().endswith(".pdf")):
+        return pnums
+    skipped: set[int] = set()
+    fb_map = text_fallback or {}
+    try:
+        for pn, img in pdf_to_images(filepath, dpi=100, only_pages=set(pnums)):
+            if pn not in pnums or not _is_blank_page(img):
+                continue
+            fb_text = str(fb_map.get(pn, "") or "")
+            if len(fb_text.strip()) >= 2:
+                db.update_page_ocr(
+                    fid, pn, "done", text=fb_text, md_text="",
+                    confidence=0.5, engine="pdf_text_fallback",
+                    words=[], error_msg="blank_render, fallback=pdf_text",
+                )
+                results_by_page[pn] = {
+                    "page_num": pn, "text": fb_text, "ok": True,
+                    "engine": "pdf_text_fallback",
+                }
+                logger.info("云端救援前空白页文本层兜底: page=%d", pn)
+            else:
+                db.update_page_ocr(
+                    fid, pn, "done", text="", md_text="",
+                    confidence=1.0, engine="blank_skip", words=[],
+                    error_msg=None,
+                )
+                results_by_page[pn] = {
+                    "page_num": pn, "text": "", "ok": True,
+                    "engine": "blank_skip",
+                }
+                logger.info("云端救援前跳过空白页: page=%d", pn)
+            db.increment_processed(fid)
+            skipped.add(pn)
+    except Exception as exc:  # noqa: BLE001 — 预检失败不阻断云端兜底
+        logger.warning("云端救援前空白页预检失败（跳过预检继续救援）: %s", exc)
+        return pnums
+    return pnums - skipped
+
+
 def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, used_engine,
-                        output_dir=None, outcome=None, tried_engines=None):
+                        output_dir=None, outcome=None, tried_engines=None,
+                        text_fallback=None):
     """文档级主引擎留下缺页时，按兜底链让后续**已配置且可用的文档级云端**接手。
 
     云 OCR 免费：首家 unknown/partial 不再阻止换家；每家只拿到当时尚缺的页，
@@ -1403,6 +1455,11 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
              if getattr(e, "available", False)
              and e is not getattr(ocr, "primary", None)]
     if not pnums or not chain:
+        return pnums, used_engine, tried
+    # 先快速筛除少量空白页：真空白页不再上传第二家云端制造虚假降级告警
+    pnums = _filter_blank_pages_before_cloud(
+        db, fid, filepath, pnums, results_by_page, text_fallback=text_fallback)
+    if not pnums:
         return pnums, used_engine, tried
     for engine in chain:
         if not pnums:
@@ -1840,6 +1897,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                             filename=filename, used_engine=used_engine,
                             output_dir=output_dir, outcome=_chain_outcome,
                             tried_engines=_tried_doc_engines,
+                            text_fallback=text_fallback,
                         )
                         for _eid in _chain_tried:
                             if _eid not in _tried_doc:
@@ -3573,7 +3631,8 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
     if rapid_enabled:
         try:
             rapid = RapidOCREngine(
-                confidence_threshold=float(rapid_cfg.get("confidence_threshold", 0.0) or 0.0)
+                confidence_threshold=float(rapid_cfg.get("confidence_threshold", 0.0) or 0.0),
+                lazy=True,
             )
         except Exception as exc:
             logger.error("RapidOCR engine construction failed: %s", exc, exc_info=True)
@@ -4392,8 +4451,9 @@ def main():
         # 主引擎候选与批次 lane 池顺序必须一致。
         _lane_spec = load_chain_config()
         _lane_order = list(_lane_spec.dispatch_order)
+        _probe_cap = min(auto_lanes, max(1, len(files)))
         auto_pool = []
-        for _cid in ready_auto_pool(order=_lane_order, max_lanes=auto_lanes + 1,
+        for _cid in ready_auto_pool(order=_lane_order, max_lanes=_probe_cap + 1,
                                     cards=cards):
             try:
                 _r = _create_router_for(_cid, ocr_eng_cfg, cards, ocr_cfg=ocr_cfg,
@@ -4407,7 +4467,7 @@ def main():
             else:
                 _safe_print(f"   自动分发: 跳过暂不可用引擎 {_cid}"
                       f"（缺 Key / 冷却中 / 熔断）", flush=True)
-            if len(auto_pool) >= auto_lanes:
+            if len(auto_pool) >= _probe_cap:
                 break
         if not auto_pool:
             _safe_print("   [!] 自动分发：没有可用引擎，本批退回单卡模式", flush=True)
@@ -4533,7 +4593,8 @@ def main():
                     queue_files.append(_fp)
             groups = manual
             auto_queue = AutoBookQueue(queue_files, auto_counts)
-            lane_cards = list(auto_pool)
+            # 按实际待领书数量精确建 lane，避免跑 2 本书却空建 4 条 lane
+            lane_cards = list(auto_pool[:len(queue_files)]) if queue_files else []
             logger.info("自动分发动态取书: lane=%s · 待领 %d 本 · 手选 %s",
                         auto_pool, len(auto_queue),
                         {k: len(v) for k, v in manual.items()})

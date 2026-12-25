@@ -3,7 +3,9 @@ OCR引擎模块 - RapidOCR封装
 负责：调用RapidOCR识别图片/PDF页面中的文字
 """
 
+import importlib.util
 import logging
+import threading
 import time
 from typing import Dict, Optional
 
@@ -21,25 +23,64 @@ class RapidOCREngine:
     避免共享同一个引擎导致竞争条件。
     """
 
-    def __init__(self, confidence_threshold: float = 0.0):
+    def __init__(self, confidence_threshold: float = 0.0, lazy: bool = False):
         """
         Args:
             confidence_threshold: 单词置信度门槛，低于此值的词丢弃。
                                   0 表示全部保留（向后兼容）。
+            lazy: 为 True 时不在构造期加载 ONNX 模型，首次调用 ocr_image()
+                  时才加锁初始化（避免启动与多 lane 构建时白白初始化多份）。
         """
         self.engine = None
-        self.available = False  # 初始化成功后才置 True
+        self._available_flag = False
+        self._lazy = bool(lazy)
+        self._init_attempted = False
+        self._initializing = False
+        self._init_lock = threading.Lock()
         self.init_error = None   # (error_type, message) 初始化失败原因
         self.confidence_threshold = float(confidence_threshold or 0.0)
-        self._init_engine()
+        if not self._lazy:
+            self._ensure_initialized()
+
+    @property
+    def available(self) -> bool:
+        """懒加载模式下只探测依赖包是否存在，不触发模型加载。"""
+        if self._available_flag or self._init_attempted:
+            return self._available_flag
+        if self._lazy:
+            try:
+                return importlib.util.find_spec("rapidocr_onnxruntime") is not None
+            except (ValueError, ImportError):
+                return False
+        return self._available_flag
+
+    @available.setter
+    def available(self, value: bool) -> None:
+        self._available_flag = bool(value)
+        if not value and not self._initializing:
+            self._init_attempted = True
+
+    def _ensure_initialized(self) -> None:
+        if self._init_attempted:
+            return
+        with self._init_lock:
+            if self._init_attempted:
+                return
+            self._initializing = True
+            try:
+                self._init_engine()
+            finally:
+                self._initializing = False
+                self._init_attempted = True
 
     @classmethod
-    def create_engine(cls, confidence_threshold: float = 0.0) -> "RapidOCREngine":
+    def create_engine(cls, confidence_threshold: float = 0.0,
+                      lazy: bool = False) -> "RapidOCREngine":
         """
         工厂方法：创建一个新的独立RapidOCREngine实例。
         多线程/多worker场景下，每个worker应调用此方法获取独立引擎。
         """
-        return cls(confidence_threshold=confidence_threshold)
+        return cls(confidence_threshold=confidence_threshold, lazy=lazy)
 
     def _init_engine(self):
         """初始化RapidOCR。
@@ -88,6 +129,9 @@ class RapidOCREngine:
                 "elapsed_sec": 1.23  # v4.2.2 资源记账用
             }
         """
+        if self.engine is None:
+            if self._lazy and not self._init_attempted:
+                self._ensure_initialized()
         if self.engine is None:
             etype, emsg = (self.init_error
                            if self.init_error else
