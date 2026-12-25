@@ -105,11 +105,23 @@ class TestPrepareMarkdown(unittest.TestCase):
         p = be.prepare_markdown(SAMPLE_MD)
         self.assertEqual(
             p.metadata,
-            {"title": "测试书", "author": "某作者", "date": "2021", "lang": "zh-CN"},
+            {
+                "title": "测试书",
+                "author": "某作者",
+                "date": "2021",
+                "lang": "zh-CN",
+                "toc-title": "目录",
+            },
         )
         self.assertNotIn("publisher", p.metadata)
         self.assertNotIn("identifier", p.metadata)
         self.assertNotIn("contributor", p.metadata)
+
+    def test_non_zh_language_omits_chinese_toc_title(self):
+        text = SAMPLE_MD.replace('language: "zh-CN"', 'language: "en"')
+        p = be.prepare_markdown(text)
+        self.assertEqual(p.metadata["lang"], "en")
+        self.assertNotIn("toc-title", p.metadata)
 
     def test_isbn_maps_to_identifier(self):
         text = SAMPLE_MD.replace('isbn: ""', 'isbn: "9787513267892"')
@@ -157,6 +169,26 @@ class TestPrepareMarkdown(unittest.TestCase):
         self.assertIn("\\# 字节地址值", md)
         self.assertIn("\\## 因此他把什么叫做精神", md)
 
+    def test_code_fence_content_preserved(self):
+        text = (
+            '---\ngenerator: "batch_ocr"\n---\n\n'
+            '<a id="ch-000"></a>\n\n## 代码示例\n\n'
+            "```python\n"
+            "# Python comment must not be escaped\n"
+            "price = '$分离$'\n"
+            "link = '[foo](bar)'\n"
+            "html = '<table><tr><td>1</td></tr></table>'\n"
+            "```\n\n"
+            "## 正文里的伪标题\n"
+        )
+        md = be.prepare_markdown(text).markdown
+        self.assertIn("# Python comment must not be escaped", md)
+        self.assertNotIn("\\# Python comment", md)
+        self.assertIn("price = '$分离$'", md)
+        self.assertIn("link = '[foo](bar)'", md)
+        self.assertIn("html = '<table><tr><td>1</td></tr></table>'", md)
+        self.assertIn("\\## 正文里的伪标题", md)
+
     def test_normalize_math(self):
         tok = "$\\underset{\\cdot}$"
         self.assertEqual(be.normalize_math("神" + tok + "{化}"), "神化")
@@ -167,6 +199,18 @@ class TestPrepareMarkdown(unittest.TestCase):
         self.assertEqual(be.normalize_math("$E=mc^2$"), "$E=mc^2$")
         self.assertEqual(be.normalize_math("$ PaCO_{2} $"), "$PaCO_{2}$")
         self.assertEqual(be.normalize_math("$ 100 $"), "$ 100 $")
+        # 货币符号跨中文文本不误杀
+        self.assertEqual(be.normalize_math("花了 $100 买了 $200 的书"), "花了 $100 买了 $200 的书")
+        # 孤立 $\n$、行内 \tag、\textsuperscript 修复
+        self.assertEqual(be.normalize_math("甲 $\\n$ 乙"), "甲  乙")
+        self.assertEqual(
+            be.normalize_math("$Q = \\Delta P \\times 1 / R\\tag{公式 1-1}$"),
+            "$Q = \\Delta P \\times 1 / R$（公式 1-1）",
+        )
+        self.assertEqual(
+            be.normalize_math("$sex\\textsuperscript{e}$"),
+            "$sex^{\\text{e}}$",
+        )
 
     def test_duplicate_heading_paragraph_dropped(self):
         text = ('---\ngenerator: "batch_ocr"\n---\n\n'
@@ -268,6 +312,41 @@ class TestPageListPostprocess(unittest.TestCase):
                 zf.writestr("EPUB/nav.xhtml", "<html><body></body></html>")
             self.assertEqual(be.add_page_list(epub), 0)
 
+
+    def test_page_list_follows_opf_spine_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            epub = Path(td) / "spine.epub"
+            opf = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                "<manifest>"
+                '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+                '<item id="c1" href="text/ch001.xhtml" media-type="application/xhtml+xml"/>'
+                '<item id="c2" href="text/ch002.xhtml" media-type="application/xhtml+xml"/>'
+                "</manifest>"
+                '<spine><itemref idref="c1"/><itemref idref="c2"/></spine>'
+                "</package>"
+            )
+            with zipfile.ZipFile(epub, "w") as zf:
+                zf.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip",
+                            compress_type=zipfile.ZIP_STORED)
+                zf.writestr("EPUB/content.opf", opf)
+                zf.writestr("EPUB/nav.xhtml", "<html><body></body></html>")
+                # 故意把 ch002 写在 ch001 前面，验证仍按 spine 顺序生成
+                zf.writestr("EPUB/text/ch002.xhtml", '<html><body><div id="page-2"></div></body></html>')
+                zf.writestr("EPUB/text/ch001.xhtml", '<html><body><div id="page-1"></div></body></html>')
+            self.assertEqual(be.add_page_list(epub), 2)
+            with zipfile.ZipFile(epub) as zf:
+                nav = zf.read("EPUB/nav.xhtml").decode("utf-8")
+            self.assertLess(nav.index("ch001.xhtml#page-1"), nav.index("ch002.xhtml#page-2"))
+
+    def test_run_epubcheck_missing_java_raises_build_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            epub = Path(td) / "a.epub"
+            epub.write_bytes(b"fake")
+            with mock.patch.object(be.shutil, "which", return_value=None):
+                with self.assertRaises(be.EpubBuildError):
+                    be.run_epubcheck("fake.jar", epub)
 
     def test_nav_mathml_property_added(self):
         data = {
@@ -381,6 +460,44 @@ class TestBuildEpubIntegration(unittest.TestCase):
         self.assertNotIn("因此他把什么", toc_part)
         self.assertNotIn("<h2", texts)
         self.assertIn("<p>## 因此他把什么", texts)
+    def test_epubcheck_warning_only_message_included(self):
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "sample.md"
+            md.write_text(SAMPLE_MD, encoding="utf-8")
+            out = Path(td) / "sample.epub"
+            warn_only = {
+                "ok": False, "fatal": 0, "errors": 0, "warnings": 1,
+                "returncode": 0, "output": "WARNING(CSS-008): bad css",
+            }
+            with mock.patch.object(be, "run_epubcheck", return_value=warn_only):
+                with self.assertRaises(be.EpubBuildError) as ctx:
+                    be.build_epub(md, out, check_jar="fake.jar")
+            self.assertIn("WARNING(CSS-008)", str(ctx.exception))
+
+    def test_parse_pandoc_warnings_filters_benign_zh_notice(self):
+        stderr = (
+            "[WARNING] Could not load translations for zh-CN\n"
+            "  translations/zh.yaml:\n"
+            "[WARNING] The term Abstract has no translation defined.\n"
+            "[WARNING] Could not fetch resource images/missing.png\n"
+        )
+        self.assertEqual(
+            be._parse_pandoc_warnings(stderr),
+            ["[WARNING] Could not fetch resource images/missing.png"],
+        )
+
+    def test_cli_parallel_jobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            md1 = Path(td) / "a.md"
+            md2 = Path(td) / "b.md"
+            md1.write_text(SAMPLE_MD, encoding="utf-8")
+            md2.write_text(SAMPLE_MD, encoding="utf-8")
+            out_dir = Path(td) / "out"
+            code = be.main([str(md1), str(md2), "-o", str(out_dir), "-j", "2"])
+            self.assertEqual(code, 0)
+            self.assertTrue((out_dir / "a.epub").is_file())
+            self.assertTrue((out_dir / "b.epub").is_file())
+
     def test_cli_json_build(self):
         with tempfile.TemporaryDirectory() as td:
             md = Path(td) / "s.md"

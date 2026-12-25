@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import posixpath
@@ -30,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,6 +77,7 @@ class BuildResult:
     page_list: int
     bytes: int
     epubcheck: dict | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 _FRONT_MATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
@@ -105,35 +108,102 @@ _LEFTOVER_TABLE_TAG_RE = re.compile(
 
 
 _MATH_SPAN_RE = re.compile(r"(?<!\$)\$([^$\n]+)\$(?!\$)")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _transform_outside_code_fences(body: str, fn) -> str:
+    """只对 fenced code block 之外的文本执行转换，避免误伤代码示例里的 #/$/HTML/链接。"""
+    if "```" not in body and "~~~" not in body:
+        return fn(body)
+    lines = body.splitlines(keepends=True)
+    out: list[str] = []
+    plain_buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    def _flush() -> None:
+        if plain_buf:
+            out.append(fn("".join(plain_buf)))
+            plain_buf.clear()
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if not fence_char:
+            m = _FENCE_OPEN_RE.match(stripped)
+            if m:
+                marker = m.group(1)
+                # CommonMark: backtick fence info string cannot contain backticks
+                if marker[0] == "`" and "`" in stripped[m.end():]:
+                    plain_buf.append(line)
+                    continue
+                _flush()
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out.append(line)
+            else:
+                plain_buf.append(line)
+        else:
+            out.append(line)
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                fence_char = ""
+                fence_len = 0
+    _flush()
+    return "".join(out)
 
 
 def normalize_math(body: str) -> str:
-    """修 OCR 公式的三种高频坏形态（Pandoc texmath 失败/不认 → 会在正文露源码）：
+    """修 OCR 公式的高频坏形态（Pandoc texmath 失败/不认 → 会在正文露源码）：
 
     1. `$\\underset{\\cdot}$` 夹在汉字之间（着重号被 OCR 拆坏）：去掉标记与紧随的
        `{字}` 花括号，如 神 + 该标记 + {化} → 神化（海德格尔文集 3301 处）；
-    2. `$ ^{①} $` / 定界符内侧有空格带 \\frac 的公式 → Pandoc 不当作公式，露出字面 $…$；
+    2. 孤立的 `$\\n$` 换行占位（西医外科学习题集 29 处）→ 清掉；
+    3. 行内 `$…\\tag{编号}$`（Pandoc texmath 不支持行内 \\tag）→ 拆出编号放括号；
+       `\\textsuperscript{x}` 在数学模式不合法 → 转为 `^{\\text{x}}`；
+    4. `$ ^{①} $` / 定界符内侧有空格带 \\frac 的公式 → Pandoc 不当作公式，露出字面 $…$；
        内容以 `^` `_` 反斜杠 `{` 开头时 trim 两侧空白；末尾悬空 `^`/`_`（`\\mathrm{HCO}_3^`）去掉；
-    3. 纯中文且无 LaTeX 记号（`$分离$`）→ 去掉定界符当普通文字（MathML 斜体中文反而难读）。
+    5. 纯中文且无 LaTeX 记号（`$分离$`）→ 去掉定界符当普通文字（仅限会被 Pandoc 当公式的
+       紧贴定界符形态，避免误伤 `花了 $100 买了 $200` 这类双货币符号）。
     """
     if "$" not in body:
         return body
     body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$\s*\{([^{}\n]{1,4})\}", r"\1", body)
     body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$", "", body)
+    body = re.sub(r"(?<!\$)\$\s*\\n\s*\$(?!\$)", "", body)
 
     def _fix(match: re.Match) -> str:
         inner = match.group(1)
         stripped = inner.strip()
         if not stripped:
             return match.group(0)
-        if stripped != inner and (stripped[0] in "^_\\{" or re.search(r"[\\^_{}]", stripped)):
+        tag_suffix = ""
+        tag_m = re.search(r"\\tag\{([^{}\n]+)\}\s*$", inner)
+        if tag_m:
+            tag_text = tag_m.group(1).strip()
+            inner = inner[:tag_m.start()].rstrip()
+            if tag_text:
+                tag_suffix = f"（{tag_text}）"
+            stripped = inner.strip()
+            if not stripped:
+                return tag_suffix
+        if "\\textsuperscript{" in inner:
+            inner = re.sub(r"\\textsuperscript\{([^{}\n]+)\}", r"^{\\text{\1}}", inner)
+            stripped = inner.strip()
+        has_tex = bool(re.search(r"[\\^_{}]", stripped))
+        if stripped != inner and (stripped[0] in "^_\\{" or has_tex):
             inner = stripped
         inner = re.sub(r"([_^])\s*$", "", inner)
-        if re.search(r"[\u4e00-\u9fff]", inner) and not re.search(r"[\\^_{}]", inner):
-            return inner.strip()
+        if (
+            not has_tex
+            and inner
+            and not inner[0].isspace()
+            and not inner[-1].isspace()
+            and re.search(r"[\u4e00-\u9fff]", inner)
+            and not re.match(r"^\d", inner)
+        ):
+            return inner + tag_suffix
         if not inner.strip():
-            return ""
-        return "$" + inner + "$"
+            return tag_suffix
+        return "$" + inner + "$" + tag_suffix
 
     return _MATH_SPAN_RE.sub(_fix, body)
 
@@ -223,6 +293,8 @@ def build_metadata(fields: dict, fallback_title: str = "") -> dict:
         if value:
             meta[dst] = value
     meta["lang"] = pick("language") or "zh-CN"
+    if meta["lang"].lower().startswith("zh"):
+        meta["toc-title"] = "目录"
     return meta
 
 
@@ -285,13 +357,17 @@ def _normalize_headings(body: str, toc_depths: dict[str, int]) -> str:
     pieces.append(body[pos:])
     body = "".join(pieces)
     # 非锚点标题行（清洗层判为正文句/代码注释的 `# 字` 行）转义成字面文本：
-    # 否则 Pandoc 会把它当标题塞进 nav 与正文（全量实测 3 本多出 4 个假目录项）
-    out_lines: list[str] = []
-    for line in body.splitlines():
-        if re.match(r"^ {0,3}#{1,6}[ \t]", line) and not re.search(r"\{#[^}\s]+\}\s*$", line):
-            line = re.sub(r"^( {0,3})(#)", r"\1\\\2", line, count=1)
-        out_lines.append(line)
-    return "\n".join(out_lines)
+    # 否则 Pandoc 会把它当标题塞进 nav 与正文（全量实测 3 本多出 4 个假目录项）；
+    # 跳过 fenced code block 内部，避免破坏代码里的 `# 注释`。
+    def _escape_non_anchor_atx(chunk: str) -> str:
+        out_lines: list[str] = []
+        for line in chunk.splitlines(keepends=True):
+            if re.match(r"^ {0,3}#{1,6}[ \t]", line) and not re.search(r"\{#[^}\s]+\}[ \t]*\r?\n?$", line):
+                line = re.sub(r"^( {0,3})(#)", r"\1\\\2", line, count=1)
+            out_lines.append(line)
+        return "".join(out_lines)
+
+    return _transform_outside_code_fences(body, _escape_non_anchor_atx)
 
 
 _HEADING_ATTR_LINE_RE = re.compile(r"^#{1,6} (.*?)\s*\{#[^}\s]+\}\s*$")
@@ -315,7 +391,7 @@ def _dedupe_heading_repeat(body: str) -> str:
         if not m:
             continue
         title_norm = re.sub(r"[\s\W_]+", "", m.group(1))
-        if not title_norm:
+        if len(title_norm) < 2:
             continue
         j = i
         while j < len(lines) and (not lines[j].strip() or lines[j].startswith('<div class="pagebreak"')):
@@ -358,10 +434,10 @@ def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown
         return _PAGEBREAK_HTML.format(n=n)
 
     body = _PAGE_MARK_RE.sub(_page_repl, body)
-    body = sanitize_links(body)
-    body = normalize_math(body)
-    body = sanitize_raw_html(body)
-    body = _HTML_COMMENT_RE.sub("", body)
+    body = _transform_outside_code_fences(body, sanitize_links)
+    body = _transform_outside_code_fences(body, normalize_math)
+    body = _transform_outside_code_fences(body, sanitize_raw_html)
+    body = _transform_outside_code_fences(body, lambda s: _HTML_COMMENT_RE.sub("", s))
     body = _dedupe_heading_repeat(body)
     body = re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", body).strip() + "\n"
     return PreparedMarkdown(
@@ -405,6 +481,25 @@ def find_epubcheck_jar(explicit: str | None = None) -> str | None:
     return None
 
 
+_BENIGN_PANDOC_WARN_RE = re.compile(
+    r"Could not load translations for |The term Abstract has no translation defined\."
+)
+
+
+def _parse_pandoc_warnings(stderr: str) -> list[str]:
+    """合并 Pandoc 多行 [WARNING] 并过滤已知良性 zh-CN 翻译提示。"""
+    entries: list[str] = []
+    for raw in (stderr or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("[WARNING]"):
+            entries.append(line)
+        elif entries:
+            entries[-1] = f"{entries[-1]} {line}"
+        else:
+            entries.append(line)
+    return [e for e in entries if not _BENIGN_PANDOC_WARN_RE.search(e)]
 _HEAD_META_RE = re.compile(r'(<meta charset="utf-8"\s*/?>)')
 _VIEWPORT_META = '<meta name="viewport" content="width=device-width, initial-scale=1.0" />'
 
@@ -471,6 +566,46 @@ def _ensure_nav_mathml(data: dict[str, bytes]) -> bool:
     return True
 
 
+def _spine_xhtml_order(data: dict[str, bytes], nav_name: str) -> list[str]:
+    """按 OPF <spine> 阅读顺序返回正文 xhtml 路径；无 OPF 或解析失败时回退 zip 条目顺序。"""
+    opf_name = next((n for n in data if n.lower().endswith(".opf")), None)
+    ordered: list[str] = []
+    if opf_name is not None:
+        try:
+            root = ET.fromstring(data[opf_name])
+            opf_dir = posixpath.dirname(opf_name)
+            id_to_path: dict[str, str] = {}
+            for item in root.iter():
+                if item.tag.endswith("}item") or item.tag == "item":
+                    iid = item.attrib.get("id")
+                    href = item.attrib.get("href")
+                    if iid and href:
+                        full = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
+                        id_to_path[iid] = full
+            seen: set[str] = set()
+            for itemref in root.iter():
+                if itemref.tag.endswith("}itemref") or itemref.tag == "itemref":
+                    idref = itemref.attrib.get("idref")
+                    path = id_to_path.get(idref or "")
+                    if (
+                        path
+                        and path != nav_name
+                        and path in data
+                        and path not in seen
+                        and path.lower().endswith((".xhtml", ".html", ".htm"))
+                    ):
+                        ordered.append(path)
+                        seen.add(path)
+        except ET.ParseError:
+            ordered = []
+    if ordered:
+        return ordered
+    return [
+        name for name in data
+        if name != nav_name and name.lower().endswith((".xhtml", ".html", ".htm"))
+    ]
+
+
 def add_page_list(epub_path: Path) -> int:
     """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）+ 补 viewport meta；返回页码条目数。"""
     epub_path = Path(epub_path)
@@ -485,9 +620,7 @@ def add_page_list(epub_path: Path) -> int:
         return 0
     nav_dir = posixpath.dirname(nav_name)
     entries: list[tuple[int, str]] = []
-    for name in data:
-        if name == nav_name or not name.lower().endswith((".xhtml", ".html", ".htm")):
-            continue
+    for name in _spine_xhtml_order(data, nav_name):
         text = data[name].decode("utf-8", "replace")
         rel = posixpath.relpath(name, nav_dir or ".")
         for m in _PAGE_ID_RE.finditer(text):
@@ -546,6 +679,7 @@ def build_epub(
     os.close(fd)
     tmp_epub = Path(tmp_name)
     chk: dict | None = None
+    pandoc_warnings: list[str] = []
     try:
         with tempfile.TemporaryDirectory(prefix="batch_ocr_epub_") as td:
             tmpdir = Path(td)
@@ -568,14 +702,18 @@ def build_epub(
             ]
             for font in embed_fonts:
                 cmd += ["--epub-embed-font", str(Path(font).resolve())]
-            proc = subprocess.run(
-                cmd, cwd=str(src_dir), capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
-            )
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=str(src_dir), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+            except OSError as exc:
+                raise EpubBuildError(f"无法启动 Pandoc（{exe}）：{exc}") from exc
             if proc.returncode != 0 or not tmp_epub.is_file() or tmp_epub.stat().st_size == 0:
                 raise EpubBuildError(
                     f"Pandoc 失败（exit {proc.returncode}）：{(proc.stderr or '').strip()[:800]}"
                 )
+            pandoc_warnings = _parse_pandoc_warnings(proc.stderr or "")
         page_count = add_page_list(tmp_epub)
         if check_jar:
             chk = run_epubcheck(check_jar, tmp_epub)
@@ -584,7 +722,7 @@ def build_epub(
                     f"EPUBCheck 未通过（errors={chk['errors']}, warnings={chk['warnings']}）："
                     + " / ".join(
                         l for l in chk["output"].splitlines()
-                        if l.startswith(("ERROR", "FATAL"))
+                        if l.startswith(("FATAL", "ERROR", "WARNING"))
                     )[:600]
                 )
         os.replace(tmp_epub, dst)
@@ -599,6 +737,7 @@ def build_epub(
         page_list=page_count,
         bytes=dst.stat().st_size,
         epubcheck=chk,
+        warnings=pandoc_warnings,
     )
 
 
@@ -606,25 +745,27 @@ def run_epubcheck(jar: str, epub_path: str | Path) -> dict:
     """EPUBCheck 5.3.0 校验；返回 {ok, fatal, errors, warnings, returncode, output}。
 
     本机 Java 读不了中文路径（命令行参数变 `?????` 报 File not found），
-    先把 EPUB 复制到纯 ASCII 临时目录再校验（2026-12-26 实测）。
+    先把 EPUB 复制到纯 ASCII 独立临时目录再校验（并发安全）。
     """
-    java = shutil.which("java") or "java"
+    java = shutil.which("java")
+    if not java:
+        raise EpubBuildError("找不到 Java（运行 EPUBCheck 需要 Java 环境）")
     epub_path = Path(epub_path).resolve()
-    with tempfile.TemporaryDirectory(prefix="epubcheck_") as td:
-        tmp_dir = Path(td)
-        if not str(tmp_dir).isascii():
-            tmp_dir = PROJECT_ROOT / "output" / "_epubcheck_tmp"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-        copy = tmp_dir / "book.epub"
+    tmp_parent: str | None = None
+    if not str(Path(tempfile.gettempdir())).isascii():
+        fallback = PROJECT_ROOT / "output" / "_epubcheck_tmp"
+        fallback.mkdir(parents=True, exist_ok=True)
+        tmp_parent = str(fallback)
+    with tempfile.TemporaryDirectory(prefix="epubcheck_", dir=tmp_parent) as td:
+        copy = Path(td) / "book.epub"
         shutil.copyfile(epub_path, copy)
         try:
             proc = subprocess.run(
                 [java, "-jar", str(Path(jar).resolve()), str(copy)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
-        finally:
-            if copy.exists():
-                copy.unlink(missing_ok=True)
+        except OSError as exc:
+            raise EpubBuildError(f"无法启动 Java 运行 EPUBCheck：{exc}") from exc
     output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     m = re.search(
         r"Messages:\s*(\d+)\s*fatals?\s*/\s*(\d+)\s*errors?\s*/\s*(\d+)\s*warnings?",
@@ -667,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split-level", type=int, default=2)
     parser.add_argument("--check", action="store_true", help="构建后运行 EPUBCheck")
     parser.add_argument("--epubcheck-jar", help="EPUBCheck jar 路径（默认 EPUBCHECK_JAR 或 tools/epubcheck/...）")
+    parser.add_argument("-j", "--jobs", type=int, default=1, help="批量构建并发数（默认 1）")
     parser.add_argument("--json", action="store_true", help="结果输出 JSON")
     args = parser.parse_args(argv)
 
@@ -680,9 +822,8 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
 
-    results: list[dict] = []
-    failed = 0
-    for md, out in zip(mds, outputs):
+    def _run_one(pair: tuple[Path, Path]) -> tuple[dict, bool]:
+        md, out = pair
         try:
             res = build_epub(
                 md, out, pandoc=args.pandoc, css=args.css,
@@ -696,15 +837,27 @@ def main(argv: list[str] | None = None) -> int:
                 "page_list": res.page_list,
                 "bytes": res.bytes,
             }
+            if res.warnings:
+                row["warnings"] = res.warnings
             if res.epubcheck:
                 row["epubcheck"] = {
                     "ok": res.epubcheck["ok"], "fatal": res.epubcheck["fatal"],
                     "errors": res.epubcheck["errors"], "warnings": res.epubcheck["warnings"],
                 }
-            results.append(row)
+            return row, True
         except EpubBuildError as exc:
-            failed += 1
-            results.append({"source": str(md), "error": str(exc)})
+            return {"source": str(md), "error": str(exc)}, False
+
+    pairs = list(zip(mds, outputs))
+    workers = max(1, min(args.jobs, len(pairs)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes = list(pool.map(_run_one, pairs))
+    else:
+        outcomes = [_run_one(p) for p in pairs]
+
+    results = [row for row, _ in outcomes]
+    failed = sum(1 for _, ok in outcomes if not ok)
 
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -718,10 +871,10 @@ def main(argv: list[str] | None = None) -> int:
             if chk:
                 tail = (f"  epubcheck={'OK' if chk['ok'] else 'FAIL'}"
                         f"(errors={chk['errors']}, warnings={chk['warnings']})")
+            if row.get("warnings"):
+                tail += f"  pandoc_warnings={len(row['warnings'])}"
             print(f"[OK] {row['output']}  <- {row['source']}  "
                   f"({row['bytes'] / 1024 / 1024:.2f} MB, page-list {row['page_list']}){tail}")
-            if chk and not chk["ok"] and row.get("epubcheck_output"):
-                print(row["epubcheck_output"], file=sys.stderr)
     return 1 if failed else 0
 
 
