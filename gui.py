@@ -403,7 +403,7 @@ def card_probe_plan(card):
         if cid == "somark-ocr" or engine == "somark":
             return "somark", base, ""
         if cid == "teleocr-parse" or engine == "teleocr-parse":
-            return "teleocr", base, ""
+            return "teleocr", base, "文档级异步查询探针（零额度）"
         if engine == "unisound":
             return "unisound", base, ""
         return "unknown", base, "文档级引擎，但没有对应探针"

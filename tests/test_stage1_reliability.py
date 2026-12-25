@@ -227,4 +227,4 @@ def test_card_probe_plan_supports_teleocr_parse():
     })
     assert kind == "teleocr"
     assert "teleai.com.cn" in endpoint
-    assert note == ""
+    assert "文档级" in note
