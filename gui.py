@@ -2121,6 +2121,7 @@ class BatchOCRGUI:
         # 开始前挑书：只在这一步过滤输入清单，和「已有结果也重新识别」不是一回事。
         skip_row = tk.Frame(body, bg=T.SURFACE)
         skip_row.pack(fill="x", pady=(2, 0))
+        self._skip_row = skip_row   # 已导入列表 pack(before=...) 的锚点
         self.cb_skip_done = tk.Checkbutton(
             skip_row, text="开始前跳过已完成的书",
             variable=self.skip_done_var,
@@ -2801,7 +2802,14 @@ class BatchOCRGUI:
             frame.pack_forget()
             return
 
-        frame.pack(fill="x", pady=(6, 0))
+        anchor = getattr(self, "_skip_row", None)
+        try:
+            if anchor is not None and anchor.winfo_exists():
+                frame.pack(fill="x", pady=(6, 0), before=anchor)
+            else:
+                frame.pack(fill="x", pady=(6, 0))
+        except tk.TclError:
+            frame.pack(fill="x", pady=(6, 0))
 
         # 标题行
         hdr = tk.Frame(frame, bg=T.SURFACE)
@@ -2866,6 +2874,7 @@ class BatchOCRGUI:
     def _setup_dnd(self):
         if not hasattr(self, "drop_zone"):
             return
+        self._dnd_ready = False
         if not HAS_DND:
             try:
                 self.drop_hint.config(
@@ -2879,12 +2888,21 @@ class BatchOCRGUI:
                 w.bind("<Button-1>", lambda e: self.choose_files())
             return
 
-        for w in getattr(self, "_drop_widgets", [self.drop_zone]):
+        # 拖放目标 = 顶部拖放区 + 主页面 + 底部用户清单区域：
+        # 拖到「用户清单」上也能直接入列，不再只有顶部虚线框一条窄路。
+        targets = list(getattr(self, "_drop_widgets", [self.drop_zone]))
+        for extra in (getattr(self, "tab_main", None),
+                      getattr(self, "task_canvas", None),
+                      getattr(self, "_task_list_inner", None)):
+            if extra is not None and extra not in targets:
+                targets.append(extra)
+        for w in targets:
             try:
                 w.drop_target_register(DND_FILES)
                 w.dnd_bind("<<Drop>>", self._on_dnd_drop)
             except Exception:
                 pass
+        self._dnd_ready = True
 
         def _enter(_e=None):
             self._set_drop_hover(True)
@@ -2906,22 +2924,51 @@ class BatchOCRGUI:
             w.bind("<Leave>", _leave)
             w.bind("<Button-1>", lambda e: self.choose_files())
 
-        # 拖入文件时的系统 DnD 反馈（若支持）
+        def _drop_enter(_e=None):
+            self._set_drop_hover(True)
+            return "copy"      # tkdnd 要求 Drop* 回调返回动作
+
+        def _drop_leave(e=None):
+            _leave(e)
+            return ""
+
+        # 拖入文件时的系统 DnD 反馈：tkdnd 事件名是 DropEnter/DropLeave，
+        # 旧写法 DragEnter/DragLeave 永不触发，悬停高亮形同虚设。
         try:
-            self.drop_zone.dnd_bind("<<DragEnter>>", lambda e: self._set_drop_hover(True))
-            self.drop_zone.dnd_bind("<<DragLeave>>", lambda e: self._set_drop_hover(False))
+            self.drop_zone.dnd_bind("<<DropEnter>>", _drop_enter)
+            self.drop_zone.dnd_bind("<<DropLeave>>", _drop_leave)
         except Exception:
             pass
 
     def _on_dnd_drop(self, event):
-        files = []
-        for path in parse_tkdnd_files(event.data):
-            abs_path = os.path.abspath(path)
-            if os.path.exists(abs_path):
-                files.append(abs_path)
-
-        if files:
-            self._on_drop(files)
+        """tkdnd <<Drop>>：解析拖入路径并导入；返回 'copy' 供拖放源确认动作。"""
+        try:
+            raw = getattr(event, "data", "") or ""
+            files, missing = [], []
+            for path in parse_tkdnd_files(raw):
+                try:
+                    abs_path = os.path.abspath(path)
+                except Exception:
+                    missing.append(path)
+                    continue
+                if os.path.exists(abs_path):
+                    files.append(abs_path)
+                else:
+                    missing.append(path)
+            if files:
+                self._on_drop(files)
+            elif missing:
+                # 旧实现静默丢弃（GUI 下控制台隐藏，异常/空结果都看不见）
+                self._update_status(
+                    f"拖入失败：{len(missing)} 个路径找不到文件")
+                logger.warning("拖入路径不存在: %s", missing[:5])
+        except Exception as e:
+            logger.exception("拖入处理失败: %s", e)
+            try:
+                self._update_status(f"拖入失败：{e}")
+            except Exception:
+                pass
+        return "copy"
 
     def _on_drop(self, files):
         if not files:
@@ -2950,19 +2997,25 @@ class BatchOCRGUI:
         return good, bad
 
     def _append_files(self, files, source="dialog"):
-        """追加文件到导入列表（去重），同步 input_var 和文件列表 UI。"""
+        """追加文件到导入列表（去重），同步 input_var、文件列表 UI 和用户清单。"""
         VALID_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 
         existing = set()
+        ordered = []          # 原有路径按顺序保留（set 迭代序不稳定，不能拿 list(set) 回写）
         current = self.input_var.get().strip()
         if current:
             for p in current.split("|"):
                 p = p.strip()
                 if p:
-                    existing.add(os.path.normpath(p))
+                    norm = os.path.normpath(p)
+                    if norm not in existing:
+                        existing.add(norm)
+                        ordered.append(norm)
 
         added = []
+        duplicates = []
         skipped = 0
+        blocked = 0          # 导入期体检拦下的疑似未下载完文件（与不支持类型分开报）
         # 必须先初始化：下面 `elif skipped and not bad` 会在「一个文件都没新增
         # （全是重复项或不支持的类型）」时走到，而 bad 只在 `if added:` 分支里
         # 赋值 → 否则 UnboundLocalError，拖拽全不支持的文件时静默失效。
@@ -2975,6 +3028,7 @@ class BatchOCRGUI:
                 continue
             norm = os.path.normpath(p)
             if norm in existing:
+                duplicates.append(norm)
                 continue
             existing.add(norm)
             added.append(norm)
@@ -2996,7 +3050,7 @@ class BatchOCRGUI:
                 if force:
                     added = added + [p for p, _ in bad]
                 else:
-                    skipped += len(bad)
+                    blocked += len(bad)
                     self._update_status(
                         f"拦下 {len(bad)} 个疑似未下载完的文件"
                         "（等下载完成再导入）")
@@ -3004,24 +3058,28 @@ class BatchOCRGUI:
                                 len(bad), [os.path.basename(p) for p, _ in bad])
 
         if added:
-            all_paths = list(existing)
-            for p in added:
-                if p not in all_paths:
-                    all_paths.append(p)
+            # 只回写「原有 + 放行的新增」：被体检拦下丢弃的文件不能留在导入列表里
+            all_paths = ordered + added
             self.input_var.set("|".join(all_paths))
             msg = f"已导入 {len(all_paths)} 个文件（新增 {len(added)}）"
             if skipped:
                 msg += f"，跳过 {skipped} 个不支持类型"
+            if blocked:
+                msg += f"，拦下 {blocked} 个疑似未下载完"
             self._update_status(msg)
             if hasattr(self, "drop_hint"):
                 self.drop_hint.configure(
                     text=f"已导入 {len(all_paths)} 个文件 · 可继续拖入添加")
             self._refresh_file_list()
-            # 运行中自动加入任务清单
-            if self.running and hasattr(self, "_task_items"):
-                for p in added:
-                    self._add_task_row(os.path.basename(p), p)
-                self._recount_task_header()
+            # 拖入/选择文件即刻同步进用户清单（刚跑完一批、空闲态也要看得见）
+            self._sync_task_rows_with_files(added)
+        elif duplicates:
+            # 文件已在导入列表：不重复追加，但仍同步用户清单（空闲时重拖可把
+            # 上一批残留的已完成/失败行复位成待处理）
+            changed = self._sync_task_rows_with_files(duplicates)
+            self._update_status(
+                "文件已在导入列表中，已重新加入用户清单" if changed
+                else "文件已在导入列表中")
         elif skipped and not bad:
             self._update_status(f"跳过 {skipped} 个不支持的文件类型")
     def _clear_files(self):
@@ -3029,25 +3087,24 @@ class BatchOCRGUI:
         self._refresh_file_list()
         if hasattr(self, "drop_hint"):
             self.drop_hint.configure(text="拖入文件到此处，或点击选择")
-        # 运行中同步清除任务清单 pending 项
-        if self.running and hasattr(self, "_task_items"):
-            for name in list(self._task_order):
-                item = self._task_items.get(name)
-                if item and item["status"] == "pending":
-                    item["row"].destroy()
-                    del self._task_items[name]
-                    self._task_order.remove(name)
-            self._recount_task_header()
+        # 同步清除用户清单里的 pending 行（空闲时拖入的行也在清单里，一起收掉）
+        self._prune_pending_rows([])
         self._update_status("已清空导入列表")
 
     def _remove_file(self, norm_path):
-        """从导入列表移除指定文件。"""
+        """从导入列表移除指定文件（用户清单里的待处理行一起删）。"""
         current = self.input_var.get().strip()
         if not current:
             return
+        norm_path = os.path.normpath(norm_path)
         paths = [p.strip() for p in current.split("|") if p.strip()]
         paths = [p for p in paths if os.path.normpath(p) != norm_path]
         self.input_var.set("|".join(paths))
+        for name, item in list(getattr(self, "_task_items", {}).items()):
+            if (os.path.normpath(item.get("path") or "") == norm_path
+                    and item.get("status") == "pending"):
+                self._remove_task_item(name)
+                break
         self._refresh_file_list()
         count = len(paths)
         if hasattr(self, "drop_hint"):
@@ -3095,6 +3152,8 @@ class BatchOCRGUI:
             if added:
                 self._recount_task_header()
                 self._update_status(f"已加入队列 {added} 个文件")
+            else:
+                self._update_status("清单里的文件都已在队列中")
             return
 
         # 本轮尝试还没真正拉起子进程：_finish 的自动续跑只认「跑过一轮并结束」
@@ -3128,6 +3187,14 @@ class BatchOCRGUI:
                 kept, skipped = paths, []
             if skipped:
                 self.input_var.set("|".join(kept))
+                # 用户清单同步剔除被跳过的待处理行，导入栏 UI 同步刷新（旧版此处
+                # 只改 input_var 不刷新界面，列表会留着已被跳过的文件）
+                self._prune_pending_rows(kept)
+                self._refresh_file_list()
+                if hasattr(self, "drop_hint"):
+                    self.drop_hint.configure(
+                        text=f"已导入 {len(kept)} 个文件 · 可继续拖入添加"
+                        if kept else "拖入文件到此处，或点击选择")
                 detail = "\n".join(
                     f"  · {os.path.basename(p)}"
                     f"（{'旧位置已失效，按同名跳过' if why == 'moved' else '路径完全一致'}）"
@@ -4252,7 +4319,105 @@ class BatchOCRGUI:
         card_combo.bind("<<ComboboxSelected>>",
                         lambda e, n=name: self._on_row_card_change(n))
         self._task_order.append(name)
+        # 拖到用户清单行上也能导入（与顶部拖放区同一入口）
+        for _w in (row, icon_lbl, name_lbl, rm_btn, card_combo):
+            self._register_drop_target(_w)
         return True
+
+    def _register_drop_target(self, w):
+        """把一个控件注册成拖放目标；tkdnd 未就绪时静默跳过（仍可点选）。"""
+        if not HAS_DND or not getattr(self, "_dnd_ready", False):
+            return
+        try:
+            w.drop_target_register(DND_FILES)
+            w.dnd_bind("<<Drop>>", self._on_dnd_drop)
+        except Exception:
+            pass
+
+    def _sync_task_rows_with_files(self, paths):
+        """把导入列表里的文件同步进用户清单，返回新加入/复位的行数。
+
+        旧版只在 self.running 时才写用户清单：刚跑完一批（空闲态）拖入文件，
+        清单里仍显示上一批的旧行，用户看起来就是「拖入文件后进不了用户清单」。
+        现在任何状态都立即出现 pending 行；上一批残留的同路径已结束行复位成
+        待处理（重新拖入同一本书时也看得见）。
+        """
+        changed = 0
+        if not hasattr(self, "_task_items"):
+            return 0
+        for p in paths:
+            name = os.path.basename(p)
+            item = self._task_items.get(name)
+            if item is None:
+                if self._add_task_row(name, p):
+                    changed += 1
+                continue
+            same = (os.path.normpath(item.get("path") or "")
+                    == os.path.normpath(p))
+            if not same:
+                continue
+            if item.get("status") in ("pending", "running"):
+                continue
+            if self.running:
+                # 运行中不重排旧批次行（状态仍可能被 _finish 结算读取）
+                continue
+            self._reset_task_row_to_pending(name)
+            changed += 1
+        if changed:
+            self._recount_task_header()
+        return changed
+
+    def _reset_task_row_to_pending(self, name):
+        """把上一批残留的已结束行复位成待处理（重新拖入同一本书时用）。"""
+        item = self._task_items.get(name)
+        if not item:
+            return False
+        item["status"] = "pending"
+        self._set_task_icon(item, "pending")
+        try:
+            item["name"].config(fg=T.MUTED)
+        except (tk.TclError, AttributeError):
+            pass
+        prog = item.get("progress")
+        if prog is not None:
+            try:
+                prog.config(text="", fg=T.MUTED)
+            except tk.TclError:
+                pass
+        try:
+            self._file_reasons.pop(name, None)
+        except AttributeError:
+            self._file_reasons = {}
+        self._refresh_row_action(item)
+        return True
+
+    def _prune_pending_rows(self, allowed_paths):
+        """移除不在 allowed_paths 里的 pending 行（批次内已提交的行不动）。"""
+        if not hasattr(self, "_task_items"):
+            return 0
+        allowed = {os.path.normpath(p) for p in allowed_paths}
+        batch = getattr(self, "_batch_paths", set()) if self.running else set()
+        removed = 0
+        for name in list(self._task_order):
+            item = self._task_items.get(name)
+            if not item or item.get("status") != "pending":
+                continue
+            path = item.get("path") or ""
+            norm = os.path.normpath(path) if path else ""
+            if norm in allowed:
+                continue
+            if self.running and norm in batch:
+                continue
+            try:
+                item["row"].destroy()
+            except (tk.TclError, KeyError, AttributeError):
+                pass
+            del self._task_items[name]
+            self._task_order.remove(name)
+            removed += 1
+        if removed:
+            self._recount_task_header()
+        return removed
 
     def _on_row_card_change(self, filename):
         item = self._task_items.get(filename)
