@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import html
 import importlib.util
 import subprocess
 import sys
@@ -139,6 +140,43 @@ class TestPrepareMarkdown(unittest.TestCase):
         self.assertIn("# 第一篇 {#ch-001}", md)
         self.assertIn("## 第一章 {#ch-002}", md)
 
+    def test_heading_after_text_without_blank_line(self):
+        text = ('---\ngenerator: "batch_ocr"\n---\n\n## 目录\n\n<!-- toc:begin -->\n'
+                "1. [第一章](#ch-000)\n<!-- toc:end -->\n\n---\n\n"
+                '上一段文字\n<a id="ch-000"></a>\n\n## 第一章\n\n正文\n')
+        md = be.prepare_markdown(text).markdown
+        self.assertIn("上一段文字\n\n# 第一章 {#ch-000}", md)
+
+    def test_non_anchor_atx_line_escaped(self):
+        text = ('---\ngenerator: "batch_ocr"\n---\n\n'
+                '<a id="ch-000"></a>\n\n## 正文标题\n\n'
+                "# 字节地址值 := PEEK_BYTE(area := # 地址区)\n\n"
+                "## 因此他把什么叫做精神，Geist?\n")
+        md = be.prepare_markdown(text).markdown
+        self.assertIn("# 正文标题 {#ch-000}", md)
+        self.assertIn("\\# 字节地址值", md)
+        self.assertIn("\\## 因此他把什么叫做精神", md)
+
+    def test_normalize_math(self):
+        tok = "$\\underset{\\cdot}$"
+        self.assertEqual(be.normalize_math("神" + tok + "{化}"), "神化")
+        self.assertEqual(be.normalize_math("A $ ^{①} $ B"), "A $^{①}$ B")
+        self.assertEqual(be.normalize_math("$ \\frac{a}{b} $"), "$\\frac{a}{b}$")
+        self.assertEqual(be.normalize_math("$\\mathrm{HCO}_3^$"), "$\\mathrm{HCO}_3$")
+        self.assertEqual(be.normalize_math("$分离$"), "分离")
+        self.assertEqual(be.normalize_math("$E=mc^2$"), "$E=mc^2$")
+        self.assertEqual(be.normalize_math("$ PaCO_{2} $"), "$PaCO_{2}$")
+        self.assertEqual(be.normalize_math("$ 100 $"), "$ 100 $")
+
+    def test_duplicate_heading_paragraph_dropped(self):
+        text = ('---\ngenerator: "batch_ocr"\n---\n\n'
+                '<a id="ch-000"></a>\n\n## 1 萨特的光荣\n\n<!-- page:22 -->\n\n'
+                "1 萨特的光荣\n\n正文开始。\n")
+        md = be.prepare_markdown(text).markdown
+        self.assertEqual(md.count("1 萨特的光荣"), 1)
+        self.assertIn("正文开始。", md)
+        self.assertIn('id="page-22"', md)
+
     def test_heading_with_existing_attr_is_kept(self):
         text = '---\ngenerator: "batch_ocr"\n---\n\n<a id="ch-001"></a>\n\n# 标题 {#custom}\n'
         p = be.prepare_markdown(text)
@@ -231,6 +269,19 @@ class TestPageListPostprocess(unittest.TestCase):
             self.assertEqual(be.add_page_list(epub), 0)
 
 
+    def test_nav_mathml_property_added(self):
+        data = {
+            "EPUB/nav.xhtml": b'<html><body><a><math><mi>x</mi></math></a></body></html>',
+            "EPUB/content.opf": (
+                b'<package><manifest><item id="nav" href="nav.xhtml" '
+                b'media-type="application/xhtml+xml" properties="nav" /></manifest></package>'
+            ),
+        }
+        self.assertTrue(be._ensure_nav_mathml(data))
+        self.assertIn(b'properties="mathml nav"', data["EPUB/content.opf"])
+        self.assertFalse(be._ensure_nav_mathml(data))  # 幂等
+
+
 class TestResolveOutputs(unittest.TestCase):
     def test_single_md_to_epub_file(self):
         outs = be._resolve_outputs([Path("a.md")], "x/out.epub")
@@ -307,6 +358,29 @@ class TestBuildEpubIntegration(unittest.TestCase):
             self.assertIn("dc:identifier", opf)
             self.assertIn("2021", opf)
 
+    def test_straight_apostrophe_and_no_phantom_headings(self):
+        md_text = (
+            '---\ntitle: "T"\ngenerator: "batch_ocr"\n---\n\n'
+            "## 目录\n\n<!-- toc:begin -->\n1. [De L'esprit](#ch-000)\n<!-- toc:end -->\n\n---\n\n"
+            '<a id="ch-000"></a>\n\n## De L\'esprit\n\n'
+            "## 因此他把什么叫做精神，Geist?\n\n正文\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "s.md"
+            md.write_text(md_text, encoding="utf-8")
+            out = Path(td) / "s.epub"
+            be.build_epub(md, out)
+            with zipfile.ZipFile(out) as zf:
+                nav = zf.read("EPUB/nav.xhtml").decode("utf-8")
+                texts = "".join(
+                    zf.read(n).decode("utf-8") for n in zf.namelist()
+                    if n.startswith("EPUB/text/") and n.endswith(".xhtml")
+                )
+        toc_part = nav.split('<ol class="toc">', 1)[1].split("</ol></nav>", 1)[0]
+        self.assertIn(">De L'esprit<", html.unescape(toc_part))
+        self.assertNotIn("因此他把什么", toc_part)
+        self.assertNotIn("<h2", texts)
+        self.assertIn("<p>## 因此他把什么", texts)
     def test_cli_json_build(self):
         with tempfile.TemporaryDirectory() as td:
             md = Path(td) / "s.md"

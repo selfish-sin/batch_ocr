@@ -89,7 +89,16 @@ img { max-width: 100%; height: auto; }
 figcaption { text-indent: 0; font-size: 0.85em; color: #555; margin-top: 0.35em; text-align: center; }
 
 /* ── 公式 / 代码 ── */
-math { font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", math; font-size: 1.05em; }
+/* 长 MathML 不撑破版面：超宽时公式取 100% 宽并自己横向滚动（2026-12-26 headless 实测） */
+math {
+  font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", math;
+  font-size: 1.05em;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+math[display="inline"] { display: inline-block; vertical-align: middle; }
+math[display="block"] { display: block; }
 code { font-family: "Consolas", "Courier New", monospace; font-size: 0.9em; }
 pre {
   white-space: pre-wrap;

@@ -104,6 +104,40 @@ _LEFTOVER_TABLE_TAG_RE = re.compile(
 )
 
 
+_MATH_SPAN_RE = re.compile(r"(?<!\$)\$([^$\n]+)\$(?!\$)")
+
+
+def normalize_math(body: str) -> str:
+    """修 OCR 公式的三种高频坏形态（Pandoc texmath 失败/不认 → 会在正文露源码）：
+
+    1. `$\\underset{\\cdot}$` 夹在汉字之间（着重号被 OCR 拆坏）：去掉标记与紧随的
+       `{字}` 花括号，如 神 + 该标记 + {化} → 神化（海德格尔文集 3301 处）；
+    2. `$ ^{①} $` / 定界符内侧有空格带 \\frac 的公式 → Pandoc 不当作公式，露出字面 $…$；
+       内容以 `^` `_` 反斜杠 `{` 开头时 trim 两侧空白；末尾悬空 `^`/`_`（`\\mathrm{HCO}_3^`）去掉；
+    3. 纯中文且无 LaTeX 记号（`$分离$`）→ 去掉定界符当普通文字（MathML 斜体中文反而难读）。
+    """
+    if "$" not in body:
+        return body
+    body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$\s*\{([^{}\n]{1,4})\}", r"\1", body)
+    body = re.sub(r"\$\s*\\underset\{\\cdot\}\s*\$", "", body)
+
+    def _fix(match: re.Match) -> str:
+        inner = match.group(1)
+        stripped = inner.strip()
+        if not stripped:
+            return match.group(0)
+        if stripped != inner and (stripped[0] in "^_\\{" or re.search(r"[\\^_{}]", stripped)):
+            inner = stripped
+        inner = re.sub(r"([_^])\s*$", "", inner)
+        if re.search(r"[\u4e00-\u9fff]", inner) and not re.search(r"[\\^_{}]", inner):
+            return inner.strip()
+        if not inner.strip():
+            return ""
+        return "$" + inner + "$"
+
+    return _MATH_SPAN_RE.sub(_fix, body)
+
+
 def sanitize_links(body: str) -> str:
     """伪链接去语法留文字：非外链 / 非有效锚点的 [label](target) → label（target）。
 
@@ -130,9 +164,9 @@ def sanitize_links(body: str) -> str:
 def sanitize_raw_html(body: str) -> str:
     """把 OCR 残留的原始 HTML 表/行安全化（Pandoc 不校验 raw HTML，原样进 XHTML 会挂 EPUBCheck）。
 
-    - 完整 \`<table>…</table>\` 复用 core.text_utils.html_table_to_markdown（含 rowspan/colspan 展开）；
-    - 游离的 \`<tr>…</tr>\` 连续段包成 \`<table>\` 再走同一转换（中医外科学习题集实测 79 行）；
-    - 残留表标签一律剥掉；\`<br>\` 统一成 XHTML 自闭合 \`<br />\`。
+    - 完整 `<table>…</table>` 复用 core.text_utils.html_table_to_markdown（含 rowspan/colspan 展开）；
+    - 游离的 `<tr>…</tr>` 连续段包成 `<table>` 再走同一转换（中医外科学习题集实测 79 行）；
+    - 残留表标签一律剥掉；`<br>` 统一成 XHTML 自闭合 `<br />`。
     """
     if not body or "<" not in body:
         return body
@@ -240,11 +274,64 @@ def _normalize_headings(body: str, toc_depths: dict[str, int]) -> str:
         level = max(1, min(6, depth + 1))
         if not (title.endswith("}") and "{#" in title[-48:]):
             title = f"{title} {{#{anchor}}}"
-        pieces.append(body[pos:m.start()])
-        pieces.append("#" * level + f" {title}")
+        seg = body[pos:m.start()]
+        # 标题前必须有空行：Pandoc 的 blank_before_header 认「空行 + #」才是标题，
+        # 否则该行会被并进上一段（论海德格尔实测丢 1 个目录项，2026-12-26）
+        if seg and not seg.endswith("\n\n"):
+            seg = seg.rstrip("\r\n ") + "\n\n" if seg.strip() else seg + "\n"
+        pieces.append(seg)
+        pieces.append("#" * level + f" {title}\n\n")
         pos = m.end()
     pieces.append(body[pos:])
-    return "".join(pieces)
+    body = "".join(pieces)
+    # 非锚点标题行（清洗层判为正文句/代码注释的 `# 字` 行）转义成字面文本：
+    # 否则 Pandoc 会把它当标题塞进 nav 与正文（全量实测 3 本多出 4 个假目录项）
+    out_lines: list[str] = []
+    for line in body.splitlines():
+        if re.match(r"^ {0,3}#{1,6}[ \t]", line) and not re.search(r"\{#[^}\s]+\}\s*$", line):
+            line = re.sub(r"^( {0,3})(#)", r"\1\\\2", line, count=1)
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+_HEADING_ATTR_LINE_RE = re.compile(r"^#{1,6} (.*?)\s*\{#[^}\s]+\}\s*$")
+
+
+def _dedupe_heading_repeat(body: str) -> str:
+    """删掉「标题后紧跟一段与标题逐字相同」的重复段（OCR/结构层常见副产物）。
+
+    形态：`## 1 萨特的光荣 {#ch-002}` → 空行 → pagebreak div → 空行 → `1 萨特的光荣` → 正文。
+    全量 28 本实测 71/852 个标题如此（萨特 17 处）。只在「整段与标题去空白标点后完全相等」
+    时删，并保留中间的空行与 pagebreak 定位。
+    """
+    lines = body.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _HEADING_ATTR_LINE_RE.match(line)
+        if not m:
+            continue
+        title_norm = re.sub(r"[\s\W_]+", "", m.group(1))
+        if not title_norm:
+            continue
+        j = i
+        while j < len(lines) and (not lines[j].strip() or lines[j].startswith('<div class="pagebreak"')):
+            j += 1
+        if j >= len(lines) or lines[j].startswith(("#", "<", "|", ">", "!", "```")):
+            continue
+        k = j
+        while k < len(lines) and lines[k].strip():
+            k += 1
+        block = lines[j:k]
+        if any(l.startswith(("#", "<", "|")) for l in block):
+            continue
+        if re.sub(r"[\s\W_]+", "", "".join(block)) == title_norm:
+            out.extend(lines[i:j])  # 保留空行与 pagebreak div
+            i = k
+    return "\n".join(out)
 
 
 def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown:
@@ -272,8 +359,10 @@ def prepare_markdown(text: str, *, fallback_title: str = "") -> PreparedMarkdown
 
     body = _PAGE_MARK_RE.sub(_page_repl, body)
     body = sanitize_links(body)
+    body = normalize_math(body)
     body = sanitize_raw_html(body)
     body = _HTML_COMMENT_RE.sub("", body)
+    body = _dedupe_heading_repeat(body)
     body = re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", body).strip() + "\n"
     return PreparedMarkdown(
         fields=fields,
@@ -355,6 +444,33 @@ def _rewrite_zip(epub_path: Path, infos: list[zipfile.ZipInfo], data: dict[str, 
     os.replace(tmp, epub_path)
 
 
+def _ensure_nav_mathml(data: dict[str, bytes]) -> bool:
+    """nav.xhtml 里有 <math> 时给 OPF 的 nav item 补 properties="mathml"（防 OPF-014）。
+
+    Pandoc 会给含公式的正文 xhtml 标 mathml 属性，却漏标 nav（目录标题里带公式时，
+    论精神实测：标题 `第一章 $^{①}$` → nav 出现 <math> → OPF-014）。
+    """
+    nav_name = next((n for n in data if n == "nav.xhtml" or n.endswith("/nav.xhtml")), None)
+    opf_name = next((n for n in data if n.lower().endswith(".opf")), None)
+    if nav_name is None or opf_name is None:
+        return False
+    if b"<math" not in data[nav_name]:
+        return False
+    opf = data[opf_name].decode("utf-8", "replace")
+    m = re.search(r'<item\b[^>]*href="[^"]*nav\.xhtml"[^>]*>', opf)
+    if not m or "mathml" in m.group(0):
+        return False
+    tag = m.group(0)
+    if 'properties="' in tag:
+        new_tag = tag.replace('properties="', 'properties="mathml ', 1)
+    elif tag.endswith("/>"):
+        new_tag = tag[:-2] + ' properties="mathml" />'
+    else:
+        return False
+    data[opf_name] = opf.replace(tag, new_tag, 1).encode("utf-8")
+    return True
+
+
 def add_page_list(epub_path: Path) -> int:
     """在 nav.xhtml 里补 epub:type="page-list" 导航（幂等）+ 补 viewport meta；返回页码条目数。"""
     epub_path = Path(epub_path)
@@ -387,6 +503,8 @@ def add_page_list(epub_path: Path) -> int:
             )
             data[nav_name] = nav_text.replace("</body>", block + "</body>", 1).encode("utf-8")
             changed = True
+    if _ensure_nav_mathml(data):
+        changed = True
     if changed:
         _rewrite_zip(epub_path, infos, data)
     return result
@@ -439,6 +557,7 @@ def build_epub(
             )
             cmd = [
                 exe, str(pre), "-o", str(tmp_epub),
+                "--from", "markdown-smart",
                 "--to", "epub3",
                 "--toc", "--toc-depth", str(toc_depth),
                 "--split-level", str(split_level),
@@ -514,7 +633,8 @@ def run_epubcheck(jar: str, epub_path: str | Path) -> dict:
     fatal = int(m.group(1)) if m else None
     errors = int(m.group(2)) if m else None
     warnings = int(m.group(3)) if m else None
-    ok = proc.returncode == 0 and m is not None and fatal == 0 and errors == 0
+    ok = (proc.returncode == 0 and m is not None
+          and fatal == 0 and errors == 0 and warnings == 0)
     return {
         "ok": ok,
         "fatal": fatal,

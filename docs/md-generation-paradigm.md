@@ -169,10 +169,12 @@ python scripts/build_epub.py a.md -o a.epub --json                             #
 |---|---|
 | `---` front matter | 映射 OPF：title / author→creator / contributor / publisher / year→date / isbn→identifier（空则省略，无 identifier 时 Pandoc 自动 UUID）/ language→lang；pages/chapters/generator/rules_version 不输出 |
 | `## 目录` + `<!-- toc:begin/end -->` | 删除，改由 Pandoc `--toc --toc-depth=3` 生成 nav；**目录深度（4 空格/层）回写为标题层级**（depth 0→`#`、1→`##`、2→`###`），避免前置章 `## 前言` / 全 `##` 书触发 Pandoc 的隐式书名 H1 |
-| `<a id="ch-NNN"></a>` + 标题行 | 合成 `## 标题 {#ch-NNN}` 标题属性（旧产物锚点后无空行、rules_version 9 起空一行都认） |
+| `<a id="ch-NNN"></a>` + 标题行 | 合成 `## 标题 {#ch-NNN}` 标题属性（旧产物锚点后无空行、rules_version 9 起空一行都认）；**标题前后强制空行**（Pandoc blank_before_header 缺空行会并进上一段）；非锚点的 `# …` 正文行转义为字面文本（防假目录项）；`--from markdown-smart` 保住原文直引号不转弯引号 |
+| 标题后紧跟同文段 | 整段与标题去空白标点后完全相等 → 删该段（全量实测 71/852 个标题重复，删后 0） |
 | `<!-- page:N -->` | `<div class="pagebreak" id="page-N" epub:type="pagebreak" role="doc-pagebreak" title="N">`（同页重复只留首次），并在 `nav.xhtml` 补 `epub:type="page-list"` 导航（Pandoc 不自己产） |
 | `\| a \| b \|` 表格 | Pandoc 原生 `<table>`；OCR 残留的原始 HTML `<table>` 与游离 `<tr>` 行复用 `core.text_utils.html_table_to_markdown` 转表后进包 |
-| `$...$` / `$$...$$` | `--mathml` → MathML（畸形 LaTeX 按 Pandoc 能力降级留原文） |
+| `$...$` / `$$...$$` | `--mathml` → MathML；预处理 `normalize_math`：删 `$\underset{\cdot}$` 着重号垃圾（海德格尔文集 3301 处）、trim 定界符内侧空白（`$ ^{①} $`→`$^{①}$`）、去悬空 `^`/`_`（`\mathrm{HCO}_3^`）、纯中文公式去定界符；仍解析失败的畸形 LaTeX 由 Pandoc 降级为原文（全量残余字面 `$` 517 处，占公式 ~0.5%） |
+| nav 标题里含公式 | 给 OPF 的 nav item 补 `properties="mathml"`（Pandoc 漏标 → 否则 OPF-014，论精神实测） |
 | `![alt](images/x.jpg)` | `--resource-path`＝MD 所在目录，图片进 `EPUB/media/` |
 | 伪链接 `[字](非URL非锚点)` | 去语法留文字 `字（…）`（防 RSC-007 死链；外链与有效 `#锚点` 保留） |
 | `> 引用` / 粗体 / 外链 / 列表 | Pandoc 原生 |
@@ -188,4 +190,4 @@ python scripts/build_epub.py a.md -o a.epub --json                             #
 - 远程图片 URL（u2-ocr 签名链接）构建时会联网抓取，过期/失败则缺图。
 - 默认不嵌字体（CSS 用系统宋体栈）；`--embed-font` 为可选参数。
 - 本机 Java 读不了中文路径：`--check` 会先把 EPUB 复制到纯 ASCII 临时目录再交 EPUBCheck。
-- 2026-12-26 全量 28 本新体例 MD 实跑：EPUBCheck 5.3.0 28/28 0 错 0 警；新增 `tests/test_build_epub.py`。
+- 2026-12-26 全量 28 本新体例 MD 实跑：EPUBCheck 5.3.0 **28/28 0 错 0 警 0 infos**（`--check` 现同时要求 warnings=0）；目录 25/28 与 MD `## 目录` 逐条一致（2 本 MD 目录本身有跨层缩进 2 无父级、1 本标题内 `$ ^{①} $` 在 nav 渲染成上标 ①）；page-list 9973 个页码锚点 28/28 与 MD 一一对应且升序；标题重复段 71→0；新增 `tests/test_build_epub.py`（26 例）。
