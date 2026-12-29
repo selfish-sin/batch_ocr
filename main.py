@@ -1204,7 +1204,7 @@ def _recover_cloud_submissions(db, ocr, fid, pnums, results_by_page, total_pages
 
 def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                         render_dpi, total_pages, filename, output_dir=None,
-                        outcome=None):
+                        outcome=None, notify_degrade=True):
     """文档级 OCR（MinerU 云）：整 PDF 上传解析，成功页直接落库。
 
     engine: 文档级引擎（MinerUCloudEngine，须有 ocr_document()）。
@@ -1236,7 +1236,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
                f"（已识别 {done_before}/{total_pages} 页跳过）；"
                f"按 {chunk_pages} 页/块计约 {chunks} 份额度"
                f"（单块超 200MB 会二分，实际可能更多）")
-        logger.warning("%s: %s", filename, msg)
+        logger.info("%s: %s", filename, msg)
         db.add_log(fid, "INFO", msg)
     # 云端解析是一段**无输出**的长阻塞（正常几分钟到大半小时），期间 GUI 收不到
     # 任何状态行，只能靠「等待响应 Ns」心跳——而那个心跳既说不出在干什么，
@@ -1328,14 +1328,26 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
         # 界面看起来像「一堆报错」且掩盖了真正的失败原因。
         _reason_pages: dict = {}
         for _pn, _msg in errors.items():
-            _reason_pages.setdefault(str(_msg)[:80], []).append(_pn)
+            _reason_pages.setdefault(str(_msg)[:120], []).append(_pn)
         _summary = "; ".join(
             f"{compress_page_nums(_pns)}: {_reason}"
             for _reason, _pns in _reason_pages.items())
-        logger.warning("%s 部分页失败 %d 页: %s", _used_tag, len(errors), _summary)
+        # 纯空白/剩余免费额度切片不算失败：会由后续兜底链接手，降 INFO 不刷 WARNING。
+        _benign_prefixes = {"empty", "empty_result", "quota_partial_skip"}
+        _all_benign = all(
+            str(_msg).split(":", 1)[0].strip() in _benign_prefixes
+            for _msg in errors.values())
+        if _all_benign:
+            logger.info("%s 云端未出 %d 页（空白/剩余额度切片，转后续兜底）: %s",
+                        _used_tag, len(errors), _summary)
+        else:
+            logger.warning("%s 部分页失败 %d 页: %s", _used_tag, len(errors), _summary)
     # 主引擎降级要让用户**看见**（不只是日志里一行）。兜底时代降级无所谓，
     # 文档级引擎作主引擎时降级=交付质量与速度换档，用户该收到桌面通知。
-    degrade = _doc_degrade_reason(res, errors, written, len(pnums))
+    # 兜底引擎自身降级（如 SoMark 剩余额度不够切块）不发事件、不写 DB WARN：
+    # 后面还有整条兜底链补漏，避免制造「主引擎需要你处理」的假警报。
+    degrade = (_doc_degrade_reason(res, errors, written, len(pnums))
+               if notify_degrade else None)
     if degrade:
         reason, permanent = degrade
         logger.warning("%s: 云端解析降级 → %s", filename, reason)
@@ -1360,7 +1372,7 @@ def _document_ocr_pages(db, engine, fid, filepath, pnums, results_by_page,
 
 def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
                           render_dpi, total_pages, filename, used_engine,
-                          output_dir=None, outcome=None):
+                          output_dir=None, outcome=None, notify_degrade=True):
     """整本走文档级引擎：成功页直接落库，剩余页退回逐页处理。
 
     返回 (剩余 pnums, 生效引擎名)。主引擎为文档级（2.5）与文档级兜底（2.6）共用。
@@ -1368,7 +1380,7 @@ def _apply_document_pages(db, engine, fid, filepath, pnums, results_by_page,
     doc_written = _document_ocr_pages(
         db, engine, fid, filepath, pnums, results_by_page,
         render_dpi=render_dpi, total_pages=total_pages, filename=filename,
-        output_dir=output_dir, outcome=outcome,
+        output_dir=output_dir, outcome=outcome, notify_degrade=notify_degrade,
     )
     if doc_written:
         # 自动分发引擎的 engine_id 是 "auto"，真正干活的是它选中的云端引擎：
@@ -1471,12 +1483,13 @@ def _try_document_chain(db, ocr, fid, filepath, pnums, results_by_page,
                 engine is seen for seen in tried_engines):
             tried_engines.append(engine)
         attempt_outcome = {}
-        logger.warning("文档级主引擎未出结果，改试兜底 %s（剩 %d 页）",
-                       eid, len(pnums))
+        logger.info("文档级主引擎后剩余 %d 页，交云端兜底 %s 补漏",
+                    len(pnums), eid)
         pnums, used_engine = _apply_document_pages(
             db, engine, fid, filepath, pnums, results_by_page,
             render_dpi=render_dpi, total_pages=total_pages, filename=filename,
             used_engine=used_engine, output_dir=output_dir, outcome=attempt_outcome,
+            notify_degrade=False,
         )
         if outcome is not None:
             outcome.clear()
@@ -1517,13 +1530,14 @@ def _rescue_with_document_fallback(db, ocr, fid, filepath, error_pages, results_
             logger.info("文档级兜底 %s 不可用，跳过", eid)
             continue
         rescue_pages = sorted(set(error_pages))
-        logger.warning("%s %d 页 [%s]，交文档级兜底 %s: %s",
-                       phase, len(rescue_pages), filename, eid, rescue_pages)
+        logger.info("%s：剩余 %d 页 [%s] 交文档级兜底 %s",
+                    phase, len(rescue_pages), filename, eid)
         attempt_outcome = {}
         rescued = _document_ocr_pages(
             db, engine, fid, filepath, rescue_pages, results_by_page,
             render_dpi=render_dpi, total_pages=total_pages, filename=filename,
             output_dir=output_dir, outcome=attempt_outcome,
+            notify_degrade=False,
         )
         if outcome is not None:
             outcome.clear()
@@ -1932,6 +1946,7 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 render_dpi=render_dpi, total_pages=total_pages,
                                 filename=filename, used_engine=used_engine,
                                 output_dir=output_dir, outcome=_doc_outcome,
+                                notify_degrade=False,
                             )
                             if _is_cancelled(_doc_outcome):
                                 _tried_doc.extend(
@@ -1959,6 +1974,11 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                         inst = _thread_local_ocr_router(ocr)
                         _tls_ocr.router = inst
                     return inst
+
+                early_doc_pairs = [
+                    (str(getattr(e, "engine_id", "") or ""), e)
+                    for e in (getattr(ocr, "early_document_fallbacks", None) or [])
+                ]
 
                 def _ocr_worker(pn, img):
                     # 引擎的 cancel_check 是无参回调，靠 thread-local 回答「本线程
@@ -2010,6 +2030,35 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                     # 再重试只是把同一条链重跑一遍，白烧时间与云端调用。
                                     # 瞬时错误（网络/5xx/限流）例外——抖动可能自愈，保留原重试预算。
                                     le = res.get("error") or "document_fallback_needed"
+                                    break
+                                if ((early_doc_pairs
+                                     or res.get("early_document_fallback_needed"))
+                                        and not res.get("local_chain_failed")):
+                                    # 结构性暂缓（前置文档替代 SoMark 启用时 router 不在
+                                    # 逐页层跑本地链）：重试只会原地空转。还有未试过的
+                                    # 前置文档引擎则交 2.7 整批救援；否则直接跑本地兜底链。
+                                    untried_early = [
+                                        eid for eid, eng in early_doc_pairs
+                                        if eid and eid not in _tried_doc
+                                        and getattr(eng, "available", True)
+                                    ]
+                                    fb_fn = getattr(worker_ocr, "ocr_fallback_only", None)
+                                    if untried_early or not callable(fb_fn):
+                                        le = (res.get("error")
+                                              or "early_document_fallback_pending")
+                                        break
+                                    fb_res = fb_fn(im)
+                                    if fb_res.get("text") and not fb_res.get("error"):
+                                        eng = fb_res.get("engine", "rapid")
+                                        return {
+                                            "page_num": pn, "text": fb_res["text"],
+                                            "md_raw": fb_res.get("md_raw", ""),
+                                            "confidence": fb_res.get("confidence", 0),
+                                            "words": fb_res.get("words", []),
+                                            "engine": eng, "error_msg": None,
+                                            "ok": True,
+                                        }
+                                    le = fb_res.get("error") or "ocr_failed"
                                     break
                                 # 永久性错误（key 缺失/鉴权失败/额度耗尽）：重试必败，
                                 # 立即断出交文档级补漏，省下每页 max_retries 次云端调用
@@ -2141,13 +2190,14 @@ def run_recognize(db, ocr, filepath, output_dir, max_retries=2, force=False, for
                                 completed_ocr += 1
                                 pn = r["page_num"]
                                 _now = time.time()
+                                cur_engine = r.get("engine") or used_engine
                                 if completed_ocr % 20 == 0 or _now - ocr_last_beat >= 60:
                                     ocr_last_beat = _now
                                     logger.info(
                                         "逐页识别进度 [%s]: %d/%d 页（失败 %d，当前引擎 %s，"
                                         "已用 %.1f 分钟）",
                                         filename, completed_ocr, ocr_planned,
-                                        len(error_pages), used_engine,
+                                        len(error_pages), cur_engine,
                                         (_now - ocr_started_at) / 60.0)
                                 if r.get("ok"):
                                     db.update_page_ocr(

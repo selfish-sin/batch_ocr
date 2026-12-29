@@ -5679,18 +5679,19 @@ class BatchOCRGUI:
                              f"结构分析引擎：{reason}，已改用兜底切章。"
                              "处理后重新生成即可恢复。")
         elif name == "ocr_degraded":
-            # 主引擎（MinerU 云）降级：兜底时代降级无所谓，主引擎时代等于交付
-            # 质量与速度换档（云端解析不成就退回本地逐页链），必须让用户看得见。
+            # 主引擎云端降级（兜底引擎降级不发此事件）：告知用户缺页仍在由后续
+            # 云端/本地兜底补漏；只有整本最终仍缺页时才需要重跑。
             reason = str(ev.get("reason") or "未知原因")
             base = os.path.basename(str(ev.get("file", ""))) or "当前书"
-            self._append_log(f"  ⚠ 主引擎降级：{base} → {reason}\n", "warning")
+            self._append_log(f"  ⚠ 主引擎云端受限：{base} → {reason}\n", "warning")
             if ev.get("permanent"):
-                # Key 失效/额度打满/鉴权失败：重试无意义，必须人工处理
-                self._notify("must_act", "主引擎需要你处理",
-                             f"{reason[:100]}。本批次已改用本地引擎兜底，"
-                             "成品质量与速度都会下降，处理后重跑可恢复。")
+                self._notify(
+                    "must_act", "主云端 Key/额度受限",
+                    f"{base}：{reason[:100]}。缺页正由后续兜底引擎继续补漏，"
+                    "成品页数齐全一般无需重跑；批次结束仍缺页再处理主云端。")
             else:
-                self._notify("book_review", f"{base} 云端解析降级", reason[:120])
+                self._notify("book_review", f"{base} 云端解析降级",
+                             f"{reason[:100]}。缺页正由后续兜底补漏，页数齐全一般无需重跑。")
         elif name == "recognition_incomplete":
             base = os.path.basename(str(ev.get("file", "")))
             self._append_log(

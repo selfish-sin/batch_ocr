@@ -2,8 +2,8 @@
 
 ## 检查清单
 
-- [ ] 1. SoMark `core/somark_cloud.py`：`SoMarkClient.usage()` + `_query_free_budget()` + 预算预切 + 1131 三类分支处理；更新 `tests/test_somark_cloud.py`（FakeClient 支持 usage 查询、替换 1131 锁全天旧用例、新增切片/1131预算>0/预算=0/usage失败 300s 用例）。定向跑 `pytest tests/test_somark_cloud.py tests/test_engine_ledger_coverage.py -q`。
-- [ ] 2. `main.py` + `gui.py`：
+- [x] 1. SoMark `core/somark_cloud.py`：`SoMarkClient.usage()` + `_query_free_budget()` + 预算预切 + 1131 三类分支处理；更新 `tests/test_somark_cloud.py`（FakeClient 支持 usage 查询、替换 1131 锁全天旧用例、新增切片/1131预算>0/预算=0/usage失败 300s 用例）。定向跑 `pytest tests/test_somark_cloud.py tests/test_engine_ledger_coverage.py -q`。
+- [x] 2. `main.py` + `gui.py`：
   - `_ocr_worker` 对 `document_fallback_needed and not local_chain_failed` 做无重试短路（未试 early doc 则 break 交 2.7；已试则直接 `ocr_fallback_only`）；进度日志 `当前引擎` 用当页实际引擎。
   - `_document_ocr_pages` / `_apply_document_pages` 加 `notify_degrade`，三处兜底调用点传 `False`；`errors` 仅 `empty/empty_result/quota_partial_skip` 时打 INFO；续跑、改试兜底、兜底大页号列表日志降噪。
   - `gui.py` `ocr_degraded` 文案改准确口径。
@@ -15,7 +15,7 @@
 ## 验证命令
 
 ```powershell
-venv\Scripts\python.exe -m pytest tests/test_somark_cloud.py tests/test_somark_fallback.py tests/test_document_ocr.py tests/test_unisound_async_adapter.py -q
+python -m pytest tests/test_somark_cloud.py tests/test_somark_fallback.py tests/test_document_ocr.py tests/test_unisound_async.py -q
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify.ps1
 ```
 
