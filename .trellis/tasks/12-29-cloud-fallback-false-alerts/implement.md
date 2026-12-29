@@ -9,7 +9,7 @@
   - `gui.py` `ocr_degraded` 文案改准确口径。
   - 在 `tests/test_document_ocr.py` / `tests/test_somark_fallback.py` 新增离线端到端回归测试（SoMark 1131/quota_error 兜底失败 → 无 `ocr_degraded`、无 DB 降级 WARN、Xiaomi 全部补齐、`retry_count` 无假增、router 逐页空转调用次数受控）。定向跑 `pytest tests/test_document_ocr.py tests/test_somark_fallback.py tests/test_gui_*.py -q`（按实际存在文件筛选）。
 - [x] 3. `core/unisound_async_adapter.py` `wait()` 失败文案清洗；补一条单测（查现有 unisound 测试文件放对应位置）并跑定向测试。
-- [ ] 4. 同步规范/文档：`.trellis/spec/backend/runtime-regression-contracts.md`（1131/前置文档替代后逐页短路/兜底不发降级事件契约）、`docs/CONTEXT_PITFALLS.md`（坑点 94 增补修正，或新增坑点条目指向 94 修正）、`CONTEXT.md`（顶部新增当前状态块、更新 SoMark/坑点相关描述并控制总长 ≤300 行；如超 300 按既有方式把旧状态块迁入 `docs/CONTEXT_STATUS_HISTORY.md`）。
+- [x] 4. 同步规范/文档：`.trellis/spec/backend/runtime-regression-contracts.md`（1131/前置文档替代后逐页短路/兜底不发降级事件契约）、`docs/CONTEXT_PITFALLS.md`（坑点 94 增补修正，或新增坑点条目指向 94 修正）、`CONTEXT.md`（顶部新增当前状态块、更新 SoMark/坑点相关描述并控制总长 ≤300 行；如超 300 按既有方式把旧状态块迁入 `docs/CONTEXT_STATUS_HISTORY.md`）。
 - [ ] 5. 全量验证：`scripts/verify.ps1`（或项目等价 pytest 全量门禁）；`git diff` 检查无 Key 泄露（`model_cards.json` 用户改动不 add）；分逻辑单元 commit（不 push）；`trellis` 归档流程收尾。
 
 ## 验证命令
