@@ -262,9 +262,17 @@ class UnisoundAsyncClient:
             if status in _SUCCESS_STATES:
                 return last
             if status in _FAILED_STATES:
-                _raw = json.dumps(last, ensure_ascii=False)[:300]
+                # 不拼原始 JSON（截断后既难读又破坏摘要归并）；云端没给原因时如实说明
+                # （实测 status=Failed 时 base_resp.status_msg 仍回 "success"）。
+                _code, base_msg = _base_resp(last)
+                task_info = last.get("task") if isinstance(last.get("task"), dict) else {}
+                detail = (last.get("error") or last.get("error_msg")
+                          or last.get("message") or task_info.get("error") or "")
+                if not detail and base_msg and base_msg.strip().lower() not in ("success", "ok"):
+                    detail = base_msg
+                suffix = f"：{str(detail)[:200]}" if detail else "（云端未返回失败原因）"
                 raise UnisoundApiError(classify_task_failure(last),
-                                       f"任务失败 status={status}：{_raw}")
+                                       f"任务失败 status={status}{suffix}")
             should_warn, should_abort, pending_elapsed = pending_tracker.update(
                 status in _PENDING_STATES)
             if should_warn:

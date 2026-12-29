@@ -281,3 +281,37 @@ def test_same_engine_pending_pages_skip_chunk():
     assert res["ok"] is False
     assert client.uploads == []
     assert "submission_pending" in res["errors"][1]
+
+
+def _client_with_task_payload(monkeypatch, payload):
+    client = ua.UnisoundAsyncClient(api_key="k", poll_interval=1.0)
+    monkeypatch.setattr(client, "get_task", lambda task_id: payload)
+    monkeypatch.setattr(ua.time, "sleep", lambda s: None)
+    return client
+
+
+def test_wait_failed_without_reason_does_not_dump_json(monkeypatch):
+    client = _client_with_task_payload(monkeypatch, {
+        "base_resp": {"status_code": 0, "status_msg": "success"},
+        "status": "Failed",
+    })
+    with pytest.raises(ua.UnisoundApiError) as ei:
+        client.wait("t1")
+    msg = str(ei.value)
+    assert "status=failed" in msg
+    assert "云端未返回失败原因" in msg
+    assert "base_resp" not in msg and "{" not in msg
+    assert ei.value.error_type == "task_failed"
+
+
+def test_wait_failed_extracts_detail_and_keeps_classification(monkeypatch):
+    client = _client_with_task_payload(monkeypatch, {
+        "base_resp": {"status_code": 0, "status_msg": "ok"},
+        "status": "Failed",
+        "task": {"error": "insufficient quota 额度不足"},
+    })
+    with pytest.raises(ua.UnisoundApiError) as ei:
+        client.wait("t2")
+    assert "insufficient quota" in str(ei.value)
+    assert "{" not in str(ei.value)
+    assert ei.value.error_type == "quota_error"
