@@ -71,3 +71,40 @@
 ### Next Steps
 
 - None - task complete
+
+
+## Session 3: 云端补漏假重试与降级误报收口（SoMark 1131 预算切片）
+
+**Date**: 2026-12-29
+**Task**: 云端补漏假重试与降级误报收口（SoMark 1131 预算切片）
+**Branch**: `master`
+
+### Summary
+
+修复 SoMark 1131 盲锁午夜（改 /usage 预算预切+复查分流）、前置文档替代下逐页结构性暂缓 3 次空转（直跑 ocr_fallback_only）、兜底引擎降级误报主引擎（notify_degrade=False）、Unisound 失败文案拼 JSON；同步 spec 与坑点 94。全量 verify.ps1 VERIFY OK（1532 passed）。未 push，未动用户 model_cards.json。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `78e63ec` | (see git log) |
+| `f581c7a` | (see git log) |
+| `9981ea0` | (see git log) |
+| `a0ec6af` | (see git log) |
+| `5b18571` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
