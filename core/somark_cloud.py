@@ -22,6 +22,7 @@ from core.cloud_doc_base import (
     NO_PROXIES,
     PendingAbortTracker,
     make_cloud_session,
+    seconds_until_next_local_midnight,
 )
 from core.mineru_api import _build_chunk_pdf, _safe_remove
 from core.rate_limiter import RateLimiter
@@ -235,6 +236,19 @@ class SoMarkClient:
             raise SoMarkError("invalid_response", "异步提交成功但没有 task_id")
         return str(task_id)
 
+    def usage(self) -> dict:
+        """免费查询账户剩余免费/付费页数（官方 /usage，不消耗解析页数）。"""
+        try:
+            resp = self._session.post(
+                f"{self.base_url}/usage",
+                data={"api_key": self.api_key},
+                timeout=min(self.request_timeout, 30.0),
+                proxies=NO_PROXIES)
+        except requests.RequestException as exc:
+            raise SoMarkError("network_error", f"查询用量失败：{exc}") from exc
+        payload = _raise_for(resp, "查询用量")
+        return payload.get("data") or {}
+
     def wait_async(self, task_id: str) -> dict:
         deadline = time.monotonic() + self.task_timeout
         pending_tracker = PendingAbortTracker(abort_sec=self.pending_abort_sec)
@@ -316,6 +330,43 @@ class SoMarkEngine(BaseCloudDocumentEngine):
     def _now(self) -> float:
         # 兼容单测 monkeypatch core.somark_cloud.time
         return time.time()
+
+    def _query_free_budget(self) -> int | None:
+        """查今日/本月剩余免费页数的较小值；查询失败返回 None（由调用方决定短冷却）。"""
+        usage_fn = getattr(self.client, "usage", None)
+        if not callable(usage_fn):
+            return None
+        try:
+            data = usage_fn()
+        except Exception as exc:  # noqa: BLE001 — 预算预判失败只降级为短冷却，不吞主流程
+            logger.warning("SoMark 免费额度预算查询失败（不据此整日锁死）：%s", exc)
+            return None
+        if not isinstance(data, dict):
+            return None
+        vals = []
+        for key in ("remaining_free_pages_today", "remaining_free_pages_this_month"):
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                vals.append(int(val))
+        if not vals:
+            return None
+        budget = max(0, min(vals))
+        logger.info("SoMark 当前可用免费页数预算：%d（今日/本月剩余取小值）", budget)
+        return budget
+
+    def _lock_free_budget_empty(self, reason: str) -> None:
+        """确认免费额度为 0（含月度上限耗尽）时冷却到午夜，并给出不误导的说明。"""
+        delay = seconds_until_next_local_midnight()
+        self._cooldown_until = max(self._cooldown_until, self._now() + delay)
+        logger.warning("SoMark %s，冷却到次日零点（约 %d 秒）等待日额度刷新；"
+                       "若受月度上限约束则需月度刷新后恢复", reason, int(delay))
+
+    @staticmethod
+    def _is_chunk_over_quota(exc: SoMarkError) -> bool:
+        """1131 / 「今日免费额度不足解析这篇文档」= 剩余额度不够这一整块，非整日清零。"""
+        if exc.code == 1131:
+            return True
+        return exc.error_type == "quota_error" and "今日免费额度不足" in str(exc)
 
     def recover_document_submission(self, submission_id: str, page_nums: list[int],
                                     assets_dir: str | None = None) -> Dict:
@@ -421,11 +472,33 @@ class SoMarkEngine(BaseCloudDocumentEngine):
                   for c in self._chunks(list(page_nums))]
         if not chunks:
             chunks = [[1]]
+        # 免费 /usage 预算预判（2026-12-29）：1131 表示「剩余免费页数不够解析这一整篇」，
+        # 实测剩 37 页时请求 201/102 页也会报 1131，不是整日清零，且月度 2000 页上限
+        # 会先于次日零点卡住日额度。先按预算切小上传，别把几十页剩余免费额度直接放弃。
+        budget = self._query_free_budget()
         self.limiter.acquire()
         try:
             idx = 0
             while idx < len(chunks):
                 chunk_pages = chunks[idx]
+                if budget is not None and budget <= 0:
+                    self._lock_free_budget_empty("今日/本月免费额度剩余 0 页")
+                    for rest in chunks[idx:]:
+                        for pn in rest:
+                            errors.setdefault(
+                                pn, "quota_error: SoMark 今日/本月免费额度剩余 0 页")
+                    break
+                if budget is not None and len(chunk_pages) > budget:
+                    deferred = chunk_pages[budget:]
+                    for pn in deferred:
+                        errors[pn] = (
+                            f"quota_partial_skip: SoMark 剩余免费约 {budget} 页，"
+                            f"仅上传前 {budget} 页")
+                    logger.info(
+                        "SoMark 剩余免费约 %d 页，本块切小为 %d 页上传，其余 %d 页交后续兜底",
+                        budget, budget, len(deferred))
+                    chunk_pages = list(chunk_pages[:budget])
+                    chunks[idx] = chunk_pages
                 path, is_temp = filepath, False
                 if not is_image:
                     path, is_temp = _build_chunk_pdf(filepath, chunk_pages), True
@@ -444,6 +517,8 @@ class SoMarkEngine(BaseCloudDocumentEngine):
                     for pn in chunk_pages:
                         if pn not in pages:
                             errors.setdefault(pn, "empty: 云端未返回该页内容")
+                    if budget is not None:
+                        budget = max(0, budget - len(chunk_pages))
                     self._push_usage({
                         "engine": self.engine_id, "model": "document-parse",
                         "stage": "recognize", "elapsed_sec": time.time() - t0,
@@ -456,6 +531,67 @@ class SoMarkEngine(BaseCloudDocumentEngine):
                                   "ok_pages": len(got),
                                   "error_pages": len(chunk_pages) - len(got)}})
                 except SoMarkError as exc:
+                    if exc.error_type == "quota_error" and self._is_chunk_over_quota(exc):
+                        fresh = self._query_free_budget()
+                        if fresh is not None:
+                            budget = fresh
+                        if budget is not None and budget > 0:
+                            # 还剩免费页但不够这一整块：本块跳过即可，绝不锁到午夜；
+                            # 也保持 available=True，其他并发/后续书自行按预算切小。
+                            for pn in chunk_pages:
+                                errors[pn] = (
+                                    f"quota_partial_skip: code=1131 剩余免费约 {budget} 页"
+                                    f"不足以解析本块（{len(chunk_pages)} 页）")
+                            self._push_usage({
+                                "engine": self.engine_id, "model": "document-parse",
+                                "stage": "recognize", "elapsed_sec": time.time() - t0,
+                                "prompt_tokens": None, "completion_tokens": None,
+                                "total_tokens": None, "status": "error",
+                                "error_type": "quota_error", "page_num": None,
+                                "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0,
+                                          "chunk_over_free_budget": True}})
+                            logger.warning(
+                                "SoMark code=1131：剩余免费约 %d 页不足解析本块 %d 页，"
+                                "本块交后续兜底，不做整日锁死", budget, len(chunk_pages))
+                            continue
+                        for pn in chunk_pages:
+                            errors[pn] = f"{exc.error_type}: {exc}"
+                        if budget == 0:
+                            self._lock_free_budget_empty("code=1131 且复查剩余免费页数为 0")
+                        else:
+                            # /usage 查询失败：无法确认整日清零，只短冷却 300s，剩余页交兜底。
+                            self._cooldown_until = max(
+                                self._cooldown_until, self._now() + 300.0)
+                            logger.warning(
+                                "SoMark code=1131 且 /usage 查询失败，未确认整日额度清零，"
+                                "冷却 300s（非锁死至零点），本块及剩余页交后续兜底")
+                            for pn in chunk_pages:
+                                errors[pn] = (
+                                    f"quota_partial_skip: code=1131 剩余免费额度不足解析"
+                                    f"本块（预算查询不可用）: {exc}")
+                            for rest in chunks[idx:]:
+                                for pn in rest:
+                                    errors.setdefault(
+                                        pn, f"quota_partial_skip: code=1131 后续块一并跳过")
+                            self._push_usage({
+                                "engine": self.engine_id, "model": "document-parse",
+                                "stage": "recognize", "elapsed_sec": time.time() - t0,
+                                "prompt_tokens": None, "completion_tokens": None,
+                                "total_tokens": None, "status": "error",
+                                "error_type": "quota_error", "page_num": None,
+                                "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
+                            break
+                        self._push_usage({
+                            "engine": self.engine_id, "model": "document-parse",
+                            "stage": "recognize", "elapsed_sec": time.time() - t0,
+                            "prompt_tokens": None, "completion_tokens": None,
+                            "total_tokens": None, "status": "error",
+                            "error_type": "quota_error", "page_num": None,
+                            "extra": {"batch_pages": len(chunk_pages), "ok_pages": 0}})
+                        for rest in chunks[idx:]:
+                            for pn in rest:
+                                errors.setdefault(pn, f"{exc.error_type}: {exc}")
+                        break
                     for pn in chunk_pages:
                         errors[pn] = f"{exc.error_type}: {exc}"
                     self._mark_failure(exc.error_type)

@@ -84,19 +84,169 @@ def test_quota_code_1131_and_message_are_quota_error():
     assert _classify(9999, 200, "今日免费额度不足解析这篇文档") == "quota_error"
 
 
-def test_code_1131_takes_engine_out_for_day(monkeypatch):
-    from core.somark_cloud import _classify
-    engine = SoMarkEngine(api_key="k")
-    engine.async_over_bytes = 0
-    msg = "解析失败：今日免费额度不足"
-    engine.client = FakeClient(
-        sync_error=SoMarkError(_classify(1131, 200, msg), msg, code=1131))
+def _usage_data(today, month=None):
+    return {
+        "remaining_free_pages_today": today,
+        "remaining_free_pages_this_month": today if month is None else month,
+        "remaining_paid_pages": 4,
+    }
+
+
+class _SeqClient(FakeClient):
+    """带 /usage 序列返回的测试 client：按调用次序返回 usage_seq 中的值。"""
+
+    def __init__(self, usage_seq):
+        super().__init__()
+        self.usage_seq = list(usage_seq)
+        self.usage_calls = 0
+
+    def usage(self):
+        idx = min(self.usage_calls, len(self.usage_seq) - 1)
+        self.usage_calls += 1
+        item = self.usage_seq[idx]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def _patch_noop_pdf(monkeypatch):
     monkeypatch.setattr("core.somark_cloud._build_chunk_pdf",
                         lambda path, pages: "tmp")
     monkeypatch.setattr("core.somark_cloud._safe_remove", lambda path: None)
-    res = engine.ocr_document("book.pdf", [1])
+
+
+def test_code_1131_preflight_slices_to_remaining_monthly_budget(monkeypatch):
+    """1131 语境下先做预算预判：月度剩余 37 页比日剩余 120 页更严，只传 37 页。"""
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.chunk_pages = 300
+    engine.client = _SeqClient([_usage_data(120, month=37)])
+    _patch_noop_pdf(monkeypatch)
+    seen = []
+
+    def fake_parse(path, chunk_pages, submission_ids=None, records=None):
+        seen.append(list(chunk_pages))
+        return ({pn: f"t{pn}" for pn in chunk_pages}, {}, True)
+
+    monkeypatch.setattr(engine, "_parse_one", fake_parse)
+    res = engine.ocr_document("book.pdf", list(range(1, 202)))
+
+    assert seen == [list(range(1, 38))]
+    assert len(res["pages"]) == 37
+    for pn in range(38, 202):
+        assert res["errors"][pn].startswith("quota_partial_skip:")
+    assert engine.available is True
+    assert engine._cooldown_until == 0
+
+
+def test_preflight_zero_budget_locks_to_midnight_without_upload(monkeypatch, caplog):
+    """免费预算真为 0（含月度上限见底）才锁到午夜，且不再发解析上传。"""
+    clock = _with_fake_clock(monkeypatch)
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.client = _SeqClient([_usage_data(0, month=0)])
+    _patch_noop_pdf(monkeypatch)
+    seen = []
+    monkeypatch.setattr(
+        engine, "_parse_one",
+        lambda *a, **k: seen.append(1) or ({}, {}, False))
+
+    with caplog.at_level("WARNING", logger="core.somark_cloud"):
+        res = engine.ocr_document("book.pdf", [1, 2, 3])
+
+    assert seen == [], "预算已确认为 0 时不发任何解析请求"
     assert res["ok"] is False
+    assert "quota_error" in res["errors"][1]
     assert engine.available is False
+    assert "剩余 0 页" in caplog.text
+    assert "月度" in caplog.text
+    clock.now += 3600
+    assert engine.available is False
+    clock.now += 24 * 3600
+    assert engine.available is True
+
+
+def test_runtime_1131_with_remaining_budget_continues_without_midnight_lock(monkeypatch):
+    """远端仍回 1131（并发消耗竞态）：复查预算 >0 不锁全天，后续块继续按预算处理。"""
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.chunk_pages = 100
+    msg = "解析失败（HTTP 200，code=1131）：今日免费额度不足解析这篇文档"
+    engine.client = _SeqClient([
+        _usage_data(200, month=200),  # 首次预算 200，本块 100 不预切
+        _usage_data(150, month=150),  # 1131 后复查仍剩 150 → 不锁午夜
+    ])
+    _patch_noop_pdf(monkeypatch)
+    calls = []
+
+    def fake_parse(path, chunk_pages, submission_ids=None, records=None):
+        calls.append(list(chunk_pages))
+        if len(calls) == 1:
+            raise SoMarkError("quota_error", msg, code=1131)
+        return ({pn: f"t{pn}" for pn in chunk_pages}, {}, True)
+
+    monkeypatch.setattr(engine, "_parse_one", fake_parse)
+    res = engine.ocr_document("book.pdf", list(range(1, 301)))
+
+    # 第 1 块（1-100）1131 跳过；第 2 块（101-200）成功；剩余预算 50 → 第 3 块切成 201-250。
+    assert [c[0] for c in calls] == [1, 101, 201]
+    assert [len(c) for c in calls] == [100, 100, 50]
+    assert set(res["pages"]) == set(range(101, 251))
+    for pn in list(range(1, 101)) + list(range(251, 301)):
+        assert res["errors"][pn].startswith("quota_partial_skip:")
+    assert engine.available is True, "预算仍有 150/50 页时绝不可把引擎锁到零点"
+
+
+def test_runtime_1131_when_usage_query_fails_cools_300s_not_midnight(monkeypatch):
+    clock = _with_fake_clock(monkeypatch)
+    engine = SoMarkEngine(api_key="k")
+    engine.async_over_bytes = 0
+    engine.client = _SeqClient([
+        SoMarkError("network_error", "usage timeout"),
+        SoMarkError("network_error", "usage timeout"),
+    ])
+    _patch_noop_pdf(monkeypatch)
+    msg = "解析失败（HTTP 200，code=1131）：今日免费额度不足解析这篇文档"
+
+    def fake_parse(path, chunk_pages, submission_ids=None, records=None):
+        raise SoMarkError("quota_error", msg, code=1131)
+
+    monkeypatch.setattr(engine, "_parse_one", fake_parse)
+    res = engine.ocr_document("book.pdf", [1, 2, 3])
+
+    assert res["ok"] is False
+    assert all(v.startswith("quota_partial_skip:") for v in res["errors"].values())
+    assert engine.available is False
+    clock.now += 301
+    assert engine.available is True, "usage 查询失败只短冷却 300s，而非锁到午夜"
+
+
+def test_client_usage_queries_usage_endpoint_without_parsing_upload():
+    from core.somark_cloud import SoMarkClient
+
+    client = SoMarkClient(api_key="secret-k")
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"code": 0, "message": "", "data": {
+                "remaining_free_pages_today": 37}}
+
+    class _Sess:
+        def post(self, url, data=None, timeout=None, proxies=None):
+            captured.update(url=url, data=data, timeout=timeout, proxies=proxies)
+            return _Resp()
+
+    client._session = _Sess()
+    data = client.usage()
+
+    assert data == {"remaining_free_pages_today": 37}
+    assert captured["url"].endswith("/usage")
+    assert captured["data"] == {"api_key": "secret-k"}
+    assert "file" not in (captured["data"] or {})
 
 
 def test_quota_error_is_explicit_and_not_swallowed(monkeypatch):
