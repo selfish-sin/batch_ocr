@@ -224,3 +224,15 @@ def test_retry_exhausted_keeps_all_job_ids_recoverable(monkeypatch):
     # 同家页仍受未决提交抑制，不会导致重传
     assert db.get_unreserved_submission_pages(fid, "paddleocr-vl", [1, 2]) == []
 
+
+def test_default_model_is_1_8_and_legacy_card_override_works():
+    """官方异步 API 已支持 PaddleOCR-VL-1.8；旧卡片 id 仍可提供参数覆盖。"""
+    from core.extra_engines import _card_override
+    from core.paddleocr_vl_cloud import DEFAULT_MODEL
+    assert DEFAULT_MODEL == "PaddleOCR-VL-1.8"
+    legacy = {"visual_cards": [{"id": "paddleocr-vl-1.6",
+                                "model_id": "PaddleOCR-VL-1.6",
+                                "extra": {"qpm": 30}}]}
+    assert _card_override(legacy, "paddleocr-vl-1.8").get("rpm") == 30
+    assert _card_override(legacy, "paddleocr-vl-1.8").get("model") == "PaddleOCR-VL-1.6"
+

@@ -20,7 +20,7 @@ import os
 import threading
 from typing import Any, Dict, Optional
 
-from core.engine_lanes import card_engine_id
+from core.engine_lanes import canonical_card_id, card_engine_id
 from core.modelbest_ocr import ModelBestOCREngine
 from core.paddleocr_vl_cloud import (
     DEFAULT_BASE_URL as _PVL_BASE,
@@ -85,8 +85,9 @@ def _card_override(cards: Optional[Dict[str, Any]], card_id: str) -> Dict[str, A
     if not isinstance(cards, dict):
         return {}
     card = None
+    cid = canonical_card_id(card_id)
     for c in (cards.get("visual_cards") or []):
-        if isinstance(c, dict) and (c.get("id") or "").strip() == card_id:
+        if isinstance(c, dict) and canonical_card_id(c.get("id")) == cid:
             card = c
             break
     if card is None:
@@ -194,7 +195,7 @@ def build_extra_engines(cfg: Dict[str, Any],
         if not token:
             logger.info("PaddleOCR-VL 未配置 %s，跳过", env_name)
         else:
-            ov = _card_override(cards, "paddleocr-vl-1.6")
+            ov = _card_override(cards, "paddleocr-vl-1.8")
             try:
                 out["paddleocr-vl"] = PaddleVLEngine(
                     token=token,

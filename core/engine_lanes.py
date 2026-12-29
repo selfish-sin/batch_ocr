@@ -504,17 +504,28 @@ def group_files_by_card(items: Iterable[Tuple[str, Optional[str]]],
 # 大书优先给文档级云（AUTO_LANE_PAGE_CAP 是取书优先线，不是硬门槛）。
 AUTO_POOL_ORDER = (
     "mineru-ocr",        # 文档级，按份计费，表格最好但有 pending 卡死史
-    "paddleocr-vl-1.6",  # 文档级，飞桨 AI Studio（25 页/块，随机 500 有重试）
+    "paddleocr-vl-1.8",  # 文档级，飞桨 AI Studio（25 页/块，随机 500 有重试）
     "somark-ocr",        # 文档级，SoMark（≤300 页/块；同时也可作 Xiaomi 前置替代）
     "xf-ocr",            # 逐页，讯飞 MaaS（限免至 2026-12-31）
 )
+
+# 旧卡片 id → 现行卡片 id（单一事实源）：用户 config.yaml / model_cards.json /
+# 历史记账里仍可能写 1.6，统一归一化后再查白名单、Key 表与引擎映射。
+LEGACY_CARD_IDS = {"paddleocr-vl-1.6": "paddleocr-vl-1.8"}
+
+
+def canonical_card_id(card_id: str) -> str:
+    """旧卡片 id 归一到现行 id，其余原样返回。"""
+    cid = str(card_id or "").strip()
+    return LEGACY_CARD_IDS.get(cid, cid)
+
 
 # 文档级云（整本上传解析）：不设页数上限；其余都是逐页云。
 # 云知声（unisound）走「整份上传 → 建任务 → 按页回填」，同属文档级；
 # 自定义卡 id 靠 auto_is_document_level 的 card/engine 参数识别。
 AUTO_DOCUMENT_CARDS = (
     "mineru-ocr", "mineru",
-    "paddleocr-vl-1.6", "paddleocr-vl",
+    "paddleocr-vl-1.8", "paddleocr-vl",
     "somark-ocr", "somark",
     "u2-ocr", "unisound",
     # TeleOCR-Parse：可显式写进 lane_order，但不在默认 AUTO_POOL_ORDER。
@@ -530,7 +541,7 @@ ADAPTER_CARDS = frozenset({
     "auto-ocr", "auto",          # 编排层（AutoDispatchEngine），不是具体引擎
     "mineru-ocr",                # 文档级云端
     "u2-ocr",                    # 云知声异步文档解析（unisound，官方 model u2-ocr）
-    "paddleocr-vl-1.6",          # 飞桨 AI Studio 文档级（手动选卡）
+    "paddleocr-vl-1.8",          # 飞桨 AI Studio 文档级（手动选卡）
     "somark-ocr",                # SoMark 文档级（手动选卡）
     "teleocr-parse",             # 天翼星辰 TeleOCR-Parse（手动选卡，不进默认池）
     "xf-ocr", "modelbest-ocr", "deepseek-ocr",   # 逐页云端（extra_engines 工厂）
@@ -589,7 +600,7 @@ def card_has_adapter(card_id: str, card=None) -> bool:
     ``card`` 可传卡片 dict：自建卡没有静态卡片 id，靠 ``extra.engine`` 或
     （云知声）端点推断绑定到 ``ADAPTER_ENGINES`` 里已实现的引擎。
     """
-    cid = str(card_id or "").strip()
+    cid = canonical_card_id(card_id)
     if not cid:
         return False
     if cid in ADAPTER_CARDS or cid in ADAPTER_ENGINES:
@@ -621,7 +632,7 @@ _BUILTIN_PROTOCOLS = {
     "mineru-ocr": "doc_async",
     "u2-ocr": "doc_async",
     "unisound": "doc_async",
-    "paddleocr-vl-1.6": "doc_async",
+    "paddleocr-vl-1.8": "doc_async",
     "somark-ocr": "doc_async",
     "teleocr-parse": "doc_async",
     "xf-ocr": "openai_chat",
@@ -662,7 +673,7 @@ def card_api_protocol(card: Any) -> str:
         return declared
     if card.get("is_local"):
         return "local"
-    cid = str(card.get("id") or "").strip()
+    cid = canonical_card_id(card.get("id"))
     if cid in _BUILTIN_PROTOCOLS:
         return _BUILTIN_PROTOCOLS[cid]
     engine = card_engine_id(card)
@@ -726,7 +737,7 @@ def auto_is_document_level(card_id: str, card: Optional[Dict[str, Any]] = None,
     ``engine``：路由层已构建的引擎实例，``document_level=True`` 即文档级——
     新增文档级引擎不用再回来改这张表。
     """
-    cid = str(card_id or "").strip()
+    cid = canonical_card_id(card_id)
     if cid in AUTO_DOCUMENT_CARDS:
         return True
     if isinstance(card, dict) and card_engine_id(card) in AUTO_DOCUMENT_CARDS:
@@ -752,8 +763,9 @@ def auto_pool_cards(order: Optional[Iterable[str]] = None,
     `order` 由 config.lane_order 提供；未配置时按当前卡片动态发现，
     这样新加的云卡不会因为白名单没改而被 silently 排除。
     """
-    seq = [str(c).strip() for c in (order or auto_pool_candidates(cards)) if str(c).strip()]
-    seq = [c for c in seq if c not in RETIRED_CARDS]
+    seq = [canonical_card_id(c) for c in (order or auto_pool_candidates(cards))
+           if str(c).strip()]
+    seq = [c for c in dict.fromkeys(seq) if c not in RETIRED_CARDS]
     try:
         limit = int(max_lanes)
     except (TypeError, ValueError):
@@ -783,15 +795,15 @@ def auto_pool_candidates(cards: Optional[Dict[str, Any]] = None) -> tuple[str, .
     提交账本，所以宁可只留第一张并告警，也不让 lane_order 选到它。
     """
     seq = list(AUTO_POOL_ORDER)
-    seen = set(seq)
+    seen = {canonical_card_id(c) for c in seq}
     visual = [c for c in ((cards or {}).get("visual_cards") or [])
               if isinstance(c, dict)]
-    by_id = {str(c.get("id") or "").strip(): c for c in visual
-             if str(c.get("id") or "").strip()}
+    by_id = {canonical_card_id(c.get("id")): c for c in visual
+             if canonical_card_id(c.get("id"))}
     taken_engines = {
         card_engine_id(by_id[cid]) or cid for cid in seq if cid in by_id}
     for card in visual:
-        cid = str(card.get("id") or "").strip()
+        cid = canonical_card_id(card.get("id"))
         if not cid or cid in seen or cid in RETIRED_CARDS or cid in _ORCHESTRATOR_CARDS:
             continue
         engine_id = card_engine_id(card) or cid
@@ -816,7 +828,7 @@ def auto_pool_candidates(cards: Optional[Dict[str, Any]] = None) -> tuple[str, .
 # 本地卡（xiaomi-ocr / paddleocr）无 Key，不进这张表。
 _AUTO_CARD_KEY_ENV = {
     "mineru-ocr": ("MINERU_API_KEYS", "MINERU_API_KEY"),
-    "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
+    "paddleocr-vl-1.8": ("PADDLE_AISTUDIO_TOKEN",),
     "somark-ocr": ("SOMARK_API_KEY",),
     "teleocr-parse": ("TELEOCR_API_KEYS", "TELEOCR_API_KEY"),
     "custom_1796122902": ("CARD_KEY_CUSTOM_1796122902", "U2OCR_API_KEY"),
@@ -833,13 +845,13 @@ def auto_card_ready(card_id: str, cards: Optional[Dict[str, Any]] = None,
     只做「有没有 Key」的静态判断，不探测额度/冷却——那是各引擎自己的状态机。
     目的：避免自动分发把书分给一张必然不可用的卡，整本白等本地兜底。
     """
-    cid = str(card_id or "").strip()
+    cid = canonical_card_id(card_id)
     if not cid or cid in RETIRED_CARDS:
         return False
     env_map = os.environ if env is None else env
     card = None
     for c in ((cards or {}).get("visual_cards") or []):
-        if isinstance(c, dict) and (c.get("id") or "").strip() == cid:
+        if isinstance(c, dict) and canonical_card_id(c.get("id")) == cid:
             card = c
             break
     if card is None:

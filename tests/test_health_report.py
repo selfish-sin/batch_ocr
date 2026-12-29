@@ -117,9 +117,9 @@ class ConfigAuditTests(unittest.TestCase):
         self.assertEqual([i.status for i in items], [hr.FAIL])
 
     def test_paddle_vl_card_is_not_reported_retired(self):
-        """「paddleocr-vl-1.6」含「paddleocr」，子串匹配会把它误报成退役卡。"""
-        cfg = "slots:\n  ocr: paddleocr-vl-1.6\n"
-        cards = _cards(visual_cards=[{"id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL"}])
+        """「paddleocr-vl-1.8」含「paddleocr」，子串匹配会把它误报成退役卡。"""
+        cfg = "slots:\n  ocr: paddleocr-vl-1.8\n"
+        cards = _cards(visual_cards=[{"id": "paddleocr-vl-1.8", "name": "PaddleOCR-VL"}])
         with tempfile.TemporaryDirectory() as td:
             items = hr.check_config(self._ctx(td, cfg, cards))
         self.assertFalse([i for i in items if "退役引擎" in i.name],
@@ -254,7 +254,7 @@ class CardProtocolAuditTests(unittest.TestCase):
 
     def test_paddle_card_without_key_is_fail(self):
         cards = _cards(visual_cards=[{
-            "id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL",
+            "id": "paddleocr-vl-1.8", "name": "PaddleOCR-VL",
             "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
             "api_key_env": "PADDLE_AISTUDIO_TOKEN",
         }])
@@ -266,7 +266,7 @@ class CardProtocolAuditTests(unittest.TestCase):
 
     def test_paddle_card_with_key_is_ok(self):
         cards = _cards(visual_cards=[{
-            "id": "paddleocr-vl-1.6", "name": "PaddleOCR-VL",
+            "id": "paddleocr-vl-1.8", "name": "PaddleOCR-VL",
             "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
             "api_key_env": "PADDLE_AISTUDIO_TOKEN",
         }])

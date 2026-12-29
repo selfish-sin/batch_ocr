@@ -233,9 +233,11 @@ def _auto_dispatch_active(order, cards=None):
     main.py 只按 id 查 engine_map；查不到的卡不会报错，会兜底成本地逐页。
     界面据此把无效项显式标出来（而不是当成正常参与项显示）。
     """
-    adapters = _auto_pool_adapters(cards)
-    return ([c for c in order if c in adapters],
-            [c for c in order if c not in adapters])
+    from core.engine_lanes import canonical_card_id
+    adapters = {canonical_card_id(c) for c in _auto_pool_adapters(cards)}
+    norm = [canonical_card_id(str(c).strip()) for c in order if str(c).strip()]
+    return ([c for c in norm if c in adapters],
+            [c for c in norm if c not in adapters])
 
 
 # 自动分发并发（auto-ocr 卡）：config.yaml 的 ocr.auto_dispatch.max_lanes。
@@ -385,11 +387,11 @@ def card_probe_plan(card):
     ★2026-12-08 之前这里缺失，兜底拼 ``/layout_parsing`` 把 PaddleOCR-VL 打成
     405、SoMark 打成 404——异步任务型接口没有同步 layout_parsing。
     """
-    from core.engine_lanes import card_api_protocol, card_engine_id
+    from core.engine_lanes import canonical_card_id, card_api_protocol, card_engine_id
 
     proto = card_api_protocol(card)
     base = _normalize_url(_card_base_url(card))
-    cid = str(card.get("id") or "").strip()
+    cid = canonical_card_id(card.get("id"))
 
     if proto in ("local", "orchestrator"):
         return proto, "", ""
@@ -398,7 +400,7 @@ def card_probe_plan(card):
         engine = card_engine_id(card)
         if cid == "mineru-ocr" or engine == "mineru":
             return "mineru", base, ""
-        if cid == "paddleocr-vl-1.6" or engine == "paddleocr-vl":
+        if cid == "paddleocr-vl-1.8" or engine == "paddleocr-vl":
             return "paddle", base, ""
         if cid == "somark-ocr" or engine == "somark":
             return "somark", base, ""
@@ -7932,7 +7934,7 @@ class BatchOCRGUI:
         # 可插拔云引擎（config.yaml ocr.engines.*）：运行期只读 env，
         # 不映射的话卡片里的明文 Key 会被保存进 git 跟踪的 model_cards.json。
         "modelbest-ocr": ("MODELBEST_API_KEY",),
-        "paddleocr-vl-1.6": ("PADDLE_AISTUDIO_TOKEN",),
+        "paddleocr-vl-1.8": ("PADDLE_AISTUDIO_TOKEN",),
         "somark-ocr": ("SOMARK_API_KEY",),
     }
 
@@ -7960,7 +7962,8 @@ class BatchOCRGUI:
         漏了这条，保存时既不会写 .env、也不会清空卡片，明文 Key 直接进 git
         （2026-11-29 deepseek-ocr 实测被写回明文）。
         """
-        names = self._ENV_KEY_FOR_CARD.get(card.get("id")) or ()
+        from core.engine_lanes import canonical_card_id
+        names = self._ENV_KEY_FOR_CARD.get(canonical_card_id(card.get("id"))) or ()
         if names:
             return (names,) if isinstance(names, str) else tuple(names)
         own = (card.get("api_key_env")

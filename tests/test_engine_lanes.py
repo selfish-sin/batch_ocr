@@ -12,8 +12,9 @@ from core.engine_lanes import (ADAPTER_CARDS, ADAPTER_ENGINES, AUTO_LANE_PAGE_CA
                                AutoBookQueue, DocumentWindow,
                                OutputPool, PauseController, WindowRegistry,
                                WindowStopped, assign_books_to_engines,
-                               auto_card_ready, auto_lane_page_cap,
-                               auto_pool_cards, card_api_protocol, card_engine_id,
+                               auto_card_ready, auto_is_document_level,
+                               auto_lane_page_cap, auto_pool_cards,
+                               canonical_card_id, card_api_protocol, card_engine_id,
                                card_has_adapter, group_files_by_card,
                                norm_file_key, primary_card_problem,
                                read_engine_manifest, read_engine_manifest_ex,
@@ -277,7 +278,7 @@ class AutoDispatchTests(unittest.TestCase):
 
     def test_pool_truncates_to_max_lanes(self):
         self.assertEqual(auto_pool_cards(max_lanes=2),
-                         ["mineru-ocr", "paddleocr-vl-1.6"])
+                         ["mineru-ocr", "paddleocr-vl-1.8"])
         self.assertEqual(len(auto_pool_cards(max_lanes=0)), 1,
                          "max_lanes 非法/0 时至少保留一条")
 
@@ -294,10 +295,10 @@ class AutoDispatchTests(unittest.TestCase):
     def test_new_cloud_cards_use_their_own_key_env(self):
         """新增云卡进池时按各自 .env 变量判可用性，不能靠猜。"""
         cards = {"visual_cards": [
-            {"id": "paddleocr-vl-1.6"}, {"id": "somark-ocr"}]}
-        self.assertFalse(auto_card_ready("paddleocr-vl-1.6", cards, env={}))
+            {"id": "paddleocr-vl-1.8"}, {"id": "somark-ocr"}]}
+        self.assertFalse(auto_card_ready("paddleocr-vl-1.8", cards, env={}))
         self.assertTrue(auto_card_ready(
-            "paddleocr-vl-1.6", cards, env={"PADDLE_AISTUDIO_TOKEN": "k"}))
+            "paddleocr-vl-1.8", cards, env={"PADDLE_AISTUDIO_TOKEN": "k"}))
         self.assertFalse(auto_card_ready("somark-ocr", cards, env={}))
         self.assertTrue(auto_card_ready(
             "somark-ocr", cards, env={"SOMARK_API_KEY": "k"}))
@@ -324,7 +325,7 @@ class AutoDispatchTests(unittest.TestCase):
         """2026-12-01 用户追加：新云端模型也进池，文档级排在逐页讯飞之前。"""
         self.assertEqual(
             auto_pool_cards(max_lanes=10),
-            ["mineru-ocr", "paddleocr-vl-1.6", "somark-ocr", "xf-ocr"])
+            ["mineru-ocr", "paddleocr-vl-1.8", "somark-ocr", "xf-ocr"])
 
     def test_retired_siliconflow_never_enters_pool(self):
         """硅基流动已下线：即使旧配置/旧卡片还在，也不能再进 lane 池。"""
@@ -374,7 +375,7 @@ class CardAdapterTests(unittest.TestCase):
 
     def test_new_document_cards_can_enter_auto_pool(self):
         """2026-12-01 用户改口：PaddleOCR-VL / SoMark 也可参与自动分发。"""
-        for cid in ("paddleocr-vl-1.6", "somark-ocr"):
+        for cid in ("paddleocr-vl-1.8", "somark-ocr"):
             self.assertTrue(card_has_adapter(cid))
             self.assertIn(cid, AUTO_POOL_ORDER)
             self.assertIn(cid, auto_pool_cards(max_lanes=10))
@@ -663,6 +664,33 @@ def test_unregistered_custom_card_requires_key_env():
     assert not auto_card_ready("custom_42", other, env={})
     assert auto_card_ready("custom_42", other, env={"CARD_KEY_CUSTOM_42": "k"})
     assert not auto_card_ready("custom_42", other, env={"OTHER_KEY": "k"})
+
+
+def test_legacy_paddle_vl_id_compat():
+    """旧卡片 id 在白名单/Key 判定/自动池里都归一到 1.8，且不重复建 lane。"""
+    assert "paddleocr-vl-1.8" in AUTO_POOL_ORDER
+    assert "paddleocr-vl-1.8" in ADAPTER_CARDS
+    assert canonical_card_id("paddleocr-vl-1.6") == "paddleocr-vl-1.8"
+    assert canonical_card_id("paddleocr-vl-1.8") == "paddleocr-vl-1.8"
+    assert canonical_card_id("mineru-ocr") == "mineru-ocr"
+    assert card_has_adapter("paddleocr-vl-1.6")
+    assert auto_is_document_level("paddleocr-vl-1.6")
+    assert auto_is_document_level("paddleocr-vl-1.8")
+
+    cards = {"visual_cards": [{"id": "paddleocr-vl-1.8", "api_key": "",
+                               "api_key_env": "PADDLE_AISTUDIO_TOKEN"}]}
+    assert not auto_card_ready("paddleocr-vl-1.6", cards, env={})
+    assert auto_card_ready("paddleocr-vl-1.6", cards,
+                           env={"PADDLE_AISTUDIO_TOKEN": "k"})
+    # 旧+新同现在 lane_order 里只算一条 lane
+    assert auto_pool_cards(["mineru-ocr", "paddleocr-vl-1.6",
+                            "paddleocr-vl-1.8"], max_lanes=4, cards=cards) == [
+        "mineru-ocr", "paddleocr-vl-1.8"]
+    # 旧卡留在 model_cards.json 里也不重复进动态候选池
+    legacy_cards = {"visual_cards": [{"id": "paddleocr-vl-1.6"},
+                                     {"id": "paddleocr-vl-1.8"}]}
+    assert auto_pool_cards(max_lanes=4, cards=legacy_cards).count(
+        "paddleocr-vl-1.8") == 1
 
 
 if __name__ == "__main__":

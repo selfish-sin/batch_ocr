@@ -81,14 +81,14 @@
       }
     },
     {
-      "id": "paddleocr-vl-1.6",
-      "name": "PaddleOCR-VL 1.6（飞桨 AI Studio / 文档级）",
+      "id": "paddleocr-vl-1.8",
+      "name": "PaddleOCR-VL 1.8（飞桨 AI Studio / 文档级）",
       "provider": "飞桨 AI Studio",
       "type": "visual",
-      "model_id": "PaddleOCR-VL-1.6",
+      "model_id": "PaddleOCR-VL-1.8",
       "api_key": "",
       "builtin": true,
-      "note": "手动选卡 · 25 页切块 · 服务端随机 500 自动重试；Token 只存 .env",
+      "note": "手动选卡 · 25 页切块 · 服务端随机 500 自动重试；Token 只存 .env（旧 ID paddleocr-vl-1.6 兼容）",
       "extra": {
         "base_url": "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
         "api_key_env": "PADDLE_AISTUDIO_TOKEN",

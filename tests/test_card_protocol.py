@@ -21,7 +21,7 @@ BUILTIN_CARDS = [
     (_card(id="mineru-ocr", base_url="https://mineru.net"), "doc_async"),
     (_card(id="xf-ocr", extra={"base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"}),
      "openai_chat"),
-    (_card(id="paddleocr-vl-1.6",
+    (_card(id="paddleocr-vl-1.8",
            base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"), "doc_async"),
     (_card(id="somark-ocr", base_url="https://somark.cn/api/v1"), "doc_async"),
     (_card(id="teleocr-parse", base_url="https://api-maas.teleai.com.cn/aipaas"),
@@ -43,7 +43,7 @@ def test_unknown_is_not_layout_parsing():
 
 
 def test_explicit_declaration_wins():
-    card = _card(id="paddleocr-vl-1.6", extra={"api_protocol": "layout_parsing"})
+    card = _card(id="paddleocr-vl-1.8", extra={"api_protocol": "layout_parsing"})
     assert card_api_protocol(card) == "layout_parsing"
 
 
@@ -86,3 +86,12 @@ def test_url_host():
     assert url_host("somark.cn/api/v1") == "somark.cn"
     assert url_host("") == ""
     assert url_host(None) == ""
+
+
+def test_legacy_paddle_vl_card_still_doc_async():
+    """旧卡片 id paddleocr-vl-1.6 归一后仍是 doc_async，不能掉回 unknown。"""
+    from core.engine_lanes import canonical_card_id
+    assert canonical_card_id("paddleocr-vl-1.6") == "paddleocr-vl-1.8"
+    assert card_api_protocol(_card(
+        id="paddleocr-vl-1.6",
+        base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs")) == "doc_async"

@@ -315,11 +315,14 @@ def check_config(ctx: Ctx) -> list[Item]:
                 fix="可删；保留也不会影响运行",
             ))
 
-    # 主引擎卡片必须真实存在且启用
+    # 主引擎卡片必须真实存在且启用（旧版卡片 id 按兼容别名归一）
+    sys.path.insert(0, str(ctx.root))
+    from core.engine_lanes import canonical_card_id  # noqa: PLC0415
     slot = str(_get_path(cfg, "slots.ocr") or "").strip()
     cards = _load_cards(ctx)
-    card_map = {str(c.get("id")): c for c in (cards.get("text_cards") or [])
+    card_map = {canonical_card_id(c.get("id")): c for c in (cards.get("text_cards") or [])
                 + (cards.get("visual_cards") or []) if isinstance(c, dict)}
+    slot = canonical_card_id(slot)
     if slot:
         card = card_map.get(slot)
         if card is None:
@@ -338,7 +341,7 @@ def check_config(ctx: Ctx) -> list[Item]:
             items.append(Item(group="", name="主引擎卡片", status=OK,
                               detail=f"{slot}（已启用）"))
 
-    # 已退役的卡片 id（精确匹配）。★不要用子串：「paddleocr-vl-1.6」含
+    # 已退役的卡片 id（精确匹配）。★不要用子串：「paddleocr-vl-1.8」含
     # 「paddleocr」，子串匹配会把 2026-12-01 上线的飞桨 VL 卡误报成退役。
     retired_card_ids = {"glm-ocr", "hunyuan-ocr", "vlm-ocr", "paddleocr"}
     for rid in card_map:

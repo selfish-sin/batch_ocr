@@ -40,7 +40,7 @@ from core.task_errors import classify_task_failure
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-DEFAULT_MODEL = "PaddleOCR-VL-1.6"
+DEFAULT_MODEL = "PaddleOCR-VL-1.8"
 DEFAULT_CHUNK_PAGES = 25
 DEFAULT_TASK_TIMEOUT = 1800.0
 DEFAULT_POLL_INTERVAL = 5.0

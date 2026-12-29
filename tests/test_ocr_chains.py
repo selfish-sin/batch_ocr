@@ -19,6 +19,7 @@ from core.ocr_chains import (
     RECOVERABLE_SUBMISSION_ENGINES,
     ChainConfig,
     ChainPolicy,
+    _chain_config_from_data,
     load_chain_config,
     local_page_card_ids,
     resolve_chains,
@@ -40,7 +41,7 @@ ocr:
     fallback_order: ["somark-ocr", "xiaomi-ocr", "rapid-ocr"]
     auto_dispatch:
       document_order: ["mineru-ocr"]
-      lane_order: ["mineru-ocr", "custom_1796122902", "xf-ocr", "paddleocr-vl-1.6"]
+      lane_order: ["mineru-ocr", "custom_1796122902", "xf-ocr", "paddleocr-vl-1.8"]
       max_lanes: 4
   circuit_breaker:
     failure_threshold: 5
@@ -73,7 +74,7 @@ class TestOcrChains(unittest.TestCase):
         self.assertEqual(cfg.fallback_order, DEFAULT_FALLBACK_ORDER)
         self.assertEqual(
             cfg.dispatch_order,
-            ("mineru-ocr", "custom_1796122902", "xf-ocr", "paddleocr-vl-1.6"),
+            ("mineru-ocr", "custom_1796122902", "xf-ocr", "paddleocr-vl-1.8"),
         )
         self.assertEqual(cfg.max_lanes, 4)
         self.assertTrue(cfg.mineru_fallback)
@@ -108,7 +109,7 @@ class TestOcrChains(unittest.TestCase):
         cfg = load_chain_config(self.cfg_path)
         engine_map = {
             "mineru-ocr": ("mineru", engine(True, "mineru")),
-            "paddleocr-vl-1.6": ("paddleocr-vl", engine(True, "paddleocr-vl")),
+            "paddleocr-vl-1.8": ("paddleocr-vl", engine(True, "paddleocr-vl")),
             "somark-ocr": ("somark", engine(True, "somark")),
             "xiaomi-ocr": ("xiaomi", engine(False, "xiaomi")),
             "rapid-ocr": ("rapid", engine(False, "rapid")),
@@ -127,7 +128,7 @@ class TestOcrChains(unittest.TestCase):
         self.assertEqual([e.engine_id for e in resolved.local_page], ["rapid"])
         # dispatch 保留完整候选（xf-ocr 被过滤，但 paddleocr-vl 仍保留）
         self.assertEqual(resolved.ids("dispatch"),
-                         ("mineru-ocr", "paddleocr-vl-1.6"))
+                         ("mineru-ocr", "paddleocr-vl-1.8"))
         inert = {item.card_id: item.reason for item in resolved.inert}
         self.assertIn("xf-ocr", inert)
         self.assertIn("逐页", inert["xf-ocr"])
@@ -148,12 +149,12 @@ class TestOcrChains(unittest.TestCase):
     def test_max_lanes_zero_does_not_truncate_dispatch(self):
         cfg = ChainConfig(
             fallback_order=("somark-ocr", "xiaomi-ocr", "rapid-ocr"),
-            dispatch_order=("mineru-ocr", "paddleocr-vl-1.6", "somark-ocr"),
+            dispatch_order=("mineru-ocr", "paddleocr-vl-1.8", "somark-ocr"),
             max_lanes=0,
         )
         engine_map = {
             "mineru-ocr": ("mineru", engine(True)),
-            "paddleocr-vl-1.6": ("paddleocr-vl", engine(True)),
+            "paddleocr-vl-1.8": ("paddleocr-vl", engine(True)),
             "somark-ocr": ("somark", engine(True)),
         }
         resolved = resolve_chains(cfg, engine_map=engine_map)
@@ -234,6 +235,31 @@ def test_cloud_engine_whitelists_cover_teleocr():
     # enabled 键名必须与 main._create_ocr_router 读取的配置段名一致（讯飞是 xf_ocr）
     assert {"teleocr", "unisound", "xf_ocr"} <= set(ENABLED_ENGINE_KEYS)
     assert "xf" not in ENABLED_ENGINE_KEYS
+
+
+def test_legacy_paddle_vl_id_normalized_in_chains():
+    """旧 lane_order / 主引擎 id 归一到 1.8，旧+新同现报重复而非双 lane。"""
+    cfg = _chain_config_from_data(
+        {"auto_dispatch": {"lane_order": ["mineru-ocr", "paddleocr-vl-1.6"]}},
+        {},
+    )
+    assert cfg.dispatch_order == ("mineru-ocr", "paddleocr-vl-1.8")
+    dup = _chain_config_from_data(
+        {"auto_dispatch": {"lane_order": [
+            "paddleocr-vl-1.6", "paddleocr-vl-1.8"]}},
+        {},
+    )
+    # 链配置保留重复项并报诊断去重提示，实际解析由 _append_unique 收敛为一条
+    assert dup.dispatch_order == ("paddleocr-vl-1.8", "paddleocr-vl-1.8")
+    assert any(d.code == "duplicate_card" for d in dup.diagnostics)
+
+    engine = SimpleNamespace(document_level=True)
+    resolved = resolve_chains(
+        cfg, primary_card_id="paddleocr-vl-1.6", primary_engine=engine,
+        engine_map={"paddleocr-vl-1.8": ("paddleocr-vl", engine)},
+        cards={"visual_cards": [{"id": "paddleocr-vl-1.8"}]},
+    )
+    assert [e.card_id for e in resolved.dispatch] == ["paddleocr-vl-1.8"]
 
 
 if __name__ == "__main__":

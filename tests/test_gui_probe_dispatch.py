@@ -16,7 +16,7 @@ def _card(**kw):
 
 
 PADDLE = _card(
-    id="paddleocr-vl-1.6", model_id="PaddleOCR-VL-1.6",
+    id="paddleocr-vl-1.8", model_id="PaddleOCR-VL-1.8",
     base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs")
 SOMARK = _card(id="somark-ocr", model_id="document-parse",
                base_url="https://somark.cn/api/v1")
@@ -96,3 +96,11 @@ def test_auto_lane_order_reads_config():
     lanes = gui._auto_lane_order()
     assert isinstance(lanes, list)
     assert "mineru-ocr" in lanes
+
+
+def test_legacy_paddle_card_probe_and_lane_order():
+    legacy = _card(id="paddleocr-vl-1.6", model_id="PaddleOCR-VL-1.6",
+                   base_url="https://paddleocr.aistudio-app.com/api/v2/ocr/jobs")
+    assert gui.card_probe_plan(legacy)[0] == "paddle"
+    active, _inert = gui._auto_dispatch_active(["paddleocr-vl-1.6"])
+    assert active == ["paddleocr-vl-1.8"]

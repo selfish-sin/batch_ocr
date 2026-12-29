@@ -26,8 +26,10 @@ from typing import Any, Iterable, Mapping, Optional
 
 from core.engine_lanes import (
     AUTO_POOL_ORDER,
+    LEGACY_CARD_IDS,
     RETIRED_CARDS,
     auto_is_document_level,
+    canonical_card_id,
     card_engine_id,
 )
 from core.runtime_paths import writable_root
@@ -48,7 +50,8 @@ CARD_ALIASES: dict[str, str] = {
     "hunyuan": "hunyuan-ocr",
     "rapid": "rapid-ocr",
     "somark": "somark-ocr",
-    "paddleocr-vl": "paddleocr-vl-1.6",
+    "paddleocr-vl": "paddleocr-vl-1.8",
+    **LEGACY_CARD_IDS,
 }
 # auto_dispatch 的别名多一个 u2-ocr → unisound（main.py:3634-3639）
 AUTO_ALIASES: dict[str, str] = {**CARD_ALIASES, "u2-ocr": "unisound"}
@@ -56,6 +59,7 @@ AUTO_ALIASES: dict[str, str] = {**CARD_ALIASES, "u2-ocr": "unisound"}
 # 卡片 id → 落库引擎 id（预览模式没有 engine_map 时用）
 _CARD_ENGINE_IDS: dict[str, str] = {
     "mineru-ocr": "mineru",
+    "paddleocr-vl-1.8": "paddleocr-vl",
     "paddleocr-vl-1.6": "paddleocr-vl",
     "somark-ocr": "somark",
     "teleocr-parse": "teleocr-parse",
@@ -325,8 +329,9 @@ def load_chain_config(config_path: Optional[str | os.PathLike[str]] = None) -> C
 def _find_card(cards: Any, card_id: str) -> Optional[dict[str, Any]]:
     if not isinstance(cards, Mapping):
         return None
+    cid = canonical_card_id(card_id)
     for card in cards.get("visual_cards") or []:
-        if isinstance(card, Mapping) and str(card.get("id") or "").strip() == card_id:
+        if isinstance(card, Mapping) and canonical_card_id(card.get("id")) == cid:
             return dict(card)
     return None
 
@@ -334,7 +339,7 @@ def _find_card(cards: Any, card_id: str) -> Optional[dict[str, Any]]:
 def _engine_pair(engine_map: Optional[Mapping[str, Any]], card_id: str) -> tuple[str, Any]:
     if not engine_map:
         return "", None
-    hit = engine_map.get(card_id)
+    hit = engine_map.get(canonical_card_id(card_id))
     if isinstance(hit, (tuple, list)) and len(hit) >= 2:
         return str(hit[0]), hit[1]
     return "", None
@@ -342,7 +347,8 @@ def _engine_pair(engine_map: Optional[Mapping[str, Any]], card_id: str) -> tuple
 
 def _preview_engine_id(card_id: str, card: Optional[dict[str, Any]]) -> str:
     bound = card_engine_id(card) if card else ""
-    return bound or _CARD_ENGINE_IDS.get(card_id, card_id)
+    cid = canonical_card_id(card_id)
+    return bound or _CARD_ENGINE_IDS.get(cid, cid)
 
 
 def _is_document_level(card_id: str, card: Optional[dict[str, Any]], engine: Any) -> bool:
@@ -371,6 +377,7 @@ def resolve_chains(
     diagnostics = list(cfg.diagnostics)
     inert: list[InertEntry] = []
     preview = engine_map is None
+    primary_card_id = canonical_card_id(primary_card_id) if primary_card_id else None
 
     # 主引擎是否文档级：CLI 传实例最准；预览只能用卡片能力提示。
     if primary_engine is None and engine_map and primary_card_id:

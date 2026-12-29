@@ -210,9 +210,10 @@ def _acquire_batch_mutex(output_dir) -> bool:
 from tqdm import tqdm
 from core.env_loader import load_env; ensure_runtime_files(); load_env()
 from core.database import Database
-from core.engine_lanes import (AutoBookQueue, OutputPool, PauseController,
-                               auto_lane_page_cap, card_engine_id,
-                               card_has_adapter,
+from core.engine_lanes import (AutoBookQueue, LEGACY_CARD_IDS, OutputPool,
+                               PauseController, auto_lane_page_cap,
+                               card_engine_id, card_has_adapter,
+                               canonical_card_id,
                                group_files_by_card,
                                norm_file_key, primary_card_problem,
                                read_engine_manifest_ex,
@@ -3849,7 +3850,7 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
         _extra_card_keys = {
             "modelbest": "modelbest-ocr",
             "deepseek": "deepseek-ocr",
-            "paddleocr-vl": "paddleocr-vl-1.6",
+            "paddleocr-vl": "paddleocr-vl-1.8",
             "somark": "somark-ocr",
             "unisound": "u2-ocr",
             "teleocr-parse": "teleocr-parse",  # engine_id 与卡片 id 同名
@@ -3872,6 +3873,9 @@ def _create_ocr_router(ocr_eng_cfg, cards, requested_card_id=None, circuit_break
             _card_key = _extra_card_keys.get(_eid)
             if _card_key:
                 engine_map[_card_key] = (_eid, _eng)
+                for _old_id, _new_id in LEGACY_CARD_IDS.items():
+                    if _new_id == _card_key:
+                        engine_map[_old_id] = (_eid, _eng)
         # 自建卡（custom_<ts>）靠 extra.engine 或云知声端点推断绑定：卡片 id 是本机生成的，
         # 没法写进静态映射表，按实际引擎把该卡注册进 engine_map。
         _bound = {}

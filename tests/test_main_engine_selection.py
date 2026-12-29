@@ -455,9 +455,9 @@ def test_new_document_cards_route_as_primary(monkeypatch):
         "somark": {"enabled": True},
     }
     cards = {
-        "slots": {"ocr": "paddleocr-vl-1.6"},
+        "slots": {"ocr": "paddleocr-vl-1.8"},
         "visual_cards": [
-            {"id": "paddleocr-vl-1.6", "model_id": "PaddleOCR-VL-1.6",
+            {"id": "paddleocr-vl-1.8", "model_id": "PaddleOCR-VL-1.8",
              "extra": {}},
             {"id": "somark-ocr", "extra": {}},
         ],
